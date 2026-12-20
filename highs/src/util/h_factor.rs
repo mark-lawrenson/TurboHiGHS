@@ -523,16 +523,16 @@ fn solve_hyper(
             continue;
         }
 
-        let mut hi = h_lookup[i_row]; // H matrix pivot index
-        let mut hk = h_start[hi as usize]; // H matrix non zero position
-        let mut n_stack: HighsInt = -1; // Usage of the stack (-1 not used)
+        let mut hi = h_lookup[i_row] as usize; // H matrix pivot index
+        let mut hk = h_start[hi] as usize; // H matrix non zero position
+        let mut n_stack: usize = 0; // Usage of the stack
 
         list_mark[i_row] = 1; // Mark this as touched
 
         loop {
-            let mut end = h_end[hi as usize];
+            let mut end = h_end[hi] as usize;
             while hk < end {
-                let sub_row = h_index[hk as usize] as usize;
+                let sub_row = h_index[hk] as usize;
                 hk += 1;
                 if list_mark[sub_row] != 0 {
                     continue;
@@ -551,24 +551,22 @@ fn solve_hyper(
                     list_count += 1;
                     continue;
                 }
-                n_stack += 1;
-                list_stack[n_stack as usize] = hi; // Store current into stack
-                n_stack += 1;
-                list_stack[n_stack as usize] = hk;
-                hi = hi_sub; // Replace current with child
-                hk = sub_start;
-                end = sub_end;
+                list_stack[n_stack] = hi as HighsInt; // Store current into stack
+                list_stack[n_stack + 1] = hk as HighsInt;
+                n_stack += 2;
+                hi = hi_sub as usize; // Replace current with child
+                hk = sub_start as usize;
+                end = sub_end as usize;
             }
-            list_index[list_count] = hi;
+            list_index[list_count] = hi as HighsInt;
             list_count += 1;
-            if n_stack == -1 {
+            if n_stack == 0 {
                 // Quit on empty stack
                 break;
             }
-            hk = list_stack[n_stack as usize]; // Back to last in stack
-            n_stack -= 1;
-            hi = list_stack[n_stack as usize];
-            n_stack -= 1;
+            n_stack -= 2; // Back to last in stack
+            hi = list_stack[n_stack] as usize;
+            hk = list_stack[n_stack + 1] as usize;
         }
     }
 
