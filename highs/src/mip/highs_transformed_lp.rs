@@ -278,7 +278,7 @@ impl HighsTransformedLp {
             }
         };
 
-        let remove = |inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, num_nz: &mut HighsInt, position: HighsInt| {
+        let remove = |inds: &mut [HighsInt], vals: &mut [f64], num_nz: &mut HighsInt, position: HighsInt| {
             *num_nz -= 1;
             let p = position as usize;
             let n = *num_nz as usize;
@@ -288,6 +288,12 @@ impl HighsTransformedLp {
             vals[n] = 0.;
         };
 
+        // num_nz starts at the row length and only falls, so every position
+        // the loop reads is inside these slices
+        {
+        let len0 = inds.len();
+        let inds = &mut inds[..len0];
+        let vals = &mut vals[..len0];
         let mut i: HighsInt = 0;
         while i < num_nz {
             let iu = i as usize;
@@ -489,6 +495,7 @@ impl HighsTransformedLp {
             // move to next element
             i += 1;
         }
+        }
 
         if !vectorsum.get_nonzeros().is_empty() {
             for i in 0..num_nz as usize {
@@ -525,6 +532,7 @@ impl HighsTransformedLp {
         // Use the caller's original preference for every term, even if an
         // earlier integer coefficient could not be made positive.
         let prefer_positive = *integers_positive;
+        let (inds, vals, upper, solval) = (&inds[..num_nz], &mut vals[..num_nz], &mut upper[..num_nz], &mut solval[..num_nz]);
 
         for j in 0..num_nz {
             let col = inds[j];
