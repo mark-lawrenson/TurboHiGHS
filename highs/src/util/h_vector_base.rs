@@ -259,8 +259,14 @@ impl<Real: HVectorReal> HVectorBase<Real> {
     pub fn clear(&mut self) {
         let dense_clear = self.count < 0 || self.count as f64 > self.size as f64 * 0.3;
         if dense_clear {
-            self.array.clear();
-            self.array.resize(dense_len(self.size), Real::zero());
+            // Indices are below size, so the padding past it stays zero.
+            let len = dense_len(self.size);
+            if self.array.len() == len {
+                self.array[..self.size.max(0) as usize].fill(Real::zero());
+            } else {
+                self.array.clear();
+                self.array.resize(len, Real::zero());
+            }
         } else {
             for i in 0..self.count as usize {
                 let ix = self.index[i] as usize;
