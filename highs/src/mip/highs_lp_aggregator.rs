@@ -80,17 +80,12 @@ impl HighsLpAggregator {
 
         inds.clear();
         inds.extend_from_slice(self.vectorsum.get_nonzeros());
-        let len = inds.len();
-        vals.resize(len, 0.0);
-
+        let values = &self.vectorsum.values;
+        vals.clear();
         if negate {
-            for i in 0..len {
-                vals[i] = -self.vectorsum.get_value(inds[i]);
-            }
+            vals.extend(inds.iter().map(|&i| -values[i as usize].to_f64()));
         } else {
-            for i in 0..len {
-                vals[i] = self.vectorsum.get_value(inds[i]);
-            }
+            vals.extend(inds.iter().map(|&i| values[i as usize].to_f64()));
         }
     }
 
