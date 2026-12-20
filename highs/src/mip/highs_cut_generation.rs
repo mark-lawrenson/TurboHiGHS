@@ -112,6 +112,8 @@ pub struct HighsCutGeneration<'a> {
     // stream. Set with int_down_coef by scale_integer_coef
     int_sol: Vec<f64>,
     int_upper_tol: Vec<f64>,
+    // vals of each integer's column, set with int_sol for the delta search
+    int_val: Vec<f64>,
 
     tmp_vals: Vec<f64>,
     tmp_inds: Vec<HighsInt>,
@@ -155,6 +157,7 @@ impl<'a> HighsCutGeneration<'a> {
             int_frac_coef: Vec::new(),
             int_sol: Vec::new(),
             int_upper_tol: Vec::new(),
+            int_val: Vec::new(),
             tmp_vals: Vec::new(),
             tmp_inds: Vec::new(),
             tmp_complementation: Vec::new(),
@@ -757,12 +760,23 @@ impl HighsCutGeneration<'_> {
         let mut sqrnorm = contscale * contscale * continuoussqrnorm;
         let mut viol = contscale * continuouscontribution - downrhs;
 
-        for &j in &self.integerinds {
-            let scalaj = self.vals[j as usize] * scale;
+        // update_violation_and_norm for each integer, in order, from the copies
+        // of its column values that the delta search reads
+        let feastol = self.feastol;
+        let n = self.int_val.len();
+        for ((&val, &sol), &upper_tol) in self.int_val.iter().zip(&self.int_sol[..n]).zip(&self.int_upper_tol[..n]) {
+            let scalaj = val * scale;
             let downaj = fast_floor(scalaj + kHighsTiny);
             let fj = scalaj - downaj;
             let aj = downaj + max_f(0.0, (fj - f0) * oneoveroneminusf0);
-            update_violation_and_norm(&self.solval, &self.upper, self.feastol, j, aj, &mut viol, &mut sqrnorm);
+            viol += aj * sol;
+            if aj > 0. && sol <= feastol {
+                continue;
+            }
+            if aj < 0. && sol >= upper_tol {
+                continue;
+            }
+            sqrnorm += aj * aj;
         }
 
         Some(viol / sqrnorm.sqrt())
@@ -882,6 +896,18 @@ impl HighsCutGeneration<'_> {
                 let j = j as usize;
                 !(solval[j] == 0.0 && vals[j] >= 0.0 && vals[j] * maxscale < 1e15)
             });
+        }
+
+        // the delta search reads the integers' column values in a stream: none
+        // of them changes until a complementation is flipped below
+        self.int_val.clear();
+        self.int_sol.clear();
+        self.int_upper_tol.clear();
+        for &j in &self.integerinds {
+            let j = j as usize;
+            self.int_val.push(self.vals[j]);
+            self.int_sol.push(self.solval[j]);
+            self.int_upper_tol.push(self.upper[j] - self.feastol);
         }
 
         let mut bestdelta = -1.0;

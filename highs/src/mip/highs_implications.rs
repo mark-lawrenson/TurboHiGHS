@@ -106,7 +106,8 @@ pub struct VarBound {
 
 impl VarBound {
     pub fn min_value(&self) -> f64 {
-        let m = self.coef.min(0.0);
+        // std::min(coef, 0.0), as the C++: one compare; f64::min also handles NaN
+        let m = if 0.0 < self.coef { 0.0 } else { self.coef };
         if self.constant.abs() >= kHighsInf || m.abs() >= kHighsInf {
             return self.constant + m;
         }
@@ -114,7 +115,8 @@ impl VarBound {
     }
 
     pub fn max_value(&self) -> f64 {
-        let m = self.coef.max(0.0);
+        // std::max(coef, 0.0), as the C++
+        let m = if self.coef < 0.0 { 0.0 } else { self.coef };
         if self.constant.abs() >= kHighsInf || m.abs() >= kHighsInf {
             return self.constant + m;
         }

@@ -245,6 +245,7 @@ impl HighsTransformedLp {
 
         let feastol = mip.progress().feastol;
         let slack_offset = lprelaxation.num_cols();
+        let small_matrix_value = mip.options().small_matrix_value;
 
         let mut num_nz = inds.len() as HighsInt;
 
@@ -283,7 +284,7 @@ impl HighsTransformedLp {
             let lb = get_lb(col);
             let ub = get_ub(col);
 
-            if ub - lb < mip.options().small_matrix_value {
+            if ub - lb < small_matrix_value {
                 tmp_rhs -= min_f(lb, ub) * vals[iu];
                 remove(inds, vals, &mut num_nz, i);
                 continue;
