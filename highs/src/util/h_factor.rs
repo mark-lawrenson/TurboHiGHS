@@ -349,6 +349,39 @@ impl Default for HFactor {
     }
 }
 
+/// rhs[j] -= m * x for each entry (j, x), in order. HVector pads its dense
+/// array to a power of two, and then each index is masked by len - 1: an
+/// index in range is left as it is, and the compiler can see that it is in
+/// range and drops the bounds check. Any other length is checked as before.
+#[inline(always)]
+fn scatter_sub(rhs: &mut [f64], idx: &[HighsInt], val: &[f64], m: f64) {
+    let len = rhs.len();
+    if len.is_power_of_two() {
+        let mask = len - 1;
+        // A column's indices are distinct, so its updates are independent:
+        // four per step do each element's one operation as before
+        let n = idx.len().min(val.len());
+        let (idx, val) = (&idx[..n], &val[..n]);
+        let mut ic = idx.chunks_exact(4);
+        let mut vc = val.chunks_exact(4);
+        for (j, x) in (&mut ic).zip(&mut vc) {
+            debug_assert!(j.iter().all(|&j| (j as usize) < len));
+            rhs[j[0] as usize & mask] -= m * x[0];
+            rhs[j[1] as usize & mask] -= m * x[1];
+            rhs[j[2] as usize & mask] -= m * x[2];
+            rhs[j[3] as usize & mask] -= m * x[3];
+        }
+        for (&j, &x) in ic.remainder().iter().zip(vc.remainder()) {
+            debug_assert!((j as usize) < len);
+            rhs[j as usize & mask] -= m * x;
+        }
+    } else {
+        for (&j, &x) in idx.iter().zip(val) {
+            rhs[j as usize] -= m * x;
+        }
+    }
+}
+
 fn solve_matrix_t(
     x_start: HighsInt,
     x_end: HighsInt,
@@ -556,9 +589,7 @@ fn solve_hyper(
                     let start = h_start[i] as usize;
                     let end = h_end[i] as usize;
                     let (idx, val) = (&h_index[start..end], &h_value[start..end]);
-                    for (&j, &x) in idx.iter().zip(val) {
-                        rhs_array[j as usize] -= pivot_multiplier * x;
-                    }
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
                     rhs_array[pivot_row] = 0.0;
                 }
@@ -580,9 +611,7 @@ fn solve_hyper(
                     let start = h_start[i] as usize;
                     let end = h_end[i] as usize;
                     let (idx, val) = (&h_index[start..end], &h_value[start..end]);
-                    for (&j, &x) in idx.iter().zip(val) {
-                        rhs_array[j as usize] -= pivot_multiplier * x;
-                    }
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
                     rhs_array[pivot_row] = 0.0;
                 }
@@ -2424,9 +2453,7 @@ impl HFactor {
                     let start = bounds[0] as usize;
                     let end = bounds[1] as usize;
                     let (idx, val) = (&l_index[start..end], &l_value[start..end]);
-                    for (&j, &x) in idx.iter().zip(val) {
-                        rhs_array[j as usize] -= pivot_multiplier * x;
-                    }
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
                     rhs_array[pivot_row] = 0.0;
                 }
@@ -2500,9 +2527,7 @@ impl HFactor {
                     let start = lr_start[i] as usize;
                     let end = lr_start[i + 1] as usize;
                     let (idx, val) = (&lr_index[start..end], &lr_value[start..end]);
-                    for (&j, &x) in idx.iter().zip(val) {
-                        rhs_array[j as usize] -= pivot_multiplier * x;
-                    }
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
                     rhs_array[pivot_row] = 0.0;
                 }
@@ -2629,9 +2654,7 @@ impl HFactor {
                             rhs_synthetic_tick += (end - start) as f64;
                         }
                         let (idx, val) = (&u_index[start as usize..end as usize], &u_value[start as usize..end as usize]);
-                        for (&j, &x) in idx.iter().zip(val) {
-                            rhs_array[j as usize] -= pivot_multiplier * x;
-                        }
+                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
                     } else {
                         rhs_array[pivot_row] = 0.0;
                     }
@@ -2747,9 +2770,7 @@ impl HFactor {
                         rhs_synthetic_tick += (end - start) as f64;
                     }
                     let (idx, val) = (&ur_index[start as usize..end as usize], &ur_value[start as usize..end as usize]);
-                    for (&j, &x) in idx.iter().zip(val) {
-                        rhs_array[j as usize] -= pivot_multiplier * x;
-                    }
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
                     rhs_array[pivot_row] = 0.0;
                 }

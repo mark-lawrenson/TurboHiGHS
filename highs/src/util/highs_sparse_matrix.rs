@@ -924,19 +924,18 @@ impl HighsSparseMatrix {
     }
     pub fn apply_scale(&mut self, scale: &HighsScale) {
         debug_assert!(self.format_ok());
-        if self.is_colwise() {
-            for i_col in 0..self.num_col_ as usize {
-                for i_el in self.start_[i_col] as usize..self.start_[i_col + 1] as usize {
-                    let i_row = self.index_[i_el] as usize;
-                    self.value_[i_el] *= scale.col[i_col] * scale.row[i_row];
-                }
-            }
-        } else {
-            for i_row in 0..self.num_row_ as usize {
-                for i_el in self.start_[i_row] as usize..self.start_[i_row + 1] as usize {
-                    let i_col = self.index_[i_el] as usize;
-                    self.value_[i_el] *= scale.col[i_col] * scale.row[i_row];
-                }
+        // Borrow the three arrays apart and walk each vector's entries as
+        // slices: the factor of an entry is col * row in the same order as
+        // before, and only the gathered scale factor is bounds checked
+        let colwise = self.is_colwise();
+        let num_vec = if colwise { self.num_col_ } else { self.num_row_ } as usize;
+        let (start, index, value) = (&self.start_[..=num_vec], &self.index_[..], &mut self.value_[..]);
+        let (outer, inner) = if colwise { (&scale.col[..], &scale.row[..]) } else { (&scale.row[..], &scale.col[..]) };
+        for (bounds, &s_outer) in start.windows(2).zip(&outer[..num_vec]) {
+            let (from, to) = (bounds[0] as usize, bounds[1] as usize);
+            for (v, &i) in value[from..to].iter_mut().zip(&index[from..to]) {
+                let s_inner = inner[i as usize];
+                *v *= if colwise { s_outer * s_inner } else { s_inner * s_outer };
             }
         }
     }
@@ -974,19 +973,18 @@ impl HighsSparseMatrix {
     }
     pub fn unapply_scale(&mut self, scale: &HighsScale) {
         debug_assert!(self.format_ok());
-        if self.is_colwise() {
-            for i_col in 0..self.num_col_ as usize {
-                for i_el in self.start_[i_col] as usize..self.start_[i_col + 1] as usize {
-                    let i_row = self.index_[i_el] as usize;
-                    self.value_[i_el] /= scale.col[i_col] * scale.row[i_row];
-                }
-            }
-        } else {
-            for i_row in 0..self.num_row_ as usize {
-                for i_el in self.start_[i_row] as usize..self.start_[i_row + 1] as usize {
-                    let i_col = self.index_[i_el] as usize;
-                    self.value_[i_el] /= scale.col[i_col] * scale.row[i_row];
-                }
+        // Borrow the three arrays apart and walk each vector's entries as
+        // slices: the factor of an entry is col * row in the same order as
+        // before, and only the gathered scale factor is bounds checked
+        let colwise = self.is_colwise();
+        let num_vec = if colwise { self.num_col_ } else { self.num_row_ } as usize;
+        let (start, index, value) = (&self.start_[..=num_vec], &self.index_[..], &mut self.value_[..]);
+        let (outer, inner) = if colwise { (&scale.col[..], &scale.row[..]) } else { (&scale.row[..], &scale.col[..]) };
+        for (bounds, &s_outer) in start.windows(2).zip(&outer[..num_vec]) {
+            let (from, to) = (bounds[0] as usize, bounds[1] as usize);
+            for (v, &i) in value[from..to].iter_mut().zip(&index[from..to]) {
+                let s_inner = inner[i as usize];
+                *v /= if colwise { s_outer * s_inner } else { s_inner * s_outer };
             }
         }
     }
@@ -1271,48 +1269,45 @@ impl HighsSparseMatrix {
         let a_index = &matrix.index_;
         let a_value = &matrix.value_;
 
-        let mut ar_end = vec![0 as HighsInt; num_row as usize];
-        self.start_.resize((num_row + 1) as usize, 0);
+        let nr = num_row as usize;
+        let mut ar_end = vec![0 as HighsInt; nr];
+        self.start_.resize(nr + 1, 0);
         self.p_end_.clear();
-        self.p_end_.resize(num_row as usize, 0);
+        self.p_end_.resize(nr, 0);
+        let p_end = &mut self.p_end_[..nr];
+        let ar = &mut ar_end[..nr];
+        let col = |i_col: usize| {
+            let (s, e) = (a_start[i_col] as usize, a_start[i_col + 1] as usize);
+            (&a_index[s..e], &a_value[s..e])
+        };
         for i_col in 0..num_col as usize {
-            if in_p(i_col) {
-                for i_el in a_start[i_col] as usize..a_start[i_col + 1] as usize {
-                    self.p_end_[a_index[i_el] as usize] += 1;
-                }
-            } else {
-                for i_el in a_start[i_col] as usize..a_start[i_col + 1] as usize {
-                    ar_end[a_index[i_el] as usize] += 1;
-                }
+            let count = if in_p(i_col) { &mut *p_end } else { &mut *ar };
+            for &i_row in col(i_col).0 {
+                count[i_row as usize] += 1;
             }
         }
-        self.start_[0] = 0;
-        for i_row in 0..num_row as usize {
-            self.start_[i_row + 1] = self.start_[i_row] + self.p_end_[i_row] + ar_end[i_row];
+        let start = &mut self.start_[..nr + 1];
+        start[0] = 0;
+        for i_row in 0..nr {
+            start[i_row + 1] = start[i_row] + p_end[i_row] + ar[i_row];
         }
-        for i_row in 0..num_row as usize {
-            ar_end[i_row] = self.start_[i_row] + self.p_end_[i_row];
-            self.p_end_[i_row] = self.start_[i_row];
+        for ((a, p), &s) in ar.iter_mut().zip(p_end.iter_mut()).zip(&start[..nr]) {
+            *a = s + *p;
+            *p = s;
         }
         self.index_.resize(num_nz as usize, 0);
         self.value_.resize(num_nz as usize, 0.0);
+        let out_index = &mut self.index_[..];
+        let out_value = &mut self.value_[..];
         for i_col in 0..num_col as usize {
-            if in_p(i_col) {
-                for i_el in a_start[i_col] as usize..a_start[i_col + 1] as usize {
-                    let i_row = a_index[i_el] as usize;
-                    let i_to_el = self.p_end_[i_row] as usize;
-                    self.p_end_[i_row] += 1;
-                    self.index_[i_to_el] = i_col as HighsInt;
-                    self.value_[i_to_el] = a_value[i_el];
-                }
-            } else {
-                for i_el in a_start[i_col] as usize..a_start[i_col + 1] as usize {
-                    let i_row = a_index[i_el] as usize;
-                    let i_to_el = ar_end[i_row] as usize;
-                    ar_end[i_row] += 1;
-                    self.index_[i_to_el] = i_col as HighsInt;
-                    self.value_[i_to_el] = a_value[i_el];
-                }
+            let next = if in_p(i_col) { &mut *p_end } else { &mut *ar };
+            let (idx, val) = col(i_col);
+            for (&i_row, &v) in idx.iter().zip(val) {
+                let slot = &mut next[i_row as usize];
+                let i_to_el = *slot as usize;
+                *slot += 1;
+                out_index[i_to_el] = i_col as HighsInt;
+                out_value[i_to_el] = v;
             }
         }
         self.format_ = MatrixFormat::kRowwisePartitioned;
@@ -1358,19 +1353,14 @@ impl HighsSparseMatrix {
                 let start0 = start[c];
                 let start1 = start[c + 1];
                 let end1 = start[c + 2];
-                let both = (start1 - start0).min(end1 - start1);
-                let mut value0 = 0.0f64;
-                let mut value1 = 0.0f64;
-                for k in 0..both {
-                    value0 += column_array[index[(start0 + k) as usize] as usize] * value[(start0 + k) as usize];
-                    value1 += column_array[index[(start1 + k) as usize] as usize] * value[(start1 + k) as usize];
-                }
-                for i_el in (start0 + both) as usize..start1 as usize {
-                    value0 += column_array[index[i_el] as usize] * value[i_el];
-                }
-                for i_el in (start1 + both) as usize..end1 as usize {
-                    value1 += column_array[index[i_el] as usize] * value[i_el];
-                }
+                let (s0, s1, e1) = (start0 as usize, start1 as usize, end1 as usize);
+                let (value0, value1) = crate::util::h_vector_base::gather_dot2(
+                    column_array,
+                    &index[s0..s1],
+                    &value[s0..s1],
+                    &index[s1..e1],
+                    &value[s1..e1],
+                );
                 // Whether a column is nonzero is hard to predict, so the result is
                 // stored without branches: a value that is too small leaves the
                 // entry as it was, and an index is kept by counting it
@@ -1395,11 +1385,8 @@ impl HighsSparseMatrix {
                 }
                 col_value = quad_value.to_f64();
             } else {
-                let mut v = 0.0f64;
-                for i_el in start[c] as usize..start[c + 1] as usize {
-                    v += column_array[index[i_el] as usize] * value[i_el];
-                }
-                col_value = v;
+                let (s0, e0) = (start[c] as usize, start[c + 1] as usize);
+                col_value = crate::util::h_vector_base::gather_dot(0.0, column_array, &index[s0..e0], &value[s0..e0]);
             }
             if col_value.abs() > kHighsTiny {
                 result_array[c] = col_value;

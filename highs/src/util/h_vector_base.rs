@@ -175,6 +175,56 @@ impl<Real: HVectorReal> Default for HVectorBase<Real> {
     }
 }
 
+/// The length of a vector's dense array: its size rounded up to a power of
+/// two. The entries past the size stay zero; the factor solves mask their
+/// indices by the length, which needs no bounds check (see `scatter_sub`).
+pub fn dense_len(size: HighsInt) -> usize {
+    (size.max(0) as usize).next_power_of_two()
+}
+
+/// `v += x[idx[k]] * val[k]` for each k in order, from `v = init`. When x has
+/// the dense length of an HVector (a power of two), each index is masked by
+/// len - 1, which leaves an index in range as it is and needs no bounds check.
+#[inline(always)]
+pub fn gather_dot(init: f64, x: &[f64], idx: &[HighsInt], val: &[f64]) -> f64 {
+    let mut v = init;
+    let len = x.len();
+    if len.is_power_of_two() {
+        let mask = len - 1;
+        for (&j, &a) in idx.iter().zip(val) {
+            debug_assert!((j as usize) < len);
+            v += x[j as usize & mask] * a;
+        }
+    } else {
+        for (&j, &a) in idx.iter().zip(val) {
+            v += x[j as usize] * a;
+        }
+    }
+    v
+}
+
+/// Two `gather_dot`s at once, each in the order of its own entries: the
+/// first `min` entries of both interleaved, then the rest of each.
+#[inline(always)]
+pub fn gather_dot2(x: &[f64], idx0: &[HighsInt], val0: &[f64], idx1: &[HighsInt], val1: &[f64]) -> (f64, f64) {
+    let both = idx0.len().min(idx1.len());
+    let (mut v0, mut v1) = (0.0f64, 0.0f64);
+    let len = x.len();
+    if len.is_power_of_two() {
+        let mask = len - 1;
+        for ((&j0, &a0), (&j1, &a1)) in idx0[..both].iter().zip(&val0[..both]).zip(idx1[..both].iter().zip(&val1[..both])) {
+            v0 += x[j0 as usize & mask] * a0;
+            v1 += x[j1 as usize & mask] * a1;
+        }
+    } else {
+        for ((&j0, &a0), (&j1, &a1)) in idx0[..both].iter().zip(&val0[..both]).zip(idx1[..both].iter().zip(&val1[..both])) {
+            v0 += x[j0 as usize] * a0;
+            v1 += x[j1 as usize] * a1;
+        }
+    }
+    (gather_dot(v0, x, &idx0[both..], &val0[both..]), gather_dot(v1, x, &idx1[both..], &val1[both..]))
+}
+
 impl<Real: HVectorReal> HVectorBase<Real> {
     /// Initialise a vector
     pub fn setup(&mut self, size_: HighsInt) {
@@ -182,7 +232,7 @@ impl<Real: HVectorReal> HVectorBase<Real> {
         self.count = 0;
         self.index.resize(self.size as usize, 0);
         self.array.clear();
-        self.array.resize(self.size as usize, Real::zero());
+        self.array.resize(dense_len(self.size), Real::zero());
         self.cwork.clear();
         self.cwork.resize((self.size + 6400) as usize, 0); // MAX invert
         self.iwork.clear();
@@ -210,7 +260,7 @@ impl<Real: HVectorReal> HVectorBase<Real> {
         let dense_clear = self.count < 0 || self.count as f64 > self.size as f64 * 0.3;
         if dense_clear {
             self.array.clear();
-            self.array.resize(self.size as usize, Real::zero());
+            self.array.resize(dense_len(self.size), Real::zero());
         } else {
             for i in 0..self.count as usize {
                 let ix = self.index[i] as usize;

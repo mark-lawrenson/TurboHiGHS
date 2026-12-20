@@ -142,6 +142,26 @@ pub struct HEkk {
 /// The C++ HEkk::kLongColumn
 pub const K_LONG_COLUMN: HighsInt = 17;
 
+/// `y[col] = sum of x[index[k]] * value[k]` over the L entries of each column
+/// of `cols`, from 0 and in entry order. One check covers each column's L
+/// entries; a power-of-two `x` is indexed through a mask (see `gather_dot`).
+#[inline(never)]
+fn price_fixed<const L: usize>(cols: &[HighsInt], start: &[HighsInt], index: &[HighsInt], value: &[f64], x: &[f64], y: &mut [f64]) {
+    let len = x.len();
+    let mask = if len.is_power_of_two() { len - 1 } else { usize::MAX };
+    for &col in cols {
+        let c = col as usize;
+        let s = start[c] as usize;
+        let idx: &[HighsInt; L] = index[s..s + L].try_into().unwrap();
+        let val: &[f64; L] = value[s..s + L].try_into().unwrap();
+        let mut sum = 0.0;
+        for k in 0..L {
+            sum += x[idx[k] as usize & mask] * val[k];
+        }
+        y[c] = sum;
+    }
+}
+
 /// The C++ HEkkDualWorkspace: the vectors of HEkkDual that HEkk keeps
 /// between solves, so their storage is reused
 #[derive(Clone, Default)]
@@ -2374,14 +2394,18 @@ impl HEkk {
         let value = &matrix.value_[..];
         let x = &column.array[..];
         let y = &mut result.array[..];
-        for group in self.price_columns_.iter() {
-            for &col in group {
-                let mut sum = 0.0;
-                for i in start[col as usize] as usize..start[col as usize + 1] as usize {
-                    sum += x[index[i] as usize] * value[i];
-                }
-                y[col as usize] = sum;
-            }
+        // Every column of group `length` below K_LONG_COLUMN has that many
+        // entries, so a kernel of that fixed length does the dot product of each,
+        // in the order of its entries as before
+        macro_rules! fixed {
+            ($($l:literal)*) => {
+                $( price_fixed::<$l>(&self.price_columns_[$l], start, index, value, x, y); )*
+            };
+        }
+        fixed!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+        for &col in &self.price_columns_[K_LONG_COLUMN as usize] {
+            let (s0, e0) = (start[col as usize] as usize, start[col as usize + 1] as usize);
+            y[col as usize] = crate::util::h_vector_base::gather_dot(0.0, x, &index[s0..e0], &value[s0..e0]);
         }
 
         // Pack in original column order, independent of the order of evaluation.
@@ -2511,19 +2535,23 @@ impl HEkk {
             }
         }
         let num_tot = num_col + num_row as usize;
-        for i in 0..num_tot {
-            self.info_.workDual_[i] = self.info_.workCost_[i] + self.info_.workShift_[i];
+        {
+            let info = &mut self.info_;
+            for ((d, &c), &sh) in info.workDual_[..num_tot].iter_mut().zip(&info.workCost_[..num_tot]).zip(&info.workShift_[..num_tot]) {
+                *d = c + sh;
+            }
         }
         if dual_col.count != 0 {
             self.full_btran(&mut dual_col);
             let mut dual_row = std::mem::take(&mut self.compute_dual_row_);
             setup_buffer_for_dim(&mut dual_row, num_col as HighsInt);
             self.full_price(&dual_col, &mut dual_row);
-            for i in 0..num_col {
-                self.info_.workDual_[i] -= dual_row.array[i];
+            let (structural, logical) = self.info_.workDual_[..num_tot].split_at_mut(num_col);
+            for (d, &v) in structural.iter_mut().zip(&dual_row.array[..num_col]) {
+                *d -= v;
             }
-            for i in num_col..num_tot {
-                self.info_.workDual_[i] -= dual_col.array[i - num_col];
+            for (d, &v) in logical.iter_mut().zip(&dual_col.array[..num_tot - num_col]) {
+                *d -= v;
             }
             self.compute_dual_row_ = dual_row;
         }
@@ -2728,7 +2756,7 @@ impl HEkk {
 
 /// Set up the buffer only if its dimension has changed
 fn setup_buffer_for_dim(buffer: &mut HVector, dim: HighsInt) {
-    if buffer.array.len() != dim as usize {
+    if buffer.size != dim || buffer.array.len() != crate::util::h_vector_base::dense_len(dim) {
         buffer.setup(dim);
     }
 }
