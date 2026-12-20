@@ -764,7 +764,9 @@ impl HighsCutGeneration<'_> {
         // of its column values that the delta search reads
         let feastol = self.feastol;
         let n = self.int_val.len();
-        for ((&val, &sol), &upper_tol) in self.int_val.iter().zip(&self.int_sol[..n]).zip(&self.int_upper_tol[..n]) {
+        let (int_val, int_sol, int_upper_tol) = (&self.int_val[..n], &self.int_sol[..n], &self.int_upper_tol[..n]);
+        for k in 0..n {
+            let (val, sol, upper_tol) = (int_val[k], int_sol[k], int_upper_tol[k]);
             let scalaj = val * scale;
             let downaj = fast_floor(scalaj + kHighsTiny);
             let fj = scalaj - downaj;
@@ -903,11 +905,12 @@ impl HighsCutGeneration<'_> {
         self.int_val.clear();
         self.int_sol.clear();
         self.int_upper_tol.clear();
-        for &j in &self.integerinds {
-            let j = j as usize;
-            self.int_val.push(self.vals[j]);
-            self.int_sol.push(self.solval[j]);
-            self.int_upper_tol.push(self.upper[j] - self.feastol);
+        {
+            let (vals, solval, upper, feastol) = (&self.vals, &self.solval, &self.upper, self.feastol);
+            let ii = &self.integerinds;
+            self.int_val.extend(ii.iter().map(|&j| vals[j as usize]));
+            self.int_sol.extend(ii.iter().map(|&j| solval[j as usize]));
+            self.int_upper_tol.extend(ii.iter().map(|&j| upper[j as usize] - feastol));
         }
 
         let mut bestdelta = -1.0;
