@@ -2760,36 +2760,41 @@ impl HFactor {
             let np = u_pivot_count as usize;
             let (u_pivot_index, u_pivot_value) = (&self.u_pivot_index[..np], &self.u_pivot_value[..np]);
             let (ur_start, ur_end) = (&ur_start[..np], &ur_end[..np]);
-            let mut pivot = |i_logic: usize| {
-                let pivot_row = u_pivot_index[i_logic] as usize;
-                let mut pivot_multiplier = rhs_array[pivot_row];
-                if pivot_multiplier.abs() > kHighsTiny {
-                    pivot_multiplier /= u_pivot_value[i_logic];
-                    rhs_index[rhs_count] = pivot_row as HighsInt;
-                    rhs_count += 1;
-                    rhs_array[pivot_row] = pivot_multiplier;
-                    let start = ur_start[i_logic];
-                    let end = ur_end[i_logic];
-                    if i_logic as HighsInt >= num_row {
-                        rhs_synthetic_tick += (end - start) as f64;
+            // The C++ pivot lambda, written out in each of its two loops
+            macro_rules! pivot {
+                ($i:expr) => {{
+                    let i_logic: usize = $i;
+                    let pivot_row = u_pivot_index[i_logic] as usize;
+                    let mut pivot_multiplier = rhs_array[pivot_row];
+                    if pivot_multiplier.abs() > kHighsTiny {
+                        pivot_multiplier /= u_pivot_value[i_logic];
+                        rhs_index[rhs_count] = pivot_row as HighsInt;
+                        rhs_count += 1;
+                        rhs_array[pivot_row] = pivot_multiplier;
+                        let start = ur_start[i_logic];
+                        let end = ur_end[i_logic];
+                        if i_logic as HighsInt >= num_row {
+                            rhs_synthetic_tick += (end - start) as f64;
+                        }
+                        let (idx, val) = (&ur_index[start as usize..end as usize], &ur_value[start as usize..end as usize]);
+                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
+                    } else {
+                        rhs_array[pivot_row] = 0.0;
                     }
-                    let (idx, val) = (&ur_index[start as usize..end as usize], &ur_value[start as usize..end as usize]);
-                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
-                } else {
-                    rhs_array[pivot_row] = 0.0;
+                }};
+            }
+            if num_reached >= 0 {
+                for &i_logic in &reached[..num_reached as usize] {
+                    pivot!(i_logic as usize);
                 }
-            };
-            // One loop, so that `pivot` has one call site and is inlined as
-            // the C++ lambda is; the order is the C++ one either way
-            let reaching = num_reached >= 0;
-            let n = if reaching { num_reached as usize } else { u_pivot_count as usize };
-            for p in 0..n {
-                let i_logic = if reaching { reached[p] as usize } else { p };
-                // Skip void (only the full scan can meet one)
-                if !reaching && u_pivot_index[i_logic] == -1 {
-                    continue;
+            } else {
+                for i_logic in 0..np {
+                    // Skip void
+                    if u_pivot_index[i_logic] == -1 {
+                        continue;
+                    }
+                    pivot!(i_logic);
                 }
-                pivot(i_logic);
             }
             // Save the count
             rhs.count = rhs_count as HighsInt;
