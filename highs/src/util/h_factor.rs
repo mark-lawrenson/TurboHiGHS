@@ -439,42 +439,49 @@ fn reached_pivots(
     rhs: &mut HVector,
     max_reach: HighsInt,
 ) -> HighsInt {
-    let mark = &mut rhs.cwork;
+    let mark = &mut rhs.cwork[..];
     let (queue, reached) = rhs.iwork.split_at_mut(num_row as usize);
-    let mut tail: HighsInt = 0;
-    let mut i = 0;
-    while i < rhs.count && tail <= max_reach {
-        let i_row = rhs.index[i as usize] as usize;
-        i += 1;
+    let n = h_start.len().min(h_end.len());
+    let (h_start, h_end) = (&h_start[..n], &h_end[..n]);
+    let max_reach = max_reach.max(-1) as isize;
+    let mut tail: usize = 0;
+    for &i_row in &rhs.index[..rhs.count.max(0) as usize] {
+        if tail as isize > max_reach {
+            break;
+        }
+        let i_row = i_row as usize;
         if mark[i_row] != 0 {
             continue;
         }
         mark[i_row] = 1;
-        queue[tail as usize] = i_row as HighsInt;
+        queue[tail] = i_row as HighsInt;
         tail += 1;
     }
-    let mut head: HighsInt = 0;
-    while head < tail && tail <= max_reach {
-        let i_pivot = h_lookup[queue[head as usize] as usize];
-        reached[head as usize] = i_pivot;
-        let end = h_end[i_pivot as usize];
-        for k in h_start[i_pivot as usize]..end {
-            let i_row = h_index[k as usize] as usize;
-            if mark[i_row] != 0 {
-                continue;
+    let mut head: usize = 0;
+    while head < tail && tail as isize <= max_reach {
+        let i_pivot = h_lookup[queue[head] as usize];
+        reached[head] = i_pivot;
+        let (start, end) = (h_start[i_pivot as usize] as usize, h_end[i_pivot as usize] as usize);
+        if start < end {
+            for &i_row in &h_index[start..end] {
+                let i_row = i_row as usize;
+                if mark[i_row] != 0 {
+                    continue;
+                }
+                mark[i_row] = 1;
+                queue[tail] = i_row as HighsInt;
+                tail += 1;
             }
-            mark[i_row] = 1;
-            queue[tail as usize] = i_row as HighsInt;
-            tail += 1;
         }
         head += 1;
     }
-    for i in 0..tail as usize {
-        mark[queue[i] as usize] = 0;
+    for &q in &queue[..tail] {
+        mark[q as usize] = 0;
     }
-    if tail > max_reach {
+    if tail as isize > max_reach {
         return -1;
     }
+    let tail = tail as HighsInt;
     // std::sort of distinct integers: any correct sort gives the same order
     reached[..tail as usize].sort_unstable();
     tail
