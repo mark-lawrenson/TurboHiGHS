@@ -2515,27 +2515,33 @@ impl HFactor {
             // One bounds check covers a pivot's reads of both arrays
             let n = num_row as usize;
             let (l_pivot_index, lr_start) = (&self.l_pivot_index[..n], &lr_start[..=n]);
-            let mut pivot = |i: usize| {
-                let pivot_row = l_pivot_index[i] as usize;
-                let pivot_multiplier = rhs_array[pivot_row];
-                if pivot_multiplier.abs() > kHighsTiny {
-                    rhs_index[rhs_count] = pivot_row as HighsInt;
-                    rhs_count += 1;
-                    rhs_array[pivot_row] = pivot_multiplier;
-                    let start = lr_start[i] as usize;
-                    let end = lr_start[i + 1] as usize;
-                    let (idx, val) = (&lr_index[start..end], &lr_value[start..end]);
-                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
-                } else {
-                    rhs_array[pivot_row] = 0.0;
+            // The C++ pivot lambda, written out in each of its two loops
+            macro_rules! pivot {
+                ($i:expr) => {{
+                    let i: usize = $i;
+                    let pivot_row = l_pivot_index[i] as usize;
+                    let pivot_multiplier = rhs_array[pivot_row];
+                    if pivot_multiplier.abs() > kHighsTiny {
+                        rhs_index[rhs_count] = pivot_row as HighsInt;
+                        rhs_count += 1;
+                        rhs_array[pivot_row] = pivot_multiplier;
+                        let start = lr_start[i] as usize;
+                        let end = lr_start[i + 1] as usize;
+                        let (idx, val) = (&lr_index[start..end], &lr_value[start..end]);
+                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
+                    } else {
+                        rhs_array[pivot_row] = 0.0;
+                    }
+                }};
+            }
+            if num_reached >= 0 {
+                for &i in reached[..num_reached as usize].iter().rev() {
+                    pivot!(i as usize);
                 }
-            };
-            // One loop, so that `pivot` has one call site and is inlined as
-            // the C++ lambda is; the order is the C++ one either way
-            let reaching = num_reached >= 0;
-            let n = if reaching { num_reached as usize } else { num_row as usize };
-            for p in (0..n).rev() {
-                pivot(if reaching { reached[p] as usize } else { p });
+            } else {
+                for i in (0..num_row as usize).rev() {
+                    pivot!(i);
+                }
             }
             // Save the count
             rhs.count = rhs_count as HighsInt;
