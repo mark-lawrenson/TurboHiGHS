@@ -1308,6 +1308,15 @@ impl HighsCutGeneration<'_> {
 
         let lp_relaxation = self.lp_relaxation;
         self.isintegral.resize(rowlen, false);
+        let mipsolver = self.mipsolver;
+        let cutpool: &HighsCutPool = self.cutpool;
+        let inds = &self.inds[..rowlen];
+        let vals = &mut self.vals[..rowlen];
+        let upper = &self.upper[..rowlen];
+        let solval = &mut self.solval[..rowlen];
+        let isintegral = &mut self.isintegral[..rowlen];
+        let complementation = &mut self.complementation;
+        let rhs = &mut self.rhs;
         for i in 0..rowlen {
             // we do not want to have integral variables with small coefficients as
             // this may lead to numerical instabilities during cut generation
@@ -1318,49 +1327,52 @@ impl HighsCutGeneration<'_> {
             // variables they will be complemented so that their solution value is
             // closest to zero and then will be relaxed if their value is positive
             // or their maximal contribution is below feasibility tolerance.
-            self.isintegral[i] =
-                lp_relaxation.is_col_integral(self.mipsolver, self.cutpool, self.inds[i]) && self.vals[i].abs() > 10. * feastol;
+            isintegral[i] = lp_relaxation.is_col_integral(mipsolver, cutpool, inds[i]) && vals[i].abs() > 10. * feastol;
 
-            if !self.isintegral[i] {
+            if !isintegral[i] {
                 // complement non-integer variable (cmir separation heuristic
                 // complements integral variables in the same way)
-                if self.upper[i] < 2. * self.solval[i] {
-                    if self.complementation.is_empty() {
-                        self.complementation.resize(rowlen, false);
+                if upper[i] < 2. * solval[i] {
+                    if complementation.is_empty() {
+                        complementation.resize(rowlen, false);
                     }
 
-                    self.flip_complementation(i as HighsInt);
+                    // flip_complementation(i)
+                    complementation[i] = !complementation[i];
+                    solval[i] = upper[i] - solval[i];
+                    *rhs -= upper[i] * vals[i];
+                    vals[i] = -vals[i];
                 }
 
                 // relax positive continuous variables and those with small
                 // contributions
-                if self.vals[i] > 0. || self.vals[i].abs() * self.upper[i] <= 10. * feastol {
-                    if self.vals[i] < 0. {
-                        if self.upper[i] == kHighsInf {
+                if vals[i] > 0. || vals[i].abs() * upper[i] <= 10. * feastol {
+                    if vals[i] < 0. {
+                        if upper[i] == kHighsInf {
                             return false;
                         }
-                        self.rhs -= self.vals[i] * self.upper[i];
+                        *rhs -= vals[i] * upper[i];
                     }
 
                     num_zeros += 1;
-                    self.vals[i] = 0.0;
+                    vals[i] = 0.0;
                     continue;
                 }
 
                 *has_continuous = true;
             } else {
-                if self.upper[i] != kHighsInf && (self.vals[i] * self.upper[i]).abs() > kHighsInvMacheps {
+                if upper[i] != kHighsInf && (vals[i] * upper[i]).abs() > kHighsInvMacheps {
                     return false;
                 }
-                if self.upper[i] >= kHighsIInfF64 {
+                if upper[i] >= kHighsIInfF64 {
                     *has_unbounded_ints = true;
                     *has_general_ints = true;
-                } else if self.upper[i] != 1.0 {
+                } else if upper[i] != 1.0 {
                     *has_general_ints = true;
                 }
 
-                if self.vals[i] > 0. {
-                    maxact += self.vals[i] * self.upper[i];
+                if vals[i] > 0. {
+                    maxact += vals[i] * upper[i];
                 }
             }
         }
