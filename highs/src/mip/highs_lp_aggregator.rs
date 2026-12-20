@@ -36,14 +36,14 @@ impl HighsLpAggregator {
         let nz = &mut vectorsum.nonzeroinds;
         let mut count = nz.len();
         nz.resize((count + len).min(vectorsum.values.len() + 1), 0);
-        for i in 0..len {
-            let col = inds[i];
-            let sum = &mut vectorsum.values[col as usize];
+        let values = &mut vectorsum.values[..];
+        for (&col, &val) in inds.iter().zip(&vals[..len]) {
+            let sum = &mut values[col as usize];
             nz[count] = col;
             count += (*sum == 0.0) as usize;
             // An untouched sum has both parts zero, so adding the first term is
             // equivalent to assigning it.
-            *sum += weight * vals[i];
+            *sum += weight * val;
             // Keep cancellations marked, as in HighsSparseVectorSum::add.
             if *sum == 0.0 {
                 *sum = HighsCDouble::new(f64::MIN_POSITIVE);

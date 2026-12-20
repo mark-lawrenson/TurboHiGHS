@@ -25,6 +25,8 @@ fn push_heap_hole<T: Clone>(v: &mut [T], mut hole: usize, top: usize, value: T, 
 }
 
 fn adjust_heap<T: Clone>(v: &mut [T], mut hole: usize, len: usize, value: T, less: &mut impl FnMut(&T, &T) -> bool) {
+    // the heap is v[..len]: with that bound the children read below need no check
+    let v = &mut v[..len];
     let top = hole;
     let mut second_child = hole;
     while len >= 1 && second_child < (len - 1) / 2 {
@@ -317,6 +319,8 @@ fn push_heap_hole_swap<T>(v: &mut [T], mut hole: usize, top: usize, comp: &mut i
 
 /// libstdc++ `__adjust_heap(first, hole, len, value)`, value being the element at `hole`.
 fn adjust_heap_swap<T>(v: &mut [T], mut hole: usize, len: usize, comp: &mut impl FnMut(&T, &T) -> bool) {
+    // the heap is v[..len]: with that bound the children read below need no check
+    let v = &mut v[..len];
     let top = hole;
     let mut second = hole;
     while len > 0 && second < (len - 1) / 2 {

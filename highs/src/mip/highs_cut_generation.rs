@@ -107,6 +107,11 @@ pub struct HighsCutGeneration<'a> {
     deltas: Vec<f64>,
     int_down_coef: Vec<f64>,
     int_frac_coef: Vec<f64>,
+    // per integer p of integerinds, in the same order: solval and upper -
+    // feastol of its column, so the complementation search reads them in a
+    // stream. Set with int_down_coef by scale_integer_coef
+    int_sol: Vec<f64>,
+    int_upper_tol: Vec<f64>,
 
     tmp_vals: Vec<f64>,
     tmp_inds: Vec<HighsInt>,
@@ -148,6 +153,8 @@ impl<'a> HighsCutGeneration<'a> {
             deltas: Vec::new(),
             int_down_coef: Vec::new(),
             int_frac_coef: Vec::new(),
+            int_sol: Vec::new(),
+            int_upper_tol: Vec::new(),
             tmp_vals: Vec::new(),
             tmp_inds: Vec::new(),
             tmp_complementation: Vec::new(),
@@ -762,10 +769,13 @@ impl HighsCutGeneration<'_> {
     }
 
     fn scale_integer_coef(&mut self, p: usize, bestscale: f64) {
-        let scalaj = self.vals[self.integerinds[p] as usize] * bestscale;
+        let col = self.integerinds[p] as usize;
+        let scalaj = self.vals[col] * bestscale;
         let downaj = fast_floor(scalaj + kHighsTiny);
         self.int_down_coef[p] = downaj;
         self.int_frac_coef[p] = scalaj - downaj;
+        self.int_sol[p] = self.solval[col];
+        self.int_upper_tol[p] = self.upper[col] - self.feastol;
     }
 
     fn cmir_cut_generation_heuristic(&mut self, min_efficacy: f64, only_initial_cmir_scale: bool) -> bool {
@@ -915,6 +925,8 @@ impl HighsCutGeneration<'_> {
         let num_integers = self.integerinds.len();
         self.int_down_coef.resize(num_integers, 0.0);
         self.int_frac_coef.resize(num_integers, 0.0);
+        self.int_sol.resize(num_integers, 0.0);
+        self.int_upper_tol.resize(num_integers, 0.0);
         for p in 0..num_integers {
             self.scale_integer_coef(p, bestscale);
         }
@@ -955,17 +967,24 @@ impl HighsCutGeneration<'_> {
             let mut sqrnorm = contscale * contscale * continuoussqrnorm;
             let mut viol = contscale * continuouscontribution - downrhs;
 
-            for p in 0..num_integers {
-                let aj = self.int_down_coef[p] + max_f(0.0, (self.int_frac_coef[p] - f0) * oneoveroneminusf0);
-                update_violation_and_norm(
-                    &self.solval,
-                    &self.upper,
-                    feastol,
-                    self.integerinds[p],
-                    aj,
-                    &mut viol,
-                    &mut sqrnorm,
-                );
+            // update_violation_and_norm for each integer, in order, reading the
+            // column values from their per-integer copies
+            let n = num_integers;
+            for (((&down, &frac), &sol), &upper_tol) in self.int_down_coef[..n]
+                .iter()
+                .zip(&self.int_frac_coef[..n])
+                .zip(&self.int_sol[..n])
+                .zip(&self.int_upper_tol[..n])
+            {
+                let aj = down + max_f(0.0, (frac - f0) * oneoveroneminusf0);
+                viol += aj * sol;
+                if aj > 0. && sol <= feastol {
+                    continue;
+                }
+                if aj < 0. && sol >= upper_tol {
+                    continue;
+                }
+                sqrnorm += aj * aj;
             }
 
             let efficacy = viol / sqrnorm.sqrt();

@@ -791,7 +791,9 @@ pub fn term_is_zero(val: f64, lb: f64, ub: f64, epsilon: f64) -> bool {
     if abs_val <= f64::MIN_POSITIVE {
         return true;
     }
-    abs_val <= epsilon && abs_val * lb.abs().max(ub.abs()) <= epsilon
+    // std::max, as the C++: one compare, where f64::max also handles NaN
+    let (l, u) = (lb.abs(), ub.abs());
+    abs_val <= epsilon && abs_val * (if l < u { u } else { l }) <= epsilon
 }
 
 /// `fractionality(input, intval)`: |input - round(input)|; round is C's,
