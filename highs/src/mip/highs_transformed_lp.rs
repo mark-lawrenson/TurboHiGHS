@@ -242,6 +242,19 @@ impl HighsTransformedLp {
         debug_assert!(self.vectorsum.get_nonzeros().is_empty());
 
         let mut tmp_rhs = HighsCDouble::from(*rhs);
+        // Every per-column array has the transformed column count as its length;
+        // cut to one length, a column index needs one bounds check for all.
+        let n = self.bound_types.len();
+        let Self { rules, best_vub, best_vlb, simple_lb_dist, simple_ub_dist, lb_dist, ub_dist, bound_dist, bound_types, vectorsum } = self;
+        let rules = &*rules;
+        let best_vub = &mut best_vub[..n];
+        let best_vlb = &mut best_vlb[..n];
+        let simple_lb_dist = &simple_lb_dist[..n];
+        let simple_ub_dist = &simple_ub_dist[..n];
+        let lb_dist = &mut lb_dist[..n];
+        let ub_dist = &mut ub_dist[..n];
+        let bound_dist = &mut bound_dist[..n];
+        let bound_types = &mut bound_types[..n];
 
         let feastol = mip.progress().feastol;
         let slack_offset = lprelaxation.num_cols();
@@ -291,7 +304,7 @@ impl HighsTransformedLp {
             }
 
             if lb == -kHighsInf && ub == kHighsInf {
-                self.vectorsum.clear();
+                vectorsum.clear();
                 return false;
             }
 
@@ -302,12 +315,12 @@ impl HighsTransformedLp {
             // not be satisfied when new bound changes were derived during cut
             // generation and, therefore, we tighten the best variable upper
             // bound.
-            if self.best_vub[c].0 != -1 && self.best_vub[c].1.max_value() > ub + feastol {
-                let vub_col = self.best_vub[c].0;
-                if self.rules.cleanup_vub(col, vub_col, &mut self.best_vub[c].1, ub, None) {
-                    self.best_vub[c].0 = -1;
-                    self.ub_dist[c] = self.simple_ub_dist[c];
-                    self.bound_dist[c] = min_f(self.lb_dist[c], self.ub_dist[c]);
+            if best_vub[c].0 != -1 && best_vub[c].1.max_value() > ub + feastol {
+                let vub_col = best_vub[c].0;
+                if rules.cleanup_vub(col, vub_col, &mut best_vub[c].1, ub, None) {
+                    best_vub[c].0 = -1;
+                    ub_dist[c] = simple_ub_dist[c];
+                    bound_dist[c] = min_f(lb_dist[c], ub_dist[c]);
                 }
             }
 
@@ -318,12 +331,12 @@ impl HighsTransformedLp {
             // not be satisfied when new bound changes were derived during cut
             // generation and, therefore, we tighten the best variable lower
             // bound.
-            if self.best_vlb[c].0 != -1 && self.best_vlb[c].1.min_value() < lb - feastol {
-                let vlb_col = self.best_vlb[c].0;
-                if self.rules.cleanup_vlb(col, vlb_col, &mut self.best_vlb[c].1, lb, None) {
-                    self.best_vlb[c].0 = -1;
-                    self.lb_dist[c] = self.simple_lb_dist[c];
-                    self.bound_dist[c] = min_f(self.lb_dist[c], self.ub_dist[c]);
+            if best_vlb[c].0 != -1 && best_vlb[c].1.min_value() < lb - feastol {
+                let vlb_col = best_vlb[c].0;
+                if rules.cleanup_vlb(col, vlb_col, &mut best_vlb[c].1, lb, None) {
+                    best_vlb[c].0 = -1;
+                    lb_dist[c] = simple_lb_dist[c];
+                    bound_dist[c] = min_f(lb_dist[c], ub_dist[c]);
                 }
             }
 
@@ -337,7 +350,7 @@ impl HighsTransformedLp {
             // non-relaxed column now be untransformed we would wrongly use the
             // variable bound even though this is not the correct way to
             // untransform the column.
-            let old_bound_type = self.bound_types[c];
+            let old_bound_type = bound_types[c];
 
             if enforce_same_bds && old_bound_type != BoundType::kUnused {
                 // Don't allow different bound types to be used in stacked
@@ -345,96 +358,96 @@ impl HighsTransformedLp {
                 // This ensures that a single call to untransform remains valid
                 if lprelaxation.is_col_integral(mip, local, col)
                     && (ub - lb <= 1.5
-                        || self.bound_dist[c] != 0.0
-                        || self.simple_lb_dist[c] == 0.
-                        || self.simple_ub_dist[c] == 0.)
+                        || bound_dist[c] != 0.0
+                        || simple_lb_dist[c] == 0.
+                        || simple_ub_dist[c] == 0.)
                 {
                     i += 1;
                     continue;
                 }
                 if old_bound_type == BoundType::kSimpleLb || old_bound_type == BoundType::kSimpleUb {
-                    if self.lb_dist[c] < self.ub_dist[c] && vals[iu] > 0. {
-                        self.bound_types[c] = BoundType::kSimpleLb;
-                    } else if self.ub_dist[c] < self.lb_dist[c] && vals[iu] < 0. {
-                        self.bound_types[c] = BoundType::kSimpleUb;
+                    if lb_dist[c] < ub_dist[c] && vals[iu] > 0. {
+                        bound_types[c] = BoundType::kSimpleLb;
+                    } else if ub_dist[c] < lb_dist[c] && vals[iu] < 0. {
+                        bound_types[c] = BoundType::kSimpleUb;
                     }
                 }
             } else if lprelaxation.is_col_integral(mip, local, col) {
                 if ub - lb <= 1.5
-                    || self.bound_dist[c] != 0.0
-                    || self.simple_lb_dist[c] == 0.
-                    || self.simple_ub_dist[c] == 0.
+                    || bound_dist[c] != 0.0
+                    || simple_lb_dist[c] == 0.
+                    || simple_ub_dist[c] == 0.
                 {
                     // Only stacked rows need to commit to a simple bound here.
                     // Otherwise choose it once, after substitutions have changed
                     // the coefficients.
                     if !enforce_same_bds {
-                        self.bound_types[c] = BoundType::kUnused;
-                    } else if self.simple_lb_dist[c] < self.simple_ub_dist[c] - feastol {
-                        self.bound_types[c] = BoundType::kSimpleLb;
-                    } else if self.simple_ub_dist[c] < self.simple_lb_dist[c] - feastol {
-                        self.bound_types[c] = BoundType::kSimpleUb;
+                        bound_types[c] = BoundType::kUnused;
+                    } else if simple_lb_dist[c] < simple_ub_dist[c] - feastol {
+                        bound_types[c] = BoundType::kSimpleLb;
+                    } else if simple_ub_dist[c] < simple_lb_dist[c] - feastol {
+                        bound_types[c] = BoundType::kSimpleUb;
                     } else if vals[iu] > 0. {
-                        self.bound_types[c] = BoundType::kSimpleLb;
+                        bound_types[c] = BoundType::kSimpleLb;
                     } else {
-                        self.bound_types[c] = BoundType::kSimpleUb;
+                        bound_types[c] = BoundType::kSimpleUb;
                     }
                     i += 1;
                     continue;
                 }
-                if self.best_vlb[c].0 == -1 || self.ub_dist[c] < self.lb_dist[c] - feastol {
-                    debug_assert!(self.best_vub[c].0 != -1);
-                    self.bound_types[c] = BoundType::kVariableUb;
-                } else if self.best_vub[c].0 == -1 || self.lb_dist[c] < self.ub_dist[c] - feastol {
-                    debug_assert!(self.best_vlb[c].0 != -1);
-                    self.bound_types[c] = BoundType::kVariableLb;
+                if best_vlb[c].0 == -1 || ub_dist[c] < lb_dist[c] - feastol {
+                    debug_assert!(best_vub[c].0 != -1);
+                    bound_types[c] = BoundType::kVariableUb;
+                } else if best_vub[c].0 == -1 || lb_dist[c] < ub_dist[c] - feastol {
+                    debug_assert!(best_vlb[c].0 != -1);
+                    bound_types[c] = BoundType::kVariableLb;
                 } else if vals[iu] > 0. {
-                    debug_assert!(self.best_vub[c].0 != -1);
-                    self.bound_types[c] = BoundType::kVariableUb;
+                    debug_assert!(best_vub[c].0 != -1);
+                    bound_types[c] = BoundType::kVariableUb;
                 } else {
-                    debug_assert!(self.best_vlb[c].0 != -1);
-                    self.bound_types[c] = BoundType::kVariableLb;
+                    debug_assert!(best_vlb[c].0 != -1);
+                    bound_types[c] = BoundType::kVariableLb;
                 }
             } else {
-                if self.lb_dist[c] < self.ub_dist[c] - feastol {
-                    if self.best_vlb[c].0 == -1 {
-                        self.bound_types[c] = BoundType::kSimpleLb;
-                    } else if prefer_vbds || vals[iu] > 0. || self.simple_lb_dist[c] > self.lb_dist[c] + feastol {
-                        self.bound_types[c] = BoundType::kVariableLb;
+                if lb_dist[c] < ub_dist[c] - feastol {
+                    if best_vlb[c].0 == -1 {
+                        bound_types[c] = BoundType::kSimpleLb;
+                    } else if prefer_vbds || vals[iu] > 0. || simple_lb_dist[c] > lb_dist[c] + feastol {
+                        bound_types[c] = BoundType::kVariableLb;
                     } else {
-                        self.bound_types[c] = BoundType::kSimpleLb;
+                        bound_types[c] = BoundType::kSimpleLb;
                     }
-                } else if self.ub_dist[c] < self.lb_dist[c] - feastol {
-                    if self.best_vub[c].0 == -1 {
-                        self.bound_types[c] = BoundType::kSimpleUb;
-                    } else if prefer_vbds || vals[iu] < 0. || self.simple_ub_dist[c] > self.ub_dist[c] + feastol {
-                        self.bound_types[c] = BoundType::kVariableUb;
+                } else if ub_dist[c] < lb_dist[c] - feastol {
+                    if best_vub[c].0 == -1 {
+                        bound_types[c] = BoundType::kSimpleUb;
+                    } else if prefer_vbds || vals[iu] < 0. || simple_ub_dist[c] > ub_dist[c] + feastol {
+                        bound_types[c] = BoundType::kVariableUb;
                     } else {
-                        self.bound_types[c] = BoundType::kSimpleUb;
+                        bound_types[c] = BoundType::kSimpleUb;
                     }
                 } else if vals[iu] > 0. {
-                    if self.best_vlb[c].0 != -1 {
-                        self.bound_types[c] = BoundType::kVariableLb;
-                    } else if prefer_vbds && self.best_vub[c].0 != -1 {
-                        self.bound_types[c] = BoundType::kVariableUb;
+                    if best_vlb[c].0 != -1 {
+                        bound_types[c] = BoundType::kVariableLb;
+                    } else if prefer_vbds && best_vub[c].0 != -1 {
+                        bound_types[c] = BoundType::kVariableUb;
                     } else {
-                        self.bound_types[c] = BoundType::kSimpleLb;
+                        bound_types[c] = BoundType::kSimpleLb;
                     }
-                } else if self.best_vub[c].0 != -1 {
-                    self.bound_types[c] = BoundType::kVariableUb;
-                } else if prefer_vbds && self.best_vlb[c].0 != -1 {
-                    self.bound_types[c] = BoundType::kVariableLb;
+                } else if best_vub[c].0 != -1 {
+                    bound_types[c] = BoundType::kVariableUb;
+                } else if prefer_vbds && best_vlb[c].0 != -1 {
+                    bound_types[c] = BoundType::kVariableLb;
                 } else {
-                    self.bound_types[c] = BoundType::kSimpleUb;
+                    bound_types[c] = BoundType::kSimpleUb;
                 }
             }
 
-            match self.bound_types[c] {
+            match bound_types[c] {
                 BoundType::kSimpleLb => {
                     if vals[iu] > 0. {
                         // relax away using lower bound
                         tmp_rhs -= lb * vals[iu];
-                        self.bound_types[c] = old_bound_type;
+                        bound_types[c] = old_bound_type;
                         remove(inds, vals, &mut num_nz, i);
                         continue;
                     }
@@ -443,33 +456,33 @@ impl HighsTransformedLp {
                     if vals[iu] < 0. {
                         // relax away using upper bound
                         tmp_rhs -= ub * vals[iu];
-                        self.bound_types[c] = old_bound_type;
+                        bound_types[c] = old_bound_type;
                         remove(inds, vals, &mut num_nz, i);
                         continue;
                     }
                 }
                 BoundType::kVariableLb => {
-                    tmp_rhs -= self.best_vlb[c].1.constant * vals[iu];
-                    self.vectorsum.add(self.best_vlb[c].0, vals[iu] * self.best_vlb[c].1.coef);
+                    tmp_rhs -= best_vlb[c].1.constant * vals[iu];
+                    vectorsum.add(best_vlb[c].0, vals[iu] * best_vlb[c].1.coef);
                     if vals[iu] > 0. {
-                        self.bound_types[c] = old_bound_type;
+                        bound_types[c] = old_bound_type;
                         remove(inds, vals, &mut num_nz, i);
                         continue;
                     }
                 }
                 BoundType::kVariableUb => {
-                    tmp_rhs -= self.best_vub[c].1.constant * vals[iu];
-                    self.vectorsum.add(self.best_vub[c].0, vals[iu] * self.best_vub[c].1.coef);
+                    tmp_rhs -= best_vub[c].1.constant * vals[iu];
+                    vectorsum.add(best_vub[c].0, vals[iu] * best_vub[c].1.coef);
                     vals[iu] = -vals[iu];
                     if vals[iu] > 0. {
-                        self.bound_types[c] = old_bound_type;
+                        bound_types[c] = old_bound_type;
                         remove(inds, vals, &mut num_nz, i);
                         continue;
                     }
                 }
                 BoundType::kUnused => {
                     debug_assert!(false);
-                    self.vectorsum.clear();
+                    vectorsum.clear();
                     return false;
                 }
             }
@@ -477,29 +490,29 @@ impl HighsTransformedLp {
             i += 1;
         }
 
-        if !self.vectorsum.get_nonzeros().is_empty() {
+        if !vectorsum.get_nonzeros().is_empty() {
             for i in 0..num_nz as usize {
                 if vals[i] != 0.0 {
-                    self.vectorsum.add(inds[i], vals[i]);
+                    vectorsum.add(inds[i], vals[i]);
                 }
             }
 
             let epsilon = mip.progress().epsilon;
             // Only small coefficients need the bounds for the cancellation test.
-            self.vectorsum.cleanup(|col: HighsInt, val: f64| {
+            vectorsum.cleanup(|col: HighsInt, val: f64| {
                 val.abs() <= epsilon && term_is_zero(val, get_lb(col), get_ub(col), epsilon)
             });
 
             inds.clear();
-            inds.extend_from_slice(self.vectorsum.get_nonzeros());
+            inds.extend_from_slice(vectorsum.get_nonzeros());
             num_nz = inds.len() as HighsInt;
 
             vals.resize(num_nz as usize, 0.0);
             for j in 0..num_nz as usize {
-                vals[j] = self.vectorsum.get_value(inds[j]);
+                vals[j] = vectorsum.get_value(inds[j]);
             }
 
-            self.vectorsum.clear();
+            vectorsum.clear();
         } else {
             vals.resize(num_nz as usize, 0.0);
             inds.resize(num_nz as usize, 0);
@@ -525,37 +538,37 @@ impl HighsTransformedLp {
             // Substitutions can introduce integers with a simple bound left over
             // from another row. Keep stacked bounds and variable bounds intact.
             let integral = lprelaxation.is_col_integral(mip, local, col);
-            let ty = self.bound_types[c];
+            let ty = bound_types[c];
             if ty == BoundType::kUnused
                 || (!enforce_same_bds && integral && (ty == BoundType::kSimpleLb || ty == BoundType::kSimpleUb))
             {
                 let use_lower = if prefer_positive {
                     (lb != -kHighsInf && vals[j] > 0.) || ub == kHighsInf
                 } else {
-                    self.lb_dist[c] < self.ub_dist[c]
+                    lb_dist[c] < ub_dist[c]
                 };
-                self.bound_types[c] = if use_lower { BoundType::kSimpleLb } else { BoundType::kSimpleUb };
+                bound_types[c] = if use_lower { BoundType::kSimpleLb } else { BoundType::kSimpleUb };
             }
 
-            match self.bound_types[c] {
+            match bound_types[c] {
                 BoundType::kSimpleLb => {
                     // shift (lower bound)
                     debug_assert!(lb != -kHighsInf);
                     tmp_rhs -= lb * vals[j];
-                    solval[j] = self.lb_dist[c];
+                    solval[j] = lb_dist[c];
                 }
                 BoundType::kSimpleUb => {
                     // complement (upper bound)
                     debug_assert!(ub != kHighsInf);
                     tmp_rhs -= ub * vals[j];
                     vals[j] = -vals[j];
-                    solval[j] = self.ub_dist[c];
+                    solval[j] = ub_dist[c];
                 }
                 BoundType::kVariableLb => {
-                    solval[j] = self.lb_dist[c];
+                    solval[j] = lb_dist[c];
                 }
                 BoundType::kVariableUb => {
-                    solval[j] = self.ub_dist[c];
+                    solval[j] = ub_dist[c];
                 }
                 BoundType::kUnused => {
                     debug_assert!(false);
