@@ -10648,8 +10648,14 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
   auto separate = [&](HighsCutPool& pool, const std::vector<double>& point,
                       bool thread_safe) {
     HighsCutSet cutset;
-    pool.separate(point, mipdata.workers[0].getGlobalDomain(), cutset, feastol,
-                  mipdata.cutpools, thread_safe ? &worker_lp : nullptr);
+    std::vector<HighsCutCandidate> candidates;
+    const HighsDomain& domain = mipdata.workers[0].getGlobalDomain();
+    // the worker chooses among the cuts that the shared pool offers
+    if (thread_safe)
+      pool.separate(point, domain, cutset, feastol, mipdata.cutpools,
+                    candidates, &worker_lp);
+    worker_pool.separate(point, domain, cutset, feastol, mipdata.cutpools,
+                         candidates);
     if (cutset.numCuts() > 0) worker_lp.addCuts(cutset);
   };
   separate(worker_pool, violating, false);

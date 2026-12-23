@@ -168,13 +168,16 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   else
     ncuts += numboundchgs;
 
-  mipworker_.getCutPool().separate(sol.col_value, propdomain, cutset,
-                                   mipdata.feastol, mipdata.cutpools);
-  // Also separate the global cut pool
+  // The violated cuts of the global pool compete with those of the worker's
+  std::vector<HighsCutCandidate> candidates;
   if (&mipworker_.getCutPool() != &mipdata.getCutPool()) {
     mipdata.getCutPool().separate(sol.col_value, propdomain, cutset,
-                                  mipdata.feastol, mipdata.cutpools, lp);
+                                  mipdata.feastol, mipdata.cutpools, candidates,
+                                  lp);
   }
+  mipworker_.getCutPool().separate(sol.col_value, propdomain, cutset,
+                                   mipdata.feastol, mipdata.cutpools,
+                                   candidates);
 
   if (cutset.numCuts() > 0) {
     ncuts += cutset.numCuts();

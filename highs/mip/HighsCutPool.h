@@ -60,6 +60,13 @@ struct HighsCutCopy {
   bool conflict;
 };
 
+// A violated cut, for the choice among the cuts of several pools
+struct HighsCutCandidate {
+  double score;
+  HighsInt pool;
+  HighsInt cut;
+};
+
 class HighsCutPool {
  private:
   HighsDynamicRowMatrix matrix_;
@@ -193,12 +200,14 @@ class HighsCutPool {
     numLps_[cut].fetch_add(n, std::memory_order_relaxed);
   };
 
-  // For a pool that other workers read at the same time, pass the LP that the
-  // cuts are for: the pool is then left as it is, and a cut is skipped only if
-  // it is in that LP
+  // Adds the violated cuts of this pool to the candidates. For a pool that
+  // other workers read at the same time, pass the LP that the cuts are for: the
+  // pool is then left as it is, only the cuts in that LP are skipped, and that
+  // is all. Otherwise the cuts for the LP are then chosen among all candidates
   void separate(const std::vector<double>& sol, const HighsDomain& domprop,
                 HighsCutSet& cutset, double feastol,
-                const std::deque<HighsCutPool>& cutpools,
+                std::deque<HighsCutPool>& cutpools,
+                std::vector<HighsCutCandidate>& candidates,
                 const HighsLpRelaxation* worker_lp = nullptr);
 
   void separateLpCutsAfterRestart(HighsCutSet& cutset);

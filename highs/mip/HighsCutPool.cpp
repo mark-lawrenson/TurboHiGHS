@@ -10,6 +10,7 @@
 
 #include <cassert>
 #include <numeric>
+#include <tuple>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsDomain.h"
@@ -250,8 +251,8 @@ void HighsCutPool::performAging() {
 
 void HighsCutPool::separate(const std::vector<double>& sol,
                             const HighsDomain& domain, HighsCutSet& cutset,
-                            double feastol,
-                            const std::deque<HighsCutPool>& cutpools,
+                            double feastol, std::deque<HighsCutPool>& cutpools,
+                            std::vector<HighsCutCandidate>& candidates,
                             const HighsLpRelaxation* worker_lp) {
   HighsInt nrows = matrix_.getNumRows();
   const bool thread_safe = worker_lp != nullptr;
@@ -262,8 +263,6 @@ void HighsCutPool::separate(const std::vector<double>& sol,
   }
   const HighsInt* ARindex = matrix_.getARindex();
   const double* ARvalue = matrix_.getARvalue();
-
-  std::vector<std::pair<double, HighsInt>> efficacious_cuts;
 
   HighsInt agelim = agelim_;
 
@@ -370,118 +369,89 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     }
     double score = viol / (numActiveNzs * sqrt(double(rownorm)));
 
-    efficacious_cuts.emplace_back(score, i);
+    candidates.push_back(HighsCutCandidate{score, index_, i});
   }
   assert((HighsInt)propRows.size() == numPropRows);
-  if (efficacious_cuts.empty()) return;
+  if (thread_safe || candidates.empty()) return;
 
-  pdqsort(efficacious_cuts.begin(), efficacious_cuts.end(),
-          [&efficacious_cuts](const std::pair<double, HighsInt>& a,
-                              const std::pair<double, HighsInt>& b) {
-            if (a.first > b.first) return true;
-            if (a.first < b.first) return false;
-            return std::make_pair(
-                       HighsHashHelpers::hash((uint64_t(a.second) << 32) +
-                                              efficacious_cuts.size()),
-                       a.second) >
-                   std::make_pair(
-                       HighsHashHelpers::hash((uint64_t(b.second) << 32) +
-                                              efficacious_cuts.size()),
-                       b.second);
-          });
+  pdqsort(
+      candidates.begin(), candidates.end(),
+      [&candidates](const HighsCutCandidate& a, const HighsCutCandidate& b) {
+        if (a.score > b.score) return true;
+        if (a.score < b.score) return false;
+        return std::make_tuple(HighsHashHelpers::hash((uint64_t(a.cut) << 32) +
+                                                      candidates.size()),
+                               a.cut, a.pool) >
+               std::make_tuple(HighsHashHelpers::hash((uint64_t(b.cut) << 32) +
+                                                      candidates.size()),
+                               b.cut, b.pool);
+      });
 
-  double bestObservedScoreCopy = bestObservedScore;
-  double& bestObservedScore_ =
-      thread_safe ? bestObservedScoreCopy : bestObservedScore;
-  bestObservedScore_ = std::max(efficacious_cuts[0].first, bestObservedScore);
-  double minScoreFactorCopy = minScoreFactor;
-  double& minScoreFactor_ = thread_safe ? minScoreFactorCopy : minScoreFactor;
-  double minScore = minScoreFactor_ * bestObservedScore_;
+  bestObservedScore = std::max(candidates[0].score, bestObservedScore);
+  double minScore = minScoreFactor * bestObservedScore;
 
   HighsInt numefficacious =
-      std::upper_bound(efficacious_cuts.begin(), efficacious_cuts.end(),
-                       minScore,
-                       [](double mscore, std::pair<double, HighsInt> const& c) {
-                         return mscore > c.first;
+      std::upper_bound(candidates.begin(), candidates.end(), minScore,
+                       [](double mscore, const HighsCutCandidate& c) {
+                         return mscore > c.score;
                        }) -
-      efficacious_cuts.begin();
+      candidates.begin();
 
-  HighsInt lowerThreshold = efficacious_cuts.size() / 20;
-  HighsInt upperThreshold = efficacious_cuts.size() - 1;
+  HighsInt lowerThreshold = candidates.size() / 20;
+  HighsInt upperThreshold = candidates.size() - 1;
 
   if (numefficacious <= lowerThreshold) {
-    numefficacious = std::max(efficacious_cuts.size() / 2, size_t{1});
-    minScoreFactor_ =
-        efficacious_cuts[numefficacious - 1].first / bestObservedScore_;
+    numefficacious = std::max(candidates.size() / 2, size_t{1});
+    minScoreFactor = candidates[numefficacious - 1].score / bestObservedScore;
   } else if (numefficacious > upperThreshold) {
-    minScoreFactor_ =
-        efficacious_cuts[upperThreshold].first / bestObservedScore_;
+    minScoreFactor = candidates[upperThreshold].score / bestObservedScore;
   }
 
-  efficacious_cuts.resize(numefficacious);
+  candidates.resize(numefficacious);
 
   HighsInt orignumcuts = cutset.numCuts();
   HighsInt origselectednnz = cutset.ARindex_.size();
   HighsInt selectednnz = origselectednnz;
 
-  for (const std::pair<double, HighsInt>& p : efficacious_cuts) {
+  for (const HighsCutCandidate& c : candidates) {
+    HighsCutPool& pool = cutpools[c.pool];
     bool discard = false;
     double maxpar = 0.1;
     for (HighsInt i = 0; i != static_cast<HighsInt>(cutset.cutindices.size());
          ++i) {
-      if (cutset.cutpools[i] == index_) {
-        if (getParallelism(cutset.cutindices[i], p.second) > maxpar) {
-          discard = true;
-          break;
-        }
-      } else {
-        // Warning: This assumes the cuts in the pool are not changing during,
-        // this query, i.e., the worker's pool and the global pool.
-        // Currently safe, but doesn't generalise to all designs.
-        if (getParallelism(p.second, cutset.cutindices[i],
-                           cutpools[cutset.cutpools[i]]) > maxpar) {
-          discard = true;
-          break;
-        }
+      // Warning: This assumes the cuts in the pool are not changing during,
+      // this query, i.e., the worker's pool and the global pool.
+      // Currently safe, but doesn't generalise to all designs.
+      if (cutpools[cutset.cutpools[i]].getParallelism(cutset.cutindices[i],
+                                                      c.cut, pool) > maxpar) {
+        discard = true;
+        break;
       }
     }
 
     if (discard) continue;
 
-    numLps_[p.second].fetch_add(1, std::memory_order_relaxed);
-    if (!thread_safe) {
-      --ageDistribution[ages_[p.second]];
-      ++numLpCuts;
-      if (matrix_.columnsLinked(p.second)) {
-        propRows.erase(std::make_pair(ages_[p.second], p.second));
-        propRows.emplace(-1, p.second);
-      }
-      ages_[p.second] = -1;
-    }
-    cutset.cutindices.push_back(p.second);
-    cutset.cutpools.push_back(index_);
-    selectednnz += matrix_.getRowEnd(p.second) - matrix_.getRowStart(p.second);
+    // a cut of the shared pool gets its age at the next sync
+    pool.cutAddedToLp(c.cut, c.pool != index_);
+    cutset.cutindices.push_back(c.cut);
+    cutset.cutpools.push_back(c.pool);
+    selectednnz += pool.getRowLength(c.cut);
   }
 
   cutset.resize(selectednnz);
 
-  assert(int(cutset.ARvalue_.size()) == selectednnz);
-  assert(int(cutset.ARindex_.size()) == selectednnz);
-
   HighsInt offset = origselectednnz;
   for (HighsInt i = orignumcuts; i != cutset.numCuts(); ++i) {
+    const HighsCutPool& pool = cutpools[cutset.cutpools[i]];
+    HighsInt len;
+    const HighsInt* inds;
+    const double* vals;
+    pool.getCut(cutset.cutindices[i], len, inds, vals);
     cutset.ARstart_[i] = offset;
-    HighsInt cut = cutset.cutindices[i];
-    HighsInt start = matrix_.getRowStart(cut);
-    HighsInt end = matrix_.getRowEnd(cut);
-    cutset.upper_[i] = rhs_[cut];
-
-    for (HighsInt j = start; j != end; ++j) {
-      assert(offset < selectednnz);
-      cutset.ARvalue_[offset] = ARvalue[j];
-      cutset.ARindex_[offset] = ARindex[j];
-      ++offset;
-    }
+    cutset.upper_[i] = pool.rhs_[cutset.cutindices[i]];
+    std::copy(inds, inds + len, cutset.ARindex_.begin() + offset);
+    std::copy(vals, vals + len, cutset.ARvalue_.begin() + offset);
+    offset += len;
   }
 
   assert((HighsInt)propRows.size() == numPropRows);
