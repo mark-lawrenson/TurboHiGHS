@@ -421,6 +421,21 @@ HighsNodeQueue::OpenNode&& HighsNodeQueue::popBestBoundNode() {
   return std::move(nodes[bestBoundNode]);
 }
 
+void HighsNodeQueue::countAsTaken(const OpenNode& node) {
+  takenUp.resize(numCol);
+  takenDown.resize(numCol);
+  for (const HighsDomainChange& domchg : node.domchgstack) {
+    ++(domchg.boundtype == HighsBoundType::kLower ? takenUp
+                                                  : takenDown)[domchg.column];
+    takenCols.push_back(domchg.column);
+  }
+}
+
+void HighsNodeQueue::clearTaken() {
+  for (HighsInt col : takenCols) takenUp[col] = takenDown[col] = 0;
+  takenCols.clear();
+}
+
 double HighsNodeQueue::getBestLowerBound() const {
   double lb = lowerMin == -1 ? kHighsInf : nodes[lowerMin].lower_bound;
 

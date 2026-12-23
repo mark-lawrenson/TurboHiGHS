@@ -504,6 +504,11 @@ void HighsTreeSearch::prepareNodes(const std::vector<HighsInt>& indices) {
       ++numQueueLeaves;
     }
   }
+  if (indices.size() > 1)
+    for (const HighsInt i : indices)
+      for (const HighsNodeQueue::OpenNode& node :
+           mipdata_->workers[i].preparedNodes)
+        mipdata_->nodequeue.countAsTaken(node);
 }
 
 bool HighsTreeSearch::evaluateNode(HighsInt i) {
@@ -895,6 +900,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
 
 bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
                                std::vector<HighsInt>& stallNodesPerWorker) {
+  mipdata_->nodequeue.clearTaken();
   // Check if one worker sent an early global termination signal
   const int64_t stop =
       mipdata_->worker_clock_stop.load(std::memory_order_relaxed);

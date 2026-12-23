@@ -110,6 +110,11 @@ class HighsNodeQueue {
   int64_t numSuboptimal = 0;
   double optimality_limit = kHighsInf;
   HighsInt numCol = 0;
+  // For each column, the bound changes in the nodes that the workers took for
+  // the round, and the columns that have any
+  std::vector<HighsInt> takenUp;
+  std::vector<HighsInt> takenDown;
+  std::vector<HighsInt> takenCols;
 
   void link_estim(int64_t node);
 
@@ -156,10 +161,19 @@ class HighsNodeQueue {
 
   OpenNode&& popBestBoundNode();
 
-  int64_t numNodesUp(HighsInt col) const { return colLowerNodes[col].numNodes; }
+  // The nodes that the workers take for a round are still open: until
+  // clearTaken() the numbers of nodes per column include them
+  void countAsTaken(const OpenNode& node);
+
+  void clearTaken();
+
+  int64_t numNodesUp(HighsInt col) const {
+    return colLowerNodes[col].numNodes + (takenCols.empty() ? 0 : takenUp[col]);
+  }
 
   int64_t numNodesDown(HighsInt col) const {
-    return colUpperNodes[col].numNodes;
+    return colUpperNodes[col].numNodes +
+           (takenCols.empty() ? 0 : takenDown[col]);
   }
 
   double pruneInfeasibleNodes(HighsDomain& globaldomain, double feastol);
