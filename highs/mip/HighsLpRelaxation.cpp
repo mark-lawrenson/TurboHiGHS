@@ -824,6 +824,12 @@ void HighsLpRelaxation::addCuts(HighsCutSet& cutset) {
   }
 }
 
+void HighsLpRelaxation::markCuts(HighsInt cutpoolindex,
+                                 std::vector<HighsBool>& inLp) const {
+  for (HighsInt i = getNumModelRows(); i != numRows(); ++i)
+    if (lprows[i].cutpoolindex == cutpoolindex) inLp[lprows[i].index] = true;
+}
+
 void HighsLpRelaxation::removeObsoleteRows(bool notifyPool) {
   HighsInt nlprows = numRows();
   HighsInt nummodelrows = getNumModelRows();

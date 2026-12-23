@@ -188,10 +188,13 @@ class HighsCutPool {
     numLps_[cut].fetch_add(n, std::memory_order_relaxed);
   };
 
+  // For a pool that other workers read at the same time, pass the LP that the
+  // cuts are for: the pool is then left as it is, and a cut is skipped only if
+  // it is in that LP
   void separate(const std::vector<double>& sol, const HighsDomain& domprop,
                 HighsCutSet& cutset, double feastol,
                 const std::deque<HighsCutPool>& cutpools,
-                bool thread_safe = false);
+                const HighsLpRelaxation* worker_lp = nullptr);
 
   void separateLpCutsAfterRestart(HighsCutSet& cutset);
 

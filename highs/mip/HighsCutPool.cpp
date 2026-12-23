@@ -252,8 +252,14 @@ void HighsCutPool::separate(const std::vector<double>& sol,
                             const HighsDomain& domain, HighsCutSet& cutset,
                             double feastol,
                             const std::deque<HighsCutPool>& cutpools,
-                            bool thread_safe) {
+                            const HighsLpRelaxation* worker_lp) {
   HighsInt nrows = matrix_.getNumRows();
+  const bool thread_safe = worker_lp != nullptr;
+  std::vector<HighsBool> inWorkerLp;
+  if (thread_safe) {
+    inWorkerLp.resize(nrows);
+    worker_lp->markCuts(index_, inWorkerLp);
+  }
   const HighsInt* ARindex = matrix_.getARindex();
   const double* ARvalue = matrix_.getARvalue();
 
@@ -268,11 +274,11 @@ void HighsCutPool::separate(const std::vector<double>& sol,
   }
 
   for (HighsInt i = 0; i < nrows; ++i) {
-    // cuts with an age of -1 are already in the LP and are therefore skipped
-    // Warning: Parallel case tries to add cuts already in current LP.
-    // Inefficient. Not sure what happens if added twice.
-    // The cut shouldn't have enough violation to be added though.
-    if (ages_[i] < 0) continue;
+    // cuts that are already in the LP, with an age of -1, are skipped. In a
+    // pool that the workers share, this age only says that the cut was in some
+    // LP at the last sync, so the rows of this worker's LP are asked instead
+    if (thread_safe ? inWorkerLp[i] || rhs_[i] == kHighsInf : ages_[i] < 0)
+      continue;
 
     HighsInt start = matrix_.getRowStart(i);
     HighsInt end = matrix_.getRowEnd(i);

@@ -584,6 +584,9 @@ class HighsLpRelaxation {
 
   void addCuts(HighsCutSet& cutset);
 
+  // Marks the cuts of a pool that are rows of this LP
+  void markCuts(HighsInt cutpoolindex, std::vector<HighsBool>& inLp) const;
+
   void performAging(bool deleteRows = false);
 
   void resetAges();

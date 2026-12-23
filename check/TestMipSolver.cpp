@@ -10649,7 +10649,7 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
                       bool thread_safe) {
     HighsCutSet cutset;
     pool.separate(point, mipdata.workers[0].getGlobalDomain(), cutset, feastol,
-                  mipdata.cutpools, thread_safe);
+                  mipdata.cutpools, thread_safe ? &worker_lp : nullptr);
     if (cutset.numCuts() > 0) worker_lp.addCuts(cutset);
   };
   separate(worker_pool, violating, false);
