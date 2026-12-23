@@ -162,20 +162,14 @@ void HighsCutPool::cutAddedToLp(HighsInt cut, bool thread_safe) {
   if (thread_safe || ages_[cut] < 0) return;
   --ageDistribution[ages_[cut]];
   ++numLpCuts;
-  if (matrix_.columnsLinked(cut)) {
-    propRows.erase(std::make_pair(ages_[cut], cut));
-    propRows.emplace(-1, cut);
-  }
+  movePropRow(cut, ages_[cut], -1);
   ages_[cut] = -1;
 }
 
 void HighsCutPool::lpCutRemoved(HighsInt cut, bool thread_safe) {
   const HighsInt n = numLps_[cut].fetch_add(-1, std::memory_order_relaxed);
   if (thread_safe || n > 1) return;
-  if (matrix_.columnsLinked(cut)) {
-    propRows.erase(std::make_pair(ages_[cut], cut));
-    propRows.emplace(1, cut);
-  }
+  movePropRow(cut, ages_[cut], 1);
   ages_[cut] = 1;
   --numLpCuts;
   ++ageDistribution[1];
@@ -196,19 +190,13 @@ void HighsCutPool::performAging() {
     if (numLps_[i] > 0 && ages_[i] >= 0) {
       // Cut has been added to the LP, but age changes haven't been made
       --ageDistribution[ages_[i]];
-      if (matrix_.columnsLinked(i)) {
-        propRows.erase(std::make_pair(ages_[i], i));
-        propRows.emplace(-1, i);
-      }
+      movePropRow(i, ages_[i], -1);
       ages_[i] = -1;
       ++numLpCuts;
       ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
     } else if (numLps_[i] == 0 && ages_[i] == -1 && rhs_[i] != kHighsInf) {
       // Cut was removed from the LP, but age changes haven't been made
-      if (matrix_.columnsLinked(i)) {
-        propRows.erase(std::make_pair(ages_[i], i));
-        propRows.emplace(1, i);
-      }
+      movePropRow(i, -1, 0);  // of age 1 once the clock steps below
       ages_[i] = 1;
       --numLpCuts;
       ++ageDistribution[1];
@@ -220,8 +208,6 @@ void HighsCutPool::performAging() {
     ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
     if (ages_[i] < 0) continue;
 
-    bool isPropagated = matrix_.columnsLinked(i);
-    if (isPropagated) propRows.erase(std::make_pair(ages_[i], i));
     ageDistribution[ages_[i]] -= 1;
     ages_[i] += 1;
 
@@ -230,7 +216,8 @@ void HighsCutPool::performAging() {
            propagationDomains)
         propagationdomain->cutDeleted(i);
 
-      if (isPropagated) {
+      if (matrix_.columnsLinked(i)) {
+        propRows.erase(propKey(i, ages_[i] - 1));
         --numPropRows;
         numPropNzs -= getRowLength(i);
       }
@@ -241,10 +228,10 @@ void HighsCutPool::performAging() {
       rhs_[i] = kHighsInf;
       hasSynced_[i] = false;
     } else {
-      if (isPropagated) propRows.emplace(ages_[i], i);
       ageDistribution[ages_[i]] += 1;
     }
   }
+  ++ageClock_;
 
   assert((HighsInt)propRows.size() == numPropRows);
 }
@@ -271,6 +258,7 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     numCuts -= ageDistribution[agelim];
     --agelim;
   }
+  if (!thread_safe) ++ageClock_;
 
   for (HighsInt i = 0; i < nrows; ++i) {
     // cuts that are already in the LP, with an age of -1, are skipped. In a
@@ -293,25 +281,19 @@ void HighsCutPool::separate(const std::vector<double>& sol,
 
     // if the cut is not violated more than feasibility tolerance
     // we skip it and increase its age, otherwise we reset its age
-    bool isPropagated = matrix_.columnsLinked(i);
-    if (!thread_safe) {
-      ageDistribution[ages_[i]] -= 1;
-      if (isPropagated) {
-        propRows.erase(std::make_pair(ages_[i], i));
-      }
-    }
+    if (!thread_safe) ageDistribution[ages_[i]] -= 1;
     if (double(viol) <= feastol) {
       if (thread_safe) continue;
       ++ages_[i];
       if (ages_[i] >= agelim) {
-        uint64_t h = compute_cut_hash(&ARindex[start], &ARvalue[start],
-                                      maxabscoef_[i], end - start);
+        const uint64_t h = hash_[i];
 
         for (HighsDomain::CutpoolPropagation* propagationdomain :
              propagationDomains)
           propagationdomain->cutDeleted(i);
 
-        if (isPropagated) {
+        if (matrix_.columnsLinked(i)) {
+          propRows.erase(propKey(i, ages_[i]));
           --numPropRows;
           numPropNzs -= getRowLength(i);
         }
@@ -331,7 +313,6 @@ void HighsCutPool::separate(const std::vector<double>& sol,
           }
         }
       } else {
-        if (isPropagated) propRows.emplace(ages_[i], i);
         ageDistribution[ages_[i]] += 1;
       }
       continue;
@@ -363,9 +344,9 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     }
 
     if (!thread_safe) {
+      movePropRow(i, ages_[i] + 1, 0);
       ages_[i] = 0;
       ++ageDistribution[0];
-      if (isPropagated) propRows.emplace(ages_[i], i);
     }
     double score = viol / (numActiveNzs * sqrt(double(rownorm)));
 
@@ -474,10 +455,7 @@ void HighsCutPool::separateLpCutsAfterRestart(HighsCutSet& cutset) {
   for (HighsInt i = 0; i != cutset.numCuts(); ++i) {
     --ageDistribution[ages_[i]];
     ++numLpCuts;
-    if (matrix_.columnsLinked(i)) {
-      propRows.erase(std::make_pair(ages_[i], i));
-      propRows.emplace(-1, i);
-    }
+    movePropRow(i, ages_[i], -1);
     numLps_[i] = 1;
     ages_[i] = -1;
     cutset.ARstart_[i] = offset;
@@ -578,25 +556,25 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   // propagation we stop propagating the rows with the highest age
   HighsInt propRowExcessNzs = numPropNzs - 2 * mipsolver.numNonzero();
   if (propRowExcessNzs > 0) {
-    auto it = propRows.rbegin();
+    auto it = propRows.begin();
 
-    while (propRowExcessNzs > 0 && it != propRows.rend()) {
-      HighsInt len = getRowLength(it->second);
+    while (propRowExcessNzs > 0 && it != propRows.end()) {
+      HighsInt len = getRowLength(-it->second);
       propRowExcessNzs -= len;
       numPropNzs -= len;
       --numPropRows;
       ++it;
     }
 
-    for (auto i = propRows.rbegin(); i != it; ++i) {
-      HighsInt row = i->second;
+    for (auto i = propRows.begin(); i != it; ++i) {
+      HighsInt row = -i->second;
       matrix_.unlinkColumns(row);
       for (HighsDomain::CutpoolPropagation* propagationdomain :
            propagationDomains)
         propagationdomain->cutDeleted(row, true);
     }
 
-    propRows.erase(it.base(), propRows.end());
+    propRows.erase(propRows.begin(), it);
   }
 
   // if no such cut exists we append the new cut
@@ -613,6 +591,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
     maxabscoef_.resize(rowindex + 1);
     rowintegral.resize(rowindex + 1);
     isConflict_.resize(rowindex + 1);
+    hash_.resize(rowindex + 1);
     ids_.resize(rowindex + 1);
     copies_.resize(rowindex + 1);
   }
@@ -633,6 +612,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   ++ageDistribution[ages_[rowindex]];
   rowintegral[rowindex] = integral;
   isConflict_[rowindex] = isConflict;
+  hash_[rowindex] = h;
   ids_[rowindex] = HighsLpRelaxation::takeRowIds(1);
   copies_[rowindex].reset();
   if (mapIds)
@@ -640,7 +620,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   numLps_[rowindex] = 0;
   ageResetWhileLocked_[rowindex].store(0, std::memory_order_relaxed);
   hasSynced_[rowindex] = false;
-  if (propagate) propRows.emplace(ages_[rowindex], rowindex);
+  if (propagate) propRows.insert(propKey(rowindex, ages_[rowindex]));
   assert((HighsInt)propRows.size() == numPropRows);
 
   rownormalization_[rowindex] = normalization;
@@ -679,10 +659,7 @@ std::shared_ptr<const HighsCutCopy> HighsCutPool::copyCut(HighsInt cut) const {
 
 void HighsCutPool::setAge(HighsInt cut, HighsInt age) {
   if (ages_[cut] == age) return;
-  if (matrix_.columnsLinked(cut)) {
-    propRows.erase(std::make_pair(ages_[cut], cut));
-    propRows.emplace(age, cut);
-  }
+  movePropRow(cut, ages_[cut], age);
   if (ages_[cut] < 0)
     --numLpCuts;
   else

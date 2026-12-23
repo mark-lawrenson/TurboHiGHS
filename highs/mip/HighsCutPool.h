@@ -92,7 +92,12 @@ class HighsCutPool {
   std::vector<std::vector<uint64_t>> aliases_;
   std::unordered_multimap<uint64_t, HighsInt> hashToCutMap;
   std::vector<HighsDomain::CutpoolPropagation*> propagationDomains;
+  // The linked rows in the order in which they lose propagation: the oldest
+  // first, and of equal age the higher slot. A row's key is the time at which
+  // its age was 0, so that aging every row moves none of them.
   std::set<std::pair<HighsInt, HighsInt>> propRows;
+  HighsInt ageClock_ = 0;       // passes that aged the pool
+  std::vector<uint64_t> hash_;  // key of the cut in hashToCutMap
 
   double bestObservedScore;
   double minScoreFactor;
@@ -110,6 +115,17 @@ class HighsCutPool {
 
   // Give a cut an age, -1 for one that is in an LP
   void setAge(HighsInt cut, HighsInt age);
+
+  // Rows in an LP, of age -1, come last
+  std::pair<HighsInt, HighsInt> propKey(HighsInt cut, HighsInt age) const {
+    return std::make_pair(age < 0 ? kHighsIInf : ageClock_ - age, -cut);
+  }
+
+  void movePropRow(HighsInt cut, HighsInt oldAge, HighsInt newAge) {
+    if (!matrix_.columnsLinked(cut)) return;
+    propRows.erase(propKey(cut, oldAge));
+    propRows.insert(propKey(cut, newAge));
+  }
 
  public:
   HighsInt index_;
@@ -157,10 +173,7 @@ class HighsCutPool {
         ageResetWhileLocked_[cut].store(1, std::memory_order_relaxed);
         return;
       }
-      if (matrix_.columnsLinked(cut)) {
-        propRows.erase(std::make_pair(ages_[cut], cut));
-        propRows.emplace(0, cut);
-      }
+      movePropRow(cut, ages_[cut], 0);
       ageDistribution[ages_[cut]] -= 1;
       ageDistribution[0] += 1;
       ages_[cut] = 0;
