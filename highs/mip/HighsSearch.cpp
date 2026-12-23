@@ -574,6 +574,9 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
         double otherdownval = std::floor(fracints[k].second);
         double otherupval = std::ceil(fracints[k].second);
         if (sol[fracints[k].first] <= otherdownval + feastol) {
+          // Nothing new: the score cannot improve, or it is zero already and
+          // another sample of zero changes little
+          if (downscore[k] <= std::max(objdelta, feastol)) continue;
           if (localdom.col_upper_[fracints[k].first] > otherdownval + feastol) {
             localdom.changeBound(HighsBoundType::kUpper, fracints[k].first,
                                  otherdownval);
@@ -623,6 +626,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
           downscore[k] = std::min(downscore[k], objdelta);
         } else if (sol[fracints[k].first] >= otherupval - feastol) {
+          if (upscore[k] <= std::max(objdelta, feastol)) continue;
           if (localdom.col_lower_[fracints[k].first] < otherupval - feastol) {
             localdom.changeBound(HighsBoundType::kLower, fracints[k].first,
                                  otherupval);
