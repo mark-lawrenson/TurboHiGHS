@@ -412,7 +412,11 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       upscorereliable[k] = true;
       downscorereliable[k] = true;
     } else {
+      // a direction with enough samples of its own is not tested again because
+      // the other one has too few
       int flags = branchingVarReliableAtNodeFlags(col);
+      if (pseudocost.isReliableUp(col)) flags |= kUpReliable;
+      if (pseudocost.isReliableDown(col)) flags |= kDownReliable;
       if (flags & kUpReliable) {
         upscore[k] = pseudocost.getPseudocostUp(col, fracval);
         upscorereliable[k] = true;
