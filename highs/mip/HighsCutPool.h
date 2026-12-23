@@ -99,6 +99,11 @@ class HighsCutPool {
   std::vector<HighsInt> ageDistribution;
   std::vector<std::pair<HighsInt, double>> sortBuffer;
 
+  std::vector<HighsInt> syncedCuts_;  // the cuts that this sync has added
+
+  // Give a cut an age, -1 for one that is in an LP
+  void setAge(HighsInt cut, HighsInt age);
+
  public:
   HighsInt index_;
 
@@ -240,6 +245,10 @@ class HighsCutPool {
   // nodes that keep a cut share its copy. Workers may call this on one pool at
   // the same time
   std::shared_ptr<const HighsCutCopy> copyCut(HighsInt cut) const;
+
+  // Called on the global pool before and after the workers' cuts are added
+  void beginSync();
+  void endSync();
 
   void syncCutPool(const HighsMipSolver& mipsolver, HighsCutPool& syncpool);
 };

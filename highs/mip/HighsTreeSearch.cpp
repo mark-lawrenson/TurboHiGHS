@@ -184,11 +184,13 @@ void HighsTreeSearch::syncPools(std::vector<HighsInt>& indices) {
     workerDomains.push_back(&worker.search_ptr_->getLocalDomain());
   }
   HighsConflictPool::Deferral deferral(conflictpool, workerDomains);
+  mipdata_->getCutPool().beginSync();
   for (const HighsInt i : indices) {
     mipdata_->workers[i].getConflictPool().copyConflictsTo(conflictpool);
     mipdata_->workers[i].getCutPool().syncCutPool(mipsolver,
                                                   mipdata_->getCutPool());
   }
+  mipdata_->getCutPool().endSync();
   mipdata_->getCutPool().performAging();
   // Apply the age resets that the workers buffered while the pool was locked
   conflictpool.performAging(true);

@@ -707,6 +707,45 @@ std::shared_ptr<const HighsCutCopy> HighsCutPool::copyCut(HighsInt cut) const {
   return shared;
 }
 
+void HighsCutPool::setAge(HighsInt cut, HighsInt age) {
+  if (ages_[cut] == age) return;
+  if (matrix_.columnsLinked(cut)) {
+    propRows.erase(std::make_pair(ages_[cut], cut));
+    propRows.emplace(age, cut);
+  }
+  if (ages_[cut] < 0)
+    --numLpCuts;
+  else
+    --ageDistribution[ages_[cut]];
+  if (age < 0)
+    ++numLpCuts;
+  else
+    ++ageDistribution[age];
+  ages_[cut] = age;
+}
+
+void HighsCutPool::beginSync() {
+  // Adding a cut can take the oldest ones out of propagation, so the ages have
+  // to show first what the workers did with the cuts since the last sync
+  const HighsInt numRows = matrix_.getNumRows();
+  for (HighsInt i = 0; i != numRows; ++i) {
+    if (rhs_[i] == kHighsInf) continue;
+    if (numLps_[i] > 0)
+      setAge(i, -1);
+    else if (ages_[i] < 0 ||
+             ageResetWhileLocked_[i].load(std::memory_order_relaxed) == 1)
+      setAge(i, 0);
+    ageResetWhileLocked_[i].store(0, std::memory_order_relaxed);
+  }
+}
+
+void HighsCutPool::endSync() {
+  // a cut that has propagated since it was added has the age 0 and keeps it
+  for (HighsInt cut : syncedCuts_)
+    if (ages_[cut] == 1) setAge(cut, std::max(HighsInt{0}, agelim_ - 5));
+  syncedCuts_.clear();
+}
+
 void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,
                                HighsCutPool& syncpool) {
   HighsInt cutIndexEnd = matrix_.getNumRows();
@@ -729,13 +768,18 @@ void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,
       HighsInt synced =
           syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen, rhs_[i],
                           rowintegral[i], true, true, false, &duplicate);
-      // The copy of a conflict cut needs the same slack in propagation. It is
-      // marked here and not by addCut, which would also let denser cuts
-      // propagate. A cut that syncpool already has keeps its own mark
-      if (synced != -1)
+      if (synced != -1) {
+        // The copy of a conflict cut needs the same slack in propagation. It is
+        // marked here and not by addCut, which would also let denser cuts
+        // propagate. A cut that syncpool already has keeps its own mark
         syncpool.isConflict_[synced] = isConflict_[i];
-      else
+        // The usual age of a new cut is high. Until the sync ends the cut is
+        // young, so that the next ones don't take it out of propagation
+        if (syncpool.ages_[synced] > 0) syncpool.setAge(synced, 1);
+        syncpool.syncedCuts_.push_back(synced);
+      } else {
         synced = duplicate.second;
+      }
       // a node stashed with this worker's cut finds the global copy by its id
       if (synced != -1 && mipsolver.options_mip_->mip_warm_install) {
         if ((HighsInt)syncpool.aliases_.size() <= synced)
