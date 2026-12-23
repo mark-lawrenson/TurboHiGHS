@@ -443,8 +443,65 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
   double minScore = feastol;
 
+  const bool bestFirst =
+      mipsolver.options_mip_->mip_best_first_strong_branching;
+
+  // the gain that the pseudocosts expect on one side of candidate k
+  auto expectedGain = [&](HighsInt k, bool up) {
+    const HighsInt col = fracints[k].first;
+    const double fracval = fracints[k].second;
+    return up ? pseudocost.getPseudocostUp(col, fracval)
+              : pseudocost.getPseudocostDown(col, fracval);
+  };
+
+  // With mip_best_first_strong_branching: settles the candidates that would
+  // not beat the best one known on both sides even with a gain well above
+  // what is expected of them, by a margin that shrinks with their samples.
+  // They keep their expected gains and are not tested.
+  auto settleHopeless = [&]() {
+    const HighsPseudocost::ScoreDenominators denominators =
+        pseudocost.getScoreDenominators();
+    double best = -1.0;
+    for (HighsInt k = 0; k != numfrac; ++k) {
+      if (!upscorereliable[k] || !downscorereliable[k]) continue;
+      if (upscore[k] == kHighsInf || downscore[k] == kHighsInf) continue;
+      best = std::max(best, pseudocost.getScore(denominators, fracints[k].first,
+                                                upscore[k], downscore[k]));
+    }
+    if (best < 0.0) return;
+    auto hopefulGain = [&](HighsInt k, bool up) {
+      const HighsInt col = fracints[k].first;
+      const HighsInt n = up ? pseudocost.getNumObservationsUp(col)
+                            : pseudocost.getNumObservationsDown(col);
+      return (1.0 + 1.0 / std::sqrt(n + 1.0)) * expectedGain(k, up);
+    };
+    for (HighsInt k = 0; k != numfrac; ++k) {
+      if (upscorereliable[k] && downscorereliable[k]) continue;
+      // the finite score of an untested side is a bound from another child
+      const double up = upscorereliable[k]
+                            ? upscore[k]
+                            : std::min(upscore[k], hopefulGain(k, true));
+      const double down = downscorereliable[k]
+                              ? downscore[k]
+                              : std::min(downscore[k], hopefulGain(k, false));
+      if (pseudocost.getScore(denominators, fracints[k].first, up, down) >=
+          best)
+        continue;
+      if (!upscorereliable[k]) {
+        upscore[k] = std::min(upscore[k], expectedGain(k, true));
+        upscorereliable[k] = true;
+      }
+      if (!downscorereliable[k]) {
+        downscore[k] = std::min(downscore[k], expectedGain(k, false));
+        downscorereliable[k] = true;
+      }
+    }
+  };
+
   auto selectBestScore = [&](bool finalSelection) {
     HighsInt best = -1;
+    HighsInt bestUntested = -1;
+    double bestUntestedScore = -1.0;
     double bestscore = -1.0;
     double bestnodes = -1.0;
     int64_t bestnumnodes = 0;
@@ -475,6 +532,22 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                                           upscore[k], downscore[k]);
       }
 
+      if (bestFirst && score == kHighsInf) {
+        const bool upKnown = upscore[k] != kHighsInf;
+        const bool downKnown = downscore[k] != kHighsInf;
+        double expected = pseudocost.getScore(
+            denominators, fracints[k].first,
+            upKnown ? upscore[k] : expectedGain(k, true),
+            downKnown ? downscore[k] : expectedGain(k, false));
+        // on a tie, finish the candidate that has one side known
+        if (!upKnown && !downKnown) expected -= 1e-9;
+        if (bestUntested == -1 || expected > bestUntestedScore) {
+          bestUntestedScore = expected;
+          bestUntested = k;
+        }
+        continue;
+      }
+
       assert(score >= 0.0);
       int64_t upnodes = numNodesUp(k);
       int64_t downnodes = numNodesDown(k);
@@ -493,7 +566,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       }
     }
 
-    return best;
+    return bestUntested != -1 ? bestUntested : best;
   };
 
   HighsLpRelaxation::Playground playground = lp->playground();
@@ -544,6 +617,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     bool mustStop =
         getStrongBranchingLpIterations() >= maxSbIters || checkLimits();
 
+    if (bestFirst && !mustStop) settleHopeless();
     HighsInt candidate = selectBestScore(mustStop);
 
     if ((upscorereliable[candidate] && downscorereliable[candidate]) ||

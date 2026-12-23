@@ -10578,6 +10578,39 @@ TEST_CASE("cmir-large-side", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("MIP-best-first-strong-branching", "[highs_test_mip_solver]") {
+  // The option only picks other branching columns, so the optimum stays, and
+  // the deterministic search stays repeatable
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/dcmulti.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_best_first_strong_branching", true) ==
+          HighsStatus::kOk);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (HighsInt threads : {1, 8}) {
+    h.resetThreadScheduler(true);
+    h.setOptionValue("threads", threads);
+    int64_t nodes = -1;
+    HighsInt iterations = -1;
+    for (HighsInt repeat = 0; repeat < 2; ++repeat) {
+      REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      const HighsInfo& info = h.getInfo();
+      REQUIRE(std::fabs(info.objective_function_value - 188182) < 1e-3);
+      if (repeat > 0) {
+        REQUIRE(info.mip_node_count == nodes);
+        REQUIRE(info.simplex_iteration_count == iterations);
+      }
+      nodes = info.mip_node_count;
+      iterations = info.simplex_iteration_count;
+    }
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
   // max x + y with x + y <= 2 as the model row; the cut x + y <= 1 lives in
   // the pools of the workers
