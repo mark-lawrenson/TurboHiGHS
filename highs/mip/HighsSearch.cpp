@@ -2205,6 +2205,8 @@ bool HighsSearch::backtrack(bool recoverBasis) {
             getSymmetries().propagateOrbitopes(localdom);
         }
         if (localdom.infeasible()) {
+          localdom.conflictAnalysis(getConflictPool(),
+                                    mipworker.getGlobalDomain(), pseudocost);
           localdom.clearChangedCols(oldNumChangedCols);
           if (countTreeWeight)
             treeweight += std::ldexp(1.0, -getCurrentDepth());
@@ -2317,6 +2319,8 @@ bool HighsSearch::backtrackPlunge() {
             getSymmetries().propagateOrbitopes(localdom);
         }
         if (localdom.infeasible()) {
+          localdom.conflictAnalysis(getConflictPool(),
+                                    mipworker.getGlobalDomain(), pseudocost);
           localdom.clearChangedCols(oldNumChangedCols);
           if (countTreeWeight)
             treeweight += std::ldexp(1.0, -getCurrentDepth());
