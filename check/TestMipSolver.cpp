@@ -4323,6 +4323,94 @@ TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("sparsify-magnifies-side-error", "[highs_test_mip_solver]") {
+  // min 6 x + 3 z + 12 w
+  // -4 x    -    0.00366 y +     20 z +      4 w  = -1846.09302
+  // 70.302 x + 0.06436608 y - 351.76 z - 70.352 w <= 32466.05765376
+  // -5 x                              +      3 w <= 2
+  // The optimum is 0, with y = 504397. Presolve added 17.588 times the first
+  // row to the second one to cancel z and w. That left -0.05 x - 6e-6 y on the
+  // left. The sides, which are 32000 in size, almost cancelled as well, and
+  // their rounding error was more than 1e-6 of a unit of y. The bound of y was
+  // rounded to 504398, and the optimum became 18.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {6, 0, 3, 12};
+  lp.col_lower_ = {0, 503851, 0, 0};
+  lp.col_upper_ = {1, 504943, 1, 1};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-1846.09302, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-1846.09302, 32466.05765376, 2};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 10};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 3};
+  lp.a_matrix_.value_ = {-4,         -0.00366, 20,      4,  70.302,
+                         0.06436608, -351.76,  -70.352, -5, 3};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("sparsify-magnifies-side-error-of-equation",
+          "[highs_test_mip_solver]") {
+  // min a + b + c + d + z
+  // a - 2 b - 5 c + 6 d + 52196.861 f + 86904.825 g = 139101.686
+  // -17.12 (a - 2 b - 5 c + 6 d) - 5.97e-5 y - 1.984 z <= -43.0308645
+  // y - 9030 b + 3574 d <= 720785
+  // f and g are fixed at 1. The optimum is 0, with y = 720785. Without f and g
+  // the side of the equation is 0, but -1.5e-11 in doubles. Presolve added the
+  // equation 17.12 times to the second row, which holds y with a small
+  // coefficient that the equation lacks. That error was more than 1e-6 of a
+  // unit of y. The bound of y was rounded to 720786, and the optimum became 1.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 3;
+  // a, y, b, c, d, z, f, g
+  lp.col_cost_ = {1, 0, 1, 1, 1, 1, 0, 0};
+  lp.col_lower_ = {0, 704035, 0, 0, 0, 0, 1, 1};
+  lp.col_upper_ = {1, 737535, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {139101.686, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {139101.686, -43.0308645, 720785};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 12, 15};
+  lp.a_matrix_.index_ = {0, 2, 3, 4, 6, 7, 0, 1, 2, 3, 4, 5, 1, 2, 4};
+  lp.a_matrix_.value_ = {1,         -2,     -5,         6,     52196.861,
+                         86904.825, -17.12, -0.0000597, 34.24, 85.6,
+                         -102.72,   -1.984, 1,          -9030, 3574};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("sparsify-magnifies-side-error-in-probing",
+          "[highs_test_mip_solver]") {
+  // min -y
+  // -5 a + 9 b - 8 c - d + 89431.278 f + 28928.829 g = 118360.107
+  // -34.184 (-5 a + 9 b - 8 c - d) - 7.14e-6 y - 1.982 e <= -1.17104568
+  // y - 41964 c + 95105 d + 21687 e <= 164012,  17 b + 12 c + 26 h - 9 k <= 31
+  // f and g are fixed at 1. The optimum is -164012. As in the case above,
+  // presolve added a multiple of the equation to the second row, and the error
+  // of its side was more than 1e-6 of a unit of y. Probing then lost all points
+  // with e = 0, and the optimum became -142325
+  HighsLp lp;
+  lp.num_col_ = 10;
+  lp.num_row_ = 4;
+  // y, a, b, c, d, e, f, g, h, k
+  lp.col_cost_ = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {65973, 0, 0, 0, 0, 0, 1, 1, 0, 0};
+  lp.col_upper_ = {262051, 3, 3, 3, 3, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(10, HighsVarType::kInteger);
+  lp.row_lower_ = {118360.107, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {118360.107, -1.17104568, 164012, 31};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 12, 16, 20};
+  lp.a_matrix_.index_ = {1, 2, 3, 4, 6, 7, 0, 1, 2, 3,
+                         4, 5, 0, 3, 4, 5, 2, 3, 8, 9};
+  lp.a_matrix_.value_ = {-5,        9,        -8,     -1,       89431.278,
+                         28928.829, -7.14e-6, 170.92, -307.656, 273.472,
+                         34.184,    -1.982,   1,      -41964,   95105,
+                         21687,     17,       12,     26,       -9};
+  checkOptimumOfPresolve(lp, -164012);
+}
+
 TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
   // min -2 x + 9 y + 8 z
   //  2 u x - (3 + 0.7 u) y +     (1 + 1.7 u) z <= -3 - 0.7 u

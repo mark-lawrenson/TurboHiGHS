@@ -38,6 +38,40 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     return sideError(eqrow) * std::abs(scale) > rowTolerance(row);
   };
 
+  // whether adding scale times the equation leaves an integer column with a
+  // coefficient so small that the rounding error of the sides can move a bound
+  // of the column past an integer. the sides can almost cancel as well, and
+  // then only rowMagnitude still tells how large that error is
+  auto magnifiesSideError = [&](HighsInt eqrow, HighsInt row, double scale) {
+    const double rowError = sideError(row);
+    const double eqError = std::abs(scale) * sideError(eqrow);
+    const double error = std::max(rowError, eqError);
+    for (HighsInt eqPos : rowpositions) {
+      if (model->integrality_[Acol[eqPos]] == HighsVarType::kContinuous)
+        continue;
+      double val = scale * Avalue[eqPos];
+      const HighsInt pos = findNonzero(row, Acol[eqPos]);
+      if (pos != -1) {
+        if (cancels(pos, eqPos, scale)) continue;
+        val += Avalue[pos];
+      }
+      if (error > primal_feastol * std::abs(val)) return true;
+    }
+    // the other columns of the row keep their coefficients, so they are only
+    // worse off if the equation has the larger error
+    if (eqError <= rowError) return false;
+    for (const HighsSliceNonzero& nonzero : getRowVector(row)) {
+      const HighsInt col = nonzero.index();
+      if (model->integrality_[col] == HighsVarType::kContinuous ||
+          error <= primal_feastol * std::abs(nonzero.value()))
+        continue;
+      if (std::none_of(rowpositions.begin(), rowpositions.end(),
+                       [&](HighsInt eqPos) { return Acol[eqPos] == col; }))
+        return true;
+    }
+    return false;
+  };
+
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
   for (HighsInt eqrow : tmpEquations) {
     if (rowDeleted[eqrow]) continue;
@@ -238,6 +272,13 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
       }
     }
 
+    sparsifyRows.erase(
+        std::remove_if(sparsifyRows.begin(), sparsifyRows.end(),
+                       [&](const HighsPostsolveStack::Nonzero& sparsifyRow) {
+                         return magnifiesSideError(eqrow, sparsifyRow.index,
+                                                   sparsifyRow.value);
+                       }),
+        sparsifyRows.end());
     if (sparsifyRows.empty()) continue;
 
     postsolve_stack.equalityRowAdditions(eqrow, getStoredRow(), sparsifyRows);
