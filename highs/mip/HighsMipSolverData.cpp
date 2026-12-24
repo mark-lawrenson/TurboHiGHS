@@ -2395,10 +2395,14 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
         return status;
       }
 
+      // An integral LP solution that violates the model is repaired, which can
+      // make it worse. Then the LP does not prove that the incumbent is
+      // optimal, and the root node stays open
       if (status == HighsLpRelaxation::Status::kOptimal &&
           getLp().getFractionalIntegers().empty() &&
           addIncumbent(getLp().getLpSolver().getSolution().col_value,
-                       getLp().getObjective(), kSolutionSourceEvaluateNode)) {
+                       getLp().getObjective(), kSolutionSourceEvaluateNode) &&
+          !clearlyBetter(getLp().getObjective(), upper_bound)) {
         mipsolver.modelstatus_ = HighsModelStatus::kOptimal;
         updateLowerBound(upper_bound);
         pruned_treeweight = 1.0;

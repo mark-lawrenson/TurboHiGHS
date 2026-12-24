@@ -7094,6 +7094,44 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   REQUIRE(largest_dual_bound < -6.2500036 + 1e-6);
 }
 
+TEST_CASE("root-lp-solution-repaired", "[highs_test_mip_solver]") {
+  // max x + y + z,  z <= 4 x + 12 y,  2 z >= 8.000004 x + 24.000003 y - 6e-6
+  // with x binary, y <= 10 and z <= 1000. The rows need 4 x + 3 y <= 6, so the
+  // optimum is 26, with x = 0, y = 2 and z = 24. The root LP ends at x = 1,
+  // y = 10 and z = 124, because the second row is scaled and misses its side by
+  // 9e-7. In the model it misses by 2.8e-5, so HiGHS repaired the solution with
+  // x fixed at 1. That gives 13.67, which HiGHS then called optimal
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1, 1, 1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 10, 1000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-kHighsInf, -6e-6};
+  lp.row_upper_ = {0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-4, -12, 1, -8.000004, -24.000003, 2};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0);
+    // Feasibility jump finds the optimum before the root LP
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 26) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 26) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
   // max x,  5e-10 y - 5e-10 z = 1.25,  x <= 2 integer,  y, z <= 6e10
   // Postsolve leaves y or z 2e-5 past its bound of zero. The LP that repairs the
