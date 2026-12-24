@@ -7173,6 +7173,29 @@ TEST_CASE("integral-row-large-side", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("implied-integral-side-error", "[highs_test_mip_solver]") {
+  // min c,  5.6 a + 8e-7 b = 95111105.6185584,  6.4 b - 1.7 c = 148463.8
+  // |a| <= 1e8,  b free,  |c| <= 1e6,  all integer
+  // The optimum is 2, with a = 16984126 and b = 23198. The first row is a
+  // multiple of 8e-7, but the double next to its side misses that multiple by
+  // more than the tolerance after a division by 8e-7. So presolve found that
+  // no integral b meets the row, and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {-1e8, -kHighsInf, -1e6};
+  lp.col_upper_ = {1e8, kHighsInf, 1e6};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {95111105.6185584, 148463.8};
+  lp.row_upper_ = {95111105.6185584, 148463.8};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {5.6, 8e-7, 6.4, -1.7};
+  checkOptimumOfPresolve(lp, 2);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only

@@ -40,8 +40,13 @@ HPresolve::StatusResult HPresolve::isImpliedIntegral(HighsInt col) {
 
       if (!rowCoefficientsIntegral(nz.index(), scale)) continue;
 
-      if (fractionality(rowLower * scale) > primal_feastol)
+      // the scale magnifies the rounding error of the side. within that error,
+      // the row says neither that the model is infeasible nor that the column
+      // is integral
+      const double sideFraction = fractionality(rowLower * scale);
+      if (sideFraction > roundingTolerance(nz.index(), scale))
         return StatusResult(Result::kPrimalInfeasible);
+      if (sideFraction > primal_feastol) continue;
 
       return StatusResult(true);
     }
@@ -58,7 +63,7 @@ HPresolve::StatusResult HPresolve::isImpliedIntegral(HighsInt col) {
       double rUpper =
           std::abs(nz.value()) *
           std::floor(model->row_upper_[nz.index()] * std::abs(scale) +
-                     primal_feastol);
+                     roundingTolerance(nz.index(), scale));
       // check if modification is large enough
       if (std::abs(model->row_upper_[nz.index()] - rUpper) >
           options->small_matrix_value)
@@ -69,7 +74,7 @@ HPresolve::StatusResult HPresolve::isImpliedIntegral(HighsInt col) {
       double rLower =
           std::abs(nz.value()) *
           std::ceil(model->row_lower_[nz.index()] * std::abs(scale) -
-                    primal_feastol);
+                    roundingTolerance(nz.index(), scale));
       // check if modification is large enough
       if (std::abs(model->row_lower_[nz.index()] - rLower) >
           options->small_matrix_value)
