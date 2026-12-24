@@ -4450,8 +4450,8 @@ TEST_CASE("doubleton-equation-magnifies-side-error",
   // The optimum is 0 with a = 1, b = 90, c = 0, d = 1 and e = 363. Presolve
   // almost cancels the coefficients and the side of a row, which leaves an
   // equation in two columns with coefficients of about 1e-6 and the rounding
-  // error of the old side. It substituted one of the columns with that equation,
-  // so that another row was off by more than the tolerance
+  // error of the old side. It substituted one of the columns with that
+  // equation, so that another row was off by more than the tolerance
   HighsLp lp;
   lp.num_col_ = 5;
   lp.num_row_ = 3;
@@ -4466,7 +4466,7 @@ TEST_CASE("doubleton-equation-magnifies-side-error",
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 4, 8, 13};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 2, 3, 4, 0, 1, 2, 3, 4};
-  lp.a_matrix_.value_ = {-3.4375, 2.5,       -57.50000007, 46.25, -1.375,
+  lp.a_matrix_.value_ = {-3.4375, 2.5,       -57.50000007, 46.25,  -1.375,
                          -23,     18.499991, 13.999998,    -13.75, 1,
                          -230,    185,       140};
   checkOptimumOfPresolve(lp, 0);
@@ -7307,6 +7307,67 @@ TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
   REQUIRE(h.getInfo().mip_solved_again == 1);
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
+  // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
+  // 2 b - 20 c - 2.25 d = -10198852.25
+  // -1.34991 a + 3.00005 b - 29.99996 c - 3.375 d = -15298698.04805
+  // a = 326, b = 1, c = 509939, d = 33 is feasible, and b, c and d are integer.
+  // Presolve leaves a row whose side has the rounding error of the old ones,
+  // and whose coefficients are small. Simplex found the root LP infeasible,
+  // because one column had to miss its bound by more than the tolerance, and
+  // HiGHS returned that
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(4, 0);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1000, 1, 1e6, 100};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-10199145.65, -10198852.25, -15298698.04805};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 7, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-0.9,  2,        -20,     -2.25,     2,     -20,
+                         -2.25, -1.34991, 3.00005, -29.99996, -3.375};
+  checkOptimumOfPresolve(lp, 0, true);
+}
+
+TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
+          "[highs_test_mip_solver]") {
+  // An infeasible model. Presolve can stop at its reduction limit when no
+  // column is left, but some rows are, and these say that it is infeasible.
+  // The row-wise matrix is then that of an earlier model with more rows. Only a
+  // build with a sanitizer shows whether HiGHS reads past the rows that are left
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 4;
+  lp.col_cost_.assign(8, 0);
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1, 9, 1, 1, 1, 9, 1, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.integrality_[6] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-5, -18, -16, -kHighsInf};
+  lp.row_upper_ = {-5, kHighsInf, -16, -39};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 12, 16};
+  lp.a_matrix_.index_ = {0, 6, 7, 2, 4, 5, 7, 1, 3, 4, 5, 7, 1, 2, 3, 7};
+  lp.a_matrix_.value_ = {-5, 4, -6, -9, 4,  -4, -3, -8,
+                         7,  8, 8,  7,  -4, -9, 4,  -4};
+  for (HighsInt limit = 0; limit != 20; ++limit) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve_reduction_limit", limit) ==
+            HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
 }
 
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {

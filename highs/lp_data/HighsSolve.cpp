@@ -1221,14 +1221,13 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
           const HighsModelStatus status = solver.modelstatus_;
           const double dual_bound = solver.dual_bound_;
           const double gap = solver.gap_;
-          highsLogUser(
-              options.log_options, HighsLogType::kWarning,
-              "MIP solver ended with \"%s\" after %s. Solving the MIP "
-              "again without presolve\n",
-              utilModelStatusToString(status).c_str(),
-              infeasible_in_doubt
-                  ? "presolve found the MIP infeasible, which is in doubt"
-                  : "it dropped a solution that violates the MIP");
+          highsLogUser(options.log_options, HighsLogType::kWarning,
+                       "MIP solver ended with \"%s\" after %s. Solving the MIP "
+                       "again without presolve\n",
+                       utilModelStatusToString(status).c_str(),
+                       infeasible_in_doubt
+                           ? "presolve, which is in doubt"
+                           : "it dropped a solution that violates the MIP");
           options_undo.set(options.presolve, kHighsOffString);
           HighsStatus again_status = solveCatchCall(
               options.log_options, "MIP solver", solver.modelstatus_, [&] {

@@ -187,9 +187,11 @@ class HighsMipSolver {
   // Whether a solution was dropped without a proof that the model has no
   // feasible solution with the same values of the integer columns
   bool repairUndecided() const;
-  // Whether presolve found the model infeasible, but that can be a rounding
-  // error: there is a feasible solution, or presolve does not find the model
-  // infeasible with 100 times the feasibility tolerance, and at least 1e-4
+  // Whether presolve found the model infeasible, or the search did after
+  // presolve left a side whose error moves the row or a column by more than the
+  // feasibility tolerance, but that can be a rounding error: there is a feasible
+  // solution, or presolve does not find the model infeasible with 100 times the
+  // tolerance, and at least 1e-4
   bool infeasibleInDoubt() const;
   void solvingReport(const std::string& solutionstatus) const;
 

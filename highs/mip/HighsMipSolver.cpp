@@ -452,12 +452,30 @@ static bool propagationProvesInfeasible(const HighsLp& lp,
 
 bool HighsMipSolver::infeasibleInDoubt() const {
   assert(!submip && options_mip_->objective_bound == kHighsInf);
+  if (options_mip_->presolve == kHighsOffString) return false;
   // After a restart, infeasible can mean that there is no better solution
-  if (options_mip_->presolve == kHighsOffString ||
-      mipdata_->presolve_status != HighsPresolveStatus::kInfeasible ||
-      mipdata_->numRestarts > 0)
-    return false;
-  if (haveFeasibleSolution()) return true;
+  const bool presolve_infeasible =
+      mipdata_->presolve_status == HighsPresolveStatus::kInfeasible &&
+      mipdata_->numRestarts == 0;
+  if (presolve_infeasible && haveFeasibleSolution()) return true;
+  // Presolve can leave a row whose side is off by more than the tolerance, or
+  // by so much that it moves the bound of a column by more. Then the search can
+  // cut off every solution as well. If presolve removed every column, then its
+  // rows are empty, and the row-wise matrix is that of an earlier model
+  auto sideInDoubt = [&](size_t row) {
+    double coef = 1.0;
+    if (numCol() != 0)
+      for (HighsInt i = mipdata_->ARstart_[row];
+           i != mipdata_->ARstart_[row + 1]; ++i)
+        coef = std::min(coef, std::fabs(mipdata_->ARvalue_[i]));
+    return kHighsTiny * mipdata_->rowMagnitude[row] >
+           options_mip_->mip_feasibility_tolerance * coef;
+  };
+  bool search_in_doubt = false;
+  if (modelstatus_ == HighsModelStatus::kInfeasible && !haveFeasibleSolution())
+    for (size_t row = 0; row != mipdata_->rowMagnitude.size(); ++row)
+      search_in_doubt = search_in_doubt || sideInDoubt(row);
+  if (!presolve_infeasible && !search_in_doubt) return false;
   // This takes much less time than presolve, and settles most infeasible models
   if (propagationProvesInfeasible(*orig_model_,
                                   options_mip_->mip_feasibility_tolerance))
