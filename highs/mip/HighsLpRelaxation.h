@@ -143,6 +143,9 @@ class HighsLpRelaxation {
   int64_t nodeLpVersion = 0;
   bool nodeLpSolved = false;
   bool inStrongBranching = false;
+  // Whether the kernel starts from its snapshot of the basis alone, so that the
+  // LP does not depend on those that were solved since
+  bool fixedNodeLpStart = false;
   bool solveNodeLp();
   // Whether removeWorkerSpecificRows has left this LP, or the LP that this is a
   // copy of, unsolved. The worker of the LP itself solves it when it installs
@@ -277,7 +280,9 @@ class HighsLpRelaxation {
       }
 
       lp->inStrongBranching = true;
+      lp->fixedNodeLpStart = true;
       const HighsLpRelaxation::Status st = lp->run(false);
+      lp->fixedNodeLpStart = false;
       lp->inStrongBranching = false;
       return st;
     }
@@ -293,7 +298,9 @@ class HighsLpRelaxation {
       if (!iterateStored) return;
       try {
         getIterate();
+        lp->fixedNodeLpStart = true;
         lp->run();
+        lp->fixedNodeLpStart = false;
         // If desired, here is the place to clear the stored iterate
       } catch (...) {
         lp->restore_exception = std::current_exception();

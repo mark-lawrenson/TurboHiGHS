@@ -73,8 +73,11 @@ struct NodeLpHook {
   const std::vector<double>& rowMultipliers() const { return y_; }
 
   // Returns false if HiGHS has to solve this LP. If branching is true, the
-  // final basis is not worth a snapshot
-  bool solve(Highs& highs, int64_t lp_version, bool branching);
+  // final basis is not worth a snapshot. If fixed is true, the LP starts from
+  // the snapshot of its basis, and nothing that was solved since that was taken
+  // changes the result
+  bool solve(Highs& highs, int64_t lp_version, bool branching,
+             bool fixed = false);
 
  private:
   enum class Certificate { kOk, kPrimal, kDual, kGap, kBound, kRay, kBasis };
@@ -537,7 +540,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
 }
 
 inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
-                              const bool branching) {
+                              const bool branching, const bool fixed) {
   HighsLp& lp = highs.model_.lp_;
   HighsBasis& basis = highs.basis_;
   const HighsInt n = lp.num_col_;
@@ -583,13 +586,13 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
                  : nodelp::INF;
   const int64_t iteration0 = K.its;
   bool ok = true;
-  if (live && flags_ == now_) {
+  if (live && !fixed && flags_ == now_) {
     K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
     NODE_LP_STAT(gNodeLpStats.hot++);
   } else {
     const int snapshot = K.find(flags_.data());
     if (snapshot >= 0) {
-      ok = K.restore(snapshot);
+      ok = K.restore(snapshot, fixed);
       if (ok) K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
       NODE_LP_STAT(gNodeLpStats.restored++);
     } else {
@@ -600,6 +603,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       ok = K.cold(stat_.data(), lp.col_lower_.data(), lp.col_upper_.data(),
                   kMaxIteration);
       if (ok) K.snapshot(flags_.data());
+      // The start of this LP is that of the next ones from here
+      if (ok && fixed) ok = K.restore((int)K.snaps.size() - 1, true);
       NODE_LP_STAT(gNodeLpStats.cold++);
     }
   }

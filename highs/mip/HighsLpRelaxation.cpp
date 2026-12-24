@@ -287,7 +287,8 @@ bool HighsLpRelaxation::solveNodeLp() {
   // back only after a solve that ends
   std::shared_ptr<NodeLpHook> kernel = std::move(nodeLp);
   if (!kernel) kernel = std::make_shared<NodeLpHook>();
-  nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching);
+  nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
+                               fixedNodeLpStart);
   nodeLp = std::move(kernel);
   return nodeLpSolved;
 }

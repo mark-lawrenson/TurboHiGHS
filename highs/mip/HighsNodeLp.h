@@ -223,6 +223,8 @@ class HighsNodeLp {
   int stop_ = 0;
   // product-form updates
   std::vector<int> er, es, ei, ers, eri;
+  std::vector<int> erx;  // where the entry that belongs to one in eri stood in
+                         // the slack-row list of its column
   std::vector<uint8_t> etype;
   std::vector<double> ev, einv, erv, g;
   std::vector<int> oss, ose,
@@ -707,6 +709,7 @@ class HighsNodeLp {
     ev.clear();
     ers.assign(1, 0);
     eri.clear();
+    erx.clear();
     erv.clear();
     einv.clear();
     etype.clear();
@@ -1212,6 +1215,7 @@ class HighsNodeLp {
             std::swap(sv[s], sv[t]);
             break;
           }
+        erx.push_back(std::min(s, t));
       }
       rowpos[i] = np;
       rowOf[np] = i;
@@ -1243,7 +1247,7 @@ class HighsNodeLp {
   // ---------------------------------------------------------------- snapshots
   struct Factor {
     std::vector<int> us, ui, urs, uri, ls, li, lrs, lri, lcols, lrows, ss, se,
-        si, sc, er, es, ei, ers, eri, oss, ose, ostop, rowOf;
+        si, sc, er, es, ei, ers, eri, erx, oss, ose, ostop, rowOf;
     std::vector<double> uv, uinv, urv, lv, lrv, sv, ev, einv, erv;
     std::vector<uint64_t> Lm, Rm;
     std::vector<Ent> SL, SU;
@@ -1253,9 +1257,9 @@ class HighsNodeLp {
     size_t bytes() const {
       size_t sum = 0;
       for (const auto* v :
-           {&us, &ui, &urs, &uri, &ls, &li, &lrs, &lri, &lcols, &lrows, &ss,
-            &se, &si, &sc, &er, &es, &ei, &ers, &eri, &oss, &ose, &ostop,
-            &rowOf})
+           {&us,    &ui,    &urs, &uri, &ls,  &li,  &lrs,   &lri,
+            &lcols, &lrows, &ss,  &se,  &si,  &sc,  &er,    &es,
+            &ei,    &ers,   &eri, &erx, &oss, &ose, &ostop, &rowOf})
         sum += v->capacity() * sizeof(int);
       for (const auto* v : {&uv, &uinv, &urv, &lv, &lrv, &sv, &ev, &einv, &erv})
         sum += v->capacity() * sizeof(double);
@@ -1276,6 +1280,8 @@ class HighsNodeLp {
     int ver, nup, na;
     bool feasible, copied;
     double z;
+    double densA, densT, densB;
+    uint64_t rng;
     std::vector<uint8_t> stat;  // 1 if basic
     std::vector<int> pos, bv;
     std::vector<int8_t> mv;
@@ -1320,6 +1326,7 @@ class HighsNodeLp {
     ei.swap(f.ei);
     ers.swap(f.ers);
     eri.swap(f.eri);
+    erx.swap(f.erx);
     oss.swap(f.oss);
     ose.swap(f.ose);
     ostop.swap(f.ostop);
@@ -1417,6 +1424,10 @@ class HighsNodeLp {
     s.nup = nup;
     s.na = na;
     s.z = z;
+    s.densA = densA;
+    s.densT = densT;
+    s.densB = densB;
+    s.rng = rng;
     s.feasible = nil == 0;
     s.copied = false;
     s.stat.assign(stat, stat + N);
@@ -1460,9 +1471,42 @@ class HighsNodeLp {
     while (k >= 0 && std::memcmp(snaps[k]->stat.data(), stat, N)) k--;
     return k;
   }
+  // Leaves the active columns, and both parts of each row, in the order of the
+  // columns, wherever setActive() has moved them
+  void sortActive() {
+    int *front = tmpi.data(), *back = front + m;  // next place of each row
+    std::fill_n(front, m, 0);
+    nnb = 0;
+    for (int j = 0; j < n; j++) {
+      const bool active = pos[j] == Z && mv[j] != 0;
+      nbp[j] = active ? nnb : -1;
+      if (!active) continue;
+      nbl[nnb++] = j;
+      for (int k = cs[j]; k < cs[j + 1]; k++) front[ci[k]]++;
+    }
+    for (int i = 0; i < m; i++) {
+      ract[i] = back[i] = rs[i] + front[i];
+      front[i] = rs[i];
+    }
+    for (int j = 0; j < n; j++) {
+      int* next = nbp[j] >= 0 ? front : back;
+      for (int k = cs[j]; k < cs[j + 1]; k++) {
+        const int q = next[ci[k]]++;
+        ri[q] = j;
+        rv[q] = cv[k];
+        c2r[k] = q;
+        r2c[q] = k;
+      }
+    }
+  }
   // false: the stored factor does not fit the snapshot, and the kernel has to
-  // be loaded again
-  bool restore(int k) {
+  // be loaded again.
+  //
+  // fixed: what follows has the same bits however often the kernel went back to
+  // this snapshot, and whatever it solved in between. Without it the last LP
+  // leaves its mark on the order in which sums are taken and ties decided, on
+  // the running densities and on the random numbers
+  bool restore(int k, bool fixed = false) {
     if (k + 1 == (int)snaps.size()) keep();
     const Snap& s = *snaps[k];
     if (!s.copied) return false;  // find() returns the later one instead
@@ -1501,7 +1545,12 @@ class HighsNodeLp {
       if (etype[e]) {
         rowpos[rowOf[np]] = CAP + rowOf[np];
         na--;
-        for (int q = ers[e]; q < ers[e + 1]; q++) se[eri[q]]++;
+        for (int q = ers[e + 1] - 1; q >= ers[e]; q--) {
+          const int t = se[eri[q]]++;
+          if (!fixed) continue;
+          std::swap(si[erx[q]], si[t]);
+          std::swap(sv[erx[q]], sv[t]);
+        }
       }
     }
     if ((int)er.size() > s.nup) {
@@ -1516,6 +1565,7 @@ class HighsNodeLp {
       ev.resize(es.back());
       ers.resize(s.nup + 1);
       eri.resize(ers.back());
+      erx.resize(ers.back());
       erv.resize(ers.back());
     }
     nup = s.nup;
@@ -1547,9 +1597,17 @@ class HighsNodeLp {
       for (int i = 0; i < m; i++)
         if (rowpos[i] >= CAP) setInf(CAP + i);
     }
+    if (fixed) {
+      sortActive();
+      densA = s.densA;
+      densT = s.densT;
+      densB = s.densB;
+      rng = s.rng;
+      return true;
+    }
     for (int j = 0; j < n; j++) {
-      const bool basic = pos[j] != Z, fixed = mv[j] == 0, active = nbp[j] >= 0;
-      if (active == (basic | fixed)) setActive(j);
+      const bool idle = pos[j] != Z || mv[j] == 0, active = nbp[j] >= 0;
+      if (active == idle) setActive(j);
     }
     return true;
   }
