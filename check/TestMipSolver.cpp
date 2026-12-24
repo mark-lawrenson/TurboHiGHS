@@ -6739,6 +6739,37 @@ TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("root-lp-infeasible-after-presolve", "[highs_test_mip_solver]") {
+  // min 0, x integer but for x1. x = (63, 355, 1, 3, 4288) satisfies each row
+  // exactly. Presolve of the root LP leaves an LP with x4 <= 4287.9999969,
+  // which simplex finds infeasible, and that was the answer for the MIP
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_.assign(5, 0);
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {100, 1000, 1, 3, 10000};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-18148.45, 50502.997882, -54435.758576, -66692.85};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 9, 13, 17};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 1, 2, 3, 4, 0, 1, 3, 4, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {4.25,       11.5,      -3.2, 5.5,   -5.25, 57.499994,
+                         -8,         27.500004, 7,    12.75, 34.5,  16.5,
+                         -15.750002, 12.75,     -9.6, 16.5,  -15.75};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // The root LP has a presolve of its own
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   // The optimum is 3.7499964. Presolve removes a row that the solution of the
   // reduced model misses by 5e-7, stored at a quarter of its size, so the model

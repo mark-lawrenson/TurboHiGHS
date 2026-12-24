@@ -2078,12 +2078,16 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
       storeDualUBProof();
       return Status::kInfeasible;
     case HighsModelStatus::kInfeasible: {
-      if (first_root_lp && lpsolver.getModelPresolveStatus() ==
-                               HighsPresolveStatus::kInfeasible) {
-        // Rounding errors in the presolve of the LP can be the reason. For the
-        // first root LP that would decide the whole MIP, so solve it again
-        // without presolve, with the same limits. If that has no result, then
-        // the LP is still taken as infeasible
+      const HighsPresolveStatus presolve_status =
+          lpsolver.getModelPresolveStatus();
+      if (first_root_lp &&
+          (presolve_status == HighsPresolveStatus::kInfeasible ||
+           presolve_status == HighsPresolveStatus::kReduced)) {
+        // Rounding errors in the presolve of the LP can be the reason, also if
+        // simplex found the presolved LP infeasible. For the first root LP that
+        // would decide the whole MIP, so solve it again without presolve, with
+        // the same limits. If that has no result, then the LP is still taken as
+        // infeasible
         const double start_time = mipsolver.timer_.read();
         if (root_handoff)
           lpsolver.setOptionValue("simplex_work_limit", handoff_work);
@@ -2093,8 +2097,8 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
         lpsolver.setOptionValue("simplex_work_limit", kHighsInf);
         highsLogDev(
             mipsolver.options_mip_->log_options, HighsLogType::kInfo,
-            "Presolve finds the first root LP infeasible: status %s "
-            "without presolve, %.2gs\n",
+            "First root LP infeasible with presolve: status %s without "
+            "presolve, %.2gs\n",
             lpsolver.modelStatusToString(lpsolver.getModelStatus()).c_str(),
             mipsolver.timer_.read() - start_time);
         if (status_without_presolve != Status::kError)
