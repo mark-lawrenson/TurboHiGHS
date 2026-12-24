@@ -197,6 +197,10 @@ struct HighsMipSolverData {
 
   // Passes an LP that is made from the MIP to a solver
   void passLp(HighsLp lp, Highs& solver) const;
+  // Solves an LP that is made from the model itself, not from the reduced one.
+  // If there is no feasible point, and presolve or scaling can be the reason,
+  // solves it again without them. Returns the number of simplex iterations
+  int64_t solveLpOfModel(HighsLp lp, Highs& solver) const;
   void startAnalyticCenterComputation(
       const highs::parallel::TaskGroup& taskGroup);
   void finishAnalyticCenterComputation(

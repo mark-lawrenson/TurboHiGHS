@@ -417,6 +417,64 @@ void HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
   solver.passModel(std::move(lp));
 }
 
+int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
+  double time_available = std::max(
+      mipsolver.options_mip_->time_limit - mipsolver.timer_.read(), 0.1);
+  solver.setProfiling(mipsolver.profiling_);
+  const bool debug_report = false;
+  if (debug_report) {
+    solver.setOptionValue("log_dev_level", 2);
+    solver.setOptionValue("highs_analysis_level", 4);
+  } else {
+    solver.setOptionValue("output_flag", false);
+  }
+  // solver.setOptionValue("simplex_scale_strategy", 0);
+  // solver.setOptionValue("presolve", kHighsOffString);
+  solver.setOptionValue("time_limit", time_available);
+  // Set primal feasibility tolerance for LP solves according to
+  // mip_feasibility_tolerance. Interestingly, dual feasibility
+  // tolerance not set to smaller tolerance as in
+  // HighsLpRelaxationconstructor.
+  double mip_primal_feasibility_tolerance =
+      mipsolver.options_mip_->mip_feasibility_tolerance;
+  solver.setOptionValue("primal_feasibility_tolerance",
+                        mip_primal_feasibility_tolerance);
+  // check if only root presolve is allowed
+  const bool use_presolve = !mipsolver.options_mip_->mip_root_presolve_only;
+  const std::string presolve =
+      use_presolve ? kHighsChooseString : kHighsOffString;
+  solver.setOptionValue("presolve", presolve);
+  passLp(std::move(lp), solver);
+  // Until a good decision can be made on whether to use simplex,
+  // HiPO or IPX to solve an LP without a basis, use simplex
+  solver.setOptionValue("solver", kSimplexString);
+  solver.optimizeLp();
+  int64_t num_iterations = 0;
+  auto solveAgain = [&]() {
+    num_iterations += solver.getInfo().simplex_iteration_count;
+    solver.clearSolver();
+    solver.setOptionValue("presolve", kHighsOffString);
+    solver.optimizeLp();
+  };
+  // Rounding in presolve can make a feasible LP look infeasible, or leave a
+  // point that violates a row after postsolve. So unless there is a feasible
+  // point, solve again without presolve, and not from the basis it left
+  if (use_presolve &&
+      solver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+      solver.getModelStatus() != HighsModelStatus::kTimeLimit)
+    solveAgain();
+  // Simplex can solve the scaled LP, find a row violated after unscaling, and
+  // stop because every pivot that would repair it is too small. That says
+  // nothing about whether the LP is feasible, so solve it without scaling
+  if (solver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+      (solver.getModelStatus() == HighsModelStatus::kUnknown ||
+       solver.getModelStatus() == HighsModelStatus::kSolveError)) {
+    solver.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+    solveAgain();
+  }
+  return num_iterations + solver.getInfo().simplex_iteration_count;
+}
+
 void HighsMipSolverData::startAnalyticCenterComputation(
     const highs::parallel::TaskGroup& taskGroup) {
   taskGroup.spawn([&]() {
@@ -1537,65 +1595,10 @@ try_again:
       }
     }
     this->total_repair_lp++;
-    double time_available = std::max(
-        mipsolver.options_mip_->time_limit - mipsolver.timer_.read(), 0.1);
     // Highs instantiation
     Highs tmpSolver;
-    tmpSolver.setProfiling(mipsolver.profiling_);
-    const bool debug_report = false;
-    if (debug_report) {
-      tmpSolver.setOptionValue("log_dev_level", 2);
-      tmpSolver.setOptionValue("highs_analysis_level", 4);
-    } else {
-      tmpSolver.setOptionValue("output_flag", false);
-    }
-    // tmpSolver.setOptionValue("simplex_scale_strategy", 0);
-    // tmpSolver.setOptionValue("presolve", kHighsOffString);
-    tmpSolver.setOptionValue("time_limit", time_available);
-    // Set primal feasibility tolerance for LP solves according to
-    // mip_feasibility_tolerance. Interestingly, dual feasibility
-    // tolerance not set to smaller tolerance as in
-    // HighsLpRelaxationconstructor.
-    double mip_primal_feasibility_tolerance =
-        mipsolver.options_mip_->mip_feasibility_tolerance;
-    tmpSolver.setOptionValue("primal_feasibility_tolerance",
-                             mip_primal_feasibility_tolerance);
-    // check if only root presolve is allowed
-    const bool use_presolve = !mipsolver.options_mip_->mip_root_presolve_only;
-    const std::string presolve =
-        use_presolve ? kHighsChooseString : kHighsOffString;
-    tmpSolver.setOptionValue("presolve", presolve);
-    passLp(std::move(fixedModel), tmpSolver);
-    // Until a good decision can be made on whether to use simplex,
-    // HiPO or IPX to solve an LP without a basis, use simplex
-    tmpSolver.setOptionValue("solver", kSimplexString);
-    tmpSolver.optimizeLp();
-    auto solveAgain = [&]() {
-      this->total_repair_lp_iterations +=
-          tmpSolver.getInfo().simplex_iteration_count;
-      tmpSolver.clearSolver();
-      tmpSolver.setOptionValue("presolve", kHighsOffString);
-      tmpSolver.optimizeLp();
-    };
-    // Rounding in presolve can make a feasible LP look infeasible, or leave a
-    // point that violates a row after postsolve. So unless there is a feasible
-    // point, solve again without presolve, and not from the basis it left
-    if (use_presolve &&
-        tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
-        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit)
-      solveAgain();
-    // Simplex can solve the scaled LP, find a row violated after unscaling, and
-    // stop because every pivot that would repair it is too small. That says
-    // nothing about whether the LP is feasible, so solve it without scaling
-    if (tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
-        (tmpSolver.getModelStatus() == HighsModelStatus::kUnknown ||
-         tmpSolver.getModelStatus() == HighsModelStatus::kSolveError)) {
-      tmpSolver.setOptionValue("simplex_scale_strategy",
-                               kSimplexScaleStrategyOff);
-      solveAgain();
-    }
     this->total_repair_lp_iterations +=
-        tmpSolver.getInfo().simplex_iteration_count;
+        solveLpOfModel(std::move(fixedModel), tmpSolver);
     if (tmpSolver.getInfo().primal_solution_status == kSolutionStatusFeasible) {
       this->total_repair_lp_feasible++;
       auto getRepairedSolution = [&]() {
