@@ -1923,7 +1923,11 @@ void HEkkPrimal::phase1UpdatePrimal() {
     const double lower = info.baseLower_[iRow];
     const double upper = info.baseUpper_[iRow];
     HighsInt bound_violated = 0;
-    if (value < lower - primal_feasibility_tolerance) {
+    // The leaving variable reaches its bound, even if the rounding error of a
+    // large value exceeds the tolerance, and must not keep a cost when nonbasic
+    if (iRow == row_out) {
+      bound_violated = 0;
+    } else if (value < lower - primal_feasibility_tolerance) {
       bound_violated = -1.0;
     } else if (value > upper + primal_feasibility_tolerance) {
       bound_violated = 1.0;

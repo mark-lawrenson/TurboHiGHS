@@ -856,6 +856,33 @@ TEST_CASE("dual-ratio-test-large-cost", "[highs_lp_solver]") {
           Approx(1584893192 * 9.2 / 2.7));
 }
 
+TEST_CASE("primal-phase-1-large-leaving-value", "[highs_lp_solver]") {
+  // max sign * x,  sign * 0.1 x <= -1e12,  sign * x <= 700
+  // The row leaves the basis at its side, but its updated value misses the side
+  // by a rounding error of 1.2e-4. It kept the phase 1 cost of a violated
+  // bound, so its dual value was wrong, and it was then chosen to enter the
+  // basis with no row to limit the step. HiGHS returned no model status
+  for (const double sign : {1, -1}) {
+    const HighsInt index = 0;
+    const double value = 0.1;
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+    REQUIRE(highs.changeObjectiveSense(ObjSense::kMaximize) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.addCol(sign, sign > 0 ? -kHighsInf : -700,
+                         sign > 0 ? 700 : kHighsInf, 0, nullptr,
+                         nullptr) == HighsStatus::kOk);
+    REQUIRE(highs.addRow(sign > 0 ? -kHighsInf : 1e12,
+                         sign > 0 ? -1e12 : kHighsInf, 1, &index,
+                         &value) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(-1e13));
+  }
+}
+
 TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
   // At a limit the simplex solver reports its basic point. Its row values
   // say x0 + x1 >= 1 holds, but x gives A*x = 0.99999, as error in the solves
