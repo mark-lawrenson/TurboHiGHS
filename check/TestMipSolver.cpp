@@ -13085,6 +13085,128 @@ TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
   REQUIRE(num_long > 10);
 }
 
+TEST_CASE("node-lp-fixed-start-same-bits", "[highs_test_mip_solver]") {
+  // A trial of strong branching starts from a snapshot alone. So it ends with
+  // the same bits, and is counted as the same work, whatever the kernel has
+  // solved since the snapshot and whichever kernel solves it
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  struct Trial {
+    std::vector<double> lower;
+    std::vector<double> upper;
+  };
+  struct Result {
+    int status;
+    int64_t iterations;
+    int64_t work;
+    std::vector<double> values;
+    std::vector<uint8_t> basis;
+  };
+  auto solve = [](nodelp::HighsNodeLp& kernel, int snapshot,
+                  const Trial& trial) {
+    Result result;
+    const int64_t iterations = kernel.its;
+    const int64_t work = HighsWorkClock::read();
+    REQUIRE(kernel.restore(snapshot, true));
+    kernel.setBounds(trial.lower.data(), trial.upper.data());
+    result.status = kernel.solve(60);
+    result.iterations = kernel.its - iterations;
+    result.work = HighsWorkClock::read() - work;
+    if (result.status == nodelp::kInfeas) {
+      // The point and the duals are still those of an LP before this one
+      result.values = kernel.ray;
+      result.values.push_back(kernel.rayUnit);
+    } else {
+      result.values = kernel.ox;
+      result.values.insert(result.values.end(), kernel.od.begin(),
+                           kernel.od.end());
+    }
+    // An LP that stalls has its costs perturbed at random. None of these does
+    result.values.push_back(kernel.rnd());
+    result.basis.resize(kernel.N);
+    kernel.status(result.basis.data());
+    return result;
+  };
+  auto same = [](const Result& a, const Result& b) {
+    return a.status == b.status && a.iterations == b.iterations &&
+           a.work == b.work && a.basis == b.basis &&
+           a.values.size() == b.values.size() &&
+           std::memcmp(a.values.data(), b.values.data(),
+                       a.values.size() * sizeof(double)) == 0;
+  };
+  int num_status[6] = {0};
+  int num_factor = 0;
+  nodelp::HighsNodeLp other;  // keeps what it has from one LP to the next
+  for (int round = 0; round < 20; round++) {
+    const CoveringLp lp(random);
+    std::vector<double> upper(lp.num_col, 1.0);
+    nodelp::HighsNodeLp kernel;
+    kernel.maxup = 16;
+    REQUIRE(lp.load(kernel, lp.cost, upper, lp.slack_basis));
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    for (int node = 0; node < 3; node++) {
+      // The kernel has just solved the LP of a node, whose trials start here
+      std::vector<uint8_t> flags(kernel.N);
+      for (int j = 0; j < kernel.N; j++) flags[j] = kernel.pos[j] != kernel.Z;
+      kernel.snapshot(flags.data());
+      const int snapshot = static_cast<int>(kernel.snaps.size()) - 1;
+      const std::vector<double> value = kernel.ox;
+      const Trial start = {kernel.ul, kernel.uu};
+      kernel.cutoff = kernel.z + 1 + below(20);
+      std::vector<Trial> trials;
+      for (int j = 0; j < lp.num_col; j++) {
+        if (value[j] < 1e-6 || value[j] > 1 - 1e-6) continue;
+        trials.push_back(start);
+        if (below(2))
+          trials.back().lower[j] = 1;
+        else
+          trials.back().upper[j] = 0;
+        // Propagation fixes others, and sometimes too many
+        for (int k = below(4) ? below(5) : 40; k > 0; k--)
+          trials.back().upper[below(lp.num_col)] = 0;
+        for (int i = 0; i < lp.num_col; i++)
+          trials.back().upper[i] =
+              std::max(trials.back().lower[i], trials.back().upper[i]);
+      }
+      REQUIRE(!trials.empty());
+      std::vector<Result> results;
+      for (const Trial& trial : trials) {
+        const int ver = kernel.ver;
+        results.push_back(solve(kernel, snapshot, trial));
+        num_factor += kernel.ver != ver;
+        num_status[results.back().status]++;
+      }
+      REQUIRE(kernel.restore(snapshot, true));
+      nodelp::HighsNodeLp::Start shared;
+      kernel.freeze(shared);
+      if (other.loaded != kernel.loaded) other.copyLp(kernel);
+      other.adopt(shared);
+      other.cutoff = kernel.cutoff;
+      int num_different = 0;
+      for (int k = 2 * static_cast<int>(trials.size()); k > 0; k--) {
+        const int t = below(static_cast<int>(trials.size()));
+        num_different += !same(solve(kernel, snapshot, trials[t]), results[t]);
+        num_different += !same(solve(other, 0, trials[t]), results[t]);
+      }
+      REQUIRE(num_different == 0);
+      // On to a child
+      kernel.cutoff = kHighsInf;
+      int status = nodelp::kInfeas;
+      for (int k = 0; k < 20 && status != nodelp::kOpt; k++) {
+        const Trial& child = trials[below(static_cast<int>(trials.size()))];
+        REQUIRE(kernel.restore(snapshot));
+        kernel.setBounds(child.lower.data(), child.upper.data());
+        status = kernel.solve();
+      }
+      if (status != nodelp::kOpt) break;
+    }
+  }
+  REQUIRE(num_status[nodelp::kOpt] > 100);
+  REQUIRE(num_status[nodelp::kInfeas] > 10);
+  REQUIRE(num_status[nodelp::kCut] > 10);
+  REQUIRE(num_factor > 100);
+}
+
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
   // The node LP kernel applies its updates column by column. The search path
   // stays the same only if each row gets the bits of its own sum, taken from
@@ -14948,4 +15070,51 @@ TEST_CASE("mip-dual-bound-is-a-number", "[highs_test_mip_solver]") {
     REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 573.4921875) < 1e-5);
     h.resetThreadScheduler(true);
   }
+}
+
+TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
+  // While a round has fewer workers than threads, the others solve trials of
+  // strong branching ahead. The search has to take the same path without them.
+  // A covering model whose LPs take long enough for the others to help
+  std::mt19937_64 random(5);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  const HighsInt num_row = 50;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("parallel", kHighsOnString);
+  h.setOptionValue("mip_node_lp_kernel", true);
+  h.setOptionValue("mip_root_sepa_rounds_factor", 0.0);
+  h.setOptionValue("mip_max_nodes", 30);
+  for (HighsInt i = 0; i < num_row; i++)
+    h.addRow(4 + below(11), kHighsInf, 0, nullptr, nullptr);
+  std::vector<HighsInt> rows(num_row);
+  std::iota(rows.begin(), rows.end(), 0);
+  for (HighsInt j = 0; j < 2 * num_row; j++) {
+    std::vector<double> value;
+    for (HighsInt k = 0; k < 6; k++) {
+      std::swap(rows[k], rows[k + below(num_row - k)]);
+      value.push_back(1 + below(9));
+    }
+    h.addCol(10 + below(21), 0, 1, 6, rows.data(), value.data());
+    h.changeColIntegrality(j, HighsVarType::kInteger);
+  }
+  for (const HighsInt threads : {4, 8}) {
+    h.resetThreadScheduler(true);
+    h.setOptionValue("threads", threads);
+    HighsInfo info[2];
+    std::vector<double> value[2];
+    for (const bool ahead : {false, true}) {
+      h.setOptionValue("mip_search_trials_ahead", ahead);
+      h.clearSolver();
+      REQUIRE(h.run() == HighsStatus::kWarning);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+      info[ahead] = h.getInfo();
+      value[ahead] = h.getSolution().col_value;
+    }
+    REQUIRE(info[0].mip_node_count == info[1].mip_node_count);
+    REQUIRE(info[0].simplex_iteration_count == info[1].simplex_iteration_count);
+    REQUIRE(info[0].mip_dual_bound == info[1].mip_dual_bound);
+    REQUIRE(value[0] == value[1]);
+  }
+  h.resetThreadScheduler(true);
 }
