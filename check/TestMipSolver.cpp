@@ -7220,6 +7220,28 @@ TEST_CASE("reduced-side-of-decimal-row", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 61);
 }
 
+TEST_CASE("reduced-side-of-small-coefficient", "[highs_test_mip_solver]") {
+  // min -y,  72 x + 4e-5 y <= -36150924671.99996,  y <= 3
+  // -502096176 <= x <= -502095176,  all integer
+  // The optimum is -1, with x at its lower bound. Presolve fixes x there. The
+  // side 4e-5 that is left has the rounding error of the first one, 1.9e-6,
+  // and that is 0.05 in the units of y. So its bound was rounded down to 0
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, -1};
+  lp.col_lower_ = {-502096176, 0};
+  lp.col_upper_ = {-502095176, 3};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-36150924671.99996};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {72, 4e-5};
+  checkOptimumOfPresolve(lp, -1);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only

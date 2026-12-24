@@ -53,8 +53,9 @@ SingletonRowResult computeSingletonRowBounds(
   // divided by the coefficient, so an integer that is this close to the bound
   // and misses the row by at most 1e-9, or the rounding error of its sides if
   // that is larger, must not be cut off
-  const double integralTol = std::max(
-      boundTol, std::min(std::max(1e-9, sideError) / std::abs(val), 1e-2));
+  const double integralTol =
+      std::max({boundTol, std::min(1e-9 / std::abs(val), 1e-2),
+                std::min(sideError / std::abs(val), 0.5)});
 
   lowerTightened = newColLower > colLower + boundTol;
   upperTightened = newColUpper < colUpper - boundTol;
