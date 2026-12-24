@@ -1764,8 +1764,8 @@ double HighsDomain::boundError(HighsInt col, double side,
     return error > feastol() ? error : 0.0;
   }
   // the bound of a continuous column is not rounded. its error matters if it is
-  // above the tolerance, or gets there in the bound that another row derives
-  // from it for an integer column
+  // above the tolerance, or gets there in the bound of an integer column that
+  // other rows derive from it
   error /= std::fabs(val);
   return error * mipsolver->mipdata_->boundErrorFactor[col] > feastol() ? error
                                                                         : 0.0;

@@ -3258,18 +3258,45 @@ void HighsMipSolverData::setupDomainPropagation() {
 }
 
 void HighsMipSolverData::setupBoundErrorFactors() {
-  boundErrorFactor.assign(mipsolver.numCol(), 1.0);
-  for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
-    double minIntegralCoef = kHighsInf;
-    for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j)
-      if (mipsolver.isColIntegral(ARindex_[j]))
-        minIntegralCoef = std::min(minIntegralCoef, std::abs(ARvalue_[j]));
-    for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j)
-      if (!mipsolver.isColIntegral(ARindex_[j])) {
-        double& factor = boundErrorFactor[ARindex_[j]];
-        factor = std::max(factor, std::abs(ARvalue_[j]) / minIntegralCoef);
+  // a row that bounds one column with the bound of another multiplies its error
+  // by the ratio of their coefficients. follow the error from a continuous
+  // column through the rows to an integer column. the rows can form cycles in
+  // which the factor grows without end, so stop after a few rows
+  const HighsInt maxChainRows = 4;
+  boundErrorFactor.assign(mipsolver.numCol(), 0.0);
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+    if (mipsolver.isColIntegral(i)) boundErrorFactor[i] = 1.0;
+  std::vector<double> newFactor = boundErrorFactor;
+  for (HighsInt k = 0; k != maxChainRows; ++k) {
+    for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
+      // the two columns that multiply an error of the row most. a column is not
+      // bounded with itself, so the second one counts for the first
+      double largest = 0.0;
+      double second = 0.0;
+      HighsInt largestCol = -1;
+      for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j) {
+        const double factor =
+            boundErrorFactor[ARindex_[j]] / std::abs(ARvalue_[j]);
+        if (factor > largest) {
+          second = largest;
+          largest = factor;
+          largestCol = ARindex_[j];
+        } else {
+          second = std::max(second, factor);
+        }
       }
+      for (HighsInt j = ARstart_[i]; j != ARstart_[i + 1]; ++j) {
+        const HighsInt col = ARindex_[j];
+        if (!mipsolver.isColIntegral(col))
+          newFactor[col] = std::max(
+              newFactor[col],
+              std::abs(ARvalue_[j]) * (col == largestCol ? second : largest));
+      }
+    }
+    if (newFactor == boundErrorFactor) break;
+    boundErrorFactor = newFactor;
   }
+  for (double& factor : boundErrorFactor) factor = std::max(factor, 1.0);
 }
 
 void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {

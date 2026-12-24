@@ -3603,7 +3603,8 @@ namespace {
 // solve without presolve would hide an error of presolve, so none is allowed
 // unless solved_again is true
 void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
-                            const bool solved_again = false) {
+                            const bool solved_again = false,
+                            const double tolerance = 1e-6) {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
@@ -3612,7 +3613,8 @@ void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+            tolerance);
     const bool again = h.getInfo().mip_solved_again == 1;
     REQUIRE(again == (solved_again && presolve == kHighsOnString));
     h.resetThreadScheduler(true);
@@ -6214,6 +6216,26 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
     lp.a_matrix_.value_ = {100, -0.0007};
     optimum = 479447;
   }
+  SECTION("multiplied along a chain of rows") {
+    // min x,  10 x + 0.001 u = 150.009,  1000 u - v = 8994,  200 v - y = 1193
+    // with x and y integer. The only solution is x = 15, u = 9, v = 6, y = 7.
+    // The double next to the side of the first row is 1.4e-14 below it, which
+    // moves u by 1.4e-11. The other two rows multiply that by 1000 and by 200,
+    // and the upper bound of y became 6
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {1, 0, 0, 0};
+    lp.col_lower_ = {0, 0, 0, 0};
+    lp.col_upper_ = {100, 10, 10, 10};
+    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                       HighsVarType::kContinuous, HighsVarType::kInteger};
+    lp.row_lower_ = {150.009, 8994, 1193};
+    lp.row_upper_ = {150.009, 8994, 1193};
+    lp.a_matrix_.start_ = {0, 2, 4, 6};
+    lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3};
+    lp.a_matrix_.value_ = {10, 0.001, 1000, -1, 200, -1};
+    optimum = 15;
+  }
   // HiGHS used to end as infeasible
   Highs h;
   h.setOptionValue("output_flag", dev_run);
@@ -8004,7 +8026,10 @@ TEST_CASE("integral-scale-rounds-to-zero", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4, 6, 9};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 3, 0, 2, 4};
   lp.a_matrix_.value_ = {1, 1.0000000000015, 0.5, 1, 1, 1, 1, -1, 1};
-  checkOptimumOfPresolve(lp, -100000003.0006);
+  // z costs 2 and has the coefficient 0.5, so both equations have a dual of
+  // size 4. A point that misses each of them by the feasibility tolerance can
+  // be better than the optimum by 8e-6
+  checkOptimumOfPresolve(lp, -100000003.0006, false, 8e-6);
 
   // min x,  x + 0.999999999999 y + 1.0000000000003 w + z + v = 3
   // y + z = 3,  w + v = 0,  -x + 6 y <= 13
