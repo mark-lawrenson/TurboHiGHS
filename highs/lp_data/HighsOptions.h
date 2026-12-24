@@ -746,7 +746,7 @@ struct HighsOptionsStruct {
         mip_search_simulate_concurrency(false),
         mip_warm_install(true),
         mip_node_lp_kernel(false),
-        mip_best_first_strong_branching(false),
+        mip_best_first_strong_branching(true),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
         mip_search_early_round_end(true),
@@ -1571,7 +1571,7 @@ class HighsOptions : public HighsOptionsStruct {
         "Whether strong branching tests the candidate with the best expected "
         "gain first, and stops once no untested candidate can be expected to "
         "beat the best tested one",
-        advanced, &mip_best_first_strong_branching, false);
+        advanced, &mip_best_first_strong_branching, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
