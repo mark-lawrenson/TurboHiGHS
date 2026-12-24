@@ -1142,6 +1142,20 @@ void HighsMipSolverData::runSetup() {
   // integral or its scale coarser
   checkObjIntegrality();
   if (upper_bound != kHighsInf) {
+    if (objectiveFunction.isIntegral()) {
+      // The limits from before the restart allow for rounding errors at the
+      // step that the objective had then. If the step is larger now, a limit
+      // that stands for a multiple of it needs the larger tolerance. Otherwise
+      // the search can drop a solution with that objective, or end at a bound
+      // that cleanupSolve does not round up
+      const double scale = objectiveFunction.integralScale();
+      const double tolerance = integralObjectiveTolerance();
+      for (double* limit : {&upper_limit, &optimality_limit}) {
+        const double multiple =
+            std::floor((*limit + tolerance) * scale) / scale;
+        *limit = std::max(*limit, multiple + tolerance);
+      }
+    }
     const double new_upper_limit = computeNewUpperLimit(upper_bound, 0.0, 0.0);
     if (new_upper_limit < upper_limit) {
       upper_limit = new_upper_limit;

@@ -6264,6 +6264,71 @@ TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   checkOptimum(4);
 }
 
+TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
+  // The search restarts after reduced costs have fixed some columns. The other
+  // costs are multiples of a larger step, so the limit for better solutions
+  // needs the larger tolerance of that step
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  auto checkOptimum = [&](const double optimum) {
+    lp.num_col_ = lp.col_cost_.size();
+    lp.num_row_ = lp.row_lower_.size();
+    lp.col_lower_.assign(lp.num_col_, 0);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 0.5);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - optimum) < 0.5);
+    h.resetThreadScheduler(true);
+  };
+
+  // min -5 a - 9 b + 6 c + 6 d - 6 e
+  // -a - 7 b + 4 c + 5 d - 7 e + s >= -12.999992,  -4 b + 2 s <= 17
+  // -8 a - 6 b + 2 d - 4 e + t >= -25.999992,  -b + 2 c + t <= 2
+  // The step grows from 1 to 3. The search used to end at a bound that is above
+  // the limit, but within the larger tolerance of a multiple. So HiGHS returned
+  // it as the dual bound: -28.9999984 for an optimum of -28
+  lp.col_cost_ = {-5, -9, 6, 6, -6, 0, 0};
+  lp.col_upper_ = {8, 9, 1, 1, 8, 9, 9};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_.resize(7, HighsVarType::kContinuous);
+  lp.a_matrix_.start_ = {0, 6, 8, 13, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 1, 5, 0, 1, 3, 4, 6, 1, 2, 6};
+  lp.a_matrix_.value_ = {-1, -7, 4, 5,  -7, 1,  -4, 2,
+                         -8, -6, 2, -4, 1,  -1, 2,  1};
+  lp.row_lower_ = {-12.999992, -kHighsInf, -25.999992, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 17, kHighsInf, 2};
+  checkOptimum(-28);
+
+  // The step grows from 1 to 1e8. The LP bound of the optimum exceeds it by a
+  // rounding error of more than feastol. The search used to drop it, and
+  // returned a solution with the last column at 1
+  const std::vector<double> size = {39, 83, 9, 40, 51, 97, 18, 62, 90};
+  lp.col_cost_.clear();
+  lp.a_matrix_.start_ = {0};
+  lp.a_matrix_.index_.clear();
+  lp.a_matrix_.value_ = size;
+  for (HighsInt col = 0; col < 9; ++col) {
+    lp.col_cost_.push_back(1e8 * size[col]);
+    lp.a_matrix_.index_.push_back(col);
+  }
+  lp.col_cost_.push_back(1);
+  lp.col_upper_.assign(10, 1);
+  lp.integrality_.assign(10, HighsVarType::kInteger);
+  for (const HighsInt col : {2, 4, 8, 9, 0, 1, 6, 7, 9})
+    lp.a_matrix_.index_.push_back(col);
+  for (const double value : {1, 1, -1, 1, 1, 1, -1, 1, 2})
+    lp.a_matrix_.value_.push_back(value);
+  lp.a_matrix_.start_ = {0, 9, 13, 18};
+  lp.row_lower_ = {308, 0, 1};
+  lp.row_upper_.assign(3, kHighsInf);
+  checkOptimum(3.08e10);
+}
+
 TEST_CASE("integral-objective-lp-bound-error", "[highs_test_mip_solver]") {
   // max x1 + x2 - 3 x0 - 3 x3,  x1 + x2 - 2 x3 <= 1e5
   // 2 x0 + x1 + x2 + 2 x3 <= 100001 (twice),  2 x1 + (2 + 2e-9) x2 <= 100002
