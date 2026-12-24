@@ -191,11 +191,15 @@ class HighsDomain {
     std::vector<uint8_t> propagatecutflags_;
     std::vector<HighsInt> propagatecutinds_;
     std::vector<double> capacityThreshold_;
+    bool apart_ = false;  // see HighsDomain::copyApart
 
     CutpoolPropagation(HighsInt cutpoolindex, HighsDomain* domain,
                        HighsCutPool& cutpool);
 
-    CutpoolPropagation(const CutpoolPropagation& other);
+    CutpoolPropagation(const CutpoolPropagation& other, bool apart);
+
+    CutpoolPropagation(const CutpoolPropagation& other)
+        : CutpoolPropagation(other, other.apart_) {}
 
     CutpoolPropagation& operator=(const CutpoolPropagation& other);
 
@@ -259,10 +263,15 @@ class HighsDomain {
     };
     std::vector<LastScan> lastScan_;
 
+    bool apart_ = false;  // see HighsDomain::copyApart
+
     ConflictPoolPropagation(HighsInt conflictpoolindex, HighsDomain* domain,
                             HighsConflictPool& cutpool);
 
-    ConflictPoolPropagation(const ConflictPoolPropagation& other);
+    ConflictPoolPropagation(const ConflictPoolPropagation& other, bool apart);
+
+    ConflictPoolPropagation(const ConflictPoolPropagation& other)
+        : ConflictPoolPropagation(other, other.apart_) {}
 
     ConflictPoolPropagation& operator=(const ConflictPoolPropagation& other);
 
@@ -664,6 +673,11 @@ class HighsDomain {
     dualFixProbingPropagation.endProbing();
     return *this;
   }
+
+  // Makes this domain a copy that no pool knows of, for another thread. It
+  // reads the pools when it propagates, but resets no age there, and it isn't
+  // told of what they add or delete later
+  void copyApart(const HighsDomain& other);
 
   void computeMinActivity(HighsInt start, HighsInt end, const HighsInt* ARindex,
                           const double* ARvalue, HighsInt& ninfmin,

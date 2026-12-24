@@ -88,6 +88,21 @@ HighsDomain::HighsDomain(HighsMipSolver& mipsolver) : mipsolver(&mipsolver) {
   dualFixProbingPropagation.mipsolver = &mipsolver;
 }
 
+void HighsDomain::copyApart(const HighsDomain& other) {
+  // The assignment below keeps what these are if there are as many
+  while (cutpoolpropagation.size() > other.cutpoolpropagation.size())
+    cutpoolpropagation.pop_back();
+  while (cutpoolpropagation.size() < other.cutpoolpropagation.size())
+    cutpoolpropagation.emplace_back(
+        other.cutpoolpropagation[cutpoolpropagation.size()], true);
+  while (conflictPoolPropagation.size() > other.conflictPoolPropagation.size())
+    conflictPoolPropagation.pop_back();
+  while (conflictPoolPropagation.size() < other.conflictPoolPropagation.size())
+    conflictPoolPropagation.emplace_back(
+        other.conflictPoolPropagation[conflictPoolPropagation.size()], true);
+  *this = other;
+}
+
 void HighsDomain::addCutpool(HighsCutPool& cutpool) {
   HighsInt cutpoolindex = static_cast<HighsInt>(cutpoolpropagation.size());
   cutpoolpropagation.emplace_back(cutpoolindex, this, cutpool);
@@ -155,7 +170,7 @@ HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
 }
 
 HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
-    const ConflictPoolPropagation& other)
+    const ConflictPoolPropagation& other, bool apart)
     : conflictpoolindex(other.conflictpoolindex),
       domain(other.domain),
       conflictpool_(other.conflictpool_),
@@ -164,9 +179,11 @@ HighsDomain::ConflictPoolPropagation::ConflictPoolPropagation(
       conflictFlag_(other.conflictFlag_),
       propagateConflictInds_(other.propagateConflictInds_),
       watchedLiterals_(other.watchedLiterals_),
-      lastScan_(other.lastScan_) {
-  if (!domain->mipsolver->mipdata_->parallelLockActive() ||
-      conflictpool_ != &domain->mipsolver->mipdata_->getConflictPool())
+      lastScan_(other.lastScan_),
+      apart_(apart) {
+  if (!apart_ &&
+      (!domain->mipsolver->mipdata_->parallelLockActive() ||
+       conflictpool_ != &domain->mipsolver->mipdata_->getConflictPool()))
     conflictpool_->addPropagationDomain(this);
 }
 
@@ -176,7 +193,7 @@ HighsDomain::ConflictPoolPropagation::operator=(
   if (this == &other) return *this;
   // Stay in the pool's list if the pool is the same, so that copies between
   // domains with the same pools can run in parallel
-  const bool changePool = conflictpool_ != other.conflictpool_;
+  const bool changePool = !apart_ && conflictpool_ != other.conflictpool_;
   if (changePool && conflictpool_) conflictpool_->removePropagationDomain(this);
   conflictpoolindex = other.conflictpoolindex;
   domain = other.domain;
@@ -187,13 +204,13 @@ HighsDomain::ConflictPoolPropagation::operator=(
   propagateConflictInds_ = other.propagateConflictInds_;
   watchedLiterals_ = other.watchedLiterals_;
   lastScan_ = other.lastScan_;
-  assert(!domain->mipsolver->mipdata_->parallelLockActive());
+  assert(apart_ || !domain->mipsolver->mipdata_->parallelLockActive());
   if (changePool && conflictpool_) conflictpool_->addPropagationDomain(this);
   return *this;
 }
 
 HighsDomain::ConflictPoolPropagation::~ConflictPoolPropagation() {
-  conflictpool_->removePropagationDomain(this);
+  if (!apart_) conflictpool_->removePropagationDomain(this);
 }
 
 void HighsDomain::ConflictPoolPropagation::conflictDeleted(HighsInt conflict) {
@@ -381,7 +398,7 @@ void HighsDomain::ConflictPoolPropagation::propagateConflict(
     domain->infeasible_reason = Reason::cut(
         domain->cutpoolpropagation.size() + conflictpoolindex, conflict);
     domain->infeasible_pos = domain->domchgstack_.size();
-    conflictpool_->resetAge(conflict);
+    if (!apart_) conflictpool_->resetAge(conflict);
     return;
   }
 
@@ -399,7 +416,7 @@ void HighsDomain::ConflictPoolPropagation::propagateConflict(
           domchg,
           Reason::cut(domain->cutpoolpropagation.size() + conflictpoolindex,
                       conflict));
-      conflictpool_->resetAge(conflict);
+      if (!apart_) conflictpool_->resetAge(conflict);
     }
     return;
   }
@@ -427,7 +444,7 @@ HighsDomain::CutpoolPropagation::CutpoolPropagation(HighsInt cutpoolindex,
 }
 
 HighsDomain::CutpoolPropagation::CutpoolPropagation(
-    const CutpoolPropagation& other)
+    const CutpoolPropagation& other, bool apart)
     : cutpoolindex(other.cutpoolindex),
       domain(other.domain),
       cutpool(other.cutpool),
@@ -435,9 +452,10 @@ HighsDomain::CutpoolPropagation::CutpoolPropagation(
       activitycutsinf_(other.activitycutsinf_),
       propagatecutflags_(other.propagatecutflags_),
       propagatecutinds_(other.propagatecutinds_),
-      capacityThreshold_(other.capacityThreshold_) {
-  if (!domain->mipsolver->mipdata_->parallelLockActive() ||
-      cutpool != &domain->mipsolver->mipdata_->getCutPool())
+      capacityThreshold_(other.capacityThreshold_),
+      apart_(apart) {
+  if (!apart_ && (!domain->mipsolver->mipdata_->parallelLockActive() ||
+                  cutpool != &domain->mipsolver->mipdata_->getCutPool()))
     cutpool->addPropagationDomain(this);
 }
 
@@ -450,7 +468,7 @@ HighsDomain::CutpoolPropagation::CutpoolPropagation(
 HighsDomain::CutpoolPropagation& HighsDomain::CutpoolPropagation::operator=(
     const CutpoolPropagation& other) {
   if (this == &other) return *this;
-  const bool changePool = cutpool != other.cutpool;
+  const bool changePool = !apart_ && cutpool != other.cutpool;
   if (changePool && cutpool) cutpool->removePropagationDomain(this);
   cutpoolindex = other.cutpoolindex;
   domain = other.domain;
@@ -460,13 +478,13 @@ HighsDomain::CutpoolPropagation& HighsDomain::CutpoolPropagation::operator=(
   propagatecutflags_ = other.propagatecutflags_;
   propagatecutinds_ = other.propagatecutinds_;
   capacityThreshold_ = other.capacityThreshold_;
-  assert(!domain->mipsolver->mipdata_->parallelLockActive());
+  assert(apart_ || !domain->mipsolver->mipdata_->parallelLockActive());
   if (changePool && cutpool) cutpool->addPropagationDomain(this);
   return *this;
 }
 
 HighsDomain::CutpoolPropagation::~CutpoolPropagation() {
-  cutpool->removePropagationDomain(this);
+  if (!apart_) cutpool->removePropagationDomain(this);
 }
 
 void HighsDomain::CutpoolPropagation::recomputeCapacityThreshold(HighsInt cut) {
@@ -3059,8 +3077,9 @@ bool HighsDomain::propagate() {
           for (HighsInt k = 0; k != numproprows; ++k) {
             HighsInt i = propagateinds[k];
             if (propRowNumChangedBounds_[k].first != 0) {
-              cutpoolprop.cutpool->resetAge(
-                  i, mipsolver->mipdata_->parallelLockActive());
+              if (!cutpoolprop.apart_)
+                cutpoolprop.cutpool->resetAge(
+                    i, mipsolver->mipdata_->parallelLockActive());
               const HighsDomainChange* end =
                   changedbound + propRowNumChangedBounds_[k].first;
               for (; changedbound != end && !infeasible_; ++changedbound)
