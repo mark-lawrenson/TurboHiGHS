@@ -144,6 +144,17 @@ class HighsLpRelaxation {
   PendingSolve pendingSolve = PendingSolve::kNone;
   void solvePendingLp();
 
+  // By how much the values and sides of a row can be off, because they are
+  // rounded to doubles, integers excepted. The multiplier of the row in a proof
+  // magnifies it
+  double rowRoundingError(HighsInt row, const HighsDomain& globaldomain) const;
+  // Tightens the coefficients of a proof and returns its new side. That has
+  // room for the rounding of the coefficients and the side to doubles, here and
+  // by the caller
+  double tightenProof(const HighsDomain& globaldomain,
+                      std::vector<HighsInt>& inds, std::vector<double>& vals,
+                      const HighsCDouble& exactRhs) const;
+
   void storeDualInfProof();
 
   void storeDualUBProof();

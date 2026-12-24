@@ -6421,6 +6421,126 @@ TEST_CASE("small-reduced-costs-of-lp-bound", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("lp-proof-rounding-error", "[highs_test_mip_solver]") {
+  // min x0 + 2 x1 + 5 x2 + 2 x3 + 7 x4, x integer
+  // The three rows are nearly multiples of each other, so the multipliers that
+  // prove an LP infeasible are large. The proof then has an error of 3e-9, and
+  // scaling the conflict cut up by 1024 took that past the tolerance. The cut
+  // removed the optimum of 35 at x = (2, 4, 0, 2, 3), and HiGHS returned 40
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 15};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {16.0000000011,
+                         -6.0000000012,
+                         -5,
+                         -6.0000000012,
+                         12,
+                         32.0000000022,
+                         -12.000000002,
+                         -10.000000001,
+                         -12.0000000024,
+                         24.0000005,
+                         96.0000000066,
+                         -36.0000000055,
+                         -30.000000003,
+                         -36.0000000072,
+                         72.0000015};
+  lp.col_cost_ = {1, 2, 5, 2, 7};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {2, 4, 2, 4, 4};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 64.0000014916, 192.0000044768};
+  lp.row_upper_ = {31.999999995, 64.0000014916, 192.0000044768};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == Approx(35));
+  }
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("lp-proof-rounding-error-small-coefficient",
+          "[highs_test_mip_solver]") {
+  // As in the case above, but one coefficient of the proof is much larger than
+  // the others. The error is small beside it, but tightening shrinks that
+  // coefficient and keeps the error. HiGHS returned infeasible, although
+  // x = (952621, 0, 1, 1, 1) satisfies each row exactly
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 15};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {-4,          -39,       1.625,  21,       -2.4,
+                         -20,         -195.0002, 8.1246, 104.9997, -12,
+                         -28.0000005, -273,      11.375, 147,      -9};
+  lp.col_cost_.assign(5, 0);
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1000000, 1, 1, 7, 1};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {-3810463.775, -kHighsInf, -26673239.1013105};
+  lp.row_upper_ = {-3810463.775, -19052318.8757, -26673239.1013105};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  }
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("lp-proof-rounding-error-of-side", "[highs_test_mip_solver]") {
+  // As in the cases above, but the coefficient of x0 and the side of the proof
+  // are 1.2e8, so rounding them to doubles costs more than the errors of the
+  // rows. The proof missed the optimum, x = (1, 1, 9525, 327, 1, 1, 3), by
+  // 2e-9. Its coefficient of x1 is 4.9e-5, which gave x1 <= 0, and HiGHS
+  // returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 9, 15, 21};
+  lp.a_matrix_.index_ = {1, 2, 3, 5, 6, 1, 2, 3, 6, 1, 2,
+                         3, 4, 5, 6, 0, 1, 2, 3, 5, 6};
+  lp.a_matrix_.value_ = {
+      -30, 1.125, -12,          -2.9,      -25, -60,        2.250003,
+      -24, -50,   -149.9999995, 5.6250004, -60, 8,          -14.5000008,
+      7,   6,     -30,          1.125,     -12, -2.8999997, -25};
+  lp.col_cost_ = {6, 0, 3, -8, 10, 1, 0};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {1, 1, 10000, 1000, 1, 1, 4};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 33822.6288097, 6689.7250003};
+  lp.row_upper_ = {6683.725034, 13373.278575, 33822.6288097, 6689.7250003};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt seed = 0; seed < 10; seed++) {
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == Approx(25976));
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   // min x + 2 y + 3 z,  7 x + 14 y + 3 z >= 49
   // 7 x + 13.9999999999 y + 3.000001 z = 48.9999999997
@@ -8110,14 +8230,15 @@ TEST_CASE("node-lp-kernel-ray-units", "[highs_test_mip_solver]") {
     REQUIRE(lprelaxation.resolveLp(&localdom) ==
             HighsLpRelaxation::Status::kInfeasible);
 
-    // The proof is -x0 <= -kMiss
+    // The proof is -x0 <= -kMiss, with room for the rounding error of kSide
     std::vector<HighsInt> inds;
     std::vector<double> vals;
     double rhs;
     REQUIRE(lprelaxation.computeDualInfProof(domain, inds, vals, rhs));
     REQUIRE(inds == std::vector<HighsInt>{0});
     REQUIRE(vals == std::vector<double>{-1});
-    REQUIRE(rhs == Approx(-kMiss));
+    REQUIRE(rhs >= -kMiss);
+    REQUIRE(rhs < -kMiss + 2e-15 * kSide / 8);
 
     // The only reason for the conflict is x0 <= -1. A conflict without a reason
     // closes the whole search

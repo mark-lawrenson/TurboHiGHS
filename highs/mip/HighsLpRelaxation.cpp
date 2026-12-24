@@ -1072,6 +1072,7 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
   assert(std::isfinite(upperbound));
   HighsCDouble upper = upperbound;
+  double roundingError = 0.0;
 
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     // @FlipRowDual row_dual[i] < 0 became row_dual[i] > 0
@@ -1089,6 +1090,9 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
       else
         row_dual[i] = 0;
     }
+    if (row_dual[i] != 0)
+      roundingError +=
+          std::fabs(row_dual[i]) * rowRoundingError(i, globaldomain);
   }
 
   inds.clear();
@@ -1148,9 +1152,8 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
     inds.push_back(i);
   }
 
-  rhs = static_cast<double>(upper);
+  rhs = tightenProof(globaldomain, inds, vals, upper + roundingError);
   assert(std::isfinite(rhs));
-  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
 
   mipsolver.mipdata_->debugSolution.checkCut(inds.data(), vals.data(),
                                              inds.size(), rhs);
@@ -1160,6 +1163,41 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
   return true;
 #endif
+}
+
+double HighsLpRelaxation::rowRoundingError(
+    HighsInt row, const HighsDomain& globaldomain) const {
+  const HighsLp& lp = lpsolver.getLp();
+  double largest = 0.0;
+  auto add = [&](const double value, const double factor) {
+    const double term = std::fabs(value * factor);
+    if (value != std::round(value) && term < kHighsInf)
+      largest = std::max(largest, term);
+  };
+  add(lp.row_lower_[row], 1.0);
+  add(lp.row_upper_[row], 1.0);
+  HighsInt len;
+  const HighsInt* inds;
+  const double* vals;
+  getRow(row, len, inds, vals);
+  for (HighsInt i = 0; i != len; ++i) {
+    add(vals[i], globaldomain.col_lower_[inds[i]]);
+    add(vals[i], globaldomain.col_upper_[inds[i]]);
+  }
+  return 1e-15 * largest;
+}
+
+double HighsLpRelaxation::tightenProof(const HighsDomain& globaldomain,
+                                       std::vector<HighsInt>& inds,
+                                       std::vector<double>& vals,
+                                       const HighsCDouble& exactRhs) const {
+  double rhs = static_cast<double>(exactRhs);
+  double terms = std::fabs(rhs);
+  for (size_t i = 0; i != inds.size(); ++i)
+    terms += largestTerm(vals[i], globaldomain.col_lower_[inds[i]],
+                         globaldomain.col_upper_[inds[i]]);
+  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
+  return rhs + 1e-15 * terms;
 }
 
 void HighsLpRelaxation::storeDualInfProof() {
@@ -1208,6 +1246,13 @@ void HighsLpRelaxation::storeDualInfProof() {
   HighsCDouble upper = 0.0;
   row_ap.clear();
 
+  const HighsDomain& globaldomain =
+      (worker_ && mipsolver.mipdata_->parallelLockActive())
+          ? worker_->getGlobalDomain()
+          : mipsolver.mipdata_->getDomain();
+
+  double roundingError = 0.0;
+
   for (HighsInt i = 0; i < row_ep.count; ++i) {
     HighsInt iRow = row_ep.index[i];
     const double weight = -row_ep.array[iRow];
@@ -1229,12 +1274,8 @@ void HighsLpRelaxation::storeDualInfProof() {
 
     for (HighsInt j = 0; j < len; ++j)
       row_ap.add(inds[j], static_cast<HighsCDouble>(weight) * vals[j]);
+    roundingError += std::fabs(weight) * rowRoundingError(iRow, globaldomain);
   }
-
-  const HighsDomain& globaldomain =
-      (worker_ && mipsolver.mipdata_->parallelLockActive())
-          ? worker_->getGlobalDomain()
-          : mipsolver.mipdata_->getDomain();
 
   for (HighsInt i : row_ap.getNonzeros()) {
     const HighsCDouble exactVal = row_ap.getValue<HighsCDouble>(i);
@@ -1280,9 +1321,8 @@ void HighsLpRelaxation::storeDualInfProof() {
     dualproofinds.push_back(i);
   }
 
-  dualproofrhs = static_cast<double>(upper);
-  globaldomain.tightenCoefficients(dualproofinds.data(), dualproofvals.data(),
-                                   dualproofinds.size(), dualproofrhs);
+  dualproofrhs = tightenProof(globaldomain, dualproofinds, dualproofvals,
+                              upper + roundingError);
 
   mipsolver.mipdata_->debugSolution.checkCut(
       dualproofinds.data(), dualproofvals.data(), dualproofinds.size(),
