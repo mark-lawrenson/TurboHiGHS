@@ -7281,6 +7281,33 @@ TEST_CASE("mip-scale-row-of-large-terms", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 3);
 }
 
+TEST_CASE("forcing-row-small-coefficient", "[highs_test_mip_solver]") {
+  // min z,  -x + y + 1e-8 z = -999999998.99999,  -x + z = -999999000
+  // x >= 1e9,  y <= 1,  z <= 1002
+  // The optimum is 1000, with x = 1e9 and y = 1. The upper bounds of y and z
+  // take the first row to 2e-8 above its side, where doubles are 1.2e-7 apart.
+  // So presolve took the row to force z to 1002, and the model ended as
+  // infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {1e9, 0, 0};
+  lp.col_upper_ = {kHighsInf, 1, 1002};
+  lp.row_lower_ = {-999999998.99999, -999999000};
+  lp.row_upper_ = {-999999998.99999, -999999000};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {-1, 1, 1e-8, -1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  checkOptimumOfPresolve(lp, 1000);
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  checkOptimumOfPresolve(lp, 1000);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only

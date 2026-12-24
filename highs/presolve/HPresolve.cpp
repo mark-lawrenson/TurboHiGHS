@@ -4046,6 +4046,17 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
     // get stored row
     auto rowVector = getStoredRow();
 
+    // the rounding error of the side can hide that a column with a small
+    // coefficient has room to move away from its bound
+    const double room = std::max(slack, 0.0) + sideError(row);
+    for (const HighsSliceNonzero& nonzero : rowVector) {
+      const double move =
+          model->integrality_[nonzero.index()] == HighsVarType::kContinuous
+              ? primal_feastol
+              : 1.0;
+      if (move * std::abs(nonzero.value()) <= room) return Result::kOk;
+    }
+
     HighsInt nfixings = 0;
     for (const HighsSliceNonzero& nonzero : rowVector) {
       if (direction * nonzero.value() > 0) {
