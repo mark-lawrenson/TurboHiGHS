@@ -177,6 +177,9 @@ struct HighsMipSolverData {
   // number, and the best objective of one (including the offset)
   HighsInt numDroppedSols;
   double dropped_objective;
+  // Whether one was dropped without a proof that the model has no feasible
+  // solution with the same values of the integer columns
+  bool repair_undecided;
   double lower_bound;
   double upper_bound;
   double upper_limit;

@@ -184,6 +184,9 @@ class HighsMipSolver {
   // Whether such a solution leaves the model status in doubt. An error is in
   // doubt even if the solution is no better
   bool resultInDoubt() const;
+  // Whether a solution was dropped without a proof that the model has no
+  // feasible solution with the same values of the integer columns
+  bool repairUndecided() const;
   // Whether presolve found the model infeasible, but that can be a rounding
   // error: there is a feasible solution, or presolve does not find the model
   // infeasible with 100 times the feasibility tolerance, and at least 1e-4

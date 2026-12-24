@@ -6717,25 +6717,25 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.getInfo().mip_node_count < 250);
 
-  // min x,  x - 1e6 z >= 0,  2000 x + 1000 z = 0.001  with z = 0,  x <= 2
-  // integer and y >= 0 integer in no row
-  // This is infeasible, but the LP has the solution x = 5e-7, which is integral
-  // within the tolerance. With x = 0 the second row misses its side by 0.001,
-  // which ends the first solve with an error. The second solve refuses the
-  // solution at every node, and y has no upper bound, so without a limit it
-  // never ended
+  // 3.2 x - 40 y + 35.9 z = -19921.20001,  -3 <= x <= 900 integer,  y <= 900
+  // -19.2 x + 239.99999999998 y - 215.40000000002 z <= 119527.19999998514
+  // The second row is -6 times the first one, but for its side, which is 6e-5
+  // smaller, so this is infeasible. Presolve finds a solution that violates it,
+  // which ends the first solve with an error. The second solve has to refuse a
+  // solution for each value of x, and gives up before it has done so
   lp.num_col_ = 3;
   lp.num_row_ = 2;
-  lp.col_cost_ = {1, 0, 0};
-  lp.col_lower_ = {0, 0, 0};
-  lp.col_upper_ = {2, kHighsInf, 0};
-  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
-                     HighsVarType::kContinuous};
-  lp.row_lower_ = {0, 0.001};
-  lp.row_upper_ = {kHighsInf, 0.001};
-  lp.a_matrix_.start_ = {0, 2, 4};
-  lp.a_matrix_.index_ = {0, 2, 0, 2};
-  lp.a_matrix_.value_ = {1, -1e6, 2000, 1000};
+  lp.col_cost_.assign(3, 0);
+  lp.col_lower_ = {-3, 0, 0};
+  lp.col_upper_ = {900, 900, kHighsInf};
+  lp.integrality_.assign(3, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {-19921.20001, -kHighsInf};
+  lp.row_upper_ = {-19921.20001, 119527.19999998514};
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {
+      3.2, -40, 35.9, -19.2, 239.99999999998, -215.40000000002};
   REQUIRE(h.setOptionValue("mip_max_nodes", 5000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kError);
@@ -6825,6 +6825,31 @@ TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
   REQUIRE(h.getInfo().objective_function_value == 13);
   REQUIRE(h.getInfo().mip_dual_bound <= 13);
+
+  // min x,  x - 1e6 z >= 0,  2000 x + 1000 z = 0.001  with z = 0,  x <= 2
+  // integer and y >= 0 integer in no row
+  // This is infeasible, but the LP has the solution x = 5e-7, which is integral
+  // within the tolerance. With x = 0 the second row misses its side by 0.001,
+  // which ends the first solve with an error. The second solve proves for each
+  // value of x that there is no solution, but HiGHS returned the error, because
+  // it had dropped one
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {2, kHighsInf, 0};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {0, 0.001};
+  lp.row_upper_ = {kHighsInf, 0.001};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 2, 0, 2};
+  lp.a_matrix_.value_ = {1, -1e6, 2000, 1000};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
   h.resetThreadScheduler(true);
 }
 

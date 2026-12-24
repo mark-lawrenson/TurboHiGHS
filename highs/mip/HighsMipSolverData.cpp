@@ -862,6 +862,7 @@ void HighsMipSolverData::init() {
   numImprovingSols = 0;
   numDroppedSols = 0;
   dropped_objective = kHighsInf;
+  repair_undecided = false;
   pruned_treeweight = 0;
   avgrootlpiters = 0;
   num_nodes = 0;
@@ -1545,6 +1546,7 @@ bool HighsMipSolverData::feasibleInOriginalSpace(
   };
   HighsSolution point_with_room;
   HighsCDouble objective_with_room = 0;
+  bool repair_infeasible = false;
 try_again:
 
   // compute the objective value in the original space
@@ -1630,7 +1632,10 @@ try_again:
       allow_try_again = false;
       goto try_again;
     }
+    repair_infeasible =
+        tmpSolver.getModelStatus() == HighsModelStatus::kInfeasible;
   }
+  if (!feasible && !repair_infeasible) repair_undecided = true;
   // Determine the objective used by the MIP solver in the reduced
   // space - being the objective for the reduced problem scaled by the
   // sense (since the MIP solver only minimizes) less the offset for
