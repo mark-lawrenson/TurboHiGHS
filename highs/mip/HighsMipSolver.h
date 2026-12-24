@@ -165,6 +165,10 @@ class HighsMipSolver {
   // at which this run gives up without a better one
   double last_objective_ = kHighsInf;
   int64_t max_nodes_without_better_ = std::numeric_limits<int64_t>::max();
+  // Whether this is that second solve, without presolve
+  bool solvesAgain() const {
+    return max_nodes_without_better_ != std::numeric_limits<int64_t>::max();
+  }
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model

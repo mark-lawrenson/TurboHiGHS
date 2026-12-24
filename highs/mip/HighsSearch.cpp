@@ -1245,6 +1245,89 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
   return result;
 }
 
+HighsInt HighsSearch::selectColOfViolatedRow() const {
+  const HighsLp& orig_model = *mipsolver.orig_model_;
+  const HighsLp& model = *mipsolver.model_;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const std::vector<double>& lp_value = lp->getSolution().col_value;
+  // Presolve scales the rows even if it is off, so that they can be within the
+  // tolerance where those of the model are not
+  HighsSolution solution;
+  solution.col_value.assign(lp_value.begin(),
+                            lp_value.begin() + mipsolver.numCol());
+  for (HighsInt i : mipdata.integer_cols)
+    solution.col_value[i] = std::round(solution.col_value[i]);
+  solution.value_valid = true;
+  mipsolver.mipdata_->postSolveStack.undoPrimal(*mipsolver.options_mip_,
+                                                solution, -1, true);
+  calculateRowValuesQuad(orig_model, solution);
+  std::vector<double> rounding_errors;
+  std::vector<HighsInt> rows;
+  std::vector<HighsBool> found(model.num_row_, false);
+  for (HighsInt i = 0; i != model.num_row_; ++i) {
+    const HighsInt orig_row = mipdata.postSolveStack.getOrigRowIndex(i);
+    if (orig_row >= orig_model.num_row_ ||
+        mipRowFeasible(orig_model, solution.col_value, orig_row,
+                       solution.row_value[orig_row],
+                       mipsolver.options_mip_->mip_feasibility_tolerance,
+                       rounding_errors))
+      continue;
+    rows.push_back(i);
+    found[i] = true;
+  }
+
+  // Take the column whose rounding changes a violated row the most. Go on to
+  // further rows only while there is no column
+  HighsInt col = -1;
+  double max_change = -1.0;
+  const size_t num_violated = rows.size();
+  for (size_t k = 0; k != rows.size(); ++k) {
+    if (k >= num_violated && col != -1) break;
+    const HighsInt* inds;
+    const double* vals;
+    HighsInt len;
+    mipdata.getRow(rows[k], len, inds, vals);
+    for (HighsInt j = 0; j != len; ++j) {
+      const HighsInt i = inds[j];
+      if (localdom.isFixed(i)) continue;
+      if (mipsolver.isColIntegral(i)) {
+        const double change =
+            std::fabs(vals[j] * (lp_value[i] - std::round(lp_value[i])));
+        if (change > max_change) {
+          max_change = change;
+          col = i;
+        }
+        continue;
+      }
+      for (HighsInt el = model.a_matrix_.start_[i];
+           el != model.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = model.a_matrix_.index_[el];
+        if (found[row]) continue;
+        found[row] = true;
+        rows.push_back(row);
+      }
+    }
+  }
+  return col;
+}
+
+bool HighsSearch::infeasibleInOriginalSpace() {
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  HighsLp node_lp = *mipsolver.orig_model_;
+  node_lp.integrality_.clear();
+  // getIntegralCols() does not have the columns that are fixed at the root
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
+    if (!mipsolver.isColIntegral(i)) continue;
+    assert(mipdata.postSolveStack.isOrigCol(i));
+    const HighsInt orig_col = mipdata.postSolveStack.getOrigColIndex(i);
+    node_lp.col_lower_[orig_col] = localdom.col_lower_[i];
+    node_lp.col_upper_[orig_col] = localdom.col_upper_[i];
+  }
+  Highs solver;
+  lpiterations += mipdata.solveLpOfModel(std::move(node_lp), solver);
+  return solver.getModelStatus() == HighsModelStatus::kInfeasible;
+}
+
 HighsSearch::NodeResult HighsSearch::branch() {
   assert(localdom.getChangedCols().empty());
 
@@ -1502,6 +1585,30 @@ HighsSearch::NodeResult HighsSearch::branch() {
 
   if (currnode.opensubtrees != 2 || result == NodeResult::kSubOptimal)
     return result;
+
+  // In a second solve, branch where it can lead to a solution that does not
+  // violate the model. Otherwise the search can enumerate the values of a
+  // column that has no part in it, and never end if that column has no bound
+  if (currnode.branchingdecision.column == -1 && mipsolver.solvesAgain() &&
+      lp->getStatus() == HighsLpRelaxation::Status::kOptimal) {
+    const HighsInt col = selectColOfViolatedRow();
+    if (col != -1) {
+      // Split next to the value of the column in the LP. Its nearest integer
+      // goes first, and two such splits fix the column there
+      const double lower = localdom.col_lower_[col];
+      const double upper = localdom.col_upper_[col];
+      const double value = lp->getSolution().col_value[col];
+      const double nearest =
+          std::min(std::max(std::round(value), lower), upper);
+      const bool up = nearest == upper || (value < nearest && nearest > lower);
+      currnode.branchingdecision = {
+          nearest, col, up ? HighsBoundType::kLower : HighsBoundType::kUpper};
+      currnode.branching_point = nearest;
+    } else if (infeasibleInOriginalSpace()) {
+      currnode.opensubtrees = 0;
+      return NodeResult::kLpInfeasible;
+    }
+  }
 
   if (currnode.branchingdecision.column == -1) {
     double bestscore = -1.0;

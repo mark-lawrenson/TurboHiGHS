@@ -256,6 +256,18 @@ class HighsSearch {
   HighsInt selectBranchingCandidate(int64_t maxSbIters, double& downNodeLb,
                                     double& upNodeLb);
 
+  // For an integral solution of the LP that violates rows of the model: only
+  // the integer columns that these rows depend on can change that. These are
+  // their own, and those of the rows that share a continuous column with them.
+  // Returns one that is not fixed, a column of a violated row first, or -1 if
+  // there is none
+  HighsInt selectColOfViolatedRow() const;
+
+  // Whether the model itself, with the integer columns in the bounds of this
+  // node, has no solution of its LP relaxation. The LP of the search can have
+  // one all the same, because presolve scales its rows
+  bool infeasibleInOriginalSpace();
+
   void evalUnreliableBranchCands();
 
   const NodeData* getParentNodeData() const;

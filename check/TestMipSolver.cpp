@@ -6741,23 +6741,90 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   REQUIRE(h.run() == HighsStatus::kError);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
 
-  // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
-  // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
-  // The optimum is -2. The LP has a solution with x within the tolerance of 3,
-  // and x = 3 violates a row by 3e-5. So the same happens, but there is a
-  // feasible solution, and HiGHS returns it
-  lp.col_cost_ = {-1, 0, 0};
-  lp.col_lower_ = {0, 0, 0.7};
-  lp.col_upper_ = {3, kHighsInf, 4};
-  lp.row_lower_.assign(2, -kHighsInf);
-  lp.row_upper_ = {29.99997, 1710};
-  lp.a_matrix_.value_ = {45, -150, 45, 2250};
+  // min -t,  45 t - 150 z <= 29.99997,  45 t + 2250 z <= 1710,  0.7 <= z <= 4
+  // t = x + w - v <= 3  with x <= 3, w >= 0 and v >= 0 integer
+  // The optimum is -2. The LP has a solution with t within the tolerance of 3,
+  // and t = 3 violates a row by 3e-5, for each pair of w and v. So the same
+  // happens, but there is a feasible solution, and HiGHS returns it
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-1, -1, 1, 0};
+  lp.col_lower_ = {0, 0, 0, 0.7};
+  lp.col_upper_ = {3, kHighsInf, kHighsInf, 4};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_ = {29.99997, 1710, 3};
+  lp.a_matrix_.start_ = {0, 4, 8, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {45, 45, -45, -150, 45, 45, -45, 2250, 1, 1, -1};
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kWarning);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
   REQUIRE(h.getInfo().objective_function_value == -2);
   REQUIRE(h.getInfo().mip_dual_bound <= -2);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
+  // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
+  // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
+  // The optimum is -2. The LP has a solution with x within the tolerance of 3,
+  // and x = 3 violates a row by 3e-5. That ends the first solve with an error.
+  // The second solve used to branch on y when it dropped the solution, so it
+  // dropped it for one value of y after the other, and gave up
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, 0, 0};
+  lp.col_lower_ = {0, 0, 0.7};
+  lp.col_upper_ = {3, kHighsInf, 4};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_ = {29.99997, 1710};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 2, 0, 2};
+  lp.a_matrix_.value_ = {45, -150, 45, 2250};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_max_nodes", 10000) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == -2);
+  REQUIRE(h.getInfo().mip_gap == 0);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().mip_node_count < 100);
+
+  // min 14 p + 25 q - t,  p + q >= 1
+  // 25 t - 90 z <= -13.0000125,  25 t + 900 z <= 680,  0.7 <= z <= 4
+  // t = x + w - v <= 2  with x <= 2, w >= 0 and v >= 0 integer,  p, q binary
+  // The optimum is 13, with t = 1. For each pair of w and v there is a t = 2
+  // that violates a row by 1.25e-5. So the second solve can drop solutions
+  // without end. It had no limit for that once it had a better solution than
+  // the first solve
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {14, 25, -1, -1, 1, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0.7};
+  lp.col_upper_ = {1, 1, 2, kHighsInf, kHighsInf, 4};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 1};
+  lp.row_upper_ = {-13.0000125, 680, 2, kHighsInf};
+  lp.a_matrix_.start_ = {0, 4, 8, 11, 13};
+  lp.a_matrix_.index_ = {2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 0, 1};
+  lp.a_matrix_.value_ = {25, 25, -25, -90, 25, 25, -25, 900, 1, 1, -1, 1, 1};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(h.getInfo().objective_function_value == 13);
+  REQUIRE(h.getInfo().mip_dual_bound <= 13);
   h.resetThreadScheduler(true);
 }
 
