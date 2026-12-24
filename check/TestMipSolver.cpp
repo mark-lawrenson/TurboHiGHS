@@ -4294,6 +4294,83 @@ TEST_CASE("sparsify-small-coefficient-difference", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 24);
 }
 
+TEST_CASE("aggregator-magnifies-side-error", "[highs_test_mip_solver]") {
+  // min 0,  -1e5 d - f >= -1600036,  0.081 a - 3 d = -48.162
+  // b + 4.45 c + 1e6 e - 0.156 f = -560000005.616,  -91 a + 64 c + f = 218
+  // a = -2, b = c = 0, d = 16, e = -560, f = 36 is feasible. e is fixed, which
+  // leaves a side of -5.616 with the rounding error of 5.6e8. Substituting f
+  // with that equation divided the error by 0.156, so that the other rows of f
+  // were off by more than the tolerance. HiGHS ended with a solve error, and
+  // only found the optimum when it solved the MIP again without presolve
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  // a, b, c, d, e, f
+  lp.col_cost_.assign(6, 0);
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0, -560, -8};
+  lp.col_upper_ = {10, 1, 10, kHighsInf, -560, 1e6};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[1] = HighsVarType::kInteger;
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {-1600036, -48.162, -560000005.616, 218};
+  lp.row_upper_ = {kHighsInf, -48.162, -560000005.616, 218};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 8, 11};
+  lp.a_matrix_.index_ = {3, 5, 0, 3, 1, 2, 4, 5, 0, 2, 5};
+  lp.a_matrix_.value_ = {-1e5, -1, 0.081, -3, 1, 4.45, 1e6, -0.156, -91, 64, 1};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("doubleton-equation-magnifies-side-error",
+          "[highs_test_mip_solver]") {
+  // min 5 c,  -3.4375 a + 2.5 b - 57.50000007 c + 46.25 d = 267.8125
+  // -1.375 a - 23 c + 18.499991 d + 13.999998 e = 5099.124265
+  // -13.75 a + b - 230 c + 185 d + 140 e = 51081.25
+  // The optimum is 0 with a = 1, b = 90, c = 0, d = 1 and e = 363. Presolve
+  // almost cancels the coefficients and the side of a row, which leaves an
+  // equation in two columns with coefficients of about 1e-6 and the rounding
+  // error of the old side. It substituted one of the columns with that equation,
+  // so that another row was off by more than the tolerance
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 5, 0, 0};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 1000, 10, 1, 1000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {267.8125, 5099.124265, 51081.25};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 13};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {-3.4375, 2.5,       -57.50000007, 46.25, -1.375,
+                         -23,     18.499991, 13.999998,    -13.75, 1,
+                         -230,    185,       140};
+  checkOptimumOfPresolve(lp, 0);
+
+  // min 17 d,  -11 a + 0.003 b = -6896.9316,  11 c - 40 d <= -199.1
+  // 10 a + 6 d - 9 e = 6300.6,  30 a + 580 b - 0.007 c - 610 e <= 31423.9587
+  // The optimum is 112.2 with a = 627, b = 22.8, c = 5.9, d = 6.6 and e = 1.
+  // Presolve hasn't changed the first side, so it is exact and b can be
+  // substituted. Else propagation fixes b, and a rounding error of 4e-11 there
+  // grows until it cuts off e = 1
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, 17, 0};
+  lp.col_upper_ = {1000, 100, 10, 10, 10};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {-6896.9316, -kHighsInf, 6300.6, -kHighsInf};
+  lp.row_upper_ = {-6896.9316, -199.1, 6300.6, 31423.9587};
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 3, 4, 0, 1, 2, 4};
+  lp.a_matrix_.value_ = {-11, 0.003, 11, -40, 10, 6, -9, 30, 580, -0.007, -610};
+  checkOptimumOfPresolve(lp, 112.2);
+}
+
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   // min 7 b + 3 c
   //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12

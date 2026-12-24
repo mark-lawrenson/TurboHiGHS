@@ -81,6 +81,12 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
       substitutionOpportunities[i].first = -1;
       continue;
     }
+    // else a feasible point can miss a row by more than the tolerance after the
+    // substitution
+    if (!rowErrorFits(row, col, Avalue[nzPos])) {
+      substitutionOpportunities[i].first = -1;
+      continue;
+    }
     if (model->integrality_[col] == HighsVarType::kInteger) {
       StatusResult impliedIntegral = isImpliedIntegral(col);
       HPRESOLVE_CHECKED_CALL(static_cast<Result>(impliedIntegral));

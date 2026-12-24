@@ -2695,7 +2695,9 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     staycoef = Avalue[nzPos1];
   }
 
-  if (isTinyInRow(row, substcoef)) {
+  // else a feasible point can miss a row by more than the tolerance after the
+  // substitution
+  if (isTinyInRow(row, substcoef) || !rowErrorFits(row, substcol, substcoef)) {
     analysis_.logging_on_ = logging_on;
     if (logging_on)
       analysis_.stopPresolveRuleLog(kPresolveRuleDoubletonEquation);
