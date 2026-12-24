@@ -7196,6 +7196,30 @@ TEST_CASE("implied-integral-side-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 2);
 }
 
+TEST_CASE("reduced-side-of-decimal-row", "[highs_test_mip_solver]") {
+  // min -2 a + 3 b + 9 c
+  // 0.0069 a + 0.004 b + 0.0031 c + 90000 d = 358470000.0375
+  // a <= 7,  b <= 3,  c <= 15,  d <= 4167,  all integer
+  // The optimum is 61, with a = 1, b = 3, c = 6 and d = 3983. Presolve fixes d,
+  // and the side 0.0375 that is left had the rounding error of the first one,
+  // 2.4e-8. In the units of the coefficients, which are multiples of 1e-4, that
+  // is 2.4e-4 from an integer. So the search found no solution
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-2, 3, 9, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {7, 3, 15, 4167};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {358470000.0375};
+  lp.row_upper_ = {358470000.0375};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {0.0069, 0.004, 0.0031, 90000};
+  checkOptimumOfPresolve(lp, 61);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only

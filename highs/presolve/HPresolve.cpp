@@ -2467,6 +2467,34 @@ void HPresolve::scaleRow(HighsInt row, double scale, bool integral) {
   scaleStoredRow(row, scale, integral);
 }
 
+void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
+  // find the smallest scale that makes the coefficients integral
+  constexpr double maxInteger = 9007199254740992.0;
+  int64_t gcd = 0;
+  for (HighsInt pos : rowpositions) {
+    const double val = Avalue[pos] * scale;
+    if (std::abs(val) > maxInteger ||
+        !HighsIntegers::isStorageError(val - std::round(val), val))
+      return;
+    gcd = HighsIntegers::gcd(gcd, static_cast<int64_t>(std::round(val)));
+  }
+  scale /= static_cast<double>(gcd);
+  // the multiple next to a side must be known in spite of the error
+  const double error = sideError(row);
+  if (error * scale >= 0.1) return;
+  double sides[] = {model->row_lower_[row], model->row_upper_[row]};
+  for (double& side : sides) {
+    if (std::abs(side) == kHighsInf) continue;
+    const double multiple = std::round(side * scale) / scale;
+    if (std::abs(multiple - side) > error) return;
+    side = multiple;
+  }
+  if (sides[0] != model->row_lower_[row]) changeRowLower(row, sides[0]);
+  if (sides[1] != model->row_upper_[row]) changeRowUpper(row, sides[1]);
+  // the sides no longer have the error of the ones they were reduced from
+  rowMagnitude[row] = 0.0;
+}
+
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
@@ -3488,6 +3516,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             if (intScale != 1.0 ||
                 fractionality(model->row_upper_[row]) > primal_feastol)
               scaleStoredRow(row, intScale, true);
+          } else if (intScale != 0.0) {
+            roundSidesToMultiples(row, intScale);
           }
         }
       }
@@ -3660,6 +3690,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
         };
 
         if (intScale != 0.0) {
+          roundSidesToMultiples(row, intScale);
           HighsCDouble roundedLhs;
           HighsCDouble roundedRhs;
           HighsCDouble fractionLhs;

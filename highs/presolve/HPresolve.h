@@ -397,6 +397,12 @@ class HPresolve {
 
   void scaleStoredRow(HighsInt row, double scale, bool integral = false);
 
+  // if every coefficient of the stored row is a multiple of 1 / scale, then so
+  // is its activity at integral points. rounds each side that is within its
+  // rounding error of such a multiple. cuts and propagation in the search do
+  // not know that error, and a large scale magnifies it
+  void roundSidesToMultiples(HighsInt row, double scale);
+
   void substitute(HighsInt row, HighsInt col, double rhs,
                   bool rowDualBoundRelaxed);
 
