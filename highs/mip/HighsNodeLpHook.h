@@ -586,6 +586,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
                  : nodelp::INF;
   const int64_t iteration0 = K.its;
   bool ok = true;
+  if (!fixed) K.sorted = 0;  // the next trials start somewhere else
   if (live && !fixed && flags_ == now_) {
     K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
     NODE_LP_STAT(gNodeLpStats.hot++);

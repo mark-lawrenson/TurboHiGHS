@@ -435,6 +435,7 @@ class HighsNodeLp {
     Z = CAP - 1;
     cs.assign(st.begin(), st.begin() + n + 1);
     const int nz = cs[n];
+    sorted = 0;
     newScales(st, idx, val);
     // One pass counts the entries of the rows, the next one scales them and
     // puts them in place
@@ -582,6 +583,7 @@ class HighsNodeLp {
   }
   void activate(int j) {
     if (nbp[j] >= 0) return;
+    if (sorted) note(j, -1);
     nbp[j] = nnb;
     nbl[nnb++] = j;
     for (int k = cs[j]; k < cs[j + 1]; k++) swapRow(c2r[k], ract[ci[k]]++);
@@ -589,6 +591,7 @@ class HighsNodeLp {
   void deactivate(int j) {
     const int q = nbp[j];
     if (q < 0) return;
+    if (sorted) note(j, q);
     nbl[q] = nbl[--nnb];
     nbp[nbl[q]] = q;
     nbp[j] = -1;
@@ -601,6 +604,43 @@ class HighsNodeLp {
       else
         deactivate(j);
     }
+  }
+
+  // The snapshot for which sortActive() has put the lists in order, or 0, and
+  // every column that has moved since: where its entries stood in their rows,
+  // its place in nbl or -1 if it had none, and the column. Taking the moves
+  // back leaves the lists as sortActive() would, without going through the
+  // matrix
+  int64_t sorted = 0;
+  std::vector<int> moved;
+  void note(int j, int q) {
+    if (moved.size() > c2r.size()) {  // sorting again is no dearer
+      sorted = 0;
+      return;
+    }
+    moved.insert(moved.end(), c2r.begin() + cs[j], c2r.begin() + cs[j + 1]);
+    moved.push_back(q);
+    moved.push_back(j);
+  }
+  void moveBack() {
+    size_t end = moved.size();
+    while (end > 0) {
+      const int j = moved[end - 1], q = moved[end - 2];
+      end -= 2 + cs[j + 1] - cs[j];
+      const int* from = moved.data() + end - cs[j];
+      if (q < 0) {
+        for (int k = cs[j]; k < cs[j + 1]; k++) swapRow(from[k], --ract[ci[k]]);
+        nnb--;
+        nbp[j] = -1;
+      } else {
+        for (int k = cs[j]; k < cs[j + 1]; k++) swapRow(from[k], ract[ci[k]]++);
+        const int last = nnb++;  // another column stands at q, if j wasn't last
+        if (q != last) nbp[nbl[last] = nbl[q]] = last;
+        nbl[q] = j;
+        nbp[j] = q;
+      }
+    }
+    moved.clear();
   }
 
   // ---------------------------------------------------------------- factor
@@ -1277,6 +1317,7 @@ class HighsNodeLp {
   // The rest of the state follows from this: the bounds from the changes since,
   // xb from x, and the slacks that are basic in place from the factor
   struct Snap {
+    int64_t serial;
     int ver, nup, na;
     bool feasible, copied;
     double z;
@@ -1303,6 +1344,7 @@ class HighsNodeLp {
   // the update there can be older, but not younger
   std::vector<int64_t> born;
   int64_t births = 0;
+  int64_t serials = 0;  // snapshots made so far
   int maxSnaps = 1000000;
   size_t maxStoreBytes = std::numeric_limits<size_t>::max();  // of all four
   double shiftTol = 1e-9;
@@ -1420,6 +1462,7 @@ class HighsNodeLp {
       freeSnaps.pop_back();
     }
     Snap& s = *q;
+    s.serial = ++serials;
     s.ver = ver;
     s.nup = nup;
     s.na = na;
@@ -1598,7 +1641,13 @@ class HighsNodeLp {
         if (rowpos[i] >= CAP) setInf(CAP + i);
     }
     if (fixed) {
-      sortActive();
+      if (sorted == s.serial) {
+        moveBack();
+      } else {
+        sortActive();
+        moved.clear();
+        sorted = s.serial;
+      }
       densA = s.densA;
       densT = s.densT;
       densB = s.densB;
