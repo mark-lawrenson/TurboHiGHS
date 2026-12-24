@@ -29,6 +29,7 @@
 #define HIGHS_NODE_LP_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -49,7 +50,14 @@
 namespace nodelp {
 static const double INF = std::numeric_limits<double>::infinity();
 static const double TINY = 1e-14, MARK = 1e-50;
-enum Status { kOpt = 0, kInfeas = 1, kCut = 2, kFail = 3, kIter = 4 };
+enum Status {
+  kOpt = 0,
+  kInfeas = 1,
+  kCut = 2,
+  kFail = 3,
+  kIter = 4,
+  kStopped = 5
+};
 
 struct Vec {
   std::vector<double> a;
@@ -85,6 +93,8 @@ class HighsNodeLp {
   double offset = 0, cutoff = INF, z = 0, dtol = 1e-7;
   bool perturbed = false;
   std::function<bool()> outOfTime;  // asked at every INVERT: a solve then fails
+  // read at every pivot: a solve ends with kStopped, and restore() can follow
+  const std::atomic<bool>* stop = nullptr;
   // basis by position
   std::vector<int> bv, rowOf, rowpos;
   std::vector<double> xb, lb, ub, w, inf, ptb;
@@ -435,7 +445,6 @@ class HighsNodeLp {
     Z = CAP - 1;
     cs.assign(st.begin(), st.begin() + n + 1);
     const int nz = cs[n];
-    sorted = 0;
     newScales(st, idx, val);
     // One pass counts the entries of the rows, the next one scales them and
     // puts them in place
@@ -500,6 +509,60 @@ class HighsNodeLp {
       // from the slack to the activity: exact, since srow is a power of two
       scol.push_back(-1.0 / srow[i]);
     }
+    makeRoom();
+  }
+  // Loads the LP that another kernel has loaded, from what no solve changes
+  // there. It has no bounds of columns and no basis before adopt()
+  void copyLp(const HighsNodeLp& from) {
+    clearE(0);
+    m = from.m;
+    n = from.n;
+    N = from.N;
+    CAP = from.CAP;
+    Z = from.Z;
+    maxup = from.maxup;
+    offset = from.offset;
+    dtol = from.dtol;
+    plainSums = from.plainSums;
+    cs = from.cs;
+    ci = from.ci;
+    cv = from.cv;
+    rs = from.rs;
+    scol = from.scol;
+    srow = from.srow;
+    wfl = from.wfl;
+    pt = from.pt;
+    c = c0 = from.c0;
+    lo.resize(N);
+    up.resize(N);
+    std::copy(from.lo.begin() + n, from.lo.end(), lo.begin() + n);
+    std::copy(from.up.begin() + n, from.up.end(), up.begin() + n);
+    // sortActive() fills these
+    ri.resize(from.ri.size());
+    rv.resize(from.rv.size());
+    c2r.resize(from.c2r.size());
+    r2c.resize(from.r2c.size());
+    ract.resize(m);
+    makeRoom();
+    for (int i = 0; i < m; i++) {
+      bv[CAP + i] = n + i;
+      lb[CAP + i] = lo[n + i];
+      ub[CAP + i] = up[n + i];
+      ptb[CAP + i] = pt[n + i];
+    }
+    loaded = from.loaded;
+  }
+  // Names the LP and its scaling, over all kernels of the process
+  int64_t loaded = 0;
+  static int64_t nextLoad() {
+    static std::atomic<int64_t> last{0};
+    return ++last;
+  }
+  // The work space of an LP, all of it empty
+  void makeRoom() {
+    const int nz = cs[n];
+    loaded = nextLoad();
+    sorted = 0;
     x.assign(N, 0.0);
     d.assign(N, 0.0);
     mv.assign(N, 0);
@@ -1307,6 +1370,14 @@ class HighsNodeLp {
         sum += pass.pair.bytes() + pass.two.bytes();
       return sum + (SL.capacity() + SU.capacity()) * sizeof(Ent);
     }
+    // of the entries in use, with those of passes even if they aren't made yet
+    size_t held() const {
+      const size_t nl = li.size(), nu = ui.size(), entry = sizeof(int) + 8;
+      return (nl + nu) * (2 * entry + sizeof(Ent)) +
+             (2 * nl + nu) * sizeof(Two) + (stop_ + eri.size()) * entry +
+             (sc.size() + 7 * ss.size() + eri.size()) * sizeof(int) +
+             ei.size() * entry;
+    }
   };
   // a column before its bounds change
   struct Change {
@@ -1348,51 +1419,132 @@ class HighsNodeLp {
   int maxSnaps = 1000000;
   size_t maxStoreBytes = std::numeric_limits<size_t>::max();  // of all four
   double shiftTol = 1e-9;
+  // Calls with(ours, theirs) for the parts of the factor in force and of f, but
+  // for passes, rowOf and the slack-row entries in si and sv
+  template <class Other, class F>
+  void eachPart(Other& f, F with) {
+    with(us, f.us);
+    with(ui, f.ui);
+    with(urs, f.urs);
+    with(uri, f.uri);
+    with(ls, f.ls);
+    with(li, f.li);
+    with(lrs, f.lrs);
+    with(lri, f.lri);
+    with(lcols, f.lcols);
+    with(lrows, f.lrows);
+    with(ss, f.ss);
+    with(se, f.se);
+    with(sc, f.sc);
+    with(er, f.er);
+    with(es, f.es);
+    with(ei, f.ei);
+    with(ers, f.ers);
+    with(eri, f.eri);
+    with(erx, f.erx);
+    with(oss, f.oss);
+    with(ose, f.ose);
+    with(ostop, f.ostop);
+    with(uv, f.uv);
+    with(uinv, f.uinv);
+    with(urv, f.urv);
+    with(lv, f.lv);
+    with(lrv, f.lrv);
+    with(ev, f.ev);
+    with(einv, f.einv);
+    with(erv, f.erv);
+    with(Lm, f.Lm);
+    with(Rm, f.Rm);
+    with(SL, f.SL);
+    with(SU, f.SU);
+    with(etype, f.etype);
+    with(k0, f.k0);
+    with(na, f.na);
+    with(nup, f.nup);
+    with(stop_, f.stop_);
+  }
+  struct Swap {
+    template <class T>
+    void operator()(T& ours, T& theirs) const {
+      std::swap(ours, theirs);
+    }
+  };
+  struct Give {
+    template <class T>
+    void operator()(const T& ours, T& theirs) const {
+      theirs = ours;
+    }
+  };
+  struct Take {
+    template <class T>
+    void operator()(T& ours, const T& theirs) const {
+      ours = theirs;
+    }
+  };
   void swapFactor(Factor& f) {
-    us.swap(f.us);
-    ui.swap(f.ui);
-    urs.swap(f.urs);
-    uri.swap(f.uri);
-    ls.swap(f.ls);
-    li.swap(f.li);
-    lrs.swap(f.lrs);
-    lri.swap(f.lri);
-    lcols.swap(f.lcols);
-    lrows.swap(f.lrows);
-    ss.swap(f.ss);
-    se.swap(f.se);
+    eachPart(f, Swap());
     si.swap(f.si);
-    sc.swap(f.sc);
-    er.swap(f.er);
-    es.swap(f.es);
-    ei.swap(f.ei);
-    ers.swap(f.ers);
-    eri.swap(f.eri);
-    erx.swap(f.erx);
-    oss.swap(f.oss);
-    ose.swap(f.ose);
-    ostop.swap(f.ostop);
-    uv.swap(f.uv);
-    uinv.swap(f.uinv);
-    urv.swap(f.urv);
-    lv.swap(f.lv);
-    lrv.swap(f.lrv);
     sv.swap(f.sv);
-    ev.swap(f.ev);
-    einv.swap(f.einv);
-    erv.swap(f.erv);
-    Lm.swap(f.Lm);
-    Rm.swap(f.Rm);
-    SL.swap(f.SL);
-    SU.swap(f.SU);
     std::swap(passes, f.passes);
-    etype.swap(f.etype);
-    std::swap(k0, f.k0);
-    std::swap(na, f.na);
-    std::swap(nup, f.nup);
-    std::swap(stop_, f.stop_);
     if (f.rowOf.size() != (size_t)CAP) f.rowOf.resize(CAP);
     std::swap_ranges(f.rowOf.begin(), f.rowOf.end(), rowOf.begin());
+  }
+  // After the factor in force has been replaced: its rows, and the first num of
+  // its updates by row
+  void placeFactor(int num) {
+    for (int i = 0; i < m; i++) rowpos[i] = CAP + i;
+    for (int p = 0; p < na; p++) rowpos[rowOf[p]] = p;
+    growE(k0 + maxup + 2);
+    for (int e = 0; e < num; e++)
+      for (int q = es[e]; q < es[e + 1]; q++) E[(size_t)ei[q] * S_ + e] = ev[q];
+  }
+  // All that an LP starts from after restore(k, true), for other kernels
+  struct Start {
+    Factor factor;
+    Snap snap;
+    std::vector<double> lower, upper;  // of the columns
+  };
+  void freeze(Start& start) {
+    eachPart(start.factor, Give());
+    start.factor.si.assign(si.begin(), si.begin() + stop_);
+    start.factor.sv.assign(sv.begin(), sv.begin() + stop_);
+    start.factor.rowOf.assign(rowOf.begin(), rowOf.begin() + CAP);
+    start.snap = *snaps.back();
+    start.lower = ul;
+    start.upper = uu;
+  }
+  // For a kernel that has copied the LP: from here on restore(0, true) leads to
+  // the start, with the same bits
+  void adopt(const Start& start) {
+    drop(0);
+    std::unique_ptr<Snap> snap;
+    if (freeSnaps.empty())
+      snap.reset(new Snap());
+    else {
+      snap = std::move(freeSnaps.back());
+      freeSnaps.pop_back();
+    }
+    *snap = start.snap;
+    snaps.push_back(std::move(snap));
+    ver = vers = start.snap.ver;
+    clearE(0);
+    eachPart(start.factor, Take());
+    if ((int)si.size() < cs[n] + 1024) si.resize(cs[n] + 1024);
+    if (si.size() < start.factor.si.size()) si.resize(start.factor.si.size());
+    sv.resize(si.size());
+    std::copy(start.factor.si.begin(), start.factor.si.end(), si.begin());
+    std::copy(start.factor.sv.begin(), start.factor.sv.end(), sv.begin());
+    std::copy(start.factor.rowOf.begin(), start.factor.rowOf.end(),
+              rowOf.begin());
+    for (Pass& pass : passes) pass.uses = 0;
+    placeFactor(nup);
+    ul = start.lower;
+    uu = start.upper;
+    for (int j = 0; j < n; j++) {
+      lo[j] = ul[j] / scol[j];
+      up[j] = uu[j] / scol[j];
+    }
+    sorted = 0;
   }
   void clearE(int from_) {
     unpackUpdates(from_);
@@ -1436,6 +1588,18 @@ class HighsNodeLp {
     for (const auto& f : pool) sum += f->bytes();
     return sum;
   }
+  // Of the snapshots and their factors, without the room that is left in them.
+  // That depends on what was solved here, and trials of strong branching can be
+  // solved by other kernels
+  size_t heldBytes() const {
+    size_t sum = 0;
+    for (const auto& f : store) sum += f.second->held();
+    for (const auto& s : snaps)
+      sum += N * (2 + sizeof(int) + 2 * sizeof(double)) + m * sizeof(double) +
+             s->na * (sizeof(int) + sizeof(double)) +
+             s->log.size() * sizeof(Change);
+    return sum;
+  }
   void snapshot(const uint8_t* stat) {
     // The oldest goes when there are too many, or when they and their factors
     // take too much and nothing kept for reuse is left to free. A factor goes
@@ -1448,7 +1612,7 @@ class HighsNodeLp {
         freeSnaps.pop_back();
     }
     while ((int)snaps.size() >= maxSnaps ||
-           (snaps.size() > 1 && storeBytes() > maxStoreBytes)) {
+           (snaps.size() > 1 && heldBytes() > maxStoreBytes)) {
       if (freeSnaps.empty()) freeSnaps.push_back(std::move(snaps.front()));
       snaps.erase(snaps.begin());
       while (!store.empty() && store.front().first < snaps.front()->ver)
@@ -1572,12 +1736,7 @@ class HighsNodeLp {
       if (pool.size() < 4) pool.push_back(std::move(store.back().second));
       store.pop_back();
       ver = s.ver;
-      for (int i = 0; i < m; i++) rowpos[i] = CAP + i;
-      for (int p = 0; p < na; p++) rowpos[rowOf[p]] = p;
-      growE(k0 + maxup + 2);
-      for (int e = 0; e < s.nup; e++)
-        for (int q = es[e]; q < es[e + 1]; q++)
-          E[(size_t)ei[q] * S_ + e] = ev[q];
+      placeFactor(s.nup);
     } else
       clearE(s.nup);
     for (int e = (int)er.size() - 1; e >= s.nup; e--) {
@@ -2538,6 +2697,7 @@ class HighsNodeLp {
     int it = 0, stall = 0, cleanups = 0;
     double nextCheck = cutoff;
     for (;;) {
+      if (stop && stop->load(std::memory_order_relaxed)) return kStopped;
       if (nup >= maxup) {
         if (!refactorNow()) return kFail;
       }
@@ -2785,6 +2945,8 @@ class HighsNodeLp {
     computeDuals();
 
     for (int it = 0; it < 5000; it++) {
+      // solve() ends then
+      if (stop && stop->load(std::memory_order_relaxed)) return 1;
       int q = -1;
       double best = 0;
       for (int k = 0; k < nnb; k++) {
