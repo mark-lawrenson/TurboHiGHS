@@ -10882,6 +10882,75 @@ TEST_CASE("node-lp-kernel-integral-solution", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-rounded-rows", "[highs_test_mip_solver]") {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // as the MIP solver sets it
+  h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.row_status = {HighsBasisStatus::kLower};
+  const std::vector<HighsInt> index = {0, 1};
+
+  SECTION("a row may miss its side by the tolerance and its rounding") {
+    // min x subject to x - y >= 1, with y fixed. The node LP kernel solves that
+    // and then has its answer tested with another side. It may be off by 1e-6
+    // and 8 * 1.11e-16 (x + y), whichever way it moves. Without a cost the row
+    // has no multiplier, and the basis alone says that the row is at its side
+    struct Case {
+      double y;
+      double move;
+      bool accepted;
+    };
+    for (const Case& test :
+         {Case{5, 0.9999e-6, true}, Case{5, 1.0001e-6, false},
+          Case{1e10, 1.875e-5, true}, Case{1e10, 1.877e-5, false}}) {
+      for (const std::pair<double, double>& way :
+           {std::make_pair(1e-3, 1.0), std::make_pair(1e-3, -1.0),
+            std::make_pair(0.0, 1.0), std::make_pair(0.0, -1.0)}) {
+        const double cost = way.first;
+        const double sign = way.second;
+        h.clearModel();
+        h.addCol(cost, 0, 1e11, 0, {}, {});
+        h.addCol(0, test.y, test.y, 0, {}, {});
+        const std::vector<double> value = {1, -1};
+        h.addRow(1, kHighsInf, 2, index.data(), value.data());
+        basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kLower};
+        REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+        NodeLpHook kernel;
+        REQUIRE(kernel.solve(h, 1, false));
+        REQUIRE(h.getSolution().row_value[0] == 1);
+        h.changeRowBounds(0, 1 + sign * test.move, kHighsInf);
+        INFO(cost << " " << test.y << " " << sign * test.move);
+        REQUIRE(kernel.solve(h, 1, false) == test.accepted);
+      }
+    }
+  }
+
+  SECTION("the bound pays for rounding and the gap does not") {
+    // min 60000 x + z subject to x + 1e10 z >= 1e10 and z <= 1. The bound is
+    // 6e14 from the row and 1 - 6e14 from z
+    h.addCol(6e4, 0, kHighsInf, 0, {}, {});
+    h.addCol(1, 0, 1, 0, {}, {});
+    const std::vector<double> value = {1, 1e10};
+    h.addRow(1e10, kHighsInf, 2, index.data(), value.data());
+    basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kUpper};
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    NodeLpHook kernel;
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getInfo().objective_function_value == 1);
+    REQUIRE(kernel.bound <= 1 - 1e-15 * 1.1999e15);
+
+    // One step between doubles is a miss that the row may have, but it moves
+    // the bound by 60000 times as much
+    h.changeRowBounds(0, std::nextafter(1e10, 0.0), kHighsInf);
+    REQUIRE(!kernel.solve(h, 1, false));
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
   // Fixed charges: min c'x + f'y with x <= upper y, each such row scaled, and
   // the sum of x at least a demand. The node LP kernel used to return points

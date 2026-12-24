@@ -61,6 +61,9 @@ struct NodeLpHook {
   // A longer solve goes to HiGHS, which starts again. The root LPs of sub-MIPs
   // can need several thousand iterations in both
   static constexpr HighsInt kMaxIteration = 10000;
+  // What rounding may add to a row activity, of the sum of the sizes of its
+  // terms: 8 units
+  static constexpr double kRowRounding = 8 * 1.11e-16;
 
   NodeLpHook() {
     K.maxup = kMaxUpdate;
@@ -142,6 +145,8 @@ struct NodeLpHook {
                           const double* spread, const double* lower,
                           const double* upper, double dropped, double* term,
                           double* charge);
+  bool testRoundedRows(const HighsLp& lp, double at_bound, double tolerance,
+                       double& primal, double& dual) const;
   static void infeasibilities(HighsInt num, const double* value,
                               const double* multiplier, const double* lower,
                               const double* upper, double tolerance,
@@ -373,6 +378,45 @@ inline void NodeLpHook::infeasibilities(const HighsInt num, const double* value,
   }
 }
 
+// The tests of the rows in certify, with each activity moved towards its nearer
+// side by what rounding may have added. Where terms reach 1e10 one step between
+// doubles is more than the tolerance. So values are taken from that side: the
+// difference is exact, and a moved activity would be rounded again. Returns
+// whether the rows are at their claims
+inline bool NodeLpHook::testRoundedRows(const HighsLp& lp,
+                                        const double at_bound,
+                                        const double tolerance, double& primal,
+                                        double& dual) const {
+  const HighsInt n = lp.num_col_;
+  const HighsInt m = lp.num_row_;
+  const HighsSparseMatrix& a = lp.a_matrix_;
+  std::vector<double> size(m, 0.0);
+  for (HighsInt j = 0; j < n; j++)
+    for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++)
+      size[a.index_[el]] += std::fabs(a.value_[el] * K.ox[j]);
+  std::vector<double> value(m), lower(m), upper(m);
+  for (HighsInt i = 0; i < m; i++) {
+    const double activity = row_activity_[i];
+    double side = activity - lp.row_lower_[i] <= lp.row_upper_[i] - activity
+                      ? lp.row_lower_[i]
+                      : lp.row_upper_[i];
+    // A nonbasic free row is at zero
+    if (std::fabs(side) >= kHighsInf ||
+        claim_[n + i] == HighsBasisStatus::kZero)
+      side = 0;
+    const double miss = activity - side;
+    value[i] = std::copysign(
+        std::max(std::fabs(miss) - kRowRounding * size[i], 0.0), miss);
+    lower[i] = lp.row_lower_[i] - side;
+    upper[i] = lp.row_upper_[i] - side;
+  }
+  double finite = 0;
+  infeasibilities(m, value.data(), y_.data(), lower.data(), upper.data(),
+                  tolerance, primal, dual, finite);
+  return atClaims(m, claim_.data() + n, value.data(), lower.data(),
+                  upper.data(), at_bound);
+}
+
 // Checks the claim of the kernel against the LP of the Highs instance. Uses of
 // the kernel: its column values and row duals, or its ray. Everything else,
 // reduced costs, activities, objective and bound, is recomputed here.
@@ -524,19 +568,33 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
       infeasibilities(num, x + first, d + first, lower, upper, primal_tolerance,
                       primal, dual, finite);
   }
-  if (!atClaims(m, claim_.data() + n, optimal ? activity : nullptr, row_lower,
-                row_upper, at_bound))
-    return Certificate::kBasis;
-  if (optimal)
+  bool at_sides = atClaims(m, claim_.data() + n, optimal ? activity : nullptr,
+                           row_lower, row_upper, at_bound);
+  if (optimal) {
+    double row_primal = primal;
+    double row_dual = dual;
     infeasibilities(m, activity, y, row_lower, row_upper, primal_tolerance,
-                    primal, dual, finite);
+                    row_primal, row_dual, finite);
+    // Only now, since few LPs have rows that need it
+    if (finite == 0 && !(at_sides && row_primal <= at_bound &&
+                         row_dual <= 10 * dual_tolerance)) {
+      row_primal = primal;
+      row_dual = dual;
+      at_sides =
+          testRoundedRows(lp, at_bound, primal_tolerance, row_primal, row_dual);
+    }
+    primal = row_primal;
+    dual = row_dual;
+  }
+  if (!at_sides) return Certificate::kBasis;
+  // The gap of an optimal solution is judged before rounding is charged, which
+  // is no fault of the solution
+  const double gap = objective - (sum.value + sum.lost);
   // Rounding in the sum, so that the bound is on the safe side
   const double lower = sum.value + sum.lost - 1e-15 * sum.magnitude;
-  // A unit of rounding is 1.11e-16. The gap of an optimal solution is judged
-  // before this charge, which is no fault of the solution
+  // and in the reduced costs. A unit of rounding is 1.11e-16
   const double proven = lower - cancelled;
-  NODE_LP_STAT(gNodeLpStats.margins(status, primal, dual, dropped,
-                                    objective - lower, lower,
+  NODE_LP_STAT(gNodeLpStats.margins(status, primal, dual, dropped, gap, lower,
                                     options.objective_bound, sum.magnitude, 1));
   if (!(finite == 0) || !std::isfinite(proven)) return Certificate::kDual;
   if (!(dropped <= dual_tolerance)) return Certificate::kDual;
@@ -546,7 +604,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
     // The tolerance is as in HEkkDual, whose test is on scaled values
     if (!(primal <= primal_tolerance * (1 + 1e-7))) return Certificate::kPrimal;
     if (!(dual <= 10 * dual_tolerance)) return Certificate::kDual;
-    if (!(objective - lower <=
+    if (!(gap <=
           0.5 * primal_tolerance * std::max(1.0, 1e-3 * std::fabs(objective))))
       return Certificate::kGap;
   }
