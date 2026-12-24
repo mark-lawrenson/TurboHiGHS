@@ -6226,6 +6226,39 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("cut-nearly-fixed-column", "[highs_test_mip_solver]") {
+  // max 12 y + 11 z,  7 y + 4 z <= 20.999995 + 10000 x,  6 z <= 4 + 5 y
+  // with y and z integer, y <= 3, z <= 8 and 0 <= x <= 5e-10. The optimum is
+  // 36, with y = 3, z = 0 and x at its upper bound. Cut generation put x at its
+  // lower bound, because the two are less than 1e-9 apart, and rounded
+  // 7 y + 4 z <= 20.999995 down to 20. HiGHS then ended at 35
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {12, 11, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {3, 8, 5e-10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {20.999995, 4};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1};
+  lp.a_matrix_.value_ = {7, 4, -10000, -5, 6};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 36) < 1e-6);
+  REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 36) < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cut-right-hand-side-rounding", "[highs_test_mip_solver]") {
   // The path separator finds the cut
   //   91.7 x2 - 3 x4 - 1.5 x5 - 0.016 x8 <= -93026.95

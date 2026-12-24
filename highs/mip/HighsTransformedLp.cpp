@@ -213,8 +213,10 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
     double lb = getLb(col);
     double ub = getUb(col);
 
+    // replace a nearly fixed column by the bound that relaxes the row. the
+    // distance to the other bound matters if the coefficient is large
     if (ub - lb < mip.options_mip_->small_matrix_value) {
-      tmpRhs -= std::min(lb, ub) * vals[i];
+      tmpRhs -= (vals[i] > 0 ? std::min(lb, ub) : std::max(lb, ub)) * vals[i];
       remove(i);
       continue;
     }
