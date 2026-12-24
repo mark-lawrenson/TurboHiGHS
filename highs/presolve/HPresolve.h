@@ -550,8 +550,9 @@ class HPresolve {
     return true;
   }
 
-  // a row that gives a column its value passes its rounding error on to the
-  // other rows of the column. val is the coefficient of the column in the row
+  // a row that gives a column its value or a bound passes its rounding error on
+  // to the other rows of the column. val is the coefficient of the column in
+  // the row
   void passOnSideError(HighsInt row, HighsInt col, double val) {
     const double magnitude = sideMagnitude(row) / val;
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))

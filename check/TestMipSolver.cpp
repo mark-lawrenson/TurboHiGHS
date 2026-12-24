@@ -4321,6 +4321,32 @@ TEST_CASE("aggregator-magnifies-side-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("side-error-of-new-bound", "[highs_test_mip_solver]") {
+  // min 0,  10 c = 4290,  12 a - 0.002 d = 6190.316,  f - 3 d <= -2365
+  // 9 a + 12 f <= 6576,  6.386 b - 6000 c + 3.833 e - 0.008 f = -2573970.631
+  // a = 516, b = 3, c = 429, d = 842, e = 3, f = 161 is feasible, and b, c and
+  // e are integer. The last row gives f a bound with the rounding error of its
+  // side, divided by 0.008. Another row with f is not that exact then, but
+  // presolve did not know that, and HiGHS returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  // a, b, c, d, e, f
+  lp.col_cost_.assign(6, 0);
+  lp.col_lower_ = {0, 0, 0, 0, 3, 0};
+  lp.col_upper_ = {891, 7, 466, 969, 4, 725};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  for (HighsInt col : {1, 2, 4}) lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {4290, 6190.316, -kHighsInf, -kHighsInf, -2573970.631};
+  lp.row_upper_ = {4290, 6190.316, -2365, 6576, -2573970.631};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 7, 11};
+  lp.a_matrix_.index_ = {2, 0, 3, 3, 5, 0, 5, 1, 2, 4, 5};
+  lp.a_matrix_.value_ = {10, 12,    -0.002, -3,    1,     9,
+                         12, 6.386, -6000,  3.833, -0.008};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("doubleton-equation-magnifies-side-error",
           "[highs_test_mip_solver]") {
   // min 5 c,  -3.4375 a + 2.5 b - 57.50000007 c + 46.25 d = 267.8125
@@ -7189,26 +7215,29 @@ TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
-  // min x + s,  a + 1000 x >= 1000,  y + 0.2 z = 300,  50 z + 0.006 x <= 0.006
-  // a = 0,  x <= 2,  y <= 300 and z <= 5 integer,  s binary
-  // The optimum is 1, with x = 1. Presolve substitutes z, so the side of the
-  // last row is -74999.994, and then fixes y at 300. The side is now 6e-12 less
-  // than 0.006, which gives x <= 1 - 1.01e-9. The first row misses by 1.01e-6,
-  // and HiGHS used to end as infeasible
+  // min x + s,  a + 1000 x >= 1000,  y + x + 2e-4 z = 301
+  // y + x - 2e-4 z = 301.0000000005
+  // a = 0 and y <= 300 integer,  x <= 2,  z <= 5,  s binary
+  // With x = 1, y = 300 and z = 0 the last row misses by 5e-10, so the optimum
+  // is 1 within the tolerance. Presolve subtracts the two equations, which
+  // gives z = -1.25e-6. That misses the bound by more than the tolerance, and
+  // HiGHS used to end as infeasible
   HighsLp lp;
   lp.num_col_ = 5;
   lp.num_row_ = 3;
+  // y, a, z, x, s
   lp.col_cost_ = {0, 0, 0, 1, 1};
   lp.col_lower_.assign(5, 0);
   lp.col_upper_ = {300, 0, 5, 2, 1};
   lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
   lp.integrality_[3] = HighsVarType::kContinuous;
-  lp.row_lower_ = {1000, 300, -kHighsInf};
-  lp.row_upper_ = {kHighsInf, 300, 0.006};
+  lp.row_lower_ = {1000, 301, 301.0000000005};
+  lp.row_upper_ = {kHighsInf, 301, 301.0000000005};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 2, 4, 6};
-  lp.a_matrix_.index_ = {1, 3, 0, 2, 2, 3};
-  lp.a_matrix_.value_ = {1, 1000, 1, 0.2, 50, 0.006};
+  lp.a_matrix_.start_ = {0, 2, 5, 8};
+  lp.a_matrix_.index_ = {1, 3, 0, 2, 3, 0, 2, 3};
+  lp.a_matrix_.value_ = {1, 1000, 1, 2e-4, 1, 1, -2e-4, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   // Several workers explore more nodes before the solve gives up
@@ -7220,7 +7249,7 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.getOptions().presolve == kHighsChooseString);
 
-  // The rounding errors do not shrink with the tolerance
+  // The same happens with a smaller tolerance
   REQUIRE(h.setOptionValue("mip_feasibility_tolerance", 1e-9) ==
           HighsStatus::kOk);
   REQUIRE(h.clearSolver() == HighsStatus::kOk);
@@ -7270,7 +7299,7 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   semi.integrality_.push_back(HighsVarType::kContinuous);
   semi.row_lower_.push_back(5e-4);
   semi.row_upper_.push_back(5e-4);
-  semi.a_matrix_.start_.push_back(8);
+  semi.a_matrix_.start_.push_back(10);
   semi.a_matrix_.index_.insert(semi.a_matrix_.index_.end(), {5, 6});
   semi.a_matrix_.value_.insert(semi.a_matrix_.value_.end(), {1000, 1});
   HighsSolution semi_start = start;
@@ -7297,7 +7326,7 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   ray.integrality_.insert(ray.integrality_.end(), 3, HighsVarType::kContinuous);
   ray.row_lower_.insert(ray.row_lower_.end(), {0, -1, -2});
   ray.row_upper_.insert(ray.row_upper_.end(), 3, kHighsInf);
-  ray.a_matrix_.start_.insert(ray.a_matrix_.start_.end(), {9, 12, 15});
+  ray.a_matrix_.start_.insert(ray.a_matrix_.start_.end(), {11, 14, 17});
   ray.a_matrix_.index_.insert(ray.a_matrix_.index_.end(),
                               {5, 6, 7, 5, 6, 7, 5, 6, 7});
   ray.a_matrix_.value_.insert(ray.a_matrix_.value_.end(),

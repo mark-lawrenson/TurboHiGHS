@@ -2782,10 +2782,14 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
   const double boundTol =
       primal_feastol * std::min(1.0, std::abs(substcoef / staycoef));
   bool lowerTightened = stayImplLower > oldStayLower + boundTol;
+  bool upperTightened = stayImplUpper < oldStayUpper - boundTol;
+  if ((lowerTightened || upperTightened) &&
+      model->integrality_[staycol] == HighsVarType::kContinuous)
+    passOnSideError(row, staycol, staycoef);
+
   if (lowerTightened)
     HPRESOLVE_CHECKED_CALL(changeColLower(staycol, stayImplLower));
 
-  bool upperTightened = stayImplUpper < oldStayUpper - boundTol;
   if (upperTightened)
     HPRESOLVE_CHECKED_CALL(changeColUpper(staycol, stayImplUpper));
 
@@ -2885,17 +2889,19 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
 
   postsolve_stack.singletonRow(row, col, val, lowerTightened, upperTightened);
 
+  // unless a new bound is an integer or the other bound of the column, it comes
+  // with the rounding error of the row
+  if (model->integrality_[col] == HighsVarType::kContinuous &&
+      (ub == lb ? lowerTightened && upperTightened
+                : lowerTightened || upperTightened))
+    passOnSideError(row, col, val);
+
   // just update bounds (and row activities)
   if (lowerTightened) HPRESOLVE_CHECKED_CALL(changeColLower(col, lb));
   // update bounds, or remove as fixed column directly
   if (ub == lb) {
     postsolve_stack.removedFixedCol(col, lb, model->col_cost_[col],
                                     getColumnVector(col));
-    // unless the value is a bound of the column or an integer, it comes with
-    // the rounding error of the row
-    if (lowerTightened && upperTightened &&
-        model->integrality_[col] == HighsVarType::kContinuous)
-      passOnSideError(row, col, val);
     HPRESOLVE_CHECKED_CALL(removeFixedCol(col));
   } else if (upperTightened)
     HPRESOLVE_CHECKED_CALL(changeColUpper(col, ub));
