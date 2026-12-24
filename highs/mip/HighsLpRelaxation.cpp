@@ -1174,8 +1174,12 @@ double HighsLpRelaxation::rowRoundingError(
     if (value != std::round(value) && term < kHighsInf)
       largest = std::max(largest, term);
   };
-  add(lp.row_lower_[row], 1.0);
-  add(lp.row_upper_[row], 1.0);
+  // a side of the model has the rounding error of the largest side before it
+  const double magnitude =
+      row < getNumModelRows() ? mipsolver.mipdata_->rowMagnitude[row] : 0.0;
+  add(magnitude, 1.0);
+  for (const double side : {lp.row_lower_[row], lp.row_upper_[row]})
+    if (side != 0.0) add(side, std::max(1.0, magnitude / std::fabs(side)));
   HighsInt len;
   const HighsInt* inds;
   const double* vals;

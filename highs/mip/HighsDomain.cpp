@@ -1745,7 +1745,8 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
     sum += std::fabs(vals[i] * ((vals[i] > 0) == minActivity
                                     ? col_lower_[inds[i]]
                                     : col_upper_[inds[i]]));
-  return kRowRoundingError * sum;
+  return kRowRoundingError * sum +
+         kHighsTiny * mipsolver->mipdata_->rowMagnitude[row];
 }
 
 double HighsDomain::boundError(HighsInt col, double side,
@@ -1813,9 +1814,11 @@ static bool fitsInRow(double val, double lb, double ub, double room) {
 HighsInt HighsDomain::propagateRowUpper(
     const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rupper,
     const HighsCDouble& minactivity, HighsInt ninfmin,
-    HighsDomainChange* boundchgs, bool isConflictCut) const {
+    HighsDomainChange* boundchgs, bool isConflictCut,
+    double sideMagnitude) const {
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
+  sideMagnitude = std::max(sideMagnitude, std::fabs(Rupper));
   // because of a rounding error, a row can miss its side although each column
   // is at the bound that suits the row best. the bounds that follow from the
   // row cross these bounds by the miss divided by the coefficient. that can be
@@ -1854,8 +1857,8 @@ HighsInt HighsDomain::propagateRowUpper(
                !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
-        const double error =
-            boundError(Rindex[i], Rupper, minresact, Rvalue[i], isConflictCut);
+        const double error = boundError(Rindex[i], sideMagnitude, minresact,
+                                        Rvalue[i], isConflictCut);
         if (error > 0.0)
           bound = adjustedUb(Rindex[i], boundVal + error, accept);
       }
@@ -1870,8 +1873,8 @@ HighsInt HighsDomain::propagateRowUpper(
                !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
-        const double error =
-            boundError(Rindex[i], Rupper, minresact, Rvalue[i], isConflictCut);
+        const double error = boundError(Rindex[i], sideMagnitude, minresact,
+                                        Rvalue[i], isConflictCut);
         if (error > 0.0)
           bound = adjustedLb(Rindex[i], boundVal - error, accept);
       }
@@ -1883,14 +1886,13 @@ HighsInt HighsDomain::propagateRowUpper(
   return numchgs;
 }
 
-HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
-                                        const double* Rvalue, HighsInt Rlen,
-                                        double Rlower,
-                                        const HighsCDouble& maxactivity,
-                                        HighsInt ninfmax,
-                                        HighsDomainChange* boundchgs) const {
+HighsInt HighsDomain::propagateRowLower(
+    const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rlower,
+    const HighsCDouble& maxactivity, HighsInt ninfmax,
+    HighsDomainChange* boundchgs, double sideMagnitude) const {
   assert(std::isfinite(static_cast<double>(maxactivity)));
   if (ninfmax > 1) return 0;
+  sideMagnitude = std::max(sideMagnitude, std::fabs(Rlower));
   // as in propagateRowUpper
   const bool fixColumns =
       ninfmax == 0 && maxactivity < Rlower && Rlower - maxactivity <= 1e-8;
@@ -1925,7 +1927,7 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            boundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+            boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);
         if (error > 0.0)
           bound = adjustedUb(Rindex[i], boundVal + error, accept);
       }
@@ -1940,7 +1942,7 @@ HighsInt HighsDomain::propagateRowLower(const HighsInt* Rindex,
                                    static_cast<double>(boundVal), Rvalue[i]);
       if (accept) {
         const double error =
-            boundError(Rindex[i], Rlower, maxresact, Rvalue[i]);
+            boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);
         if (error > 0.0)
           bound = adjustedLb(Rindex[i], boundVal - error, accept);
       }
@@ -2910,7 +2912,8 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], newChangedBounds(Rlen), false);
+                activitymininf_[i], newChangedBounds(Rlen), false,
+                mipsolver->mipdata_->rowMagnitude[i]);
             numChangedBounds += propRowNumChangedBounds_[k].first;
 
             recomputeCapThreshold = true;
@@ -2923,7 +2926,8 @@ bool HighsDomain::propagate() {
             activitymax_[i].renormalize();
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
-                activitymaxinf_[i], newChangedBounds(Rlen));
+                activitymaxinf_[i], newChangedBounds(Rlen),
+                mipsolver->mipdata_->rowMagnitude[i]);
             numChangedBounds += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
@@ -3250,7 +3254,7 @@ static inline double computePrio(double val, double bound, double globalbound,
 bool HighsDomain::ConflictSet::explainBoundChangeGeq(
     const std::set<LocalDomChg>& currentFrontier, const LocalDomChg& domchg,
     const HighsInt* inds, const double* vals, HighsInt len, double rhs,
-    double maxAct) {
+    double maxAct, double sideMagnitude) {
   if (maxAct == kHighsInf || std::abs(maxAct) > kHighsInvMacheps) return false;
 
   // get the coefficient value of the column for which we want to explain
@@ -3348,8 +3352,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   // compute the lower bound of M that is necessary
   double Mupper = rhs - b0;
   // as in propagateRowLower
-  Mupper -= localdom.explanationSlack(domchg.domchg.column, rhs, maxAct,
-                                      domchgVal, false);
+  Mupper -= localdom.explanationSlack(domchg.domchg.column,
+                                      std::max(sideMagnitude, std::fabs(rhs)),
+                                      maxAct, domchgVal, false);
 
   // M is the current residual activity initially
   if (domchgVal < 0)
@@ -3365,7 +3370,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
 bool HighsDomain::ConflictSet::explainBoundChangeLeq(
     const std::set<LocalDomChg>& currentFrontier, const LocalDomChg& domchg,
     const HighsInt* inds, const double* vals, HighsInt len, double rhs,
-    double minAct, bool isConflictCut) {
+    double minAct, bool isConflictCut, double sideMagnitude) {
   if (minAct == -kHighsInf || std::abs(minAct) > kHighsInvMacheps) return false;
   // get the coefficient value of the column for which we want to explain
   // the bound change
@@ -3471,8 +3476,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // compute the lower bound of M that is necessary
   double Mlower = rhs - b0;
   // as in propagateRowUpper
-  Mlower += localdom.explanationSlack(domchg.domchg.column, rhs, minAct,
-                                      domchgVal, isConflictCut);
+  Mlower += localdom.explanationSlack(domchg.domchg.column,
+                                      std::max(sideMagnitude, std::fabs(rhs)),
+                                      minAct, domchgVal, isConflictCut);
 
   // M is the global residual activity initially
   if (domchgVal < 0)
@@ -3763,7 +3769,8 @@ bool HighsDomain::ConflictSet::explainInfeasibility() {
       double maxAct = globaldom.getMaxActivity(rowIndex);
 
       return explainInfeasibilityGeq(
-          inds, vals, len, localdom.mipsolver->rowLower(rowIndex), maxAct);
+          inds, vals, len, localdom.mipsolver->rowLower(rowIndex), maxAct,
+          localdom.mipsolver->mipdata_->rowMagnitude[rowIndex]);
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.infeasible_reason.index;
@@ -3777,7 +3784,8 @@ bool HighsDomain::ConflictSet::explainInfeasibility() {
       double minAct = globaldom.getMinActivity(rowIndex);
 
       return explainInfeasibilityLeq(
-          inds, vals, len, localdom.mipsolver->rowUpper(rowIndex), minAct);
+          inds, vals, len, localdom.mipsolver->rowUpper(rowIndex), minAct,
+          localdom.mipsolver->mipdata_->rowMagnitude[rowIndex]);
     }
     case Reason::kObjective: {
       HighsInt len;
@@ -3882,7 +3890,8 @@ bool HighsDomain::ConflictSet::explainInfeasibilityConflict(
 bool HighsDomain::ConflictSet::explainInfeasibilityGeq(const HighsInt* inds,
                                                        const double* vals,
                                                        HighsInt len, double rhs,
-                                                       double maxAct) {
+                                                       double maxAct,
+                                                       double sideMagnitude) {
   if (maxAct == kHighsInf || std::abs(maxAct) > kHighsInvMacheps) return false;
 
   HighsInt infeasible_pos = kHighsIInf;
@@ -3919,7 +3928,9 @@ bool HighsDomain::ConflictSet::explainInfeasibilityGeq(const HighsInt* inds,
   pdqsort(resolveBuffer.begin(), resolveBuffer.end());
 
   // compute the lower bound of M that is necessary
-  double Mupper = rhs - std::max(10.0, std::fabs(rhs)) * localdom.feastol();
+  double Mupper =
+      rhs - std::max(std::max(10.0, std::fabs(rhs)) * localdom.feastol(),
+                     kHighsTiny * sideMagnitude);
 
   assert(reasonSideFrontier.empty());
   return resolveLinearGeq(maxAct, Mupper, vals);
@@ -3928,7 +3939,8 @@ bool HighsDomain::ConflictSet::explainInfeasibilityGeq(const HighsInt* inds,
 bool HighsDomain::ConflictSet::explainInfeasibilityLeq(const HighsInt* inds,
                                                        const double* vals,
                                                        HighsInt len, double rhs,
-                                                       double minAct) {
+                                                       double minAct,
+                                                       double sideMagnitude) {
   if (minAct == -kHighsInf || std::abs(minAct) > kHighsInvMacheps) return false;
 
   HighsInt infeasible_pos = kHighsIInf;
@@ -3965,7 +3977,9 @@ bool HighsDomain::ConflictSet::explainInfeasibilityLeq(const HighsInt* inds,
   pdqsort(resolveBuffer.begin(), resolveBuffer.end());
 
   // compute the lower bound of M that is necessary
-  double Mlower = rhs + std::max(10.0, std::fabs(rhs)) * localdom.feastol();
+  double Mlower =
+      rhs + std::max(std::max(10.0, std::fabs(rhs)) * localdom.feastol(),
+                     kHighsTiny * sideMagnitude);
 
   return resolveLinearLeq(minAct, Mlower, vals);
 }
@@ -4014,9 +4028,10 @@ bool HighsDomain::ConflictSet::explainBoundChange(
 
       double maxAct = globaldom.getMaxActivity(rowIndex);
 
-      return explainBoundChangeGeq(currentFrontier, domchg, inds, vals, len,
-                                   localdom.mipsolver->rowLower(rowIndex),
-                                   maxAct);
+      return explainBoundChangeGeq(
+          currentFrontier, domchg, inds, vals, len,
+          localdom.mipsolver->rowLower(rowIndex), maxAct,
+          localdom.mipsolver->mipdata_->rowMagnitude[rowIndex]);
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.domchgreason_[domchg.pos].index;
@@ -4029,9 +4044,10 @@ bool HighsDomain::ConflictSet::explainBoundChange(
 
       double minAct = globaldom.getMinActivity(rowIndex);
 
-      return explainBoundChangeLeq(currentFrontier, domchg, inds, vals, len,
-                                   localdom.mipsolver->rowUpper(rowIndex),
-                                   minAct);
+      return explainBoundChangeLeq(
+          currentFrontier, domchg, inds, vals, len,
+          localdom.mipsolver->rowUpper(rowIndex), minAct, false,
+          localdom.mipsolver->mipdata_->rowMagnitude[rowIndex]);
     }
     case Reason::kObjective: {
       HighsInt len;

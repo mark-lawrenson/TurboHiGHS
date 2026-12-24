@@ -136,6 +136,9 @@ HighsTransformedLp::HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
 double HighsTransformedLp::computeLpRowTerms(HighsInt row) const {
   double terms = roundedTerms(1.0, lprelaxation.slackLower(row, globaldom_),
                               lprelaxation.slackUpper(row, globaldom_));
+  // a side of the model can be what is left of larger ones
+  if (row < lprelaxation.getNumModelRows())
+    terms += lprelaxation.getMipSolver().mipdata_->rowMagnitude[row];
   HighsInt len;
   const HighsInt* inds;
   const double* vals;

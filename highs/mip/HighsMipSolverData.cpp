@@ -1279,6 +1279,9 @@ void HighsMipSolverData::runSetup() {
   }
 #endif
 
+  // presolve sets these. without it, only the sides themselves are known
+  rowMagnitude.resize(mipsolver.numRow());
+
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());
   bool roundCoefs = false;
@@ -3200,6 +3203,9 @@ void HighsMipSolverData::setupDomainPropagation() {
                        ARindex_, ARvalue_);
 
   getPseudoCost() = HighsPseudocost(mipsolver);
+
+  // presolve sets these. without it, only the sides themselves are known
+  rowMagnitude.resize(mipsolver.numRow());
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());

@@ -3590,12 +3590,18 @@ TEST_CASE("merge-columns-model", "[highs_test_presolve]") {
   presolve::HighsColumnMerging merging(merged);
   REQUIRE(merging.findClasses(0.5, 1e-9));
   REQUIRE(merging.numClasses() == 6);
-  merging.mergeModel(merged);
+  // the largest sides that the rows had: those of the two kinds of items, then
+  // those of the bins
+  std::vector<double> row_magnitude = {5, 3, 1, 9, 2, 4, 10, 20, 30};
+  merging.mergeModel(merged, row_magnitude);
   presolve::HighsPostsolveStack stack;
   stack.initializeIndexMaps(lp.num_row_, lp.num_col_);
   merging.addReduction(stack);
   REQUIRE(merged.num_col_ == 9);
   REQUIRE(merged.num_row_ == 5);
+  // a row of items is multiplied by the number of items, and a merged row is as
+  // exact as the least exact one of its class
+  REQUIRE(row_magnitude == std::vector<double>{10, 36, 10, 20, 30});
   const std::vector<double> size = {2, 2, 2, 4, 4, 4};
   for (HighsInt col = 3; col < 9; col++) {
     REQUIRE(merged.integrality_[col] == HighsVarType::kInteger);

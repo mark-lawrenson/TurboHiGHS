@@ -1929,6 +1929,11 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
     auto checkRow = [&](double rhs, HighsInt direction) {
       if (direction * rhs == kHighsInf) return;
       rhs = direction * (rhs - offset);
+      // the largest side tells how large the rounding error of the sides is
+      const double error =
+          kHighsTiny *
+          std::max({1.0, std::fabs(rhs), mipsolver.mipdata_->rowMagnitude[i]});
+      double smallest = kHighsInf;
       inds.clear();
       vals.clear();
       complementation.clear();
@@ -1952,7 +1957,10 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
         // relaxed by the least value of its term, which can be large
         if (std::abs(val) < mipsolver.mipdata_->epsilon) continue;
 
-        if (globaldom.isBinary(col)) ++nbin;
+        if (globaldom.isBinary(col))
+          ++nbin;
+        else if (mipsolver.isColIntegral(col))
+          smallest = std::min(smallest, std::abs(val));
 
         vals.push_back(std::abs(val));
         inds.push_back(col);
@@ -1960,6 +1968,9 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
       }
 
       if (!freevar && nbin != 0) {
+        // a small coefficient magnifies that error, and the variable bound of
+        // an integer column must not lose an integer to it
+        if (error > mipsolver.mipdata_->feastol * smallest) rhs += error;
         extractCliques(mipsolver, inds, vals, complementation, rhs, nbin, perm,
                        clique, mipsolver.mipdata_->feastol);
         if (globaldom.infeasible()) return;

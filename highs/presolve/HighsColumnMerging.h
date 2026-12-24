@@ -52,8 +52,9 @@ class HighsColumnMerging {
   bool findClasses(double min_reduction, double small_matrix_value);
 
   /// replace the model, which must be the one that the classes were found for,
-  /// by the merged one
-  void mergeModel(HighsLp& lp);
+  /// by the merged one. row_magnitude has the largest side that each row has
+  /// had in presolve, and gets those of the merged rows
+  void mergeModel(HighsLp& lp, std::vector<double>& row_magnitude);
 
   /// register the classes for postsolve, once the model is merged
   void addReduction(HighsPostsolveStack& postsolve_stack) const;

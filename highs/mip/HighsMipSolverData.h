@@ -119,6 +119,9 @@ struct HighsMipSolverData {
   // for a continuous column, the largest factor by which a row magnifies an
   // error in its bounds when the row bounds an integer column, and at least 1
   std::vector<double> boundErrorFactor;
+  // The largest side that each row of the model has had in presolve. Sides can
+  // almost cancel, and then only this tells how large their rounding error is
+  std::vector<double> rowMagnitude;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;

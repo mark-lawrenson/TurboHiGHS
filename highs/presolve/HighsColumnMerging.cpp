@@ -603,7 +603,8 @@ bool HighsColumnMerging::findClasses(double min_reduction,
   return false;
 }
 
-void HighsColumnMerging::mergeModel(HighsLp& lp) {
+void HighsColumnMerging::mergeModel(HighsLp& lp,
+                                    std::vector<double>& row_magnitude) {
   assert(&lp == &lp_);
   const HighsInt num_cell = numCells();
   // columns that stay keep their order, and new ones come behind them
@@ -638,6 +639,14 @@ void HighsColumnMerging::mergeModel(HighsLp& lp) {
   std::vector<HighsInt> num_entry(num_cell, 0);
   std::vector<double> first_value(num_cell);
   std::vector<uint8_t> varies(num_cell, false);
+  // the rows of a class have the same sides, but these need not be equally
+  // exact
+  std::vector<double> cell_magnitude(num_cell, 0.0);
+  for (HighsInt row = 0; row != num_row_; ++row) {
+    double& magnitude = cell_magnitude[cell_[num_col_ + row]];
+    magnitude = std::max(magnitude, row_magnitude[row]);
+  }
+  row_magnitude.clear();
   new_row_index_.assign(num_row_, -1);
   for (HighsInt row = 0; row != num_row_; ++row) {
     const HighsInt row_cell = cell_[num_col_ + row];
@@ -687,6 +696,7 @@ void HighsColumnMerging::mergeModel(HighsLp& lp) {
     new_row_index_[row] = new_row;
     row_lower.push_back(lp.row_lower_[row] * scale);
     row_upper.push_back(lp.row_upper_[row] * scale);
+    row_magnitude.push_back(cell_magnitude[row_cell] * scale);
     if (!lp.row_names_.empty())
       row_names.push_back(std::move(lp.row_names_[row]));
   }

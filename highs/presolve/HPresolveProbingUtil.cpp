@@ -214,6 +214,7 @@ HPresolve::Result HPresolve::prepareProbing(
   }
 
   // prepare for domain propagation
+  mipsolver->mipdata_->rowMagnitude = rowMagnitude;
   mipsolver->mipdata_->setupDomainPropagation();
 
   domain.propagate();

@@ -4347,6 +4347,101 @@ TEST_CASE("side-error-of-new-bound", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("side-size-after-presolve", "[highs_test_mip_solver]") {
+  // min 9 z,  a + 6 b - 2 c - 5 d + 45280.045 f + 31285.849 g = 76565.894
+  // -4.08e-6 y - 133.824 b + 111.52 d <= -3.46640472
+  // y - 316167 a + 86008 b <= 849609,  9 c + 9 e - 2 z >= 0
+  // -4 a - e + 4 z >= 0,  -8 a + 7 e <= 0
+  // f and g are fixed at 1, and y = 849609 gives the optimum of 0. Presolve
+  // substitutes a, which leaves 3.16e-6 y + 6.27 b - 2 c - 5 d = 2.69. This
+  // side has the rounding error of the first ones, which is more than 1e-6 of a
+  // unit of y. Probing didn't know how large they had been, and moved the bound
+  // of y to 849610. The optimum became 9
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 6;
+  // y, a, b, c, d, e, z, f, g
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, 9, 0, 0};
+  lp.col_lower_ = {530982, 0, 0, 0, 0, 0, 0, 1, 1};
+  lp.col_upper_ = {1168236, 1, 1, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  lp.row_lower_ = {76565.894, -kHighsInf, -kHighsInf, 0, 0, -kHighsInf};
+  lp.row_upper_ = {76565.894, -3.46640472, 849609, kHighsInf, kHighsInf, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 9, 12, 15, 18, 20};
+  lp.a_matrix_.index_ = {1, 2, 3, 4, 7, 8, 0, 2, 4, 0,
+                         1, 2, 3, 5, 6, 1, 5, 6, 1, 5};
+  lp.a_matrix_.value_ = {1,         6,        -2,       -5,     45280.045,
+                         31285.849, -4.08e-6, -133.824, 111.52, 1,
+                         -316167,   86008,    9,        9,      -2,
+                         -4,        -1,       4,        -8,     7};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("row-with-side-error-is-not-infeasible", "[highs_test_mip_solver]") {
+  // min 0,  0.65 d = 524.615,  -3 b - 5 c + 280 d - 2 e = 225149.8
+  // -740 e + 0.005 f = -303103.991,  -8 c - 390 f - 970 g = -17208
+  // 0.31 a + 6.203 g - 0.17 h = 105.281,  480 a + 3 f - 3 g >= -45.6
+  // a = 0, b = 3, c = 2, d = 807.1, e = 409.6, f = 1.8, g = 17, h = 1 is
+  // feasible. Each equation gives another column its value, and its rounding
+  // error grows on the way. Presolve leaves
+  //   48.4765 a - 26.583911 h = -26.583391
+  // which this point misses by 5e-4. That is less than the rounding error of
+  // the side, but propagation took the row as infeasible
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  // a, b, c, d, e, f, g, h
+  lp.col_cost_.assign(8, 0);
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1, 5, 5, 1000, 1000, 100, 100, 10};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 2, 7})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {524.615, 225149.8, -303103.991, -17208, 105.281, -45.6};
+  lp.row_upper_ = {524.615, 225149.8, -303103.991, -17208, 105.281, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 5, 7, 10, 13, 16};
+  lp.a_matrix_.index_ = {3, 1, 2, 3, 4, 4, 5, 2, 5, 6, 0, 6, 7, 0, 5, 6};
+  lp.a_matrix_.value_ = {0.65, -3,   -5,   280,   -2,    -740, 0.005, -8,
+                         -390, -970, 0.31, 6.203, -0.17, 480,  3,     -3};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("cut-of-row-with-large-side-before-presolve",
+          "[highs_test_mip_solver]") {
+  // min y - 18 u + 8 r + 6 t
+  // 0.0001861 x + 3 a + 4 b - c = 51.4449257
+  // -0.0059012004 x - 94.992 a - 126.656 b + 31.664 c + 0.718 u
+  //     <= -1629.7741349748
+  // 0.0008222 y - r + 2 s + 75585.933 f + 46577.35 g = 122326.1262876
+  // -0.0276628392 y + 33.636 r - 67.272 s - 1.099 t <= -5478.8466062736
+  // f and g are fixed at 1, which leaves a side of 162.8 in the third row with
+  // the rounding error of one of 122326. The optimum is 198040, with
+  // x = 276437, u = 1 and y = 198058. A cut took this side for exact and cut
+  // the optimum off, which became 198046
+  HighsLp lp;
+  lp.num_col_ = 11;
+  lp.num_row_ = 4;
+  // x, a, b, c, u, y, r, s, t, f, g
+  lp.col_cost_ = {0, 0, 0, 0, -18, 1, 8, 0, 6, 0, 0};
+  lp.col_lower_ = {217821, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1};
+  lp.col_upper_ = {335053, 1, 1, 1, 1, 396115, 3, 3, 1, 1, 1};
+  lp.integrality_.assign(11, HighsVarType::kInteger);
+  lp.row_lower_ = {51.4449257, -kHighsInf, 122326.1262876, -kHighsInf};
+  lp.row_upper_ = {51.4449257, -1629.7741349748, 122326.1262876,
+                   -5478.8466062736};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 9, 14, 18};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 5, 6, 7, 8};
+  lp.a_matrix_.value_ = {
+      0.0001861, 3,        4,         -1,       -0.0059012004,
+      -94.992,   -126.656, 31.664,    0.718,    0.0008222,
+      -1,        2,        75585.933, 46577.35, -0.0276628392,
+      33.636,    -67.272,  -1.099};
+  checkOptimumOfPresolve(lp, 198040);
+}
+
 TEST_CASE("doubleton-equation-magnifies-side-error",
           "[highs_test_mip_solver]") {
   // min 5 c,  -3.4375 a + 2.5 b - 57.50000007 c + 46.25 d = 267.8125

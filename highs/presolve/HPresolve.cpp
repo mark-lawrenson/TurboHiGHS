@@ -143,6 +143,14 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(implRowDualSourceByCol, model->num_col_)) return false;
     // the initial sweep has set the values of the rows that it leaves
     if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
+    // after a restart, the rows of the model come first and the cuts follow. the
+    // model has fewer rows than before if the LP was refused
+    if (mipsolver != nullptr) {
+      const std::vector<double>& previous = mipsolver->mipdata_->rowMagnitude;
+      std::copy_n(previous.begin(),
+                  std::min(previous.size(), rowMagnitude.size()),
+                  rowMagnitude.begin());
+    }
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
     if (!okResize(implRowDualLower, model->num_row_, -kHighsInf)) return false;
@@ -1447,7 +1455,7 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   const HighsInt num_row = model->num_row_;
   HighsColumnMerging merging(*model);
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
-  merging.mergeModel(*model);
+  merging.mergeModel(*model, rowMagnitude);
   merging.addReduction(postsolve_stack);
   rebuildMipData(postsolve_stack, merging.newColIndex(), merging.newRowIndex());
   mipsolver->mipdata_->debugSolution.shrink(merging.newColIndex());
@@ -5265,10 +5273,19 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
       cutvals.push_back(Avalue[j]);
     }
 
+    // the cut pool does not know how large the side has been. a cut is
+    // redundant, so its side can have room for its rounding error, which a
+    // small coefficient would magnify in the bound of an integer column
+    double rhs = model->row_upper_[i];
+    if (std::any_of(rowpositions.begin(), rowpositions.end(), [&](HighsInt j) {
+          return model->integrality_[Acol[j]] != HighsVarType::kContinuous &&
+                 sideError(i) > primal_feastol * std::abs(Avalue[j]);
+        }))
+      rhs += sideError(i);
+
     if (mipsolver != nullptr) {
       mipsolver->mipdata_->getCutPool().addCut(
-          *mipsolver, cutinds.data(), cutvals.data(), cutinds.size(),
-          model->row_upper_[i],
+          *mipsolver, cutinds.data(), cutvals.data(), cutinds.size(), rhs,
           rowsizeInteger[i] + rowsizeImplInt[i] == rowsize[i] &&
               rowCoefficientsIntegral(i, 1.0),
           true, false, false);
@@ -5298,9 +5315,11 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     if (newRowIndex[i] == -1 || newRowIndex[i] == i) continue;
     model->row_lower_[newRowIndex[i]] = model->row_lower_[i];
     model->row_upper_[newRowIndex[i]] = model->row_upper_[i];
+    rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
   }
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
+  rowMagnitude.resize(model->num_row_);
   model->row_names_.resize(model->num_row_);
 
   for (size_t i = 0; i < Avalue.size(); ++i) {
@@ -5409,6 +5428,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
         mipsolver->mipdata_->getConflictPool());
 
     if (mipsolver->mipdata_->numRestarts != 0) moveCutsToPool(postsolve_stack);
+    mipsolver->mipdata_->rowMagnitude = rowMagnitude;
   }
 
   // Possibly populate the model matrix from the presolve matrix data

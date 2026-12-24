@@ -131,10 +131,12 @@ class HighsDomain {
                                       HighsInt len);
 
     bool explainInfeasibilityLeq(const HighsInt* inds, const double* vals,
-                                 HighsInt len, double rhs, double minActivity);
+                                 HighsInt len, double rhs, double minActivity,
+                                 double sideMagnitude = 0.0);
 
     bool explainInfeasibilityGeq(const HighsInt* inds, const double* vals,
-                                 HighsInt len, double rhs, double maxActivity);
+                                 HighsInt len, double rhs, double maxActivity,
+                                 double sideMagnitude = 0.0);
 
     bool explainBoundChange(const std::set<LocalDomChg>& currentFrontier,
                             LocalDomChg domchg);
@@ -151,12 +153,13 @@ class HighsDomain {
     bool explainBoundChangeLeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
-                               double minActivity, bool isConflictCut = false);
+                               double minActivity, bool isConflictCut = false,
+                               double sideMagnitude = 0.0);
 
     bool explainBoundChangeGeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
-                               double maxActivity);
+                               double maxActivity, double sideMagnitude = 0.0);
 
     bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals);
 
@@ -663,8 +666,8 @@ class HighsDomain {
   double rowRoundingError(HighsInt row, bool minActivity) const;
 
   // How far to widen the bound of a column that is derived from a row, because
-  // of the rounding errors of the side and the activity. Zero if they do not
-  // matter
+  // of the rounding errors of the side and the activity. side is the
+  // largest that the row has had, if that is known. Zero if they do not matter
   double boundError(HighsInt col, double side, const HighsCDouble& activity,
                     double val, bool isConflictCut = false) const;
 
@@ -693,13 +696,14 @@ class HighsDomain {
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
                              const HighsCDouble& minactivity, HighsInt ninfmin,
-                             HighsDomainChange* boundchgs,
-                             bool isConflictCut) const;
+                             HighsDomainChange* boundchgs, bool isConflictCut,
+                             double sideMagnitude = 0.0) const;
 
   HighsInt propagateRowLower(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rlower,
                              const HighsCDouble& maxactivity, HighsInt ninfmax,
-                             HighsDomainChange* boundchgs) const;
+                             HighsDomainChange* boundchgs,
+                             double sideMagnitude = 0.0) const;
 
   const std::vector<HighsInt>& getChangedCols() const { return changedcols_; }
 
