@@ -65,7 +65,8 @@ class HighsRoundEnd {
     }
     ~Participation() {
       current() = nullptr;
-      roundEnd_.finish(worker_, HighsWorkClock::read());
+      roundEnd_.finish(worker_, HighsWorkClock::read(),
+                       HighsWorkClock::readAlone());
     }
     Participation(const Participation&) = delete;
     Participation& operator=(const Participation&) = delete;
@@ -81,17 +82,21 @@ class HighsRoundEnd {
   // of its search. Nothing happens on a thread that has no part in a round.
   static void publishWorkClock() {
     if (const Participation* part = current())
-      part->roundEnd_.publish(part->worker_, HighsWorkClock::read());
+      part->roundEnd_.publish(part->worker_, HighsWorkClock::read(),
+                              HighsWorkClock::readAlone());
   }
 
-  // Publishes that the worker's clock has reached the given value
-  void publish(HighsInt worker, int64_t clock) {
+  // Publishes that the worker's clock has reached the given value, and how much
+  // of that it had to do alone
+  void publish(HighsInt worker, int64_t clock, int64_t alone) {
+    slots_[worker].alone.store(alone);
     slots_[worker].clock.store(clock);
     wakeSleepers();
   }
 
   // Publishes that the worker has finished at the given clock
-  void finish(HighsInt worker, int64_t clock) {
+  void finish(HighsInt worker, int64_t clock, int64_t alone) {
+    slots_[worker].alone.store(alone);
     slots_[worker].finish.store(clock);
     wakeSleepers();
     if (longest() < 0) return;
@@ -100,29 +105,28 @@ class HighsRoundEnd {
     over_.notify_all();
   }
 
-  // The clock at which a worker finished, once it has, and 0 for a task
-  // without a worker
+  // What a worker that has finished had to do alone, and 0 for a task without a
+  // worker. This is how long it was busy, for those who count on the time that
+  // is left, and so are the next two
   int64_t finishOf(HighsInt task) const {
-    return task < numWorkers_ ? slots_[task].finish.load() : 0;
+    return task < numWorkers_ ? slots_[task].alone.load() : 0;
   }
 
-  // The clock at which the longest worker finished, or -1 before all have
+  // That of the worker who was busy for longest, or -1 before all have finished
   int64_t longest() const {
     int64_t longest = 0;
     for (HighsInt i = 0; i < numWorkers_; ++i) {
-      const int64_t finish = slots_[i].finish.load();
-      if (finish < 0) return -1;
-      longest = std::max(longest, finish);
+      if (slots_[i].finish.load() < 0) return -1;
+      longest = std::max(longest, slots_[i].alone.load());
     }
     return longest;
   }
 
-  // The furthest clock that a worker has published
+  // The most that a worker has published so far
   int64_t furthest() const {
     int64_t furthest = 0;
     for (HighsInt i = 0; i < numWorkers_; ++i)
-      furthest =
-          std::max({furthest, slots_[i].clock.load(), slots_[i].finish.load()});
+      furthest = std::max(furthest, slots_[i].alone.load());
     return furthest;
   }
 
@@ -162,8 +166,9 @@ class HighsRoundEnd {
   struct Slot {
     std::atomic<int64_t> clock{0};
     std::atomic<int64_t> finish{-1};
+    std::atomic<int64_t> alone{0};
     char padding[HighsSchedulerConstants::kCacheLineSize -
-                 2 * sizeof(std::atomic<int64_t>)];
+                 3 * sizeof(std::atomic<int64_t>)];
   };
 
   Answer query(HighsInt worker, int64_t stamp) const {

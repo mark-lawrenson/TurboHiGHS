@@ -855,7 +855,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           if (submip) return processWorkerNodes(i);
           HighsWorkClock::Scope clock;
           processWorkerNodes(i);
-          finish[i] = HighsWorkClock::read();
+          finish[i] = HighsWorkClock::readAlone();
         },
         true, false, indices);
     if (helpers) helpers->endRound();

@@ -68,7 +68,10 @@ class HighsTrialHelpers {
 
   // On the main thread, before a round in which this many threads have no
   // worker, and after it
-  void beginRound(int num) { free_.store(enabled_ ? num : 0); }
+  void beginRound(int num) {
+    any_all_round_ = num > 0;
+    free_.store(enabled_ ? num : 0);
+  }
   void endRound() { beginRound(0); }
   // A worker has finished, or a task that took a thread
   void release(int num) {
@@ -81,6 +84,7 @@ class HighsTrialHelpers {
     return false;
   }
   bool any() const { return free_.load(std::memory_order_relaxed) > 0; }
+  bool anyAllRound() const { return any_all_round_; }
 
   std::unique_ptr<Helper>& ofThisThread() {
     return helpers_[highs::parallel::thread_num()];
@@ -88,6 +92,7 @@ class HighsTrialHelpers {
 
  private:
   std::atomic<int> free_{0};
+  bool any_all_round_ = false;
   std::vector<std::unique_ptr<Helper>> helpers_;
   const bool enabled_;
 };
@@ -290,6 +295,14 @@ class HighsTrialsAhead {
   // The search has no use for a trial any more
   static void give(Trial& trial) { trial.state.store(Trial::kFree); }
 
+  // The search has the result of a trial, which was counted with this work,
+  // whoever has solved it. If a thread had no worker for all of the round, it
+  // could have been another thread, but for the first trial of a call
+  void counted(int64_t work) {
+    if (num_trials_++ > 0 && helpers_.anyAllRound())
+      HighsWorkClock::share(work - work / 4);
+  }
+
   // How long the search has solved an LP of its own
   void timed(double seconds) {
     seconds_ = seconds_ < 0 ? seconds : 0.9 * seconds_ + 0.1 * seconds;
@@ -364,6 +377,7 @@ class HighsTrialsAhead {
     call_ = nextCall();
     deque_ = HighsTaskExecutor::getThisWorkerDeque();
     head_ = deque_->getCurrentHead();
+    num_trials_ = 0;
     over_.store(false);
     frozen_.store(false);
     node_state_.store(kMissing);
@@ -523,6 +537,7 @@ class HighsTrialsAhead {
   HighsSplitDeque* deque_ = nullptr;
   int head_ = 0;
   int num_tasks_ = 0;    // spawned in this call
+  int num_trials_ = 0;   // that the search has the results of
   bool usable_ = false;  // no reason has come up to stop
   double seconds_ = -1;  // of an LP of its own, on average
   // Of the call, set before any other thread reads them

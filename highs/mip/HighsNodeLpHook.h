@@ -633,6 +633,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   int status = nodelp::kFail;
   bool ok = true;
   bool taken = false;
+  const int64_t work0 = HighsWorkClock::read();
   const auto began = std::chrono::steady_clock::now();
   if (!fixed) K.sorted = 0;  // the next trials start somewhere else
   if (live && !fixed && flags_ == now_) {
@@ -706,6 +707,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     ahead->timed(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - began)
             .count());
+  if (ahead && ok) ahead->counted(HighsWorkClock::read() - work0);
   // The kernel has invalidated what the simplex solver knew about the basis
   highs.ekk_instance_.updateStatus(LpAction::kNewBasis);
   if (!ok) {

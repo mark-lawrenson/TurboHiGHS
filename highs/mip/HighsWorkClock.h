@@ -21,6 +21,7 @@
 class HighsWorkClock {
   struct Clock {
     int64_t work;
+    int64_t shared;
     bool lane;
   };
 
@@ -56,14 +57,21 @@ class HighsWorkClock {
   // Work that another clock has read, see above
   static void addRead(int64_t work) { clock().work += work; }
 
+  // Threads without a worker could have done this much of the counted work,
+  // which is a matter of the work alone and not of who did it
+  static void share(int64_t work) { clock().shared += work; }
+
+  // The work less what others could have done: what this thread is likely to
+  // take in seconds
+  static int64_t readAlone() { return clock().work - clock().shared; }
+
   // The clock starts at zero for a worker of a parallel round. A thread that
   // waits inside a worker may start another one on top of it, so the clock is
   // set back afterwards.
   class Scope {
    public:
     explicit Scope(bool lane = false) : outer_(clock()) {
-      clock().work = 0;
-      clock().lane = lane;
+      clock() = {0, 0, lane};
     }
     ~Scope() { clock() = outer_; }
     Scope(const Scope&) = delete;
@@ -75,7 +83,7 @@ class HighsWorkClock {
 
  private:
   static Clock& clock() {
-    static thread_local Clock clock = {0, false};
+    static thread_local Clock clock = {0, 0, false};
     return clock;
   }
 
