@@ -4442,6 +4442,33 @@ TEST_CASE("cut-of-row-with-large-side-before-presolve",
   checkOptimumOfPresolve(lp, 198040);
 }
 
+TEST_CASE("simple-probing-with-bound-off-its-row", "[highs_test_mip_solver]") {
+  // min 9 b1 + b3
+  // 2.531847 b1 + 1.371123 b2 + x = 2.845547,  b2 + b3 >= 1
+  // -8.45e-6 y + 31.582 x <= 40.802358768,  -20000 b1 + y + 1000 b3 <= 682000
+  // The optimum is 0, with b2 = 1, x = 1.474424 and y = 682000. The upper bound
+  // of x is 5e-10 above that value. Presolve sees that b1 = 0 puts x at its
+  // upper bound, and used that bound as the value. The second row then asked
+  // for y = 682000.002, which was rounded to 682001. The optimum became 10
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  // b1, b2, y, b3, x
+  lp.col_cost_ = {9, 0, 0, 1, 0};
+  lp.col_lower_ = {0, 0, 600000, 0, 0.3137};
+  lp.col_upper_ = {1, 1, 700000, 1, 1.4744240005};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {2.845547, -kHighsInf, -kHighsInf, 1};
+  lp.row_upper_ = {2.845547, 40.802358768, 682000, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 8, 10};
+  lp.a_matrix_.index_ = {0, 1, 4, 2, 4, 0, 2, 3, 1, 3};
+  lp.a_matrix_.value_ = {2.531847, 1.371123, 1,    -8.45e-6, 31.582,
+                         -20000,   1,        1000, 1,        1};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("doubleton-equation-magnifies-side-error",
           "[highs_test_mip_solver]") {
   // min 5 c,  -3.4375 a + 2.5 b - 57.50000007 c + 46.25 d = 267.8125

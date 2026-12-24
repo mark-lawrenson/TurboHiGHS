@@ -554,7 +554,12 @@ class HPresolve {
   // to the other rows of the column. val is the coefficient of the column in
   // the row
   void passOnSideError(HighsInt row, HighsInt col, double val) {
-    const double magnitude = sideMagnitude(row) / val;
+    passOnMagnitude(col, sideMagnitude(row) / val);
+  }
+
+  // the value of column col can be off by the rounding error of a number of
+  // this magnitude. the rows of the column get as much room
+  void passOnMagnitude(HighsInt col, double magnitude) {
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
       increaseRowMagnitude(nonzero.index(), nonzero.value() * magnitude);
   }

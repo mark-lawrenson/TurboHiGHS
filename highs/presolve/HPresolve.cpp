@@ -3261,6 +3261,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           }
         }
 
+        double miss = 0.0;
         if (binCol != -1) {
           // the row does not fix a column whose coefficient is tiny, or not
           // much larger than what the two tests above let the row miss
@@ -3269,10 +3270,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             if (model->col_lower_[nonz.index()] !=
                 model->col_upper_[nonz.index()])
               minCoef = std::min(minCoef, std::abs(nonz.value()));
-          const double miss =
-              std::abs(impliedRowLower + impliedRowUpper - 2 * rowUpper) +
-              std::abs(std::abs(binCoef) -
-                       std::abs(impliedRowUpper - rowUpper));
+          miss = std::abs(impliedRowLower + impliedRowUpper - 2 * rowUpper) +
+                 std::abs(std::abs(binCoef) -
+                          std::abs(impliedRowUpper - rowUpper));
           if (isTinyInRow(row, minCoef) || miss > primal_feastol * minCoef)
             binCol = -1;
         }
@@ -3323,6 +3323,11 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               HPRESOLVE_CHECKED_CALL(removeFixedCol(col));
               continue;
             }
+
+            // the column gets the values of its bounds, but the row can ask
+            // for values that differ from them by the miss
+            if (model->integrality_[col] == HighsVarType::kContinuous)
+              passOnMagnitude(col, miss / (kHighsTiny * Avalue[rowiter]));
 
             auto remDoubletonEq = [&](HighsInt col, HighsInt binCol,
                                       HighsInt direction, double lower,
