@@ -25,6 +25,7 @@ struct HighsCutSet;
 class HighsPseudocost;
 class HighsMipWorker;
 struct NodeLpHook;
+class HighsTrialsAhead;
 
 class HighsLpRelaxation {
  public:
@@ -146,6 +147,8 @@ class HighsLpRelaxation {
   // Whether the kernel starts from its snapshot of the basis alone, so that the
   // LP does not depend on those that were solved since
   bool fixedNodeLpStart = false;
+  // during a call of strong branching for which threads can solve LPs ahead
+  HighsTrialsAhead* trialsAhead = nullptr;
   bool solveNodeLp();
   // Whether removeWorkerSpecificRows has left this LP, or the LP that this is a
   // copy of, unsolved. The worker of the LP itself solves it when it installs
@@ -309,6 +312,8 @@ class HighsLpRelaxation {
   };
 
   Playground playground() { return Playground(this); }
+
+  void setTrialsAhead(HighsTrialsAhead* ahead) { trialsAhead = ahead; }
 
   // To be called once a playground is gone: if its iterate was not restored,
   // the LP solver has no valid one

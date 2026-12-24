@@ -15,6 +15,7 @@
 #include "mip/HighsDomainChange.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsRoundEnd.h"
+#include "mip/HighsTrialsAhead.h"
 #include "mip/HighsWorkClock.h"
 #include "util/HighsIntegers.h"
 
@@ -80,6 +81,18 @@ bool HighsSearch::orbitsValidInChildNode(
     return true;
 
   return false;
+}
+
+void HighsSearch::applyBranch(HighsDomain& domain,
+                              const HighsDomainChange& branch,
+                              const StabilizerOrbits* orbits) const {
+  domain.changeBound(branch);
+  domain.propagate();
+  if (domain.infeasible()) return;
+  if (orbits)
+    orbits->orbitalFixing(domain);
+  else
+    getSymmetries().propagateOrbitopes(domain);
 }
 
 double HighsSearch::getCutoffBound() const {
@@ -481,6 +494,48 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
   HighsLpRelaxation::Playground playground = lp->playground();
 
+  if (!trialsAhead && mipsolver.mipdata_->trialHelpers)
+    trialsAhead = std::make_shared<HighsTrialsAhead>(
+        mipsolver.mipdata_->mipsolver, *mipsolver.mipdata_->trialHelpers);
+  const std::shared_ptr<const StabilizerOrbits> orbits =
+      nodestack.back().stabilizerOrbits;
+  // Ends before the playground solves the LP of the node again
+  const HighsTrialsAhead::Call ahead(
+      trialsAhead.get(), *lp, localdom,
+      [this, orbits](HighsDomain& domain,
+                     const HighsTrialsAhead::Trial& trial) {
+        applyBranch(domain, trial.branch,
+                    trial.orbital_fixing ? orbits.get() : nullptr);
+      });
+  // Asks for the trials that this loop comes to if the next one has no effect
+  // on other scores: every side without a score, in the order of
+  // selectBestScore, which takes the first candidate that has one
+  auto askAhead = [&](HighsInt candidate, bool upbranch) {
+    if (!trialsAhead || !trialsAhead->hasRoom()) return;
+    for (HighsInt k : evalqueue) {
+      const bool up = upscore[k] == kHighsInf;
+      const bool down = downscore[k] == kHighsInf;
+      if (!(up || down) || upscore[k] <= minScore || downscore[k] <= minScore)
+        continue;
+      const HighsInt col = fracints[k].first;
+      const bool downFirst =
+          down && (!up || pseudocost.getAvgInferencesDown(col) >=
+                              pseudocost.getAvgInferencesUp(col));
+      for (const bool upside : {!downFirst, downFirst}) {
+        if (!(upside ? up : down) || (k == candidate && upside == upbranch))
+          continue;
+        const double fracval = fracints[k].second;
+        const HighsDomainChange branch =
+            upside ? HighsDomainChange{std::ceil(fracval), col,
+                                       HighsBoundType::kLower}
+                   : HighsDomainChange{std::floor(fracval), col,
+                                       HighsBoundType::kUpper};
+        if (!trialsAhead->ask(branch, orbits && orbitsValidInChildNode(branch)))
+          return;
+      }
+    }
+  };
+
   while (true) {
     bool mustStop =
         getStrongBranchingLpIterations() >= maxSbIters || checkLimits();
@@ -501,6 +556,12 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     double upval = std::ceil(fracval);
     double downval = std::floor(fracval);
 
+    auto learnConflict = [&]() {
+      if (trialsAhead) trialsAhead->poolsChange();
+      localdom.conflictAnalysis(getConflictPool(), mipworker.getGlobalDomain(),
+                                pseudocost);
+    };
+
     auto analyzeSolution = [&](double objdelta,
                                const std::vector<double>& sol) {
       size_t numChangedCols = localdom.getChangedCols().size();
@@ -517,16 +578,14 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             localdom.changeBound(HighsBoundType::kUpper, fracints[k].first,
                                  otherdownval);
             if (localdom.infeasible()) {
-              localdom.conflictAnalysis(
-                  getConflictPool(), mipworker.getGlobalDomain(), pseudocost);
+              learnConflict();
               localdom.backtrack();
               localdom.clearChangedCols(numChangedCols);
               continue;
             }
             localdom.propagate();
             if (localdom.infeasible()) {
-              localdom.conflictAnalysis(
-                  getConflictPool(), mipworker.getGlobalDomain(), pseudocost);
+              learnConflict();
               localdom.backtrack();
               localdom.clearChangedCols(numChangedCols);
               continue;
@@ -569,16 +628,14 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                                  otherupval);
 
             if (localdom.infeasible()) {
-              localdom.conflictAnalysis(
-                  getConflictPool(), mipworker.getGlobalDomain(), pseudocost);
+              learnConflict();
               localdom.backtrack();
               localdom.clearChangedCols(numChangedCols);
               continue;
             }
             localdom.propagate();
             if (localdom.infeasible()) {
-              localdom.conflictAnalysis(
-                  getConflictPool(), mipworker.getGlobalDomain(), pseudocost);
+              learnConflict();
               localdom.backtrack();
               localdom.clearChangedCols(numChangedCols);
               continue;
@@ -636,22 +693,13 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       double boundval = upbranch ? upval : downval;
       HighsDomainChange domchg{boundval, col, boundtype};
 
-      bool orbitalFixing =
-          nodestack.back().stabilizerOrbits && orbitsValidInChildNode(domchg);
-      localdom.changeBound(domchg);
-      localdom.propagate();
-
-      if (!localdom.infeasible()) {
-        if (orbitalFixing)
-          nodestack.back().stabilizerOrbits->orbitalFixing(localdom);
-        else
-          getSymmetries().propagateOrbitopes(localdom);
-      }
+      applyBranch(
+          localdom, domchg,
+          orbits && orbitsValidInChildNode(domchg) ? orbits.get() : nullptr);
 
       inferences += localdom.getDomainChangeStack().size();
       if (localdom.infeasible()) {
-        localdom.conflictAnalysis(getConflictPool(),
-                                  mipworker.getGlobalDomain(), pseudocost);
+        learnConflict();
         pseudocost.addCutoffObservation(col, upbranch);
         localdom.backtrack();
         localdom.clearChangedCols();
@@ -686,6 +734,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
       pseudocost.addInferenceObservation(col, inferences, upbranch);
 
+      if (trialsAhead) trialsAhead->setNext(domchg);
       int64_t numiters = lp->getNumLpIterations();
       HighsLpRelaxation::Status status = playground.solveLp(localdom);
       numiters = lp->getNumLpIterations() - numiters;
@@ -717,6 +766,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
         if (lp->unscaledPrimalFeasible(status) && integerfeasible) {
           double cutoffbnd = getCutoffBound();
+          if (trialsAhead) trialsAhead->poolsChange();
           addIncumbent(lp->getLpSolver().getSolution().col_value, solobj,
                        inheuristic ? kSolutionSourceHeuristic
                                    : kSolutionSourceBranching);
@@ -733,6 +783,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             downbound[candidate] = solbound;
           }
           if (solbound > mipworker.getOptimalityLimit()) {
+            if (trialsAhead) trialsAhead->poolsChange();
             addBoundExceedingConflict();
 
             bool pruned = solbound > getCutoffBound();
@@ -756,6 +807,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
             return true;
           }
         } else if (solobj > getCutoffBound()) {
+          if (trialsAhead) trialsAhead->poolsChange();
           addBoundExceedingConflict();
           localdom.propagate();
           bool infeas = localdom.infeasible();
@@ -778,6 +830,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       } else if (status == HighsLpRelaxation::Status::kInfeasible) {
         mipsolver.mipdata_->debugSolution.nodePruned(localdom,
                                                      getCutoffBound());
+        if (trialsAhead) trialsAhead->poolsChange();
         addInfeasibleConflict();
         pseudocost.addCutoffObservation(col, upbranch);
         localdom.backtrack();
@@ -812,22 +865,15 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       return false;
     };
 
-    if (!downscorereliable[candidate] &&
+    const bool downbranch =
+        !downscorereliable[candidate] &&
         (upscorereliable[candidate] ||
          std::make_pair(downscore[candidate],
                         pseudocost.getAvgInferencesDown(col)) >=
              std::make_pair(upscore[candidate],
-                            pseudocost.getAvgInferencesUp(col)))) {
-      // evaluate down branch
-      // if (!mipsolver.submip)
-      //   printf("down eval col=%d fracval=%g\n", col, fracval);
-      if (strongBranch(false)) return -1;
-    } else {
-      // if (!mipsolver.submip)
-      //  printf("up eval col=%d fracval=%g\n", col, fracval);
-      // evaluate up branch
-      if (strongBranch(true)) return -1;
-    }
+                            pseudocost.getAvgInferencesUp(col)));
+    askAhead(candidate, !downbranch);
+    if (strongBranch(!downbranch)) return -1;
   }
 }
 

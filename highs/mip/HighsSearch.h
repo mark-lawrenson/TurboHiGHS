@@ -28,6 +28,7 @@ class HighsMipSolver;
 class HighsMipWorker;
 class HighsImplications;
 class HighsCliqueTable;
+class HighsTrialsAhead;
 
 class HighsSearch {
  public:
@@ -147,6 +148,8 @@ class HighsSearch {
   } strip;
   StabilizerOrbitWorkspace stabilizerOrbitWorkspace;
   HighsHashTable<HighsInt, int> reliableatnode;
+  // Trials of selectBranchingCandidate that threads without a worker solve
+  std::shared_ptr<HighsTrialsAhead> trialsAhead;
 
   // add the proof of the last infeasible LP to the strip, and return whether
   // the strip has no integral point
@@ -174,6 +177,12 @@ class HighsSearch {
   }
 
   bool orbitsValidInChildNode(const HighsDomainChange& branchChg) const;
+
+  // Changes a bound of a copy of the node's domain as the search does for a
+  // branch, and propagates it. The orbits are those of the node if they are
+  // valid in this child, else null
+  void applyBranch(HighsDomain& domain, const HighsDomainChange& branch,
+                   const StabilizerOrbits* orbits) const;
 
   void openChildNode(HighsInt col, double boundval, double branchpoint,
                      HighsBoundType boundtype);

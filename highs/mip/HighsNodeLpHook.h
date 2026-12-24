@@ -22,6 +22,7 @@
 #define HIGHS_NODE_LP_HOOK_H_
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include "Highs.h"
 #include "mip/HighsNodeLp.h"
 #include "mip/HighsNodeLpRows.h"
+#include "mip/HighsTrialsAhead.h"
 #include "util/HighsCDouble.h"
 
 #ifdef HIGHS_NODE_LP_STATS
@@ -75,9 +77,9 @@ struct NodeLpHook {
   // Returns false if HiGHS has to solve this LP. If branching is true, the
   // final basis is not worth a snapshot. If fixed is true, the LP starts from
   // the snapshot of its basis, and nothing that was solved since that was taken
-  // changes the result
+  // changes the result. Then other threads can have solved it ahead
   bool solve(Highs& highs, int64_t lp_version, bool branching,
-             bool fixed = false);
+             bool fixed = false, HighsTrialsAhead* ahead = nullptr);
 
  private:
   enum class Certificate { kOk, kPrimal, kDual, kGap, kBound, kRay, kBasis };
@@ -94,6 +96,9 @@ struct NodeLpHook {
   double objective_ = 0;
 
   void load(const HighsLp& lp);
+  bool takeAhead(const Highs& highs, HighsTrialsAhead& ahead, int64_t serial,
+                 HighsInt limit, bool branching, int& status);
+  bool drifted() const;
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
   Certificate certify(const Highs& highs, int status, bool branching);
   static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
@@ -539,8 +544,45 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   return Certificate::kOk;
 }
 
+// Whether the kernel's own row activities say that its factor is not good any
+// more. Those of the certificate are from the matrix
+inline bool NodeLpHook::drifted() const {
+  uint64_t far = 0;
+  for (HighsInt i = 0; i < K.m; i++)
+    far |= mask(std::fabs(row_activity_[i] - K.ox[K.n + i]) > 1e-7);
+  return far != 0;
+}
+
+// Takes the result of another thread for the LP that would start from the
+// snapshot with this serial, if there is one and it passes. K would have ended
+// with the same bits, and would have counted the same work
+inline bool NodeLpHook::takeAhead(const Highs& highs, HighsTrialsAhead& ahead,
+                                  const int64_t serial, const HighsInt limit,
+                                  const bool branching, int& status) {
+  HighsTrialsAhead::Trial* const trial =
+      ahead.take(serial, highs.model_.lp_, K.cutoff, limit);
+  if (!trial) return false;
+  K.ox.swap(trial->value);
+  K.od.swap(trial->dual);
+  K.ray.swap(trial->ray);
+  K.rayUnit = trial->ray_unit;
+  claim_.resize(trial->basis.size());
+  std::memcpy(claim_.data(), trial->basis.data(), trial->basis.size());
+  status = trial->status;
+  const int64_t iterations = trial->iterations;
+  const int64_t work = trial->work;
+  HighsTrialsAhead::give(*trial);
+  if (certify(highs, status, branching) != Certificate::kOk ||
+      (status == nodelp::kOpt && drifted()))
+    return false;
+  K.its += iterations;
+  HighsWorkClock::addRead(work);
+  return true;
+}
+
 inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
-                              const bool branching, const bool fixed) {
+                              const bool branching, const bool fixed,
+                              HighsTrialsAhead* ahead) {
   HighsLp& lp = highs.model_.lp_;
   HighsBasis& basis = highs.basis_;
   const HighsInt n = lp.num_col_;
@@ -574,6 +616,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   if (version != lp_version || K.n != n || K.m != m ||
       (std::memcmp(cost_.data(), lp.col_cost_.data(), n * sizeof(double)) &&
        cost_ != lp.col_cost_)) {
+    if (ahead) ahead->lpChanges();
     load(lp);
     HighsWorkClock::add(HighsWorkClock::kNodeLpLoadEntry,
                         int64_t{n} + m + lp.a_matrix_.numNz());
@@ -585,7 +628,12 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
                  ? highs.options_.objective_bound
                  : nodelp::INF;
   const int64_t iteration0 = K.its;
+  const HighsInt limit = highs.options_.simplex_iteration_limit;
+  const HighsInt first_limit = std::min(limit, HighsInt{kMaxIteration});
+  int status = nodelp::kFail;
   bool ok = true;
+  bool taken = false;
+  const auto began = std::chrono::steady_clock::now();
   if (!fixed) K.sorted = 0;  // the next trials start somewhere else
   if (live && !fixed && flags_ == now_) {
     K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
@@ -593,8 +641,11 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   } else {
     const int snapshot = K.find(flags_.data());
     if (snapshot >= 0) {
-      ok = K.restore(snapshot, fixed);
-      if (ok) K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
+      taken = ahead && takeAhead(highs, *ahead, K.snaps[snapshot]->serial,
+                                 first_limit, branching, status);
+      if (!taken) ok = K.restore(snapshot, fixed);
+      if (ahead && !taken && ok) ahead->freeze(K, first_limit);
+      if (!taken && ok) K.setBounds(lp.col_lower_.data(), lp.col_upper_.data());
       NODE_LP_STAT(gNodeLpStats.restored++);
     } else {
       stat_.resize(n + m);
@@ -606,17 +657,17 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       if (ok) K.snapshot(flags_.data());
       // The start of this LP is that of the next ones from here
       if (ok && fixed) ok = K.restore((int)K.snaps.size() - 1, true);
+      if (ok && ahead) ahead->freeze(K, first_limit);
       NODE_LP_STAT(gNodeLpStats.cold++);
     }
   }
   live = false;
 
-  const HighsInt limit = highs.options_.simplex_iteration_limit;
-  int status = nodelp::kFail;
+  // From here on neither the LP nor the domain changes
+  const HighsTrialsAhead::Opening opening(ahead, lp);
   Certificate certificate = Certificate::kOk;
-  for (int pass = 0; ok; pass++) {
-    status = K.solve(pass == 0 ? std::min(limit, HighsInt{kMaxIteration})
-                               : HighsInt{kMaxIteration});
+  for (int pass = 0; ok && !taken; pass++) {
+    status = K.solve(pass == 0 ? first_limit : HighsInt{kMaxIteration});
     if (status == nodelp::kIter && (pass > 0 || limit > kMaxIteration)) {
       NODE_LP_STAT(gNodeLpStats.capped++);
       ok = false;
@@ -638,12 +689,9 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       gNodeLpStats.injected_accepted[status] += certificate == Certificate::kOk;
       if (gNodeLpStats.fault == 'x') certificate = Certificate::kGap;
     });
-    // The kernel's own row activities say whether its factor is still good
-    uint64_t drifted = 0;
-    if (certificate == Certificate::kOk && status == nodelp::kOpt)
-      for (HighsInt i = 0; i < m; i++)
-        drifted |= mask(std::fabs(row_activity_[i] - K.ox[n + i]) > 1e-7);
-    if (certificate == Certificate::kOk && !drifted) break;
+    if (certificate == Certificate::kOk &&
+        !(status == nodelp::kOpt && drifted()))
+      break;
     // Fresh factor and values, then on from there; the second time it must do
     if (pass == 0 && K.nup > 0 NODE_LP_STAT(&&!gNodeLpStats.injectedNow())) {
       NODE_LP_STAT(gNodeLpStats.retry++);
@@ -654,6 +702,10 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     NODE_LP_STAT(gNodeLpStats.refused[(int)certificate]++);
     ok = false;
   }
+  if (ahead && !taken)
+    ahead->timed(
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - began)
+            .count());
   // The kernel has invalidated what the simplex solver knew about the basis
   highs.ekk_instance_.updateStatus(LpAction::kNewBasis);
   if (!ok) {
@@ -685,8 +737,8 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
                 solution.row_value.begin());
     solution.row_dual = y_;
     solution.col_dual.swap(d_);
-    for (int p = 0; p < K.na; p++)
-      if (K.bv[p] < n) solution.col_dual[K.bv[p]] = 0;
+    for (HighsInt j = 0; j < n; j++)
+      if (claim_[j] == HighsBasisStatus::kBasic) solution.col_dual[j] = 0;
   }
   std::copy(claim_.begin(), claim_.begin() + n, basis.col_status.begin());
   std::copy(claim_.begin() + n, claim_.end(), basis.row_status.begin());
@@ -695,7 +747,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   basis.useful = true;
   basis.was_alien = false;
   setFlags(basis, now_);
-  live = true;
+  live = !taken;
   if (optimal && !branching) K.snapshot(now_.data());
 
   HighsInfo& info = highs.info_;

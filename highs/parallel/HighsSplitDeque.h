@@ -695,6 +695,19 @@ class HighsSplitDeque {
     if (t) runStolenTask(t);
   }
 
+  // The same, but looks at every other deque. False if none has a task
+  bool yieldToAny() {
+    for (int i = 1; i < ownerData.numWorkers; ++i) {
+      HighsTask* t =
+          ownerData.workers[(ownerData.ownerId + i) % ownerData.numWorkers]
+              ->stealWithRetryLoop();
+      if (!t) continue;
+      runStolenTask(t);
+      return true;
+    }
+    return false;
+  }
+
   int getOwnerId() const { return ownerData.ownerId; }
 
   int getNumWorkers() const { return ownerData.numWorkers; }

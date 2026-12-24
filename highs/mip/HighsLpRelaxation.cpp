@@ -23,6 +23,7 @@
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRoundEnd.h"
+#include "mip/HighsTrialsAhead.h"
 #include "mip/HighsWorkClock.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
@@ -287,8 +288,14 @@ bool HighsLpRelaxation::solveNodeLp() {
   // back only after a solve that ends
   std::shared_ptr<NodeLpHook> kernel = std::move(nodeLp);
   if (!kernel) kernel = std::make_shared<NodeLpHook>();
-  nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
-                               fixedNodeLpStart);
+  try {
+    nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
+                                 fixedNodeLpStart, trialsAhead);
+  } catch (...) {
+    // Other threads may be copying its LP
+    if (trialsAhead) trialsAhead->lpChanges();
+    throw;
+  }
   nodeLp = std::move(kernel);
   return nodeLpSolved;
 }
@@ -2610,6 +2617,8 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
     if (solveNodeLp())
       callstatus = HighsStatus::kOk;
     else {
+      // Other threads would go on waiting for a start from the kernel
+      if (trialsAhead) trialsAhead->poolsChange();
       NODE_LP_STAT(NodeLpStats::Timer timer);
       callstatus = lpsolver.optimizeLp();
       HighsWorkClock::add(
@@ -2714,6 +2723,10 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   }
 
   HighsModelStatus model_status = lpsolver.getModelStatus();
+  // While there is one worker, a proof adds cliques to the table that all
+  // threads read
+  if (trialsAhead && model_status != HighsModelStatus::kOptimal)
+    trialsAhead->poolsChange();
   switch (model_status) {
     case HighsModelStatus::kObjectiveBound:
       if (!nodeLpSolved && !limitProven()) {

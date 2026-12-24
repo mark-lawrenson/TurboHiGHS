@@ -53,6 +53,9 @@ class HighsWorkClock {
   // The work of this thread in picoseconds
   static int64_t read() { return clock().work; }
 
+  // Work that another clock has read, see above
+  static void addRead(int64_t work) { clock().work += work; }
+
   // The clock starts at zero for a worker of a parallel round. A thread that
   // waits inside a worker may start another one on top of it, so the clock is
   // set back afterwards.

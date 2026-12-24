@@ -546,6 +546,7 @@ struct HighsOptionsStruct {
   bool mip_opportunistic_search;
   HighsInt mip_search_prepared_nodes;
   bool mip_search_early_round_end;
+  bool mip_search_trials_ahead;
   bool mip_allow_cut_separation_at_nodes;
   bool mip_separation_by_yield;
   double mip_root_sepa_rounds_factor;
@@ -747,6 +748,7 @@ struct HighsOptionsStruct {
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
         mip_search_early_round_end(true),
+        mip_search_trials_ahead(true),
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
@@ -1586,6 +1588,14 @@ class HighsOptions : public HighsOptionsStruct {
         "finished their nodes, judged by counted work rather than time. Has "
         "no effect with mip_search_simulate_concurrency",
         advanced, &mip_search_early_round_end, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_search_trials_ahead",
+        "Whether threads of the deterministic parallel MIP search that have no "
+        "worker solve strong branching LPs that a worker is likely to need "
+        "next. The search takes the same path with and without it",
+        advanced, &mip_search_trials_ahead, true);
     records.push_back(record_bool);
 
     record_int = new OptionRecordInt(

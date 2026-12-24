@@ -70,6 +70,7 @@ enum MipSolutionSource : int {
 };
 
 class HighsLanes;
+class HighsTrialHelpers;
 
 struct HighsMipSolverData {
   HighsMipSolver& mipsolver;
@@ -82,6 +83,8 @@ struct HighsMipSolverData {
   std::deque<HighsMipWorker> workers;
   // What threads do while the root or a round has no work for them, or nothing
   std::shared_ptr<HighsLanes> lanes;
+  // and the threads that then solve trials of strong branching for the others
+  std::shared_ptr<HighsTrialHelpers> trialHelpers;
   bool parallel_lock;
   std::atomic<int64_t> worker_clock_stop;
   // Set when the search finds a node whose integer columns are all fixed

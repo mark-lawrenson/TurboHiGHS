@@ -129,12 +129,13 @@ class HighsLanes {
           const int64_t now = clock();
           // An idle thread takes tasks that workers have spawned
           HighsWorkClock::Scope apart;
-          deque->yield();
+          while (deque->yieldToAny()) {
+          }
           if (now >= target(forecast.longest()) + kLead)
             while (roundEnd.longest() < 0 &&
                    now >= target(forecast.longest())) {
-              roundEnd.rest(std::chrono::milliseconds(1));
-              deque->yield();
+              if (!deque->yieldToAny())
+                roundEnd.rest(std::chrono::milliseconds(1));
             }
           return false;
         },

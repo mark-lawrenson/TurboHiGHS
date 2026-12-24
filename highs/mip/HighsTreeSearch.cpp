@@ -23,6 +23,7 @@
 #include "mip/HighsRoundEnd.h"
 #include "mip/HighsSearch.h"
 #include "mip/HighsSeparation.h"
+#include "mip/HighsTrialsAhead.h"
 #include "mip/HighsWorkClock.h"
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
@@ -716,6 +717,17 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   if (endsEarly || withLanes)
     roundEnd.reset(
         new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound, numTasks));
+  // A thread without a worker solves trials of strong branching ahead of those
+  // that have one, also while it has a lane
+  HighsTrialHelpers* helpers = nullptr;
+  if (ownThreads && max_num_workers > 1 && options_mip_->mip_node_lp_kernel) {
+    if (!mipdata_->trialHelpers)
+      mipdata_->trialHelpers = std::make_shared<HighsTrialHelpers>(
+          highs::parallel::num_threads(),
+          options_mip_->mip_search_trials_ahead);
+    helpers = mipdata_->trialHelpers.get();
+    helpers->beginRound(max_num_workers - numWorkersInRound);
+  }
   const int64_t lookBehind = 1000000000;  // a millisecond of counted work
   auto processWorkerNodes = [&](const HighsInt i) {
     HighsMipWorker& worker = mipdata_->workers[i];
@@ -832,6 +844,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
       restarts[i] = checkRestart(worker, 1, currTreeWeight);
     }
     numWorkersDone.fetch_add(1, std::memory_order_relaxed);
+    if (helpers) helpers->release(1);
   };
   if (!roundEnd) {
     std::vector<int64_t> finish(max_num_workers, 0);
@@ -845,6 +858,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           finish[i] = HighsWorkClock::read();
         },
         true, false, indices);
+    if (helpers) helpers->endRound();
     if (lanes) lanes->count(*std::max_element(finish.begin(), finish.end()));
     return;
   }
@@ -874,6 +888,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   takePart(0);
   others.taskWait();
   mipsolver.setParallelLock(false);
+  if (helpers) helpers->endRound();
   if (lanes) lanes->count(roundEnd->longest());
   if (withLanes) longestWorkerOfLanes = roundEnd->longest();
 }
