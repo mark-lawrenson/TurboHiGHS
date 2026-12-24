@@ -2895,6 +2895,20 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   if (sr == SingletonRowResult::kPrimalInfeasible)
     return Result::kPrimalInfeasible;
 
+  // a small coefficient magnifies the rounding error of the side. it must not
+  // move the bound of a continuous column of a MIP past a feasible value. the
+  // row is removed, so a solution may miss it by a small part of the
+  // feasibility tolerance only
+  const double error = sideError(row) / std::abs(val);
+  if (mipsolver != nullptr && error > primal_feastol && lb < ub &&
+      model->integrality_[col] == HighsVarType::kContinuous) {
+    const double room = std::min(error, 0.1 * primal_feastol / std::abs(val));
+    if (lowerTightened) lb = std::max(lb - room, model->col_lower_[col]);
+    if (upperTightened) ub = std::min(ub + room, model->col_upper_[col]);
+    lowerTightened = lb > model->col_lower_[col];
+    upperTightened = ub < model->col_upper_[col];
+  }
+
   postsolve_stack.singletonRow(row, col, val, lowerTightened, upperTightened);
 
   // unless a new bound is an integer or the other bound of the column, it comes

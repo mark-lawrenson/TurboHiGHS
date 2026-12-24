@@ -5875,6 +5875,31 @@ TEST_CASE("singleton-row-rounding-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {1, 2, 0, 1, 0, 3};
   lp.a_matrix_.value_ = {1, 40, 0.9, 9000, 7000, 1};
   checkOptimumOfPresolve(lp, 5);
+
+  // min w,  -730 a + 0.003 x = -30659.724,  0.5 a - 10 x + 0.001 z >= -898.995
+  // 11 z - w <= 52,  a <= 100 and w <= 10 integer,  x <= 100 and z <= 10
+  // The first row gives a = 42 and x = 92, with an error of 5.5e-10 in x. The
+  // second row then only holds z and gives it the bound z >= 5. The coefficient
+  // 0.001 makes the error 5.5e-6 there. The third row did not know, and HiGHS
+  // ended at 4
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {100, 100, 10, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-30659.724, -898.995, -kHighsInf};
+  lp.row_upper_ = {-30659.724, kHighsInf, 52};
+  lp.a_matrix_.start_ = {0, 2, 5, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 2, 3};
+  lp.a_matrix_.value_ = {-730, 0.003, 0.5, -10, 0.001, 11, -1};
+  checkOptimumOfPresolve(lp, 3);
+
+  // the same for the bound z <= 5, which 0.5 a + 10 x + 0.001 z <= 941.005
+  // gives, and the third row 11 z + w >= 58
+  lp.row_lower_ = {-30659.724, -kHighsInf, 58};
+  lp.row_upper_ = {-30659.724, 941.005, kHighsInf};
+  lp.a_matrix_.value_ = {-730, 0.003, 0.5, 10, 0.001, 11, 1};
+  checkOptimumOfPresolve(lp, 3);
 }
 
 TEST_CASE("propagation-small-coefficient", "[highs_test_mip_solver]") {
