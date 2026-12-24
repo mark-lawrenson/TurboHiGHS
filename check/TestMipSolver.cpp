@@ -12930,6 +12930,25 @@ struct CoveringLp {
                 least, std::vector<double>(num_row, kHighsInf), 0.0);
     return kernel.cold(basis.data(), lower.data(), upper.data());
   }
+  // Returns the slack basis
+  HighsBasis pass(Highs& h) const {
+    const std::vector<HighsInt> starts(start.begin(), start.end());
+    const std::vector<HighsInt> indices(index.begin(), index.end());
+    const std::vector<double> upper(num_col, 1.0);
+    const std::vector<double> most(num_row, kHighsInf);
+    REQUIRE(h.addRows(num_row, least.data(), most.data(), 0, nullptr, nullptr,
+                      nullptr) == HighsStatus::kOk);
+    REQUIRE(h.addCols(num_col, cost.data(), lower.data(), upper.data(),
+                      starts.back(), starts.data(), indices.data(),
+                      value.data()) == HighsStatus::kOk);
+    HighsBasis basis;
+    basis.valid = true;
+    basis.alien = false;
+    basis.useful = true;
+    basis.col_status.assign(num_col, HighsBasisStatus::kLower);
+    basis.row_status.assign(num_row, HighsBasisStatus::kBasic);
+    return basis;
+  }
 };
 
 TEST_CASE("node-lp-kernel-shifted-costs", "[highs_test_mip_solver]") {
@@ -13093,23 +13112,9 @@ TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
   int num_long = 0;
   for (int trial = 0; trial < 20; trial++) {
     const CoveringLp lp(random);
-    const std::vector<HighsInt> start(lp.start.begin(), lp.start.end());
-    const std::vector<HighsInt> index(lp.index.begin(), lp.index.end());
-    const std::vector<double> upper(lp.num_col, 1.0);
-    const std::vector<double> most(lp.num_row, kHighsInf);
     Highs h;
     h.setOptionValue("output_flag", dev_run);
-    REQUIRE(h.addRows(lp.num_row, lp.least.data(), most.data(), 0, nullptr,
-                      nullptr, nullptr) == HighsStatus::kOk);
-    REQUIRE(h.addCols(lp.num_col, lp.cost.data(), lp.lower.data(), upper.data(),
-                      start.back(), start.data(), index.data(),
-                      lp.value.data()) == HighsStatus::kOk);
-    HighsBasis basis;
-    basis.valid = true;
-    basis.alien = false;
-    basis.useful = true;
-    basis.col_status.assign(lp.num_col, HighsBasisStatus::kLower);
-    basis.row_status.assign(lp.num_row, HighsBasisStatus::kBasic);
+    const HighsBasis basis = lp.pass(h);
     REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
     NodeLpHook kernel;
     REQUIRE(kernel.solve(h, 1, false));
@@ -13120,6 +13125,9 @@ TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
     h.setOptionValue("time_limit", 0.0);
     NodeLpHook late;
     REQUIRE(!late.solve(h, 1, false));
+    // and HiGHS starts where the kernel did
+    REQUIRE(h.getBasis().col_status == basis.col_status);
+    REQUIRE(h.getBasis().row_status == basis.row_status);
   }
   REQUIRE(num_long > 10);
 }
@@ -13244,6 +13252,80 @@ TEST_CASE("node-lp-fixed-start-same-bits", "[highs_test_mip_solver]") {
   REQUIRE(num_status[nodelp::kInfeas] > 10);
   REQUIRE(num_status[nodelp::kCut] > 10);
   REQUIRE(num_factor > 100);
+}
+
+TEST_CASE("node-lp-kernel-hand-back", "[highs_test_mip_solver]") {
+  // The node LP kernel solves the LP it has loaded, and its certificate tests
+  // the one in Highs. Under one version number the two can be made to differ,
+  // which is a fault that the certificate has to find. HiGHS then goes on from
+  // the kernel's last basis, unless the basis itself was refused
+  std::mt19937_64 random(1);
+  HighsInt from_slack = 0;
+  HighsInt from_last = 0;
+  for (int trial = 0; trial < 20; trial++) {
+    const CoveringLp lp(random);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    // as the MIP solver sets it
+    h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+    const HighsBasis slack = lp.pass(h);
+    REQUIRE(h.setBasis(slack) == HighsStatus::kOk);
+    NodeLpHook kernel;
+    REQUIRE(kernel.solve(h, 1, false));
+    if (h.getModelStatus() == HighsModelStatus::kInfeasible) continue;
+    const HighsSolution solution = h.getSolution();
+    const std::vector<double> most(lp.num_row, kHighsInf);
+    auto moveSides = [&](const double by) {
+      std::vector<double> least = lp.least;
+      for (double& side : least) side += by;
+      REQUIRE(h.changeRowsBounds(0, lp.num_row - 1, least.data(),
+                                 most.data()) == HighsStatus::kOk);
+      REQUIRE(h.setBasis(slack) == HighsStatus::kOk);
+    };
+
+    // The rows miss their sides by less than the tolerance, but the bound is
+    // too far from the objective
+    moveSides(-8e-7);
+    REQUIRE(!kernel.solve(h, 1, false));
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    from_last += h.getInfo().simplex_iteration_count;
+
+    // The rows are not at the sides that the basis names
+    kernel = NodeLpHook();
+    moveSides(0);
+    REQUIRE(kernel.solve(h, 1, false));
+    moveSides(-1e-3);
+    REQUIRE(!kernel.solve(h, 1, false));
+    REQUIRE(h.getBasis().col_status == slack.col_status);
+    REQUIRE(h.getBasis().row_status == slack.row_status);
+
+    // The reduced cost of a column at zero has the wrong sign
+    kernel = NodeLpHook();
+    moveSides(0);
+    REQUIRE(kernel.solve(h, 1, false));
+    for (HighsInt j = 0; j < lp.num_col; j++) {
+      if (solution.col_value[j] != 0 || solution.col_dual[j] < 1) continue;
+      const HighsInt row = lp.index[lp.start[j]];
+      if (solution.row_dual[row] < 0.1) continue;
+      const double coefficient =
+          (solution.col_dual[j] + 0.1) / solution.row_dual[row];
+      REQUIRE(h.changeCoeff(row, j, lp.value[lp.start[j]] + coefficient) ==
+              HighsStatus::kOk);
+      REQUIRE(h.setBasis(slack) == HighsStatus::kOk);
+      REQUIRE(!kernel.solve(h, 1, false));
+      REQUIRE(h.run() == HighsStatus::kOk);
+      from_last += h.getInfo().simplex_iteration_count;
+      const double optimum = h.getInfo().objective_function_value;
+      REQUIRE(h.setBasis(slack) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      from_slack += h.getInfo().simplex_iteration_count;
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+      break;
+    }
+  }
+  REQUIRE(from_slack > 500);
+  REQUIRE(from_last < from_slack / 10);
 }
 
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {

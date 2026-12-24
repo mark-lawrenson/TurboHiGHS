@@ -14,7 +14,7 @@
  *
  * No claim of the kernel is trusted. Each result is certified from the LP that
  * the Highs instance holds, and a result that fails is not written: HiGHS then
- * solves the LP from the same starting basis.
+ * solves the LP itself, mostly from the kernel's last basis.
  *
  * HIGHS_NODE_LP_STATS adds counters and fault injection, for tests only.
  */
@@ -74,10 +74,12 @@ struct NodeLpHook {
   // units of its infeasible basic variable
   const std::vector<double>& rowMultipliers() const { return y_; }
 
-  // Returns false if HiGHS has to solve this LP. If branching is true, the
-  // final basis is not worth a snapshot. If fixed is true, the LP starts from
-  // the snapshot of its basis, and nothing that was solved since that was taken
-  // changes the result. Then other threads can have solved it ahead
+  // Returns false if HiGHS has to solve this LP. If only the certificate has
+  // refused it, HiGHS then starts from the kernel's last basis. If branching is
+  // true, the final basis is not worth a snapshot. If fixed is true, the LP
+  // starts from the snapshot of its basis, and nothing that was solved since
+  // that was taken changes the result. Then other threads can have solved it
+  // ahead
   bool solve(Highs& highs, int64_t lp_version, bool branching,
              bool fixed = false, HighsTrialsAhead* ahead = nullptr);
 
@@ -100,6 +102,7 @@ struct NodeLpHook {
                  HighsInt limit, bool branching, int& status);
   bool drifted() const;
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
+  void setClaimedBasis(HighsBasis& basis) const;
   Certificate certify(const Highs& highs, int status, bool branching);
   static double reducedCostError(const HighsLp& lp, HighsInt j, double spread);
   static double largestBound(const HighsLp& lp, HighsInt j);
@@ -167,6 +170,16 @@ inline void NodeLpHook::setFlags(const HighsBasis& basis,
     flag[j] = col_status[j] == HighsBasisStatus::kBasic;
   for (size_t i = 0; i < m; i++)
     flag[n + i] = row_status[i] == HighsBasisStatus::kBasic;
+}
+
+inline void NodeLpHook::setClaimedBasis(HighsBasis& basis) const {
+  const size_t n = basis.col_status.size();
+  std::copy(claim_.begin(), claim_.begin() + n, basis.col_status.begin());
+  std::copy(claim_.begin() + n, claim_.end(), basis.row_status.begin());
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.was_alien = false;
 }
 
 inline const HighsInt* NodeLpHook::basicVariables() {
@@ -667,6 +680,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   // From here on neither the LP nor the domain changes
   const HighsTrialsAhead::Opening opening(ahead, lp);
   Certificate certificate = Certificate::kOk;
+  bool singular = false;
   for (int pass = 0; ok && !taken; pass++) {
     status = K.solve(pass == 0 ? first_limit : HighsInt{kMaxIteration});
     if (status == nodelp::kIter && (pass > 0 || limit > kMaxIteration)) {
@@ -698,6 +712,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       NODE_LP_STAT(gNodeLpStats.retry++);
       ok = K.refactorNow();
       if (ok) continue;
+      singular = true;
     }
     if (certificate == Certificate::kOk) break;
     NODE_LP_STAT(gNodeLpStats.refused[(int)certificate]++);
@@ -711,7 +726,13 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   // The kernel has invalidated what the simplex solver knew about the basis
   highs.ekk_instance_.updateStatus(LpAction::kNewBasis);
   if (!ok) {
-    // Nothing of the kernel's state is reused after a failure
+    // A refused answer is mostly a few iterations from an optimal one, so HiGHS
+    // goes on from its basis. It starts from the basis it had if the kernel has
+    // reached its iteration limit or failed, or if the basis itself was refused
+    if (status != nodelp::kIter && status != nodelp::kFail && !singular &&
+        certificate != Certificate::kOk && certificate != Certificate::kBasis)
+      setClaimedBasis(basis);
+    // Nothing else of the kernel's state is reused after a failure
     version = -1;
     NODE_LP_STAT(gNodeLpStats.lost_iterations += K.its - iteration0);
     NODE_LP_STAT(gNodeLpStats.handed_back++);
@@ -742,12 +763,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     for (HighsInt j = 0; j < n; j++)
       if (claim_[j] == HighsBasisStatus::kBasic) solution.col_dual[j] = 0;
   }
-  std::copy(claim_.begin(), claim_.begin() + n, basis.col_status.begin());
-  std::copy(claim_.begin() + n, claim_.end(), basis.row_status.begin());
-  basis.valid = true;
-  basis.alien = false;
-  basis.useful = true;
-  basis.was_alien = false;
+  setClaimedBasis(basis);
   setFlags(basis, now_);
   live = !taken;
   if (optimal && !branching) K.snapshot(now_.data());
