@@ -270,10 +270,13 @@ void HPresolve::substituteFreeCol(HighsPostsolveStack& postsolve_stack,
                                       getColumnVector(col));
 
   // todo, check integrality of coefficients and allow this
-  substitute(row, col, rhs);
+  substitute(
+      row, col, rhs,
+      relaxRowDualBounds && rowType != HighsPostsolveStack::RowType::kEq);
 }
 
-void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
+void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
+                           bool rowDualBoundRelaxed) {
   assert(!rowDeleted[row]);
   assert(!colDeleted[col]);
   HighsInt pos = findNonzero(row, col);
@@ -287,6 +290,17 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs) {
 
   markRowDeleted(row);
   markColDeleted(col);
+
+  // the bound on the dual of an inequality is given up when the row is used as
+  // an equation, since the duals of other rows imply it. implied bounds on the
+  // duals of other rows that rely on it must go too, as in changeRowLower:
+  // otherwise the duals of two rows can imply each other's bound, and both rows
+  // are used as an equation although neither has to be tight. this is done once
+  // the row is marked as deleted, so that its own implied bounds are kept
+  if (rowDualBoundRelaxed) {
+    for (HighsInt rowiter : rowpositions)
+      resetRowDualImpliedBoundsDerivedFromCol(Acol[rowiter]);
+  }
 
   // substitute the column in each row where it occurs
   for (HighsInt coliter = colhead[col]; coliter != -1;) {

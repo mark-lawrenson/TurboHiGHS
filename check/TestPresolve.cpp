@@ -3773,3 +3773,36 @@ TEST_CASE("merge-columns-unsound", "[highs_test_presolve]") {
   lp.a_matrix_.value_.assign(16, 1);
   REQUIRE(findsClasses(lp));
 }
+
+TEST_CASE("row-duals-imply-each-other", "[highs_test_presolve]") {
+  // Row 3 can be used as an equation to substitute column 0, since its dual is
+  // not negative as long as that of row 1 is not positive. The dual of row 1 is
+  // not positive as long as that of row 3 is not negative. Presolve took both
+  // rows as equations on that ground, and found this LP infeasible
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {20, 0, 0, -4, 0, 0, 0, 35};
+  lp.col_lower_.assign(8, -kHighsInf);
+  lp.col_lower_[1] = -5;
+  lp.col_lower_[3] = 0;
+  lp.col_upper_.assign(8, kHighsInf);
+  lp.col_upper_[3] = 12;
+  lp.row_lower_ = {0, -kHighsInf, 0, 44.625, 0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 62.625, 0, kHighsInf, 0, 0, 44.875};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 6, 7, 8, 10, 12, 13};
+  lp.a_matrix_.index_ = {2, 3, 6, 1, 6, 4, 4, 0, 1, 3, 2, 5, 2};
+  lp.a_matrix_.value_ = {4, -1, 1, -1, -1, 1, -4, -1, -1, -6, -1, 1, 7};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(doubleEqual(h.getInfo().objective_function_value, -48));
+  }
+  h.resetThreadScheduler(true);
+}

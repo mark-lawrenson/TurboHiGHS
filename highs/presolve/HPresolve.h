@@ -397,7 +397,8 @@ class HPresolve {
 
   void scaleStoredRow(HighsInt row, double scale, bool integral = false);
 
-  void substitute(HighsInt row, HighsInt col, double rhs);
+  void substitute(HighsInt row, HighsInt col, double rhs,
+                  bool rowDualBoundRelaxed);
 
   Result changeColUpper(HighsInt col, double newUpper);
 
