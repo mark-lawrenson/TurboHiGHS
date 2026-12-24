@@ -565,6 +565,7 @@ set(highs_headers
     mip/HighsRedcostFixing.h
     mip/HighsRoundEnd.h
     mip/HighsSearch.h
+    mip/HighsSearchControl.h
     mip/HighsSeparation.h
     mip/HighsSeparator.h
     mip/HighsTableauSeparator.h
