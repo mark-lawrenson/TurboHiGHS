@@ -3384,7 +3384,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           if (intScale != 0.0 && intScale <= 1e3 && !roundsToZero(intScale)) {
             // the scale magnifies the rounding error of the side as well
             double rhs = rowUpper * intScale;
-            if (fractionality(rhs) > roundingTolerance(row, intScale))
+            const double fraction = fractionality(rhs);
+            if (fraction > roundingTolerance(row, intScale))
               return Result::kPrimalInfeasible;
 
             rhs = std::round(rhs);
@@ -3416,66 +3417,67 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               }
             }
 
+            // the residue of the right hand side must be known in spite of its
+            // rounding error: no other integer is within that error, or the
+            // side is an integer below 2^52, where an error would show as a
+            // fraction. and a product of two residues must fit into 64 bits
+            const bool knownRhs =
+                fraction + sideError(row) * intScale < 1.0 ||
+                (fraction == 0.0 &&
+                 sideMagnitude(row) * intScale < 4503599627370496.0);
+            if (!knownRhs || d > std::numeric_limits<int32_t>::max())
+              x1Cand = -1;
+
             if (x1Cand != -1) {
               HighsInt x1Pos = rowpositions[x1Cand];
               HighsInt x1 = Acol[x1Pos];
-              double rhs2 = rhs / static_cast<double>(d);
-              if (fractionality(rhs2) <= mipsolver->mipdata_->epsilon) {
-                // the right hand side is integral, so we can substitute
-                // x1 = d * z
 
-                // printf(
-                //    "substitute integral column x with integral column z with
-                //    " "x = %ld * z\n", d);
-                HPRESOLVE_CHECKED_CALL(
-                    transformColumn(postsolve_stack, x1, d, 0.0));
-              } else {
-                // we can substitute x1 = d * z + b, with b = a1^-1 rhs (mod d)
-
-                // first compute the modular multiplicative inverse of a1^-1
-                // (mod d) of a1
+              // we can substitute x1 = d * z + b, with b = a1^-1 rhs (mod d). a
+              // double cannot hold this product if the right hand side is
+              // large, so compute b in integers from the residue of rhs
+              double b = 0.0;
+              const int64_t rhsMod =
+                  HighsIntegers::mod(static_cast<int64_t>(rhs), d);
+              if (rhsMod != 0) {
+                // compute the modular multiplicative inverse a1^-1 (mod d)
                 int64_t a1 = std::round(intScale * Avalue[x1Pos]);
                 a1 = HighsIntegers::mod(a1, d);
                 int64_t a1Inverse = HighsIntegers::modularInverse(a1, d);
+                b = static_cast<double>(
+                    HighsIntegers::mod(a1Inverse * rhsMod, d));
+              }
 
-                // now compute b = a1^-1 rhs (mod d)
-                double b =
-                    HighsIntegers::mod(a1Inverse * rhs, static_cast<double>(d));
+              // printf(
+              //     "substitute integral column x with integral column z with "
+              //     "x = %ld * z + %g\n", d, b);
 
-                // printf(
-                //     "substitute integral column x with integral column z with
-                //     " "x = %ld * z + %g\n", d, b);
+              // round the bounds of z. since x1 is integral, a bound that is
+              // not integral is off by at least 1 / d, which can be less than
+              // the feasibility tolerance
+              const double tolerance = std::min(primal_feastol, 0.5 / d);
+              const double zLower =
+                  std::ceil((model->col_lower_[x1] - b) / d - tolerance);
+              const double zUpper =
+                  std::floor((model->col_upper_[x1] - b) / d + tolerance);
 
-                // before we substitute, we check whether the resulting variable
-                // z is fixed after rounding its new bounds. If that is the case
-                // we directly fix x1 instead of first substituting with d * z +
-                // b.
-                double zLower = std::ceil((model->col_lower_[x1] - b) /
-                                              static_cast<double>(d) -
-                                          primal_feastol);
-                double zUpper = std::floor((model->col_upper_[x1] - b) /
-                                               static_cast<double>(d) +
-                                           primal_feastol);
-
-                if (zLower == zUpper) {
-                  // Rounded bounds are equal
-                  //
-                  // Adjust bounds if variable is fixed to a value in between
-                  // its bounds
-                  double fixVal = zLower * d + b;
-                  assert(fixVal > model->col_lower_[x1] - primal_feastol);
-                  assert(fixVal < model->col_upper_[x1] + primal_feastol);
-                  // change bounds
-                  HPRESOLVE_CHECKED_CALL(changeColBounds(x1, fixVal, fixVal));
-                  // remove column
-                  postsolve_stack.removedFixedCol(
-                      x1, fixVal, model->col_cost_[x1], getColumnVector(x1));
-                  HPRESOLVE_CHECKED_CALL(removeFixedCol(x1));
-                  rowpositions.erase(rowpositions.begin() + x1Cand);
-                } else {
-                  HPRESOLVE_CHECKED_CALL(
-                      transformColumn(postsolve_stack, x1, d, b));
-                }
+              if (zLower == zUpper) {
+                // z is fixed, so directly fix x1 instead of first substituting
+                // with d * z + b.
+                double fixVal = zLower * d + b;
+                assert(fixVal > model->col_lower_[x1] - primal_feastol);
+                assert(fixVal < model->col_upper_[x1] + primal_feastol);
+                // change bounds
+                HPRESOLVE_CHECKED_CALL(changeColBounds(x1, fixVal, fixVal));
+                // remove column
+                postsolve_stack.removedFixedCol(
+                    x1, fixVal, model->col_cost_[x1], getColumnVector(x1));
+                HPRESOLVE_CHECKED_CALL(removeFixedCol(x1));
+                rowpositions.erase(rowpositions.begin() + x1Cand);
+              } else {
+                HPRESOLVE_CHECKED_CALL(
+                    changeColBounds(x1, zLower * d + b, zUpper * d + b));
+                HPRESOLVE_CHECKED_CALL(
+                    transformColumn(postsolve_stack, x1, d, b));
               }
 
               intScale /= d;

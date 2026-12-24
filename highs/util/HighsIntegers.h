@@ -25,10 +25,6 @@ class HighsIntegers {
     return r + (r < 0) * m;
   }
 
-  static double mod(double a, double m) {
-    return std::trunc(std::fmod(a, m)) + (a < 0) * m;
-  }
-
   static int64_t nearestInteger(double x) {
     return (int64_t)(x + std::copysign(0.5, x));
   }

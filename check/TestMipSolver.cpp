@@ -7133,6 +7133,46 @@ TEST_CASE("integral-scale-rounds-to-zero", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("integral-row-large-side", "[highs_test_mip_solver]") {
+  // min x + z,  600000 x - 1100000 y + 7 z = 300000000007
+  // x, y <= 1e6,  z <= 9,  all integer
+  // The optimum is 500001. Presolve substitutes z = 1e5 w + 1. It computed the
+  // 1 from a product that no double can hold, and got another value. So the
+  // solution of the reduced model violated the row
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0, 1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1e6, 1e6, 9};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {300000000007};
+  lp.row_upper_ = {300000000007};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {600000, -1100000, 7};
+  checkOptimumOfPresolve(lp, 500001);
+
+  // min x,  x - 2e7 y + 3e7 z = 0,  5 <= x <= 3e7,  y, z <= 10,  all integer
+  // The optimum is 1e7. Presolve substitutes x = 1e7 w, and 5e-7 <= w was
+  // rounded to 0 <= w. Without presolve, y = 2.5e-7 passes as an integer
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {5, 0, 0};
+  lp.col_upper_ = {3e7, 10, 10};
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {0};
+  lp.a_matrix_.value_ = {1, -2e7, 3e7};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 1e7) < 1e-6);
+  REQUIRE(h.getInfo().mip_solved_again != 1);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only
