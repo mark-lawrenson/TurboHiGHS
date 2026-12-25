@@ -11829,8 +11829,10 @@ TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
                          1,     -0.3,  0.6, 5,   1,  5,       1,        3};
   checkOptimum(lp, kHighsOffString, 41768);
 
-  // The only integral solution of the LP misses the first row by 1e-14. That is
-  // no proof, and the search went on through the values of the first column,
+  // This is infeasible: the first row needs y = -1 and z = -1.2e9, and then x
+  // is -133333.3335 in the second one. With x = -133334 and z = -1.2e9 + 0.0004
+  // the first row is missed by 2e-14 only, so HiGHS can also return that point.
+  // The LP proves nothing, and the search went on through the values of x,
   // which has no lower bound
   lp = HighsLp();
   lp.num_col_ = 3;
@@ -11845,7 +11847,14 @@ TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 1, 2, 4};
   lp.a_matrix_.index_ = {1, 0, 0, 1};
   lp.a_matrix_.value_ = {-0.00003, 2, 4.95e-11, -0.05};
-  checkOptimum(lp, kHighsOffString, 0);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE((h.getModelStatus() == HighsModelStatus::kInfeasible ||
+           h.getModelStatus() == HighsModelStatus::kOptimal));
 
   // Here simplex ends at an LP solution with an objective of 17763, which
   // misses the first row by 2e-8 only
@@ -11893,10 +11902,6 @@ TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {-0.0000000005, -56.4, 29,  -0.1, 4e-12, 9e-11,
                          602,           539,   69,  663,  514,   932,
                          535,           828,   448, 238,  749};
-  Highs h;
-  h.setOptionValue("output_flag", dev_run);
-  h.setOptionValue("presolve", kHighsOffString);
-  h.setOptionValue("mip_rel_gap", 0.0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
