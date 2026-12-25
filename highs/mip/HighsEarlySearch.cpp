@@ -13,6 +13,7 @@
 #include <tuple>
 
 #include "Highs.h"
+#include "lp_data/HighsLpUtils.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsWorkClock.h"
@@ -405,16 +406,39 @@ void HighsEarlySearch::makeModel() {
   model_.reset(new HighsBoxModel(std::move(lp), HighsBasis(), feastol));
 }
 
+bool HighsEarlySearch::isStrict(const std::vector<double>& x,
+                                const std::vector<double>& row_value) const {
+  for (HighsInt col = 0; col != original_.num_col_; ++col)
+    if (!(x[col] >= original_.col_lower_[col] &&
+          x[col] <= original_.col_upper_[col]) ||
+        (original_.integrality_[col] != HighsVarType::kContinuous &&
+         x[col] != std::round(x[col])))
+      return false;
+  for (HighsInt row = 0; row != original_.num_row_; ++row)
+    if (!(row_value[row] >= original_.row_lower_[row] &&
+          row_value[row] <= original_.row_upper_[row]))
+      return false;
+  return true;
+}
+
 bool HighsEarlySearch::offer(const std::vector<double>& x, const int source) {
   MipViolation violation;
   HighsCDouble objective;
-  if (!mipsolver_.solutionFeasible(&original_, x, nullptr, violation,
+  std::vector<double> row_value;
+  calculateRowValuesQuad(original_, x, row_value);
+  if (!mipsolver_.solutionFeasible(&original_, x, &row_value, violation,
                                    objective))
     return false;
+  const bool strict = isStrict(x, row_value);
   const double value = static_cast<double>(objective);
   const double cost = static_cast<double>(static_cast<int>(original_.sense_) *
                                           (objective - original_.offset_));
   std::lock_guard<std::mutex> lock(best_mutex_);
+  if (strict && cost < strict_cost_) {
+    strict_cost_ = cost;
+    best_.strict_objective = value;
+    news_.store(true, std::memory_order_relaxed);
+  }
   if (cost >= best_cost_.load(std::memory_order_relaxed)) return true;
   best_.x = x;
   best_.objective = value;

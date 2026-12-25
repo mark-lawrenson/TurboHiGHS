@@ -27,6 +27,10 @@ struct HighsEarlySolution {
   double integrality_violation = 0;
   double row_violation = 0;
   int source = -1;
+  // Of the best solution that needs no tolerance: only that one can show that a
+  // result is wrong. One that misses a row by the tolerance can be much better
+  // than an optimal solution that does not
+  double strict_objective = kHighsInf;
 
   bool exists() const { return objective != kHighsInf; }
 };
@@ -58,7 +62,7 @@ class HighsEarlySearch {
   // has no younger task
   void stop();
 
-  // Whether there is a better solution than the last one that was taken
+  // Whether there is something better than what was taken last
   bool hasNews() const { return news_.load(std::memory_order_relaxed); }
   HighsEarlySolution take();
 
@@ -73,9 +77,13 @@ class HighsEarlySearch {
   // leaves the last one in x
   bool feasibilityJump(std::vector<double>& x, double limit, size_t max_effort,
                        size_t max_effort_without_gain, HighsUInt seed);
-  // Keeps the point if it is feasible and better than the best one. Returns
-  // whether it is feasible
+  // Keeps the point if it is feasible and better than the best one, and its
+  // objective if that is the best without the tolerance. Returns whether it is
+  // feasible
   bool offer(const std::vector<double>& x, int source);
+  // Whether the point keeps to the model without any tolerance
+  bool isStrict(const std::vector<double>& x,
+                const std::vector<double>& row_value) const;
   bool stopped() const { return stop_.load(std::memory_order_relaxed); }
 
   const HighsMipSolver& mipsolver_;
@@ -88,6 +96,7 @@ class HighsEarlySearch {
   std::mutex best_mutex_;
   HighsEarlySolution best_;
   std::atomic<double> best_cost_{kHighsInf};  // of best_, in model_
+  double strict_cost_ = kHighsInf;            // of its strict objective
   highs::parallel::TaskGroup tasks_;
 };
 

@@ -529,11 +529,14 @@ bool HighsMipSolver::earlySolutionIsBetter() const {
 }
 
 bool HighsMipSolver::earlySolutionDeniesResult() const {
-  if (!early_solution_.exists()) return false;
+  const double objective = early_solution_.strict_objective;
+  if (objective == kHighsInf) return false;
   return modelstatus_ == HighsModelStatus::kInfeasible ||
          (modelstatus_ == HighsModelStatus::kOptimal &&
-          mipdata_->clearlyBetter(mipdata_->reportedUpperBound(),
-                                  mipdata_->upper_bound));
+          mipdata_->clearlyBetter(
+              static_cast<int>(orig_model_->sense_) * objective -
+                  model_->offset_,
+              mipdata_->upper_bound));
 }
 
 void HighsMipSolver::useEarlySolution() {
@@ -555,8 +558,10 @@ void HighsMipSolver::reportEarlySolution() {
   if (!early_search_) return;
   if (solution_objective_ != kHighsInf) early_search_->requestStop();
   if (!early_search_->hasNews()) return;
+  const double last_objective = early_solution_.objective;
   early_solution_ = early_search_->take();
-  if (!earlySolutionIsBetter()) return;
+  if (early_solution_.objective == last_objective || !earlySolutionIsBetter())
+    return;
   mipdata_->reportImprovingSolution(early_solution_.objective,
                                     early_solution_.x);
   mipdata_->printDisplayLine(early_solution_.source);
