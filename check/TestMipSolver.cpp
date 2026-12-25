@@ -13981,6 +13981,9 @@ TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
     few_values = trial % 4 == 0;
     const int num_row = 1 + (trial < 20 ? trial : below(150));
     nodelp::HighsNodeLp kernel;
+#ifdef HIGHS_NODE_LP_WIDE
+    if (trial % 3 == 0) kernel.wide = false;  // as without AVX2
+#endif
     kernel.maxup = max_update;
     kernel.load(0, num_row + max_update, {0}, {}, {}, {}, {}, {},
                 std::vector<double>(num_row + max_update, 0.0),
@@ -14106,6 +14109,9 @@ TEST_CASE("node-lp-inverse-rows-same-bits", "[highs_test_mip_solver]") {
     const std::vector<double> lower(num_col, 0.0);
     const std::vector<double> upper(num_col, 1.0);
     nodelp::HighsNodeLp kernel;
+#ifdef HIGHS_NODE_LP_WIDE
+    if (trial % 3 == 0) kernel.wide = false;  // as without AVX2
+#endif
     kernel.maxup = 48;
     kernel.load(num_col, num_row, start, index, value, lower, lower, upper,
                 std::vector<double>(num_row, -1.0),
@@ -14225,6 +14231,9 @@ TEST_CASE("node-lp-sparse-right-hand-side-same-bits",
     const int num_slack = 5;
     const int num_all = num_row + num_joined + num_slack;
     nodelp::HighsNodeLp kernel;
+#ifdef HIGHS_NODE_LP_WIDE
+    if (trial % 3 == 0) kernel.wide = false;  // as without AVX2
+#endif
     kernel.load(0, num_all, {0}, {}, {}, {}, {}, {},
                 std::vector<double>(num_all, 0.0),
                 std::vector<double>(num_all, 0.0), 0.0);

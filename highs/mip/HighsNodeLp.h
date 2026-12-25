@@ -41,13 +41,35 @@
 #include "mip/HighsNodeLu.h"
 #include "mip/HighsWorkClock.h"
 
-#if defined(__AVX2__)
+// A build for any x86-64 processor asks at run time for AVX2 and then takes
+// twice as many values at a time. The results have the same bits, since each
+// value is still worked out by itself, and AVX2 alone has no fused operations.
+// Not on Windows, where GCC can misplace values of 32 bytes on the stack
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__AVX2__) && \
+    !defined(_WIN32)
+#define HIGHS_NODE_LP_WIDE __attribute__((target("avx2,popcnt")))
+#endif
+#if defined(__AVX2__) || defined(HIGHS_NODE_LP_WIDE)
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__GNUC__)
+#define HIGHS_NODE_LP_INLINE inline __attribute__((always_inline))
+#else
+#define HIGHS_NODE_LP_INLINE inline
+#endif
 
 namespace nodelp {
+#ifdef HIGHS_NODE_LP_WIDE
+inline bool hasWide() {
+  static const bool has = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+  }();
+  return has;
+}
+#endif
 static const double INF = std::numeric_limits<double>::infinity();
 static const double TINY = 1e-14, MARK = 1e-50;
 enum Status {
@@ -197,7 +219,7 @@ class HighsNodeLp {
     }
   }
   // false: the caller has to go through the stream
-  bool byPairs(int which, double* a) {
+  HIGHS_NODE_LP_INLINE bool byPairs(int which, double* a) {
     Pass& pass = passes[which];
     if (pass.uses < kPairUses) {
       if (++pass.uses < kPairUses) return false;
@@ -214,6 +236,19 @@ class HighsNodeLp {
                         [=](int e, int) { return l[e]; });
     }
     const Two* t = pass.two.data();
+#if defined(__GNUC__)
+    typedef double Both __attribute__((vector_size(16), aligned(8), may_alias));
+    for (const Pair *q = pass.pair.data(), *z_ = q + pass.num; q < z_; q++) {
+      Both x = {a[q->p[0]], a[q->p[1]]};
+      const int64_t num = q->num;
+#pragma GCC unroll 2
+      for (int64_t k = 0; k < num; k++)
+        x -= *(const Both*)t[k].v * Both{a[t[k].t[0]], a[t[k].t[1]]};
+      t += num;
+      a[q->p[0]] = x[0];
+      a[q->p[1]] = x[1];
+    }
+#else
     for (const Pair *q = pass.pair.data(), *z_ = q + pass.num; q < z_; q++) {
       double x = a[q->p[0]], y = a[q->p[1]];
       for (const Two* end = t + q->num; t < end; t++) {
@@ -223,6 +258,7 @@ class HighsNodeLp {
       a[q->p[0]] = x;
       a[q->p[1]] = y;
     }
+#endif
     return true;
   }
   // slack-row entries of each active column
@@ -309,15 +345,21 @@ class HighsNodeLp {
     const int slots = keep ? cols.back().slots : 1;
     while (nslot > slots) slotOf[posOf[--nslot]] = 0;
   }
-  // y += x * v. num is a multiple of eight, and y and v are aligned
-  static void addColumn(double* y, const double* v, int num, double x) {
-#if defined(__GNUC__)
 #if defined(__AVX__)
-    typedef double Lanes __attribute__((vector_size(32), may_alias));
+  enum { kBytes = 32 };  // of a register that the whole build can use
 #else
-    typedef double Lanes __attribute__((vector_size(16), may_alias));
+  enum { kBytes = 16 };
 #endif
-    const int width = sizeof(Lanes) / sizeof(double);
+#ifdef HIGHS_NODE_LP_WIDE
+  bool wide = hasWide();
+#endif
+  // y += x * v. num is a multiple of eight, and y and v are aligned
+  template <int Bytes>
+  static HIGHS_NODE_LP_INLINE void addColumn(double* y, const double* v,
+                                             int num, double x) {
+#if defined(__GNUC__)
+    typedef double Lanes __attribute__((vector_size(Bytes), may_alias));
+    const int width = Bytes / sizeof(double);
 #pragma GCC unroll 2
     for (int k = 0; k < num; k += 8)
       for (int l = k; l < k + 8; l += width)
@@ -332,6 +374,16 @@ class HighsNodeLp {
   // never -0.0, and adding a zero of either sign keeps its bits.
   void applyUpdates(double* a) {
     if (cols.size() < er.size()) packUpdates();
+#ifdef HIGHS_NODE_LP_WIDE
+    if (wide) return applyColumnsWide(a);
+#endif
+    applyColumns<kBytes>(a);
+  }
+#ifdef HIGHS_NODE_LP_WIDE
+  HIGHS_NODE_LP_WIDE void applyColumnsWide(double* a) { applyColumns<32>(a); }
+#endif
+  template <int Bytes>
+  HIGHS_NODE_LP_INLINE void applyColumns(double* a) {
     double* s = sums;
     const int *so = slotOf.data(), *po = posOf.data();
     for (size_t e = 0; e < cols.size(); e++) {
@@ -344,7 +396,7 @@ class HighsNodeLp {
       s[c.slot] = 0;
       if (x == 0) continue;
       if (c.first < c.end)
-        addColumn(s, colVal + c.first, c.end - c.first, x);
+        addColumn<Bytes>(s, colVal + c.first, c.end - c.first, x);
       else
         for (int q = es[e]; q < es[e + 1]; q++) s[so[ei[q]]] += ev[q] * x;
     }
@@ -877,6 +929,17 @@ class HighsNodeLp {
   // solve with the factor and the updates; right-hand side by position in v,
   // result in place
   void ftran(Vec& v, double& dens) {
+#ifdef HIGHS_NODE_LP_WIDE
+    if (wide) return ftranWide(v, dens);
+#endif
+    ftranBody(v, dens);
+  }
+#ifdef HIGHS_NODE_LP_WIDE
+  HIGHS_NODE_LP_WIDE void ftranWide(Vec& v, double& dens) {
+    ftranBody(v, dens);
+  }
+#endif
+  HIGHS_NODE_LP_INLINE void ftranBody(Vec& v, double& dens) {
     double* a = v.a.data();
     int* ix = v.ix.data();
     int* sb = sbuf.data();
@@ -948,7 +1011,10 @@ class HighsNodeLp {
         std::fill_n(b, wd, 0);
       } else if (!byPairs(kFtranL, a))
         for (const Ent& e : SL) a[e.i] -= e.v * a[e.t];
-      for (int k = us[end] - 1; k >= 0; k--) a[SU[k].i] -= SU[k].v * a[SU[k].t];
+      const Ent* u = SU.data();
+#pragma GCC unroll 4
+      for (int64_t k = us[end] - 1; k >= 0; k--)
+        a[u[k].i] -= u[k].v * a[u[k].t];
       const double* un = uinv.data();
 #pragma GCC ivdep
       for (int t = 0; t < end; t++) a[t] *= un[t];
@@ -978,9 +1044,13 @@ class HighsNodeLp {
           continue;
         xr *= einv[e];
         a[r] = xr;
-        if (dense)
-          for (int q = es[e]; q < es[e + 1]; q++) a[ei[q]] -= ev[q] * xr;
-        else
+        if (dense) {
+          const int* row = ei.data();
+          const double* val = ev.data();
+#pragma GCC unroll 4
+          for (int64_t q = es[e], z_ = es[e + 1]; q < z_; q++)
+            a[row[q]] -= val[q] * xr;
+        } else
           for (int q = es[e]; q < es[e + 1]; q++) {
             const int i = ei[q];
             double t = a[i];
@@ -1026,7 +1096,8 @@ class HighsNodeLp {
     for (int k = 0; k < v.nk; k++) {
       const int p = ix[k];
       const double f = -a[p];  // t + s * -x has the bits of t - s * x
-      for (int e = ss[p], z_ = se[p]; e < z_; e++) {
+#pragma GCC unroll 4
+      for (int64_t e = ss[p], z_ = se[p]; e < z_; e++) {
         const int i = row[e];
         sb[ns] = i;
         uint64_t bits;  // no zero is negative here
@@ -1058,9 +1129,53 @@ class HighsNodeLp {
   }
   // zeroes the values of a[0..num) with |value| <= TINY and lists the other
   // positions in ascending order; returns how many. ix has room for num
-  static int listNonzeros(double* a, int num, int* ix) {
+  int listNonzeros(double* a, int num, int* ix) const {
+#ifdef HIGHS_NODE_LP_WIDE
+    if (wide) return listNonzerosWide(a, num, ix);
+#endif
+    return listFrom(0, 0, a, num, ix);
+  }
+#ifdef HIGHS_NODE_LP_WIDE
+  // the places of the set bits of a byte, a byte each
+  struct Places {
+    uint64_t of[256];
+    Places() {
+      for (int bits = 0; bits < 256; bits++) {
+        int num = 0;
+        of[bits] = 0;
+        for (int k = 0; k < 8; k++)
+          if (bits >> k & 1) of[bits] |= uint64_t(k) << (8 * num++);
+      }
+    }
+  };
+  HIGHS_NODE_LP_WIDE static int listNonzerosWide(double* a, int num, int* ix) {
+    static const Places places;
+    const __m256d sign = _mm256_set1_pd(-0.0), tiny = _mm256_set1_pd(TINY);
     size_t nz = 0;
     int p = 0;
+    for (; p + 8 <= num; p += 8) {
+      const __m256d v = _mm256_loadu_pd(a + p), w = _mm256_loadu_pd(a + p + 4);
+      const __m256d keepv =
+          _mm256_cmp_pd(_mm256_andnot_pd(sign, v), tiny, _CMP_GT_OQ);
+      const __m256d keepw =
+          _mm256_cmp_pd(_mm256_andnot_pd(sign, w), tiny, _CMP_GT_OQ);
+      _mm256_storeu_pd(a + p, _mm256_and_pd(v, keepv));
+      _mm256_storeu_pd(a + p + 4, _mm256_and_pd(w, keepw));
+      const unsigned bits =
+          _mm256_movemask_pd(keepv) | _mm256_movemask_pd(keepw) << 4;
+      // nz <= p, so all eight stay inside ix, also those that don't count
+      _mm256_storeu_si256(
+          (__m256i*)(ix + nz),
+          _mm256_add_epi32(_mm256_set1_epi32(p),
+                           _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                               (const __m128i*)&places.of[bits]))));
+      nz += __builtin_popcount(bits);
+    }
+    return listFrom(p, nz, a, num, ix);
+  }
+#endif
+  // the same from a[p] on, with nz listed
+  static int listFrom(int p, size_t nz, double* a, int num, int* ix) {
 #if defined(__SSE2__)
     // four values at a time, without a branch on them: the places of the set
     // bits of the comparison, and how many are set
@@ -1071,7 +1186,7 @@ class HighsNodeLp {
         {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
     static const size_t count[16] = {0, 1, 1, 2, 1, 2, 2, 3,
                                      1, 2, 2, 3, 2, 3, 3, 4};
-    __m128i first = _mm_setzero_si128();
+    __m128i first = _mm_set1_epi32(p);
     for (; p + 4 <= num; p += 4) {
 #if defined(__AVX2__)
       const __m256d v = _mm256_loadu_pd(a + p);
@@ -1111,6 +1226,18 @@ class HighsNodeLp {
   // and the first num updates, from the last one back. The result is in rho.a,
   // at the positions rho.ix[0..returned value)
   int btranUpdates(int p, int num) {
+#ifdef HIGHS_NODE_LP_WIDE
+    if (wide) return btranUpdatesWide(p, num);
+#endif
+    return btranColumns<kBytes>(p, num);
+  }
+#ifdef HIGHS_NODE_LP_WIDE
+  HIGHS_NODE_LP_WIDE int btranUpdatesWide(int p, int num) {
+    return btranColumns<32>(p, num);
+  }
+#endif
+  template <int Bytes>
+  HIGHS_NODE_LP_INLINE int btranColumns(int p, int num) {
     double* a = rho.a.data();
     int* ix = rho.ix.data();
     int nk = 0;
@@ -1133,7 +1260,7 @@ class HighsNodeLp {
     double* G = aligned(g.data());
     const int blocks = (num + 7) & ~7;
     for (int k = 0; k < nk; k++)
-      addColumn(G, E + (size_t)ix[k] * S_, blocks, a[ix[k]]);
+      addColumn<Bytes>(G, E + (size_t)ix[k] * S_, blocks, a[ix[k]]);
     for (int e = num - 1; e >= 0; e--) {
       const int r = er[e], before = (e + 7) & ~7;
       const double old = a[r], s = G[e];
@@ -1143,7 +1270,7 @@ class HighsNodeLp {
       ix[nk] = r;
       nk += old == 0;
       a[r] = nw == 0 ? MARK : nw;
-      addColumn(G, E + (size_t)r * S_, before, nw - old);
+      addColumn<Bytes>(G, E + (size_t)r * S_, before, nw - old);
       if (etype[e] && nw != 0)
         for (int q = ers[e]; q < ers[e + 1]; q++) {
           const int l = eri[q];
@@ -1153,7 +1280,7 @@ class HighsNodeLp {
           nk += t == 0;
           t += dv;
           a[l] = t == 0 ? MARK : t;
-          addColumn(G, E + (size_t)l * S_, before, dv);
+          addColumn<Bytes>(G, E + (size_t)l * S_, before, dv);
         }
     }
     std::fill_n(G, blocks, 0.0);
@@ -1170,6 +1297,15 @@ class HighsNodeLp {
   }
   // row p of B^{-1} by position (= by row); returns its squared norm
   double btran(int p) {
+#ifdef HIGHS_NODE_LP_WIDE
+    if (wide) return btranWide(p);
+#endif
+    return btranBody(p);
+  }
+#ifdef HIGHS_NODE_LP_WIDE
+  HIGHS_NODE_LP_WIDE double btranWide(int p) { return btranBody(p); }
+#endif
+  HIGHS_NODE_LP_INLINE double btranBody(int p) {
     double* a = rho.a.data();
     int* ix = rho.ix.data();
     uint64_t *b = B.data(), *b2 = B2.data();
@@ -1335,13 +1471,26 @@ class HighsNodeLp {
     er.push_back(np);
     born[e] = ++births;
     einv.push_back(1.0 / alpha);
-    for (int k = 0; k < aq.nk; k++) {
+    // All entries but the pivot: the next one overwrites it in ei and ev, and
+    // its place in E gets the old value back
+    const size_t first = ei.size(), nk = aq.nk;
+    ei.resize(first + nk);
+    ev.resize(first + nk);
+    int* to = ei.data() + first;
+    double *val = ev.data() + first, *row = E + e;
+    const double old = r < CAP ? row[(size_t)r * S_] : 0;
+    size_t num = 0;
+    for (size_t k = 0; k < nk; k++) {
       const int p = ix[k];
-      if (p == r) continue;
-      ei.push_back(p);
-      ev.push_back(a[p]);
-      E[(size_t)p * S_ + e] = a[p];
+      const double v = a[p];
+      to[num] = p;
+      val[num] = v;
+      num += p != r;
+      row[(size_t)p * S_] = v;
     }
+    if (r < CAP) row[(size_t)r * S_] = old;
+    ei.resize(first + num);
+    ev.resize(first + num);
     es.push_back((int)ei.size());
     nup++;
     return np;
@@ -2784,7 +2933,7 @@ class HighsNodeLp {
       double *a = ca.data(), *dj = cd.data();
       int* var = cj.data();
       int64_t nc = 0;
-      for (int k = 0; k < nt; k++) {
+      for (int64_t k = 0, z_ = nt; k < z_; k++) {
         const int j = tj[k];
         const int64_t mj = mv[j];
         double al = ta[k] * dirsg[mj + 1], dual = d[j] * dir[mj + 1];
@@ -2963,7 +3112,13 @@ class HighsNodeLp {
         }
         movePrimal();
       }
-      for (int k = 0; k < nt; k++) d[tj[k]] -= thd * ta[k];
+      {
+        const int* col = tj.data();
+        const double* row = ta.data();
+        double* dual = d.data();
+#pragma GCC unroll 4
+        for (int64_t k = 0, z_ = nt; k < z_; k++) dual[col[k]] -= thd * row[k];
+      }
       d[q] = 0;
       d[bv[r]] = -thd;
 
