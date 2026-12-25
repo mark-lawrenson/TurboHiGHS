@@ -3118,15 +3118,22 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                                             model->col_lower_[staycol]) /
                                  substcoef);
     // the value may miss an integer or a bound by the rounding error of the
-    // sides. the other rows must not see that
+    // sides. the other rows must not see that. sideError is far more than a few
+    // roundings lose, so a value within the bounds that is only this close to
+    // one can be right, and other rows can multiply it
     const double error =
         std::min(primal_feastol, sideError(row) / std::abs(substcoef));
+    auto isAtBound = [&](double inside) {
+      return inside < 0.0 ? -inside <= error
+                          : HighsIntegers::isStorageError(inside * substcoef,
+                                                          sideMagnitude(row));
+    };
     if (model->integrality_[substcol] != HighsVarType::kContinuous &&
         fractionality(offset) <= primal_feastol)
       offset = std::round(offset);
-    else if (std::abs(offset - substLower) <= error)
+    else if (isAtBound(offset - substLower))
       offset = substLower;
-    else if (std::abs(offset - substUpper) <= error)
+    else if (isAtBound(substUpper - offset))
       offset = substUpper;
     else
       passOnSideError(row, substcol, substcoef);

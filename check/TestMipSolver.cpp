@@ -13453,6 +13453,34 @@ TEST_CASE("pivot-next-to-large-coefficient", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 150391976, false, 1e-3);
 }
 
+TEST_CASE("small-value-next-to-a-bound", "[highs_test_mip_solver]") {
+  // The first two rows give x2 = 3e-8 at x0 = 38, and the other rows multiply
+  // that until x7 can be 1. Presolve set x2 to its bound 0, since it took the
+  // side of 3458000 to be off by 3.5e-8, and x7 then had to be 4.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 7;
+  // x4, x5, x6, x7, x8, x9, x10, x11
+  lp.col_cost_ = {16, 0, 0, 0, 0, 0, 0, 14};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {100, 1000, 10, 10, 100, 10, 100, 10};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {
+      3457.99999999997, -0.00000006, 0, -kHighsInf, 2694, 304, -10};
+  lp.row_upper_ = {3457.99999999997, -0.00000006, 0, 26.9997, 2694, 304,
+                   kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12, 14};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+  lp.a_matrix_.value_ = {91, -1,  -1000, -1,  -10, 1,  -1000,
+                         1,  100, -2,    100, 1,   -3, 2};
+  // without presolve, points within the tolerances are better
+  checkOptimum(lp, kHighsOnString, 622);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long
