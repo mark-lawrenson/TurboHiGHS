@@ -440,6 +440,41 @@ void testBasisSolve(Highs& highs) {
            max_residual_norm);
 }
 
+TEST_CASE("Basis-solves-singular", "[highs_basis_solves]") {
+  // The columns of x and y are parallel, so together they are no basis, however
+  // often it is asked for
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1, 1};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {1, 1};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 1};
+  lp.a_matrix_.value_ = {1, 2, 2, 4, 1};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower};
+  REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+  std::vector<HighsInt> basic_variables(lp.num_row_);
+  for (int call = 0; call != 3; ++call)
+    REQUIRE(highs.getBasicVariables(basic_variables.data()) ==
+            HighsStatus::kError);
+
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  // y = 0.5
+  REQUIRE(highs.getInfo().objective_function_value == 0.5);
+  REQUIRE(highs.getBasicVariables(basic_variables.data()) == HighsStatus::kOk);
+}
+
 // No commas in test case name.
 TEST_CASE("Basis-solves", "[highs_basis_solves]") {
   std::string filename;

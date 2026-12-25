@@ -1711,6 +1711,13 @@ HighsStatus HEkk::initialiseSimplexLpBasisAndFactor(
         // If only this basis should be used, then return error
         highsLogDev(options_->log_options, HighsLogType::kError,
                     "Supposed to be a full-rank basis, but incorrect\n");
+        // INVERT has put logicals in the place of the variables without a
+        // pivot. Undo that, because otherwise the next call has an INVERT, but
+        // for another basis than that of nonbasicFlag
+        const HFactor& factor = simplex_nla_.factor_;
+        for (HighsInt k = 0; k < rank_deficiency; k++)
+          basis_.basicIndex_[factor.row_with_no_pivot[k]] =
+              factor.var_with_no_pivot[k];
         return HighsStatus::kError;
       }
       // Account for rank deficiency by correcting nonbasicFlag
