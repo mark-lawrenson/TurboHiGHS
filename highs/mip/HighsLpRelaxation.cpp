@@ -469,12 +469,26 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     startNodeLpInverseRows(vars);
   }
 
-  // Many rows of the inverse have entries in the same rows
-  std::vector<double> rowErrors;
-  auto rowError = [&](HighsInt row) {
-    if (rowErrors.empty()) rowErrors.assign(num_row, -1.0);
-    if (rowErrors[row] < 0.0) rowErrors[row] = rowRoundingError(row, globaldom);
-    return rowErrors[row];
+  // What the columns give for a row, and the rounding error of the row. The
+  // value of a nonbasic row is the side that it is at, whatever the columns
+  // give. Many rows of the inverse have entries in the same rows
+  std::vector<std::pair<HighsCDouble, double>> rowActivities;
+  auto rowActivity =
+      [&](HighsInt row) -> const std::pair<HighsCDouble, double>& {
+    if (rowActivities.empty())
+      rowActivities.assign(num_row, {HighsCDouble(0.0), -1.0});
+    std::pair<HighsCDouble, double>& activity = rowActivities[row];
+    if (activity.second < 0.0) {
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      getRow(row, len, inds, vals);
+      HighsCDouble sum = 0.0;
+      for (HighsInt j = 0; j < len; ++j)
+        sum += static_cast<HighsCDouble>(vals[j]) * solution.col_value[inds[j]];
+      activity = {sum, rowRoundingError(row, globaldom)};
+    }
+    return activity;
   };
 
   for (HighsInt row = 0; k > 0; row++) {
@@ -657,13 +671,20 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     error += std::fabs(1.0 - row_ap.getValue(var));
     for (HighsInt i = 0; i < row_ep.count; ++i) {
       const HighsInt iRow = row_ep.index[i];
-      const double val = std::fabs(row_ep.array[iRow]);
+      const double val = -sign * row_ep.array[iRow];
       if (val == 0) continue;
-      // Every row with an entry is at a side
-      const double value = solution.row_value[iRow];
-      error += val * (std::min(std::fabs(value - lp.row_lower_[iRow]),
-                               std::fabs(lp.row_upper_[iRow] - value)) +
-                      rowError(iRow));
+      // The bound uses the side that the entry moves the row dual to, unless
+      // the row is a limit of the degenerate dual. Then it stays at the other
+      // one. The sides can be closer than the tolerance, and the entry large
+      const double lb = lp.row_lower_[iRow];
+      const double ub = lp.row_upper_[iRow];
+      const double slack = val > 0 ? solution.row_value[iRow] - lb
+                                   : ub - solution.row_value[iRow];
+      const bool isLimit = slack > mipsolver.mipdata_->feastol;
+      const double side = (val > 0) != isLimit ? lb : ub;
+      const std::pair<HighsCDouble, double>& activity = rowActivity(iRow);
+      const double miss = static_cast<double>(activity.first - side);
+      error += std::fabs(val) * (std::fabs(miss) + activity.second);
     }
     // All of it is in units of var. If var, which is integral, leaves its bound
     // by d >= 1, then the bound rises by the dual times d - error, and so by at

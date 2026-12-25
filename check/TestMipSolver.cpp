@@ -10900,6 +10900,120 @@ TEST_CASE("degenerate-dual-proof-rounding-error", "[highs_test_mip_solver]") {
   }
 }
 
+// The degenerate dual of b, which is basic at 0, in the LP
+//   min b_cost b + 1000 z, 3 w = w_side, lower <= w_coef w + coef (b - z) <=
+//   upper
+// with b and z in {0, 1} and w free
+static double degenerateDualOfB(const double b_cost, const double w_side,
+                                const double w_coef, const double coef,
+                                const double lower, const double upper,
+                                const bool kernel) {
+  // Columns b, z and w
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {b_cost, 1000, 0};
+  lp.col_lower_ = {0, 0, -kHighsInf};
+  lp.col_upper_ = {1, 1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {w_side, lower};
+  lp.row_upper_ = {w_side, upper};
+  lp.a_matrix_.start_ = {0, 1, 2, 3};
+  lp.a_matrix_.index_ = {1, 1, 0};
+  lp.a_matrix_.value_ = {coef, -coef, 3};
+  if (w_coef != 0) {
+    lp.a_matrix_.start_[3] = 4;
+    lp.a_matrix_.index_.push_back(1);
+    lp.a_matrix_.value_.push_back(w_coef);
+  }
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_node_lp_kernel", kernel);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  HighsProfiling profiling;
+  profiling.multi_threaded = false;
+  profiling.initialize(mipsolver.timer_, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.epsilon = 1e-9;
+  mipdata.rowintegral.assign(lp.num_row_, false);
+  highs::parallel::initialize_scheduler(1);
+  mipdata.setupDomainPropagation();
+  mipdata.uplocks.assign(lp.num_col_, 1);
+  mipdata.downlocks.assign(lp.num_col_, 1);
+  mipdata.integral_cols = {0, 1};
+  mipdata.continuous_cols = {2};
+  mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+  mipdata.nodequeue.setNumCol(lp.num_col_);
+
+  HighsLpRelaxation& lprelaxation = mipdata.getLp();
+  lprelaxation.setProfiling(&profiling);
+  lprelaxation.loadModel();
+  Highs& lpsolver = lprelaxation.getLpSolver();
+  lpsolver.setOptionValue("presolve", kHighsOffString);
+  HighsBasis basis;
+  basis.valid = true;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kLower,
+                      HighsBasisStatus::kBasic};
+  basis.row_status = {HighsBasisStatus::kLower, lower == -kHighsInf
+                                                    ? HighsBasisStatus::kUpper
+                                                    : HighsBasisStatus::kLower};
+  REQUIRE(lpsolver.setBasis(basis) == HighsStatus::kOk);
+  REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+  HighsDomain& domain = mipdata.getDomain();
+  HighsDomain localdom = domain;
+  REQUIRE(lprelaxation.resolveLp(&localdom) ==
+          HighsLpRelaxation::Status::kOptimal);
+  REQUIRE(lprelaxation.hasNodeLpInverse() == kernel);
+  const HighsSolution& lpsol = lpsolver.getSolution();
+  REQUIRE(lpsolver.getBasis().col_status[0] == HighsBasisStatus::kBasic);
+  REQUIRE(lpsol.col_value[0] == 0);
+
+  lprelaxation.computeBasicDegenerateDuals(mipdata.feastol, localdom, domain,
+                                           mipdata.getConflictPool(),
+                                           mipdata.getPseudoCost(), false);
+  const double dual = lpsol.col_dual[0];
+  highs.resetThreadScheduler(true);
+  return dual;
+}
+
+TEST_CASE("degenerate-dual-columns-miss-row", "[highs_test_mip_solver]") {
+  // The rows are 3 w = 3 W - 1 and w + (b - z) / 4 <= W. The w that solves the
+  // first is a third below W, and W as a double. So the LP has b at 0 without
+  // slack in the second row, and b = 1 seems to need z = 1. It got a dual of
+  // 999. But b = 1 with z = 0 satisfies the rows exactly, and costs -1. The
+  // node LP kernel leaves an LP with sides of this size to HiGHS
+  const double W = 4503599627370497;
+  REQUIRE(degenerateDualOfB(-1, 13510798882111490, 1, 0.25, -kHighsInf, W,
+                            false) == 0);
+  // Here the columns meet both rows
+  const double dual =
+      degenerateDualOfB(-1, 3 * (W - 1), 1, 0.25, -kHighsInf, W - 1, false);
+  REQUIRE(std::fabs(dual - 999) < 1e-6);
+}
+
+TEST_CASE("degenerate-dual-close-sides", "[highs_test_mip_solver]") {
+  // The row is 0 <= 1e-7 (b - z) <= 1e-7. Its sides are closer than the
+  // feasibility tolerance, and it was taken for an equation. So b got a dual of
+  // 1001, for b = z = 1. But b = 1 with z = 0 satisfies the row exactly, and
+  // costs 1
+  for (const bool kernel : {false, true}) {
+    REQUIRE(degenerateDualOfB(1, 0, 0, 1e-7, 0, 1e-7, kernel) == 0);
+    const double dual = degenerateDualOfB(1, 0, 0, 1e-7, 0, 0, kernel);
+    REQUIRE(std::fabs(dual - 1001) < 1e-6);
+  }
+}
+
 TEST_CASE("mip-lp-proof", "[highs_test_mip_solver]") {
   // What multipliers of the rows prove about an LP, worked out by hand
   //   min 10 + x + 2 y + z, x + y >= 3, x - z <= 4
