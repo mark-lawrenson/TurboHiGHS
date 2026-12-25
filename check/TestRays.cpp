@@ -611,8 +611,8 @@ TEST_CASE("Rays", "[highs_test_rays]") {
     REQUIRE(checkPrimalRayValue(highs, primal_ray_value));
   }
   if (test_primalDualInfeasible1Lp) {
-    // Test that there's no primal or (immediate) dual ray for this LP
-    // that is both primal and dual infeasible
+    // Test that there's no primal ray for this LP that is both primal
+    // and dual infeasible, and that there is a dual ray
     REQUIRE(highs.setOptionValue("presolve", kHighsOffString) ==
             HighsStatus::kOk);
     special_lps.primalDualInfeasible1Lp(lp, require_model_status);
@@ -627,10 +627,9 @@ TEST_CASE("Rays", "[highs_test_rays]") {
              highs.modelStatusToString(highs.getModelStatus()).c_str());
     REQUIRE(highs.getModelStatus() == require_model_status);
 
-    // Check that there is no immediate dual ray
+    // The primal simplex solver has found the dual ray
     REQUIRE(highs.getDualRay(has_dual_ray) == HighsStatus::kOk);
-    REQUIRE(!has_dual_ray);
-    // ... but there is if forcing
+    REQUIRE(has_dual_ray);
     dual_ray_value.resize(lp.num_row_);
     REQUIRE(highs.getDualRay(has_dual_ray, dual_ray_value.data()) ==
             HighsStatus::kOk);
@@ -1074,4 +1073,51 @@ TEST_CASE("issue-3413", "[highs_test_rays]") {
   REQUIRE(primal_ray_value[0] == 0);
   REQUIRE(primal_ray_value[1] == 1);
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("Rays-free-column-infeasible", "[highs_test_rays]") {
+  // The rows need y >= 5 and x + y <= 4. z is free and has a cost, so the dual
+  // simplex solver can't tell infeasible from unbounded, and the primal simplex
+  // solver decides. The coefficients of the first row make scaling worthwhile
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1, 1};
+  lp.col_lower_ = {0, 0, -kHighsInf};
+  lp.col_upper_ = {10, 10, kHighsInf};
+  lp.row_lower_ = {9000, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 4};
+  lp.a_matrix_.start_ = {0, 2, 4, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1000, 1, 2000, 1};
+  for (const HighsInt scale_strategy :
+       {kSimplexScaleStrategyOff, kSimplexScaleStrategyChoose,
+        kSimplexScaleStrategyForcedEquilibration}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("simplex_scale_strategy", scale_strategy);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    // Known without another solve
+    bool has_dual_ray = false;
+    REQUIRE(h.getDualRay(has_dual_ray) == HighsStatus::kOk);
+    REQUIRE(has_dual_ray);
+    std::vector<double> ray(lp.num_row_);
+    REQUIRE(h.getDualRay(has_dual_ray, ray.data()) == HighsStatus::kOk);
+    REQUIRE(has_dual_ray);
+    // The rows times the ray need more than the columns can give
+    REQUIRE(ray[0] > 0);
+    REQUIRE(ray[1] < 0);
+    const double at_most = 10 * std::max(0.0, 1000 * ray[0] + ray[1]) +
+                           10 * std::max(0.0, 2000 * ray[0] + ray[1]);
+    REQUIRE(9000 * ray[0] + 4 * ray[1] > at_most);
+    // With this side there is a point, and no ray
+    REQUIRE(h.changeRowBounds(1, -kHighsInf, 20) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+    REQUIRE(h.getDualRay(has_dual_ray) == HighsStatus::kOk);
+    REQUIRE(!has_dual_ray);
+  }
 }

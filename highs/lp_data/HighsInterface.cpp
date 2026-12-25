@@ -1581,7 +1581,7 @@ HighsStatus Highs::getDualRayInterface(bool& has_dual_ray,
   if (num_row == 0) return return_status;
   bool has_invert = ekk_instance_.status_.has_invert;
   assert(!lp.is_moved_);
-  has_dual_ray = ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+  has_dual_ray = ekk_instance_.dual_ray_record_.known();
 
   // Declare identifiers to save column costs, integrality, any
   // Hessian and the presolve setting, and a flag to know when they
@@ -1641,7 +1641,7 @@ HighsStatus Highs::getDualRayInterface(bool& has_dual_ray,
       lp.col_cost_ = col_cost;
       if (is_qp) model_.hessian_ = hessian;
       if (call_status != HighsStatus::kOk) return_status = call_status;
-      has_dual_ray = ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+      has_dual_ray = ekk_instance_.dual_ray_record_.known();
       has_invert = ekk_instance_.status_.has_invert;
       assert(has_invert);
     }

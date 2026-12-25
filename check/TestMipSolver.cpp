@@ -11981,6 +11981,39 @@ TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
+  // Each model has a free column without part in the reason why an LP is
+  // infeasible. If the search has no proof of that, then it can split this
+  // column without end
+  auto solve = [&](HighsLp lp, const HighsModelStatus status) {
+    lp.num_col_ = lp.col_cost_.size();
+    lp.num_row_ = lp.row_lower_.size();
+    lp.integrality_.resize(lp.num_col_, HighsVarType::kInteger);
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    highs.setOptionValue("mip_max_nodes", 1000);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+    REQUIRE(highs.getModelStatus() == status);
+    return highs.getInfo().objective_function_value;
+  };
+  // 8.89 x >= 383059547.57001 needs x > 43088813. The free columns have costs,
+  // so the primal simplex solver finds that
+  HighsLp lp;
+  lp.col_cost_ = {5, 2, -2};
+  lp.col_lower_ = {43088811, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {43088813, kHighsInf, kHighsInf};
+  lp.row_lower_ = {383059547.57001};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 1, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {8.89};
+  solve(lp, HighsModelStatus::kInfeasible);
+}
+
 TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {
   // The proof of an LP that simplex has not solved needs an INVERT all the
   // same. HiGHS used one that wasn't there

@@ -5160,6 +5160,10 @@ void HighsSimplexStats::initialise(const HighsInt iteration_count_) {
   row_DSE_density = 0;
 }
 
+bool HighsRayRecord::known() const {
+  return this->index != kNoRayIndex || !this->value.empty();
+}
+
 HighsRayRecord HighsRayRecord::getRayRecord() const {
   HighsRayRecord record;
   record.index = this->index;

@@ -1892,8 +1892,18 @@ bool HEkkPrimal::phase1ProofOfInfeasibility() {
       if (multipliers.array[iRow])
         multipliers.index[multipliers.count++] = iRow;
     const HighsInt move_out = 1;
-    return ekk_instance_.proofOfPrimalInfeasibility(multipliers, move_out,
-                                                    kNoRayIndex);
+    if (!ekk_instance_.proofOfPrimalInfeasibility(multipliers, move_out,
+                                                  kNoRayIndex))
+      return false;
+    // They are a dual ray, and those of the unscaled LP are asked for
+    const HighsLp& lp = ekk_instance_.lp_;
+    HighsRayRecord& record = ekk_instance_.dual_ray_record_;
+    record.clear();
+    record.value = multipliers.array;
+    if (lp.is_scaled_)
+      for (HighsInt iRow = 0; iRow < num_row; iRow++)
+        record.value[iRow] *= lp.scale_.row[iRow];
+    return true;
   };
   // The perturbation of the costs can leave a small dual value where the exact
   // one is zero, and a proof has no use for one of a column without bounds. So

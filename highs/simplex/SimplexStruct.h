@@ -252,10 +252,13 @@ struct HighsSimplexBadBasisChangeRecord {
   double save_value = 0.0;
 };
 
+// Either the index of a row or column with which a ray can be computed, and
+// then value is empty until that is done, or only value
 struct HighsRayRecord {
   HighsInt index;
   HighsInt sign;
   std::vector<double> value;
+  bool known() const;
   HighsRayRecord getRayRecord() const;
   void setRayRecord(const HighsRayRecord& from_record);
   void clear();
