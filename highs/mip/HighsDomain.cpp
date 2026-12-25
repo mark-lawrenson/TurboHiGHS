@@ -3580,6 +3580,10 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
     slack += activityError;
     allReasonsRoom = 2 * activityError;
   }
+  // another cut in the slot can have a column whose bound was infinite when the
+  // bound changed. An infinite slack turns M into NaN, and all reasons would be
+  // left out
+  if (!std::isfinite(slack)) return false;
   Mlower += slack;
 
   // M is the global residual activity initially

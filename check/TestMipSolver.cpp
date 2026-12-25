@@ -6258,6 +6258,98 @@ TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-conflict-infinite-term-in-reused-cut-slot",
+          "[highs_test_mip_solver]") {
+  // As above, but the next cut is z <= x + w, which bounds x on the same side.
+  // Nothing bounded w when the cut y <= x gave x >= 1. The slack for rounding
+  // errors was then infinite, and conflict analysis explained x >= 1 without
+  // any reason. It learned that u = 1 is impossible, but the point
+  // (0, 0, 1, 0, 0) satisfies x + u <= 1 and both cuts
+  const HighsInt x = 0;
+  const HighsInt y = 1;
+  const HighsInt u = 2;
+  const HighsInt z = 3;
+  const HighsInt w = 4;
+  const std::vector<double> point = {0, 0, 1, 0, 0};
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(5, 0);
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 1, 1, 1, kHighsInf};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[w] = HighsVarType::kContinuous;
+  // x + u <= 1
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1};
+  lp.a_matrix_.num_col_ = 5;
+  lp.a_matrix_.num_row_ = 1;
+  lp.a_matrix_.start_ = {0, 1, 1, 2, 2, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+
+  for (const HighsVarType type :
+       {HighsVarType::kInteger, HighsVarType::kContinuous}) {
+    lp.integrality_[x] = type;
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.passModel(lp);
+
+    // the domains refer to the pools until they are destroyed
+    HighsCutPool cutpool(5, 5, 100, 0);
+    HighsConflictPool conflictpool(5, 100);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    mipsolver.mipdata_->feastol = 1e-6;
+    mipsolver.mipdata_->epsilon = 1e-9;
+    mipsolver.mipdata_->setupDomainPropagation();
+    mipsolver.mipdata_->nodequeue.setNumCol(5);
+    HighsDomain& globaldom = mipsolver.mipdata_->getDomain();
+    globaldom.addCutpool(cutpool);
+    globaldom.addConflictPool(conflictpool);
+
+    auto addCut = [&](std::vector<HighsInt> inds, std::vector<double> vals) {
+      return cutpool.addCut(mipsolver, inds.data(), vals.data(), inds.size(),
+                            0.0);
+    };
+    const HighsInt slot = addCut({x, y}, {-1, 1});
+
+    HighsDomain localdom = globaldom;
+    localdom.changeBound(HighsBoundType::kLower, y, 1);
+    localdom.propagate();
+    REQUIRE(!localdom.infeasible());
+    REQUIRE(localdom.col_lower_[x] == 1);
+    REQUIRE(localdom.col_upper_[u] == 0);
+
+    while (cutpool.getNumCuts() > 0) cutpool.performAging();
+    globaldom.changeBound(HighsBoundType::kUpper, w, 5);
+    REQUIRE(addCut({x, z, w}, {-1, 1, -1}) == slot);
+    localdom.changeBound(HighsBoundType::kLower, u, 1);
+    REQUIRE(localdom.infeasible());
+
+    localdom.conflictAnalysis(conflictpool, globaldom,
+                              mipsolver.mipdata_->getPseudoCost());
+    REQUIRE(conflictpool.getNumConflicts() > 0);
+    for (const std::pair<HighsInt, HighsInt>& range :
+         conflictpool.getConflictRanges()) {
+      bool allHold = true;
+      for (HighsInt i = range.first; i < range.second; i++) {
+        const HighsDomainChange& domchg =
+            conflictpool.getConflictEntryVector()[i];
+        allHold = allHold && (domchg.boundtype == HighsBoundType::kLower
+                                  ? point[domchg.column] >= domchg.boundval
+                                  : point[domchg.column] <= domchg.boundval);
+      }
+      REQUIRE(!allHold);
+    }
+
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("variable-bound-of-integer-column", "[highs_test_mip_solver]") {
   // Cut generation replaces an integer column x by its distance to a variable
   // bound c + a y and takes that distance for an integer. Bounds such as
