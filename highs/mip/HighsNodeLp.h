@@ -3136,7 +3136,7 @@ class HighsNodeLp {
       }
     }
     output(false, 0);
-    return kOpt;
+    return finite() ? kOpt : kIter;
   }
   // The same for a claim that is not optimal: on with the dual simplex, with a
   // small tolerance. Another kernel may be in copyLp() by then, which therefore
