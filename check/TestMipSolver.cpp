@@ -9326,9 +9326,10 @@ TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().objective_function_value < 78071.158);
 
-  // Here the second solve has no result after 10000 nodes either. It gave up
-  // there, and the model ended as unknown. Without a result of the first solve,
-  // only the limits of the user end it now
+  // Here the second solve had no result after 10000 nodes either. It gave up
+  // there, and the model ended as unknown. Now it ends after about 1000 nodes.
+  // It returns 643 to 648 with a solution that misses rows by 1e-6 at most, and
+  // its bound holds for all exact solutions, which are above 700
   lp.num_col_ = 10;
   lp.num_row_ = 5;
   lp.col_cost_ = {1, -1, 1, 1, 1, 0, 0, 3, -1, 1};
@@ -9359,9 +9360,11 @@ TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
       1};
   REQUIRE(h.setOptionValue("mip_max_nodes", 11000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().objective_function_value > 640);
+  REQUIRE(h.getInfo().objective_function_value < 717);
   h.resetThreadScheduler(true);
 }
 
