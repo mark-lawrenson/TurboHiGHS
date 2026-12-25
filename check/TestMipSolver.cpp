@@ -11206,6 +11206,27 @@ TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {3, 0, 3, 0, 1, 2, 1};
   lp.a_matrix_.value_ = {3, 1, -1, 1, -1, 1, 1};
   solve(lp, kHighsOffString, 0, 21277.804185896);
+
+  // min 3.4e7 (1 - x) + z with x, y1 and y2 at most 1, and the row gives
+  // z >= 4367 / 1024. Its terms are 4e12, so the LP ends at 4368 / 1024. The
+  // errors that do not matter are a part of the objective, and that is 4.26.
+  // HiGHS took a part of 3.4e7
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.offset_ = 34000000;
+  lp.col_cost_ = {0, 0, -34000000, 1};
+  lp.col_lower_.assign(4, -kHighsInf);
+  lp.col_upper_ = {1, 1, 1, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.row_lower_ = {8796093023529 + 356.0 / 1024};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2, 2, 3};
+  lp.a_matrix_.index_ = {0, 0, 0};
+  lp.a_matrix_.value_ = {4398046511567 + 1015.0 / 1024,
+                         4398046511957 + 94.0 / 1024, 1};
+  solve(lp, kHighsOffString, 0, 4367.0 / 1024);
 }
 
 TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {

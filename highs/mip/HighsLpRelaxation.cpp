@@ -1779,7 +1779,8 @@ double HighsLpRelaxation::objectiveTolerance(const double obj) const {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   return mipdata.objectiveFunction.isIntegral()
              ? mipdata.integralObjectiveTolerance()
-             : std::max(mipdata.feastol, 1e-9 * std::fabs(obj));
+             : std::max(mipdata.feastol,
+                        1e-9 * std::fabs(obj + mipsolver.model_->offset_));
 }
 
 double HighsLpRelaxation::negligibleCharge(const double obj) const {
