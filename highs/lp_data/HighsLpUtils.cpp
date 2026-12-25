@@ -31,10 +31,17 @@ using std::min;
 
 const HighsInt kMaxLineLength = 80;
 
-double smallMatrixValue(const HighsOptions& options, const bool is_mip) {
+double loadedZeroValue(const HighsOptions& options, const bool is_mip) {
   // If a small value is dropped, its row misses by the value times the column.
   // An LP can take that. In a MIP, presolve divides the miss by another small
-  // coefficient and rounds the bound of an integer column past an integer
+  // coefficient and rounds the bound of an integer column past an integer, or
+  // scales the row up
+  return is_mip && options.small_matrix_value == kDefaultSmallMatrixValue
+             ? kHighsZero
+             : options.small_matrix_value;
+}
+
+double smallMatrixValue(const HighsOptions& options, const bool is_mip) {
   return is_mip && options.small_matrix_value == kDefaultSmallMatrixValue
              ? kDefaultMipSmallMatrixValue
              : options.small_matrix_value;
@@ -95,7 +102,7 @@ HighsStatus assessLp(HighsLp& lp, const HighsOptions& options,
   // Assess the LP matrix - even if there are no rows!
   const bool sum_duplicates = false;
   call_status = lp.a_matrix_.assess(
-      log_options, smallMatrixValue(options, loaded || lp.isMip()),
+      log_options, loadedZeroValue(options, loaded || lp.isMip()),
       options.large_matrix_value, sum_duplicates, lp.col_names_.data(),
       lp.row_names_.data());
   return_status = interpretCallStatus(log_options, call_status, return_status,

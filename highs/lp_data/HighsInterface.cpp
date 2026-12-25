@@ -468,7 +468,7 @@ HighsStatus Highs::addColsInterface(
         options_.log_options,
         local_a_matrix.assess(
             options.log_options,
-            smallMatrixValue(options, lp.integrality_.size() > 0),
+            loadedZeroValue(options, lp.integrality_.size() > 0),
             options.large_matrix_value, sum_duplicates),
         return_status, "local_a_matrix.assess");
     if (return_status == HighsStatus::kError) return return_status;
@@ -598,7 +598,7 @@ HighsStatus Highs::addRowsInterface(HighsInt ext_num_new_row,
         options_.log_options,
         local_ar_matrix.assess(
             options.log_options,
-            smallMatrixValue(options, lp.integrality_.size() > 0),
+            loadedZeroValue(options, lp.integrality_.size() > 0),
             options.large_matrix_value, sum_duplicates),
         return_status, "local_ar_matrix.assess");
     if (return_status == HighsStatus::kError) return return_status;
@@ -1071,7 +1071,7 @@ HighsStatus Highs::changeCoeffInterface(const HighsInt ext_row,
 
   HighsStatus return_status = changeLpMatrixCoeff(
       options_.log_options, lp, ext_row, ext_col, ext_new_value,
-      smallMatrixValue(options_, lp.integrality_.size() > 0));
+      loadedZeroValue(options_, lp.integrality_.size() > 0));
   assert(return_status != HighsStatus::kError);
   // Deduce the consequences of a changed element
   //

@@ -2674,9 +2674,10 @@ TEST_CASE("add-extreme-values", "[highs_test_lp_modification]") {
 }
 
 TEST_CASE("small-matrix-value-of-mip", "[highs_test_lp_modification]") {
-  // By default, values up to 1e-9 are dropped from an LP, and up to 1e-12 from
-  // a MIP. Another value of the option holds for both
-  auto numNz = [](const HighsVarType type, const double small_matrix_value) {
+  // By default, values up to 1e-9 are dropped from an LP, and none from a MIP.
+  // Another value of the option holds for both
+  auto numNz = [](const HighsVarType type, const double small_matrix_value,
+                  const double small = 5e-10) {
     HighsLp lp;
     lp.num_col_ = 2;
     lp.num_row_ = 1;
@@ -2688,7 +2689,7 @@ TEST_CASE("small-matrix-value-of-mip", "[highs_test_lp_modification]") {
     lp.integrality_ = {type, HighsVarType::kContinuous};
     lp.a_matrix_.start_ = {0, 1, 2};
     lp.a_matrix_.index_ = {0, 0};
-    lp.a_matrix_.value_ = {1, 5e-10};
+    lp.a_matrix_.value_ = {1, small};
     if (type == HighsVarType::kContinuous) lp.integrality_.clear();
 
     Highs h;
@@ -2698,17 +2699,19 @@ TEST_CASE("small-matrix-value-of-mip", "[highs_test_lp_modification]") {
     REQUIRE(h.passModel(lp) != HighsStatus::kError);
     // one value of the new row, one of the new column and one that is changed
     const std::vector<HighsInt> index = {0, 1};
-    const std::vector<double> value = {1, 5e-10};
+    const std::vector<double> value = {1, small};
     REQUIRE(h.addRow(0, 1, 2, index.data(), value.data()) !=
             HighsStatus::kError);
     REQUIRE(h.addCol(0, 0, 1, 2, index.data(), value.data()) !=
             HighsStatus::kError);
-    REQUIRE(h.changeCoeff(0, 2, 5e-10) != HighsStatus::kError);
+    REQUIRE(h.changeCoeff(0, 2, small) != HighsStatus::kError);
     return h.getLp().numNz();
   };
-  // in all, two values are 1 and four are 5e-10. The last of these replaces a 1
+  // in all, two values are 1 and four are small. The last of these replaces a 1
   REQUIRE(numNz(HighsVarType::kContinuous, 1e-9) == 2);
   REQUIRE(numNz(HighsVarType::kInteger, 1e-9) == 6);
+  REQUIRE(numNz(HighsVarType::kInteger, 1e-9, 1e-20) == 6);
+  REQUIRE(numNz(HighsVarType::kInteger, 1e-12, 1e-20) == 2);
   REQUIRE(numNz(HighsVarType::kInteger, 1e-8) == 2);
   REQUIRE(numNz(HighsVarType::kInteger, 2e-9) == 2);
 

@@ -5216,6 +5216,25 @@ TEST_CASE("load-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 1, 2, 3};
   lp.a_matrix_.value_ = {8e-10, 1e-4, 3, 5};
   checkOptimumOfPresolve(lp, 4);
+
+  // min x,  9 x + 2e-12 y + 1e-12 z = 9.0000000000028
+  // x binary,  -16 <= y <= 1,  0 <= z <= 1
+  // The solutions have x = 1, and y = 1 and z = 0.8 is one of them. The
+  // coefficient 1e-12 used to be dropped when the model was loaded. Presolve
+  // did not know, and scaled the row by 2^26, also if it was off. Without z,
+  // the scaled row misses its side by 5.4e-5, and the model ended as infeasible
+  lp.num_col_ = 3;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, -16, 0};
+  lp.col_upper_ = {1, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {9.0000000000028};
+  lp.row_upper_ = {9.0000000000028};
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {9, 2e-12, 1e-12};
+  checkOptimumOfPresolve(lp, 1);
 }
 
 TEST_CASE("lp-relaxation-small-coefficient", "[highs_test_mip_solver]") {

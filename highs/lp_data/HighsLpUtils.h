@@ -48,6 +48,9 @@ HighsStatus assessLp(HighsLp& lp, const HighsOptions& options,
                      const bool loaded = false);
 
 // Matrix values up to this are treated as zero when they are loaded
+double loadedZeroValue(const HighsOptions& options, const bool is_mip);
+
+// Matrix values up to this are treated as zero by an LP, or by MIP presolve
 double smallMatrixValue(const HighsOptions& options, const bool is_mip);
 
 HighsStatus assessCosts(const HighsOptions& options, const HighsInt ml_col_os,

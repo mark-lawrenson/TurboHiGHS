@@ -390,7 +390,8 @@ const double kMinimumMipTolerance = 1e-10;
 const double kDefaultMipTolerance = 1e-6;
 
 // Default of the option small_matrix_value, and the value that a MIP uses in
-// its place
+// its place. When a MIP is loaded, it keeps its smaller values as well, and
+// presolve drops them, so that it can count what the rows miss without them
 const double kDefaultSmallMatrixValue = 1e-9;
 const double kDefaultMipSmallMatrixValue = 1e-12;
 

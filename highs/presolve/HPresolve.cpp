@@ -2126,19 +2126,26 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
   // scaled to small_matrix_value or less is dropped, here or when the LP is
   // loaded, and a term that counts over a wide range is lost with it. So scale
   // down only as far as minAbsVal stays above that value.
-  // Do not scale up so far that magnitude, or one if that is larger, exceeds
-  // 2^30. The rounding error of a larger value can exceed the feasibility
-  // tolerance, and the LP solver refuses a coefficient of 1e15 and takes a side
-  // of 1e20 as infinite
-  auto computeScale = [&](double minAbsVal, double maxAbsVal,
-                          double magnitude) {
-    const double maxExponent =
-        std::max(0.0, 30.0 - std::ceil(std::log2(std::max(1.0, magnitude))));
+  auto computeScale = [&](double minAbsVal, double maxAbsVal, double maxScale) {
     double scale =
-        std::exp2(std::min(maxExponent, std::round(-std::log2(maxAbsVal))));
+        std::min(maxScale, std::exp2(std::round(-std::log2(maxAbsVal))));
     while (scale < 1.0 && minAbsVal * scale <= options->small_matrix_value)
       scale *= 2.0;
     return scale;
+  };
+
+  // Do not scale a row up so far that magnitude, or one if that is larger,
+  // exceeds 2^30. The rounding error of a larger value can exceed the
+  // feasibility tolerance, and the LP solver refuses a coefficient of 1e15 and
+  // takes a side of 1e20 as infinite. Nor may the error that the row is known
+  // to have, such as a term that was dropped, exceed half of that tolerance
+  auto maxScaleOfRow = [&](HighsInt row, double magnitude) {
+    double maxScale = std::exp2(
+        std::max(0.0, 30.0 - std::ceil(std::log2(std::max(1.0, magnitude)))));
+    while (maxScale > 1.0 &&
+           kHighsTiny * rowMagnitude[row] * maxScale > 0.5 * primal_feastol)
+      maxScale *= 0.5;
+    return maxScale;
   };
 
   for (HighsInt i = 0; i < model->num_row_; ++i) {
@@ -2166,9 +2173,9 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
     }
 
     // rows without continuous columns are not scaled to one
-    double scale = maxAbsVal == 0.0
-                       ? 1.0
-                       : computeScale(minAbsVal, maxAbsVal, magnitude);
+    const double maxScale = maxScaleOfRow(i, magnitude);
+    double scale =
+        maxAbsVal == 0.0 ? 1.0 : computeScale(minAbsVal, maxAbsVal, maxScale);
 
     // the other reductions can leave a coefficient of small_matrix_value or
     // less that still counts over the range of its column. scale the row up, so
@@ -2196,7 +2203,7 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
       maxAbsVal = std::max(std::abs(nonz.value()), maxAbsVal);
     }
 
-    double scale = computeScale(minAbsVal, maxAbsVal, 1.0);
+    double scale = computeScale(minAbsVal, maxAbsVal, 1073741824.0);
     if (scale == 1.0) continue;
 
     HPRESOLVE_CHECKED_CALL(transformColumn(postsolve_stack, i, scale, 0.0));
@@ -4724,12 +4731,15 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral
+  // integral. also remove the smallest values, and count what the rows then
+  // miss
   if (mipsolver != nullptr)
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
       const HighsInt row = Arow[pos];
       const HighsInt col = Acol[pos];
-      if (!isCancelled(Avalue[pos], row, col, 0.0)) continue;
+      if (std::abs(Avalue[pos]) > kDefaultMipSmallMatrixValue &&
+          !isCancelled(Avalue[pos], row, col, 0.0))
+        continue;
       relaxRowForTerm(row, col, Avalue[pos], 0.0);
       unlink(pos);
       reinsertEquation(row);
