@@ -12038,6 +12038,43 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 3, 1, 2, 3};
   lp.a_matrix_.value_ = {7450, 620, 0.000006, -99, -0.0004};
   REQUIRE(solve(lp, HighsModelStatus::kOptimal) == 31);
+
+  // The equation is exact at (-1e7, 2999999999291308), where the LP is optimal.
+  // Rounding leaves the bound a few units lower. The search split y at its
+  // lower bound then, 3e15 below that point, and each split moved this by one
+  lp = HighsLp();
+  lp.col_cost_ = {-3, -2};
+  lp.col_lower_ = {-10000000, -kHighsInf};
+  lp.col_upper_ = {10000000, kHighsInf};
+  lp.row_lower_ = {-2.126076, -2763898801.2};
+  lp.row_upper_ = {-2.126076, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {900, -8.000000005, 0.000003, 3900};
+  REQUIRE(solve(lp, HighsModelStatus::kOptimal) == -5999999968582616);
+
+  // x = z = 2^55, where the integers that a double holds are 8 apart. So there
+  // is no split beside this point, and the search used to split z at 0. The last
+  // row fixes y at 4367 / 1024, up to a few units of 1 / 1024 that its large
+  // terms lose
+  const double sum = std::exp2(56);
+  const double first = 4398046511567 + 1015.0 / 1024;
+  const double second = 4398046511957 + 94.0 / 1024;
+  const double side = 8796093023529 + 356.0 / 1024;
+  lp = HighsLp();
+  lp.col_cost_ = {0, 0, 0, 0, 1};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 1, 1, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1, 1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {sum, 0, side};
+  lp.row_upper_ = {sum, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 2, 2};
+  lp.a_matrix_.value_ = {1, 1, 1, -1, first, second, 1};
+  REQUIRE(std::fabs(solve(lp, HighsModelStatus::kOptimal) - 4367.0 / 1024) <
+          0.01);
 }
 
 TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {

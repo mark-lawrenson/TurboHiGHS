@@ -1793,13 +1793,23 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // on in case we have a different solution status could happen due to a
     // fail in the LP solution process
     pseudocost.setDegeneracyFactor(1e6);
+    // An LP that is optimal at an integral solution leaves the node open if its
+    // duals don't prove the objective. A split anywhere else would leave that
+    // LP as it is, and one side of a split beside the solution excludes it
+    const bool at_solution =
+        lp->getStatus() == HighsLpRelaxation::Status::kOptimal;
 
     for (HighsInt i : ray_cols ? *ray_cols : getIntegralCols()) {
       if (localdom.col_upper_[i] - localdom.col_lower_[i] < 0.5) continue;
 
       double fracval;
-      if (localdom.col_lower_[i] != -kHighsInf &&
-          localdom.col_upper_[i] != kHighsInf)
+      const double value = at_solution ? lp->getSolution().col_value[i] : 0.0;
+      if (at_solution && value >= localdom.col_lower_[i] &&
+          value <= localdom.col_upper_[i])
+        fracval = std::floor(value + 0.5) +
+                  (value + 0.5 < localdom.col_upper_[i] ? 0.5 : -0.5);
+      else if (localdom.col_lower_[i] != -kHighsInf &&
+               localdom.col_upper_[i] != kHighsInf)
         fracval = std::floor(0.5 * (localdom.col_lower_[i] +
                                     localdom.col_upper_[i] + 0.5)) +
                   0.5;
@@ -1809,6 +1819,8 @@ HighsSearch::NodeResult HighsSearch::branch() {
         fracval = localdom.col_upper_[i] - 0.5;
       else
         fracval = 0.5;
+      // Integers above 2^53 are not one apart, so there is nothing to split at
+      if (std::floor(fracval) == std::ceil(fracval)) continue;
 
       double score = pseudocost.getScore(i, fracval);
       assert(score >= 0.0);
