@@ -4670,6 +4670,42 @@ TEST_CASE("side-of-presolved-row-needs-room", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, -15951815282.0, false, 1e4);
 }
 
+TEST_CASE("singleton-row-with-side-error-above-a-unit",
+          "[highs_test_mip_solver]") {
+  // min 14 w,  4 a + 0.003 v = 2468.1509,  200 v + 0.28 x = 10081.364
+  // -5 x + 0.007 y = -381.1213,  -810 y + 11 z = -43726.4
+  // 570 z + 6 w >= 4956,  9 <= w <= 10
+  // The optimum is 126, with a = 617, v = 50.3, x = 76.3, y = 54.1, z = 8.6 and
+  // w = 9. Each equation gives another column its value, and that leaves a row
+  // in w alone, whose side is off by more than one unit in the bound of w.
+  // Presolve only had room for a hundredth of a unit and rounded the bound up,
+  // and the optimum became 140
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  // a, v, x, y, z, w
+  lp.col_cost_ = {0, 0, 0, 0, 0, 14};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 9};
+  lp.col_upper_ = {1000, 100, 100, 100, 10, 10};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[5] = HighsVarType::kInteger;
+  lp.row_lower_ = {2468.1509, 10081.364, -381.1213, -43726.4, 4956};
+  lp.row_upper_ = {2468.1509, 10081.364, -381.1213, -43726.4, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5};
+  lp.a_matrix_.value_ = {4, 0.003, 200, 0.28, -5, 0.007, -810, 11, 570, 6};
+  checkOptimumOfPresolve(lp, 126);
+
+  // 570 z + w >= 4956 and w >= 54. The room is now more than ten units, and
+  // the row must not take w back below the bound that it has
+  lp.a_matrix_.value_[9] = 1;
+  lp.col_lower_[5] = 54;
+  lp.col_upper_[5] = 10000;
+  checkOptimum(lp, kHighsOnString, 756);
+}
+
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   // min 7 b + 3 c
   //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12

@@ -53,23 +53,28 @@ SingletonRowResult computeSingletonRowBounds(
   // divided by the coefficient, so an integer that is this close to the bound
   // and misses the row by at most 1e-9, or the rounding error of its sides if
   // that is larger, must not be cut off. beyond the feasibility tolerance the
-  // error gives room for the nearest integer only
+  // error gives room for the nearest integer, or a tenth of the error: sideError
+  // is a generous bound, and a tenth of it is still several units in the last
+  // place of the largest side
   const double integralTol = std::max(
       {boundTol, std::min(1e-9 / std::abs(val), 1e-2),
        std::min(sideError, primalFeastol) / std::abs(val),
-       std::min(sideError / std::abs(val), 0.5)});
+       std::min(sideError / std::abs(val), 0.5),
+       0.1 * sideError / std::abs(val)});
 
   lowerTightened = newColLower > colLower + boundTol;
   upperTightened = newColUpper < colUpper - boundTol;
 
   if (lowerTightened) {
-    if (isIntegral) newColLower = std::ceil(newColLower - integralTol);
+    if (isIntegral)
+      newColLower = std::max(colLower, std::ceil(newColLower - integralTol));
     lb = newColLower;
   } else
     lb = colLower;
 
   if (upperTightened) {
-    if (isIntegral) newColUpper = std::floor(newColUpper + integralTol);
+    if (isIntegral)
+      newColUpper = std::min(colUpper, std::floor(newColUpper + integralTol));
     ub = newColUpper;
   } else
     ub = colUpper;
