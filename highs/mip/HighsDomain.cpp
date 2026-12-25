@@ -1771,15 +1771,22 @@ double HighsDomain::activityTerm(HighsInt col, double val,
       val, (val > 0) == minActivity ? col_lower_[col] : col_upper_[col]);
 }
 
+HighsDomain::RowError HighsDomain::rowError(HighsInt row) const {
+  return {kHighsTiny * mipsolver->mipdata_->rowSideMagnitude[row],
+          mipsolver->mipdata_->rowCoefError[row]};
+}
+
 double HighsDomain::rowSideError(HighsInt row) const {
   return kHighsTiny * mipsolver->mipdata_->rowMagnitude[row];
 }
 
-double HighsDomain::boundError(HighsInt col, double side, double sideError,
-                               double terms, double val, double bound,
+double HighsDomain::boundError(HighsInt col, double side,
+                               const RowError& rowError, double terms,
+                               double val, double bound,
                                bool isConflictCut) const {
-  terms += inexactTerm(1.0, side) + inexactTerm(val, bound);
-  double error = kRowRoundingError * terms + sideError;
+  terms += inexactTerm(val, bound);
+  double error = kRowRoundingError * (terms + inexactTerm(1.0, side)) +
+                 rowError.coef * terms + rowError.side;
   // the slack of a conflict cut already covers some of the error
   if (isConflictCut) error -= conflictCutSlack(col, val);
   error /= std::fabs(val);
@@ -1806,10 +1813,11 @@ double HighsDomain::conflictCutSlack(HighsInt col, double val) const {
 }
 
 double HighsDomain::explanationSlack(HighsInt col, double side,
-                                     double sideError, double terms, double val,
-                                     double bound, bool isConflictCut) const {
+                                     const RowError& rowError, double terms,
+                                     double val, double bound,
+                                     bool isConflictCut) const {
   return (isConflictCut ? conflictCutSlack(col, val) : 0.0) +
-         boundError(col, side, sideError, terms, val, bound, isConflictCut) *
+         boundError(col, side, rowError, terms, val, bound, isConflictCut) *
              std::fabs(val);
 }
 
@@ -1832,7 +1840,8 @@ static bool fitsInRow(double val, double lb, double ub, double room) {
 HighsInt HighsDomain::propagateRowUpper(
     const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rupper,
     const HighsCDouble& minactivity, HighsInt ninfmin,
-    HighsDomainChange* boundchgs, bool isConflictCut, double sideError) const {
+    HighsDomainChange* boundchgs, bool isConflictCut,
+    const RowError& rowError) const {
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
   InexactTerms terms;
@@ -1840,7 +1849,7 @@ HighsInt HighsDomain::propagateRowUpper(
     if (terms.pos == -1) terms = inexactTerms(Rindex, Rvalue, Rlen, true);
     const double others =
         terms.without(i, activityTerm(Rindex[i], Rvalue[i], true));
-    return boundError(Rindex[i], Rupper, sideError, others, Rvalue[i],
+    return boundError(Rindex[i], Rupper, rowError, others, Rvalue[i],
                       static_cast<double>(boundVal), isConflictCut);
   };
   // because of a rounding error, a row can miss its side although each column
@@ -1917,7 +1926,7 @@ HighsInt HighsDomain::propagateRowUpper(
 HighsInt HighsDomain::propagateRowLower(
     const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen, double Rlower,
     const HighsCDouble& maxactivity, HighsInt ninfmax,
-    HighsDomainChange* boundchgs, double sideError) const {
+    HighsDomainChange* boundchgs, const RowError& rowError) const {
   assert(std::isfinite(static_cast<double>(maxactivity)));
   if (ninfmax > 1) return 0;
   InexactTerms terms;
@@ -1925,7 +1934,7 @@ HighsInt HighsDomain::propagateRowLower(
     if (terms.pos == -1) terms = inexactTerms(Rindex, Rvalue, Rlen, false);
     const double others =
         terms.without(i, activityTerm(Rindex[i], Rvalue[i], false));
-    return boundError(Rindex[i], Rlower, sideError, others, Rvalue[i],
+    return boundError(Rindex[i], Rlower, rowError, others, Rvalue[i],
                       static_cast<double>(boundVal), false);
   };
   // as in propagateRowUpper
@@ -2949,8 +2958,7 @@ bool HighsDomain::propagate() {
             activitymin_[i].renormalize();
             propRowNumChangedBounds_[k].first = propagateRowUpper(
                 Rindex, Rvalue, Rlen, mipsolver->rowUpper(i), activitymin_[i],
-                activitymininf_[i], newChangedBounds(Rlen), false,
-                rowSideError(i));
+                activitymininf_[i], newChangedBounds(Rlen), false, rowError(i));
             numChangedBounds += propRowNumChangedBounds_[k].first;
 
             recomputeCapThreshold = true;
@@ -2963,7 +2971,7 @@ bool HighsDomain::propagate() {
             activitymax_[i].renormalize();
             propRowNumChangedBounds_[k].second = propagateRowLower(
                 Rindex, Rvalue, Rlen, mipsolver->rowLower(i), activitymax_[i],
-                activitymaxinf_[i], newChangedBounds(Rlen), rowSideError(i));
+                activitymaxinf_[i], newChangedBounds(Rlen), rowError(i));
             numChangedBounds += propRowNumChangedBounds_[k].second;
 
             recomputeCapThreshold = true;
@@ -3289,7 +3297,7 @@ static inline double computePrio(double val, double bound, double globalbound,
 bool HighsDomain::ConflictSet::explainBoundChangeGeq(
     const std::set<LocalDomChg>& currentFrontier, const LocalDomChg& domchg,
     const HighsInt* inds, const double* vals, HighsInt len, double rhs,
-    double maxAct, double sideError) {
+    double maxAct, const RowError& rowError) {
   if (maxAct == kHighsInf || std::abs(maxAct) > kHighsInvMacheps) return false;
 
   // get the coefficient value of the column for which we want to explain
@@ -3393,7 +3401,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   double Mupper = rhs - b0;
   // as in propagateRowLower
   Mupper -=
-      localdom.explanationSlack(domchg.domchg.column, rhs, sideError, terms,
+      localdom.explanationSlack(domchg.domchg.column, rhs, rowError, terms,
                                 domchgVal, domchg.domchg.boundval, false);
 
   // M is the current residual activity initially
@@ -3410,7 +3418,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
 bool HighsDomain::ConflictSet::explainBoundChangeLeq(
     const std::set<LocalDomChg>& currentFrontier, const LocalDomChg& domchg,
     const HighsInt* inds, const double* vals, HighsInt len, double rhs,
-    double minAct, bool isConflictCut, double sideError) {
+    double minAct, bool isConflictCut, const RowError& rowError) {
   if (minAct == -kHighsInf || std::abs(minAct) > kHighsInvMacheps) return false;
   // get the coefficient value of the column for which we want to explain
   // the bound change
@@ -3521,7 +3529,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // compute the lower bound of M that is necessary
   double Mlower = rhs - b0;
   // as in propagateRowUpper
-  Mlower += localdom.explanationSlack(domchg.domchg.column, rhs, sideError,
+  Mlower += localdom.explanationSlack(domchg.domchg.column, rhs, rowError,
                                       terms, domchgVal, domchg.domchg.boundval,
                                       isConflictCut);
 
@@ -4101,7 +4109,7 @@ bool HighsDomain::ConflictSet::explainBoundChange(
 
       return explainBoundChangeGeq(currentFrontier, domchg, inds, vals, len,
                                    localdom.mipsolver->rowLower(rowIndex),
-                                   maxAct, localdom.rowSideError(rowIndex));
+                                   maxAct, localdom.rowError(rowIndex));
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.domchgreason_[domchg.pos].index;
@@ -4117,7 +4125,7 @@ bool HighsDomain::ConflictSet::explainBoundChange(
       return explainBoundChangeLeq(currentFrontier, domchg, inds, vals, len,
                                    localdom.mipsolver->rowUpper(rowIndex),
                                    minAct, false,
-                                   localdom.rowSideError(rowIndex));
+                                   localdom.rowError(rowIndex));
     }
     case Reason::kObjective: {
       HighsInt len;

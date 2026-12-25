@@ -7356,6 +7356,43 @@ TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("coefficient-error-of-column-at-zero", "[highs_test_mip_solver]") {
+  // min 185 y1 + 317 y2 - 3.328 z1 - 7.983 z2 + 7.967 v
+  // 0.555 e1 + 0.918 e2 <= 4545 y1,  v <= 6047 y2
+  // 0.569 e1 + 0.408 e2 - 0.973 v + s = 0,  s <= 2633
+  // e1 = 0.257 z1,  e2 = 0.511 z2,  y1 and y2 binary
+  // The substitution of e1 and e2 leaves coefficients with a rounding error.
+  // If y1 is 0, then e1 and e2 are 0 all the same, since the terms of columns
+  // at 0 have no error, so y2 is best at 0 too. Probing then finds y2 = y1
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {185, 317, -3.328, 0, -7.983, 0, 7.967, 0};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {1,         1,         kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, 2633};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, 0, -kHighsInf, 0, 0};
+  lp.row_upper_ = {0, 0, 0, 0, 0};
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 6, 7, 10, 12, 13};
+  lp.a_matrix_.index_ = {0, 2, 3, 3, 0, 1, 4, 4, 0, 1, 1, 2, 1};
+  lp.a_matrix_.value_ = {-4545, -6047, -0.257, 1,     0.555,  0.569, -0.511,
+                         1,     0.918, 0.408,  -0.973, 1,     1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  const std::vector<HighsVarType>& integrality =
+      h.getPresolvedLp().integrality_;
+  REQUIRE(std::count(integrality.begin(), integrality.end(),
+                     HighsVarType::kInteger) <= 1);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 67389.653222235) <
+          1e-4);
+}
+
 TEST_CASE("repair-of-point-with-large-terms", "[highs_test_mip_solver]") {
   // min 2e-5 n + x,  x - 33250 n = -5845227407248.5,  0 <= x <= 87,  n integer
   // The terms of the row are 6e12, where neighbouring doubles are 0.001 apart,

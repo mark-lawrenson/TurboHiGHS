@@ -1028,6 +1028,25 @@ std::vector<double> HPresolve::rowMagnitudeWithTerms() const {
   return magnitude;
 }
 
+void HPresolve::passOnRowErrors() {
+  std::vector<double>& sideMagnitudes = mipsolver->mipdata_->rowSideMagnitude;
+  std::vector<double>& coefErrors = mipsolver->mipdata_->rowCoefError;
+  mipsolver->mipdata_->rowMagnitude = rowMagnitudeWithTerms();
+  sideMagnitudes = rowMagnitude;
+  coefErrors.assign(rowMagnitude.size(), 0.0);
+  for (size_t pos = 0; pos != Avalue.size(); ++pos) {
+    if (Avalue[pos] == 0.0 || !isInexact(pos)) continue;
+    const HighsInt row = Arow[pos];
+    // propagation takes the product of two integers as exact
+    if (Avalue[pos] == std::floor(Avalue[pos]))
+      sideMagnitudes[row] =
+          std::max(sideMagnitudes[row],
+                   Aerror[pos] * largestValue(Acol[pos]) / kHighsTiny);
+    else
+      coefErrors[row] = std::max(coefErrors[row], relativeError(pos));
+  }
+}
+
 HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
                                                     double val,
                                                     double& rowTermError) {
@@ -1672,6 +1691,8 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   HighsColumnMerging merging(*model);
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
   merging.mergeModel(*model, rowMagnitude, costError);
+  mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
+  mipsolver->mipdata_->rowCoefError.clear();
   for (HighsInt row = 0; row != num_row; ++row)
     if (merging.newRowIndex()[row] != -1)
       rowShrinkage[merging.newRowIndex()[row]] = rowShrinkage[row];
@@ -5937,8 +5958,13 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
                            options->presolve != kHighsOffString &&
                            result == Result::kOk && hasPresolveDataStructures();
   // the errors of the coefficients are lost with the presolve data structures
-  if (mipsolver != nullptr && hasPresolveDataStructures())
-    rowMagnitude = rowMagnitudeWithTerms();
+  if (mipsolver != nullptr && hasPresolveDataStructures()) {
+    passOnRowErrors();
+    rowMagnitude = mipsolver->mipdata_->rowMagnitude;
+  } else if (mipsolver != nullptr) {
+    mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
+    mipsolver->mipdata_->rowCoefError.clear();
+  }
   if (allow_merge) {
     toCSC(model->a_matrix_.value_, model->a_matrix_.index_,
           model->a_matrix_.start_);

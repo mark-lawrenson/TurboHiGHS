@@ -1336,6 +1336,8 @@ void HighsMipSolverData::runSetup() {
 
   // presolve sets these. without it, only the sides themselves are known
   rowMagnitude.resize(mipsolver.numRow());
+  rowSideMagnitude.resize(mipsolver.numRow());
+  rowCoefError.resize(mipsolver.numRow());
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());
@@ -3448,6 +3450,8 @@ void HighsMipSolverData::setupDomainPropagation() {
 
   // presolve sets these. without it, only the sides themselves are known
   rowMagnitude.resize(mipsolver.numRow());
+  rowSideMagnitude.resize(mipsolver.numRow());
+  rowCoefError.resize(mipsolver.numRow());
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());

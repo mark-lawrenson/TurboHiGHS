@@ -120,6 +120,12 @@ struct HighsMipSolverData {
   // it if the row has a range that is not integral. Sides can almost cancel, and
   // then only this tells how large their rounding error is
   std::vector<double> rowMagnitude;
+  // The same without the errors of the coefficients that presolve has changed,
+  // and the largest of these errors in each row, relative to the coefficient.
+  // Domain propagation multiplies it by the terms at the bounds that it uses,
+  // since a column at zero has no error
+  std::vector<double> rowSideMagnitude;
+  std::vector<double> rowCoefError;
   // How far presolve has scaled each row of the model down, see HPresolve
   std::vector<double> rowShrinkage;
   // Bound on the rounding error of each cost of the model, see HPresolve

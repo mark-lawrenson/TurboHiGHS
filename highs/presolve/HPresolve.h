@@ -657,6 +657,7 @@ class HPresolve {
   // the error that a row has, for the domain propagation and the cuts. they
   // know the values of the matrix, but not the errors of its coefficients
   std::vector<double> rowMagnitudeWithTerms() const;
+  void passOnRowErrors();
 
   // how far a row may miss its sides: the feasibility tolerance, or the
   // rounding error of the sides if that is larger

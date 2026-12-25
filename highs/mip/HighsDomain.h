@@ -30,6 +30,14 @@ class HighsObjectiveFunction;
 
 class HighsDomain {
  public:
+  // The rounding error that presolve can have left in a model row: that of its
+  // sides, and that of its coefficients, relative to the terms of the row
+  struct RowError {
+    double side;
+    double coef;
+    RowError(double side = 0.0, double coef = 0.0) : side(side), coef(coef) {}
+  };
+
   struct Reason {
     HighsInt type;
     HighsInt index;
@@ -154,12 +162,13 @@ class HighsDomain {
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
                                double minActivity, bool isConflictCut = false,
-                               double sideError = 0.0);
+                               const RowError& rowError = RowError());
 
     bool explainBoundChangeGeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
-                               double maxActivity, double sideError = 0.0);
+                               double maxActivity,
+                               const RowError& rowError = RowError());
 
     bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals);
 
@@ -695,16 +704,20 @@ class HighsDomain {
                             HighsInt len, bool minActivity) const;
   double activityTerm(HighsInt col, double val, bool minActivity) const;
 
-  // The rounding error that presolve can have left in the sides of a model row
+  // The error that presolve can have left in a model row
+  RowError rowError(HighsInt row) const;
+
+  // A bound on that error for any values of the columns
   double rowSideError(HighsInt row) const;
 
   // How far to widen the bound of a column that a row gives, because of
   // rounding errors. Zero if they do not matter. The side of the row, the terms
   // of the other columns and the bound itself count if they have such an error.
-  // sideError is what the side has on top of that from presolve. The side of a
+  // rowError is what the row has on top of that from presolve. The side of a
   // cut has room for its error already
-  double boundError(HighsInt col, double side, double sideError, double terms,
-                    double val, double bound, bool isConflictCut) const;
+  double boundError(HighsInt col, double side, const RowError& rowError,
+                    double terms, double val, double bound,
+                    bool isConflictCut) const;
 
   // How much more than its right-hand side a conflict cut must allow for a
   // column with this coefficient. The cut is scaled up when it is built, by up
@@ -718,7 +731,7 @@ class HighsDomain {
 
   // What the propagation of a row allowed beyond its side for this column, in
   // the units of the row. Conflict analysis must allow the same.
-  double explanationSlack(HighsInt col, double side, double sideError,
+  double explanationSlack(HighsInt col, double side, const RowError& rowError,
                           double terms, double val, double bound,
                           bool isConflictCut) const;
 
@@ -733,13 +746,13 @@ class HighsDomain {
                              HighsInt Rlen, double Rupper,
                              const HighsCDouble& minactivity, HighsInt ninfmin,
                              HighsDomainChange* boundchgs, bool isConflictCut,
-                             double sideError = 0.0) const;
+                             const RowError& rowError = RowError()) const;
 
   HighsInt propagateRowLower(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rlower,
                              const HighsCDouble& maxactivity, HighsInt ninfmax,
                              HighsDomainChange* boundchgs,
-                             double sideError = 0.0) const;
+                             const RowError& rowError = RowError()) const;
 
   const std::vector<HighsInt>& getChangedCols() const { return changedcols_; }
 
