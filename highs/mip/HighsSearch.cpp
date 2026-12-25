@@ -1331,6 +1331,14 @@ bool HighsSearch::infeasibleInOriginalSpace() {
   return solver.getModelStatus() == HighsModelStatus::kInfeasible;
 }
 
+void HighsSearch::evaluateDiveNode() {
+  // A dive goes on from the LP solution of each node that stays open. If the LP
+  // ends with an error, then there may be none. The dive drops the node then,
+  // which claims nothing about it: a dive only looks for solutions
+  evaluateNode();
+  if (!currentNodePruned() && !lp->getSolution().value_valid) cutoffNode();
+}
+
 HighsSearch::NodeResult HighsSearch::branch() {
   assert(localdom.getChangedCols().empty());
 

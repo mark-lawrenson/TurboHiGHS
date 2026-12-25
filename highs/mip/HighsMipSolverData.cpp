@@ -2824,6 +2824,9 @@ restart:
       }
     }
 
+    // The progress can't be measured if the LP ended without a solution
+    if (!getLp().scaledOptimal(status)) break;
+
     HighsCDouble sqrnorm = 0.0;
     const auto& solvals = getLp().getSolution().col_value;
 

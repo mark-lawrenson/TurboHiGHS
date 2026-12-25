@@ -275,6 +275,8 @@ class HighsSearch {
 
   NodeResult evaluateNode();
 
+  void evaluateDiveNode();
+
   NodeResult branch();
 
   /// backtrack one level in DFS manner

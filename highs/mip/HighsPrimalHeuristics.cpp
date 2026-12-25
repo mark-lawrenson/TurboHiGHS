@@ -407,7 +407,12 @@ void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
               12);
 }
 
-static double calcFixVal(double rootchange, double fracval, double cost) {
+static double calcFixVal(const HighsMipSolver& mipsolver, HighsInt col,
+                         double fracval) {
+  // the root LP can have ended without a solution
+  const std::vector<double>& rootlpsol = mipsolver.mipdata_->rootlpsol;
+  const double rootchange = rootlpsol.empty() ? 0.0 : fracval - rootlpsol[col];
+  const double cost = mipsolver.model_->col_cost_[col];
   // reinforce direction of this solution away from root
   // solution if the change is at least 0.4
   // otherwise take the direction where the objective gets worse
@@ -492,7 +497,7 @@ retry:
   assert(heur.hasNode());
   while (true) {
     // printf("evaluating node\n");
-    heur.evaluateNode();
+    heur.evaluateDiveNode();
     // printf("done evaluating node\n");
     if (heur.currentNodePruned()) {
       ++nbacktracks;
@@ -561,11 +566,7 @@ retry:
         // solution if the change is at least 0.4
         // otherwise take the direction where the objective gets worse
         // if objective is zero round to nearest integer
-        double fixval =
-            calcFixVal(mipsolver.mipdata_->rootlpsol.empty()
-                           ? 0.0
-                           : fracval - mipsolver.mipdata_->rootlpsol[col],
-                       fracval, mipsolver.model_->col_cost_[col]);
+        double fixval = calcFixVal(mipsolver, col, fracval);
         // make sure we do not set an infeasible domain
         fixval = std::min(localdom.col_upper_[col], fixval);
         fixval = std::max(localdom.col_lower_[col], fixval);
@@ -753,7 +754,7 @@ retry:
   assert(heur.hasNode());
 
   while (true) {
-    heur.evaluateNode();
+    heur.evaluateDiveNode();
     if (heur.currentNodePruned()) {
       ++nbacktracks;
       // printf("backtrack1\n");
@@ -799,8 +800,7 @@ retry:
         // solution if the change is at least 0.4
         // otherwise take the direction where the objective gets worse
         // if objective is zero round to nearest integer
-        fixval = calcFixVal(fracval - mipsolver.mipdata_->rootlpsol[col],
-                            fracval, mipsolver.model_->col_cost_[col]);
+        fixval = calcFixVal(mipsolver, col, fracval);
       }
       // make sure we do not set an infeasible domain
       fixval = std::min(localdom.col_upper_[col], fixval);
