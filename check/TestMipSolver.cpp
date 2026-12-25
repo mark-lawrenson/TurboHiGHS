@@ -5225,6 +5225,36 @@ TEST_CASE("sparsify-magnifies-side-error-in-probing",
   checkOptimumOfPresolve(lp, -164012);
 }
 
+TEST_CASE("sparsify-rounding-error-of-large-coefficients",
+          "[highs_test_mip_solver]") {
+  // min e,  932535.722 a + 1865071.722 b + 0.278 c + 1865072 d - 0.1 e
+  //         = 2040016.122
+  // 37301440.278 a + 74602880 b + 0.278 c + 74602880 d - 4 e <= 81600656.556
+  // -9325360 a - 18650720 b - 18650720 d + e = -20400164
+  // a, b, c, d binary,  e <= 19210241 integer
+  // The optimum is 7575916 with a = b = c = 1 and d = 0. Probing turns the
+  // first and the last row into multiples of a + b - c = 1. Rounded, one
+  // cancels the other in units of 18650720, but not in the units of the model.
+  // Sparsify tested the first and did the second, which left coefficients
+  // of 3.7e-9 with a side of 2.7e-9, and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0, 0, 1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 1, 1, 1, 19210241};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {2040016.122, -kHighsInf, -20400164};
+  lp.row_upper_ = {2040016.122, 81600656.556, -20400164};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 14};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 3, 4};
+  lp.a_matrix_.value_ = {932535.722,   1865071.722, 0.278,     1865072,  -0.1,
+                         37301440.278, 74602880,    0.278,     74602880, -4,
+                         -9325360,     -18650720,   -18650720, 1};
+  checkOptimumOfPresolve(lp, 7575916);
+}
+
 TEST_CASE("sparsify-magnifies-dropped-term", "[highs_test_mip_solver]") {
   // min -y,  -147199999.999998 x - 0.000002 y + 4 z >= 147200000
   // z - 36800000 x = 36800000,  x and y binary,  z <= 73600000 integer

@@ -30,6 +30,7 @@
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
 #include "util/HighsHashTree.h"
+#include "util/HighsIntegers.h"
 #include "util/HighsLinearSumBounds.h"
 #include "util/HighsMatrixSlice.h"
 
@@ -526,13 +527,6 @@ class HPresolve {
   // accurate to a few percent
   static constexpr double kCoefficientError = 1e-14;
 
-  // the part of an error bound that rounding can really make up. a value that
-  // is stored, multiplied or divided is counted with kCoefficientError, which
-  // stands for up to four roundings here. what is left of two large
-  // coefficients that cancel is often known much better than the bound says
-  static constexpr double kRoundingShare =
-      2 * std::numeric_limits<double>::epsilon() / kCoefficientError;
-
   void increaseRowMagnitude(HighsInt row, double value) {
     if (std::abs(value) != kHighsInf)
       rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
@@ -563,7 +557,17 @@ class HPresolve {
   // products of such integers are exact, so their errors don't add up
   static bool isExactInteger(double val, double error) {
     return val == std::floor(val) && std::abs(val) <= 9007199254740992.0 &&
-           error <= 2.0 * kCoefficientError * std::abs(val);
+           error <= 1.5 * kCoefficientError * std::abs(val);
+  }
+
+  // error bound of scale times the coefficient at pos. a product of integers is
+  // exact. any other is rounded, also if it looks like an integer
+  double errorOfMultiple(HighsInt pos, double scale) const {
+    const double error = std::abs(scale) * Aerror[pos];
+    return scale == std::floor(scale) &&
+                   isExactInteger(Avalue[pos], Aerror[pos])
+               ? error
+               : error + kCoefficientError * std::abs(scale * Avalue[pos]);
   }
 
   // error bound of the sum of two coefficients
@@ -580,6 +584,20 @@ class HPresolve {
     return {Avalue[pos], Aerror[pos]};
   }
 
+  // the integer that val misses only because it was stored, or else val
+  static double withoutStorageError(double val) {
+    const double integer = std::round(val);
+    return HighsIntegers::isStorageError(integer - val, integer) ? integer
+                                                                 : val;
+  }
+
+  // the coefficient that restoreUnit gives the nonzero at pos
+  Coefficient getRestoredCoefficient(HighsInt pos) const {
+    const double unit = rowUnit[Arow[pos]];
+    if (unit == 1.0) return getCoefficient(pos);
+    return {withoutStorageError(Avalue[pos]) * unit, Aerror[pos] * unit};
+  }
+
   // error bound of what the substitution of a column adds to a row: coef is the
   // coefficient of the column there, pivot that in the equation, and other that
   // of another column in the equation
@@ -593,7 +611,10 @@ class HPresolve {
   // must not count over the bounds of the column. else the reduction isn't done
   bool isAccurate(HighsInt col, double val, double error) const;
 
-  // whether the coefficient stays accurate if val is added to it
+  // whether the coefficient stays accurate if val is added to it once the row
+  // has its old unit back. val has to be computed as the reduction does it: a
+  // rounding error of a large coefficient that the reduction leaves, but this
+  // test doesn't see, would stay in the row as a tiny coefficient
   bool staysAccurate(HighsInt row, HighsInt col, double val, double error);
 
   // relative error of the factor in substcol = scale * staycol + offset. row is

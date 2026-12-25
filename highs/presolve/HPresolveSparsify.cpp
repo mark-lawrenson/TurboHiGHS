@@ -27,9 +27,13 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   // addToMatrix takes as zero. a coefficient that is only small would stay in
   // the row, and its column would then have to make up for rounding errors
   auto cancels = [&](HighsInt pos, HighsInt eqPos, double scale) {
-    return isCancelled(Avalue[pos] + scale * Avalue[eqPos], Arow[pos],
-                       Acol[eqPos],
-                       Aerror[pos] + std::abs(scale) * Aerror[eqPos]);
+    // the row gets its old unit back before the equation is added
+    scale *= rowUnit[Arow[pos]];
+    const Coefficient coef = getRestoredCoefficient(pos);
+    const double val = scale * Avalue[eqPos];
+    return isCancelled(coef.first + val, Arow[pos], Acol[eqPos],
+                       errorOfSum(coef.first, coef.second, val,
+                                  errorOfMultiple(eqPos, scale)));
   };
 
   // whether the rounding error of a large side of the equation would be too
@@ -82,13 +86,13 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   };
 
   auto losesAccuracy = [&](HighsInt row, double scale) {
+    scale *= rowUnit[row];
     return mipsolver != nullptr &&
-           std::any_of(rowpositions.begin(), rowpositions.end(),
-                       [&](HighsInt eqPos) {
-                         return !staysAccurate(row, Acol[eqPos],
-                                               scale * Avalue[eqPos],
-                                               std::abs(scale) * Aerror[eqPos]);
-                       });
+           std::any_of(
+               rowpositions.begin(), rowpositions.end(), [&](HighsInt eqPos) {
+                 return !staysAccurate(row, Acol[eqPos], scale * Avalue[eqPos],
+                                       errorOfMultiple(eqPos, scale));
+               });
   };
 
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
@@ -316,7 +320,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
 
       for (HighsInt pos : rowpositions)
         addToMatrix(row, Acol[pos], scale * Avalue[pos],
-                    std::abs(scale) * Aerror[pos]);
+                    errorOfMultiple(pos, scale));
 
       reinsertEquation(row);
     }

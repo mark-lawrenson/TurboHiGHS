@@ -803,7 +803,7 @@ HPresolve::Result HPresolve::equalityRowAddition(
                     // parallel
     else            // might introduce a singleton
       addToMatrix(removerow, Acol[rowiter], scale * Avalue[rowiter],
-                  std::abs(scale) * Aerror[rowiter]);
+                  errorOfMultiple(rowiter, scale));
   }
 
   addToRowLower(removerow,

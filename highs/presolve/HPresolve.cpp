@@ -867,7 +867,6 @@ double HPresolve::largestValue(HighsInt col) const {
 
 bool HPresolve::isAccurate(HighsInt col, double val, double error) const {
   if (error <= 1e-13 * std::abs(val)) return true;
-  error *= kRoundingShare;
   auto largest = [](double bound, double implBound) {
     return std::min(std::abs(bound), std::abs(implBound));
   };
@@ -880,11 +879,10 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, double val,
                               double error) {
   const HighsInt pos = findNonzero(row, col);
   if (pos != -1) {
-    error = errorOfSum(Avalue[pos], Aerror[pos], val, error);
-    val += Avalue[pos];
+    const Coefficient old = getRestoredCoefficient(pos);
+    error = errorOfSum(old.first, old.second, val, error);
+    val += old.first;
   }
-  val *= rowUnit[row];
-  error *= rowUnit[row];
   // addToMatrix counts a term that it drops
   return isCancelled(val, row, col, error) || isAccurate(col, val, error);
 }
@@ -914,27 +912,30 @@ bool HPresolve::substitutionIsAccurate(HighsInt substcol, HighsInt staycol,
   if (mipsolver == nullptr || scale == 0.0) return true;
   const double scaleError =
       substitutionError(substcol, staycol, offset, scale, row);
-  for (HighsInt pos = colhead[substcol]; pos != -1; pos = Anext[pos])
-    if (Arow[pos] != row &&
-        !staysAccurate(Arow[pos], staycol, scale * Avalue[pos],
+  for (HighsInt pos = colhead[substcol]; pos != -1; pos = Anext[pos]) {
+    if (Arow[pos] == row) continue;
+    const Coefficient coef = getRestoredCoefficient(pos);
+    if (!staysAccurate(Arow[pos], staycol, scale * coef.first,
                        std::abs(scale) *
-                           (Aerror[pos] + std::abs(Avalue[pos]) * scaleError)))
+                           (coef.second + std::abs(coef.first) * scaleError)))
       return false;
+  }
   return true;
 }
 
 bool HPresolve::substitutionIsAccurate(HighsInt row, HighsInt col) {
   if (mipsolver == nullptr) return true;
   const HighsInt pivot = findNonzero(row, col);
+  const double rowscale = -1.0 / Avalue[pivot];
   for (HighsInt pos = colhead[col]; pos != -1; pos = Anext[pos]) {
     if (pos == pivot) continue;
+    const Coefficient coef = getRestoredCoefficient(pos);
+    const double scale = coef.first * rowscale;
     for (HighsInt rowiter : rowpositions)
       if (rowiter != pivot &&
-          !staysAccurate(
-              Arow[pos], Acol[rowiter],
-              -Avalue[pos] / Avalue[pivot] * Avalue[rowiter],
-              errorOfProduct(getCoefficient(pos), getCoefficient(pivot),
-                             getCoefficient(rowiter))))
+          !staysAccurate(Arow[pos], Acol[rowiter], scale * Avalue[rowiter],
+                         errorOfProduct(coef, getCoefficient(pivot),
+                                        getCoefficient(rowiter))))
         return false;
   }
   return true;
@@ -2737,10 +2738,8 @@ double HPresolve::restoreUnit(HighsInt row) {
   storeRow(row);
   // scaling down has rounded the coefficients, and that must not be magnified
   for (HighsInt pos : rowpositions) {
-    const double val = std::round(Avalue[pos]);
-    if (val != Avalue[pos] &&
-        HighsIntegers::isStorageError(val - Avalue[pos], val))
-      setNonzero(pos, val, Aerror[pos]);
+    const double val = withoutStorageError(Avalue[pos]);
+    if (val != Avalue[pos]) setNonzero(pos, val, Aerror[pos]);
   }
   scaleStoredRow(row, unit);
   positions.swap(rowpositions);
