@@ -2365,6 +2365,41 @@ HighsLpRelaxation::Status HighsLpRelaxation::improveDuals(HighsDomain* domain) {
   return status;
 }
 
+// Presolve scales rows down, and the LP keeps its tolerance for them. An
+// integer column can also miss its value by the tolerance, and a row by much
+// more. So the solution can violate the model, and be better than any that does
+// not
+bool HighsLpRelaxation::solutionViolatesModel() const {
+  if (!unscaledPrimalFeasible(status) || !fractionalints.empty()) return false;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const double upper_bound = mipdata.parallelLockActive() && worker_
+                                 ? worker_->upper_bound
+                                 : mipdata.upper_bound;
+  return objective < upper_bound && !mipdata.workers[0]
+                                         .transformNewIntegerFeasibleSolution(
+                                             lpsolver.getSolution().col_value)
+                                         .first;
+}
+
+HighsLpRelaxation::Status HighsLpRelaxation::improvePrimal(
+    HighsDomain* domain) {
+  const HighsBasis basis = lpsolver.getBasis();
+  const double primal_tolerance =
+      lpsolver.getOptions().primal_feasibility_tolerance;
+  lpsolver.setOptionValue("primal_feasibility_tolerance", kMinimumKktTolerance);
+  integrality_tolerance = mipsolver.mipdata_->epsilon;
+  resolveLp(domain);
+  integrality_tolerance = kHighsInf;
+  lpsolver.setOptionValue("primal_feasibility_tolerance", primal_tolerance);
+  // The smaller tolerance can make rows contradict each other that only differ
+  // by rounding errors. So without a proof return to the first solution
+  if (!scaledOptimal(status) && status != Status::kInfeasible) {
+    lpsolver.setBasis(basis, "HighsLpRelaxation::improvePrimal");
+    resolveLp(domain);
+  }
+  return status;
+}
+
 void HighsLpRelaxation::recoverBasis() {
   if (basischeckpoint) {
     lpsolver.setBasis(*basischeckpoint, "HighsLpRelaxation::recoverBasis");
@@ -2925,6 +2960,8 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
 
         HighsCDouble objsum = 0;
         bool roundable = true;
+        const double max_fractionality =
+            std::min(mipsolver.mipdata_->feastol, integrality_tolerance);
         const HighsDomain& globaldom =
             (worker_ && mipsolver.mipdata_->parallelLockActive())
                 ? worker_->getGlobalDomain()
@@ -2938,7 +2975,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
               std::min(sol.col_value[i], lpsolver.getLp().col_upper_[i]),
               lpsolver.getLp().col_lower_[i]);
 
-          if (fractionality(val) > mipsolver.mipdata_->feastol) {
+          if (fractionality(val) > max_fractionality) {
             HighsInt col = i;
             roundable = roundable && (mipsolver.mipdata_->uplocks[col] == 0 ||
                                       mipsolver.mipdata_->downlocks[col] == 0);

@@ -143,6 +143,8 @@ class HighsLpRelaxation {
   std::shared_ptr<NodeLpHook> nodeLp;
   int64_t nodeLpVersion = 0;
   bool nodeLpSolved = false;
+  // How far an integer column may be from an integer, if less than feastol
+  double integrality_tolerance = kHighsInf;
   bool inStrongBranching = false;
   // Whether the kernel starts from its snapshot of the basis alone, so that the
   // LP does not depend on those that were solved since
@@ -486,6 +488,13 @@ class HighsLpRelaxation {
 
   // Go on from the optimal basis of the last LP for more accurate duals
   Status improveDuals(HighsDomain* domain);
+
+  // Whether the last LP ends at an integral solution that is better than the
+  // incumbent, but violates the model
+  bool solutionViolatesModel() const;
+
+  // Go on from the optimal basis of the last LP for a more accurate solution
+  Status improvePrimal(HighsDomain* domain);
 
   bool integerFeasible() const {
     if ((status == Status::kOptimal ||

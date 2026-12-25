@@ -2615,6 +2615,8 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
       status = getLp().resolveLp(&getDomain());
       if (getLp().objectiveUnproven(upper_limit))
         status = getLp().improveDuals(&getDomain());
+      if (getLp().solutionViolatesModel())
+        status = getLp().improvePrimal(&getDomain());
       lpIters += getLp().getNumLpIterations();
       total_lp_iterations += lpIters;
       avgrootlpiters = getLp().getAvgSolveIters();

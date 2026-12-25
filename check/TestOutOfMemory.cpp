@@ -386,7 +386,8 @@ TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
   // The first solve drops all solutions better than 37. Its dual bound then
   // passes 18, and that must not be returned either
   Highs h;
-  h.setOptionValue("output_flag", dev_run);
+  // A line of the log sees the last bound, and needs output for its callback
+  h.setOptionValue("log_to_console", dev_run);
   h.setOptionValue("threads", 1);
   h.setOptionValue("mip_rel_gap", 0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -400,7 +401,7 @@ TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
     passed_optimum = true;
     throw std::bad_alloc();
   });
-  h.startCallback(kCallbackMipInterrupt);
+  h.startCallback(kCallbackMipLogging);
   REQUIRE(h.run() == HighsStatus::kError);
   REQUIRE(passed_optimum);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kMemoryLimit);

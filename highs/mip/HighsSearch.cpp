@@ -1245,6 +1245,7 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
     HighsLpRelaxation::Status status = lp->resolveLp(&localdom);
     if (!inheuristic && lp->objectiveUnproven(getCutoffBound()))
       status = lp->improveDuals(&localdom);
+    if (lp->solutionViolatesModel()) status = lp->improvePrimal(&localdom);
     lpiterations += lp->getNumLpIterations() - oldnumiters;
 
     currnode.lower_bound =
