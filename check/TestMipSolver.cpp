@@ -13421,6 +13421,38 @@ TEST_CASE("side-close-to-an-integer", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -72866460, false, 1e-3);
 }
 
+TEST_CASE("pivot-next-to-large-coefficient", "[highs_test_mip_solver]") {
+  // The first equation gives x1 = -772252600 / 0.8 x0. Presolve kept it, since
+  // 0.8 is tiny next to 772252600. The terms of x1 in two nearly parallel rows
+  // then missed them by more than the tolerance, and the optimum was lost.
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 6;
+  // x0, x1, x2, x3, x4, x5, x6, x7, x8
+  lp.col_cost_ = {-1, 0, 0, 0, 0, 2, 7, 9, 1};
+  lp.col_lower_ = {
+      0, -9653157502, -42232564064, -5015116984, -22254581611, 0, 0, 0, 0};
+  lp.col_upper_ = {5, 9653157502, 42232564064, 5015116984, 22254581611,
+                   1, 1,          1,           551609000};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {
+      0, 0, 0, 0, -21715734311.402099609375, -152010140177.402697265625};
+  lp.row_upper_ = {
+      0, 0, 0, 0, -21715734311.402099609375, -152010140177.402697265625};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 13, 18};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8};
+  lp.a_matrix_.value_ = {-772252600,     -0.8,       -0.7, -0.16, -0.19,
+                         -1.6,           -0.71,      0.16, 3.3,   -5904050,
+                         551609000,      472597500,  -1,   23.1,  -41328347.588,
+                         3861263002.412, 3308182500, -7};
+  checkOptimumOfPresolve(lp, 150391976, false, 1e-3);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long

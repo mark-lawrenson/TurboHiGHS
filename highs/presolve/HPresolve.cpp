@@ -737,7 +737,10 @@ double HPresolve::getMaxAbsRowVal(HighsInt row) const {
 }
 
 bool HPresolve::isTinyInRow(HighsInt row, double val) const {
-  return std::abs(val) <= primal_feastol * getMaxAbsRowVal(row);
+  // a miss of the feasibility tolerance would move the column by one or more,
+  // or by as much against the other terms of a row of small coefficients. a
+  // large coefficient of another column doesn't make this one worse known
+  return std::abs(val) <= primal_feastol * std::min(1.0, getMaxAbsRowVal(row));
 }
 
 bool HPresolve::checkUpdateRowDualImpliedBounds(HighsInt col,
