@@ -2226,7 +2226,10 @@ static HighsStatus formBasisAndFactor(HighsLpSolverObject& solver_object,
   const bool passed_scaled = lp.is_scaled_;
   // Consider scaling the LP
   if (!passed_scaled) considerScaling(options, lp);
-  const bool check_basis = basis.alien || (!basis.valid && basis.useful);
+  // A caller that wants the INVERT of the basis as it is gets that, or an
+  // error. The basis of IPX or HiPO is alien, but complete
+  const bool check_basis =
+      !only_from_known_basis && (basis.alien || (!basis.valid && basis.useful));
   if (check_basis) {
     // The basis needs to be checked for rank deficiency, and possibly
     // completed if it is rectangular
@@ -2234,7 +2237,6 @@ static HighsStatus formBasisAndFactor(HighsLpSolverObject& solver_object,
     // If it's not valid but useful, but not alien,
     // accommodateAlienBasis will assert, so make the basis alien
     basis.alien = true;
-    assert(!only_from_known_basis);
     accommodateAlienBasis(solver_object);
     basis.alien = false;
     // Unapply any scaling used only for factorization to check and

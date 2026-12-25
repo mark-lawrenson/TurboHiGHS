@@ -2803,6 +2803,8 @@ HighsStatus Highs::getBasicVariables(HighsInt* basic_variables) {
 HighsStatus Highs::getBasisInverseRowSparse(const HighsInt row,
                                             HVector& row_ep_buffer) {
   this->logHeader();
+  if (!ekk_instance_.status_.has_invert)
+    return invertRequirementError("getBasisInverseRowSparse");
   ekk_instance_.setNlaPointersForLpAndScale(model_.lp_);
   row_ep_buffer.clear();
   row_ep_buffer.count = 1;

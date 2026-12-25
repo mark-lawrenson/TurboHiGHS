@@ -11419,6 +11419,51 @@ TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {
+  // The proof of an LP that simplex has not solved needs an INVERT all the
+  // same. HiGHS used one that wasn't there
+  auto solve = [&](HighsLp lp, const std::string& mip_lp_solver) {
+    lp.num_col_ = lp.col_cost_.size();
+    lp.num_row_ = lp.row_lower_.size();
+    lp.integrality_.resize(lp.num_col_, HighsVarType::kContinuous);
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_lp_solver", mip_lp_solver);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+    return highs.getInfo();
+  };
+  // y = 52970000 x + 217030000, and the second row is then 0.0054 (1 - x) = 0
+  HighsLp lp;
+  lp.col_cost_ = {0, 7};
+  lp.col_lower_ = {0, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger};
+  lp.row_lower_ = {-217030000, 434059999.9946};
+  lp.row_upper_ = {-217030000, 434059999.9946};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {52970000, -105940000.0054, -1, 2};
+  REQUIRE(solve(lp, kIpxString).objective_function_value == 1890000000);
+
+  // The only coefficient is so small that HiGHS drops it, which leaves an LP
+  // without entries. The optimum is 0, at y = 0
+  lp = HighsLp();
+  lp.col_cost_ = {0, 0, -2.2e-12};
+  lp.col_lower_ = {0, 0, -1000000};
+  lp.col_upper_ = {1, 1, 0};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1};
+  lp.a_matrix_.start_ = {0, 0, 0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {-6.875e-14};
+  solve(lp, kHighsChooseString);
+}
+
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
   // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
   // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the

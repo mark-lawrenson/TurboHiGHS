@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <set>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
@@ -473,6 +474,52 @@ TEST_CASE("Basis-solves-singular", "[highs_basis_solves]") {
   // y = 0.5
   REQUIRE(highs.getInfo().objective_function_value == 0.5);
   REQUIRE(highs.getBasicVariables(basic_variables.data()) == HighsStatus::kOk);
+}
+
+TEST_CASE("Basis-solves-ipx", "[highs_basis_solves]") {
+  // min c'x subject to x + 3y + z <= 12, 2x + y + 4z <= 17 and 0 <= x <= 10
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, -2, -3};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {10, 10, 10};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {12, 17};
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 2, 3, 1, 1, 4};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  std::vector<HighsInt> basic_variables(lp.num_row_);
+  REQUIRE(highs.getBasicVariables(basic_variables.data()) == HighsStatus::kOk);
+  REQUIRE(std::set<HighsInt>(basic_variables.begin(), basic_variables.end()) ==
+          std::set<HighsInt>{1, 2});
+
+  // With this cost, x and the slack of the first row are basic. The simplex
+  // solver has not seen the basis of IPX
+  highs.setOptionValue("solver", kIpxString);
+  REQUIRE(highs.changeColCost(0, -9) == HighsStatus::kOk);
+  REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getInfo().objective_function_value == -76.5);
+  REQUIRE(highs.getInfo().simplex_iteration_count == 0);
+  REQUIRE(highs.getBasicVariables(basic_variables.data()) == HighsStatus::kOk);
+  REQUIRE(std::set<HighsInt>(basic_variables.begin(), basic_variables.end()) ==
+          std::set<HighsInt>{-1, 0});
+  // B has the column (1, 2) for x and (1, 0) for the slack, up to its sign, so
+  // B'y with 2 for x and 0 for the slack gives (0, 1)
+  const std::vector<double> rhs{basic_variables[0] == 0 ? 2.0 : 0.0,
+                                basic_variables[1] == 0 ? 2.0 : 0.0};
+  std::vector<double> solution(lp.num_row_);
+  REQUIRE(highs.getBasisTransposeSolve(rhs.data(), solution.data()) ==
+          HighsStatus::kOk);
+  REQUIRE(solution[0] == 0);
+  REQUIRE(solution[1] == 1);
 }
 
 // No commas in test case name.
