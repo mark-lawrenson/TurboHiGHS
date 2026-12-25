@@ -216,6 +216,8 @@ class HEkk {
   HighsModelStatus model_status_;
   SimplexBasis basis_;
   HighsHashTable<uint64_t> visited_basis_;
+  // Those that were found to be singular in this solve
+  HighsHashTable<uint64_t> singular_basis_;
   HighsRandom random_;
   // The generators that the random vectors of the current solve are drawn
   // from, their dimension, and whether they have been drawn

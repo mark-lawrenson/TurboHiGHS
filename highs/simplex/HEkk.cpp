@@ -1814,6 +1814,7 @@ void HEkk::initialiseForSolve() {
   bool primal_feasible = info_.num_primal_infeasibilities == 0;
   bool dual_feasible = info_.num_dual_infeasibilities == 0;
   visited_basis_.clear();
+  singular_basis_.clear();
   visited_basis_.insert(basis_.hash);
   model_status_ = HighsModelStatus::kNotset;
   if (primal_feasible && dual_feasible)
@@ -2047,6 +2048,7 @@ bool HEkk::getNonsingularInverse(const HighsInt solve_phase) {
     visited_basis_.clear();
     visited_basis_.insert(basis_.hash);
     visited_basis_.insert(deficient_hash);
+    singular_basis_.insert(deficient_hash);
     this->updateStatus(LpAction::kBacktracking);
     HighsInt backtrack_rank_deficiency = computeFactor();
     // This basis has previously been inverted successfully, so it shouldn't be
@@ -3720,6 +3722,14 @@ bool HEkk::isBadBasisChange(const SimplexAlgorithm algorithm,
 
   HighsHashHelpers::sparse_inverse_combine(currhash, variable_out);
   HighsHashHelpers::sparse_combine(currhash, variable_in);
+
+  // Backtracking forgets the visited bases. So without this, simplex can go to
+  // the same singular basis and back without end
+  if (singular_basis_.find(currhash)) {
+    addBadBasisChange(row_out, variable_out, variable_in,
+                      BadBasisChangeReason::kSingular, true);
+    return true;
+  }
 
   bool cycling_detected = false;
   const bool posible_cycling = visited_basis_.find(currhash) != nullptr;

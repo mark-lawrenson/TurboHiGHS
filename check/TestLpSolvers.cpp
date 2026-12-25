@@ -1389,3 +1389,46 @@ TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
 
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("simplex-singular-basis-again", "[highs_lp_solver]") {
+  // The third, fourth and seventh equation nearly depend on each other, and one
+  // of the bases on the way is singular. The dual simplex solver went back from
+  // it, and then to it again, without end. No point violates the rows by less
+  // than the tolerance, so any status but a limit will do
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 9;
+  lp.col_cost_.assign(7, 0);
+  lp.col_lower_ = {0, 0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 1, kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.row_lower_ = {-48147663,    -465670, -151852337,   0,
+                   -kHighsInf,   5.3e-05, 465670.37725, -kHighsInf,
+                   192590652.013};
+  lp.row_upper_ = {-48147663, -465670,      -151852337, 0,        11,
+                   5.3e-05,   465670.37725, 1,          kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 8, 9, 12, 14};
+  lp.a_matrix_.index_ = {3, 4, 5, 0, 8, 0, 2, 6, 1, 3, 5, 6, 0, 8};
+  lp.a_matrix_.value_ = {40130,
+                         5,
+                         -240779.999947,
+                         -160000000,
+                         640000000.0065,
+                         1,
+                         -1,
+                         1280000.00225,
+                         1,
+                         21440,
+                         -128640,
+                         0.375,
+                         -40000000,
+                         160000000.0065};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  highs.setOptionValue("primal_feasibility_tolerance", 1e-6);
+  highs.setOptionValue("simplex_iteration_limit", 2000);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getModelStatus() != HighsModelStatus::kIterationLimit);
+}
