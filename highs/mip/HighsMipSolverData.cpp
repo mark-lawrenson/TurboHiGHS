@@ -1237,6 +1237,17 @@ void HighsMipSolverData::runSetup() {
           computeNewUpperLimit(upper_bound, mipsolver.options_mip_->mip_abs_gap,
                                mipsolver.options_mip_->mip_rel_gap);
     }
+    if (objectiveFunction.isIntegral()) {
+      // Presolve can move a column within the feasibility tolerance, so the
+      // offset of this model can differ a little from that of the last one. The
+      // lower bound from before the restart can then exceed the limit although
+      // a solution with the objective of the limit exists. The bound only ends
+      // the search if it excludes that multiple by half a step
+      const double next_step =
+          optimality_limit + 0.5 / objectiveFunction.integralScale();
+      if (std::max(lower_bound, upper_limit) < next_step)
+        lower_bound = std::min(lower_bound, optimality_limit);
+    }
   }
   checkAddSolution();
 

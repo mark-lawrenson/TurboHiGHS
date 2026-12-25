@@ -11078,6 +11078,44 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
 }
 
+TEST_CASE("mip-restart-bound-near-objective-step", "[highs_test_mip_solver]") {
+  // min 1.351 y + 5.7 z + 0.56 b - 56.887708 with 2 y + 1e5 z >= 9.4, almost the
+  // same row again, and an equation in b and ten more binary columns. At the
+  // optimum b = 0, y = 0 and z = 9.4e-5. After a restart the objective is a
+  // multiple of 0.56, and presolve has fixed z a little lower. So the lower
+  // bound from before the restart was 5e-15 above the limit for b = 0, and the
+  // search ended with b = 1
+  HighsLp lp;
+  lp.num_col_ = 13;
+  lp.num_row_ = 3;
+  lp.offset_ = -56.887708;
+  lp.col_cost_ = {1.351, 5.7, 0, 0, 0, 0, 0.56, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_.assign(13, 0);
+  lp.col_upper_ = {5, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(13, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.row_lower_ = {9.4, 838, 9.398995};
+  lp.row_upper_ = {kHighsInf, 838, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 13, 15};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1};
+  lp.a_matrix_.value_ = {2,   100000, 52, 58,  66,  126,      178,   118,
+                         182, 84,     198, 154, 134, 1.999999, 100000};
+  for (int seed = 0; seed < 20; seed++) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 56.8871722) <
+            1e-5);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   // With s = 1 this is the last model above: its optimum of 4999 has no proof,
   // so the search has to give up leaves. With s = 0 it is three equations of
