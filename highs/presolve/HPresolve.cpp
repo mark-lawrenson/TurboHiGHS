@@ -232,7 +232,8 @@ void HPresolve::setupSubstitutionOpportunities() {
   }
 }
 
-bool HPresolve::isIntegral(double val) const {
+bool HPresolve::isIntegral(double coef, double scale) const {
+  const double val = coef * scale;
   // a coefficient that would be rounded to zero is not integral: its column can
   // have a large value, and that would be left out of the row
   if (std::abs(val) < 0.5) return false;
@@ -240,13 +241,24 @@ bool HPresolve::isIntegral(double val) const {
   // sides or the columns by what rounding changes, and other rows can multiply
   // that. so only the error of storing them is allowed
   const double change = fractionality(val);
-  return mipsolver == nullptr ? change <= options->small_matrix_value
-                              : HighsIntegers::isStorageError(change, val);
+  if (mipsolver == nullptr) return change <= options->small_matrix_value;
+  if (!HighsIntegers::isStorageError(change, val)) return false;
+  // the scale magnifies that error as well. if it can exceed the tolerance, a
+  // double of this size doesn't say whether the value is an integer, unless it
+  // is a multiple or a quotient of integers
+  if (HighsIntegers::isStorageError(primal_feastol, val)) {
+    const double divisor = std::round(1.0 / scale);
+    return coef == std::floor(coef) &&
+           (scale == std::floor(scale) ||
+            (HighsIntegers::isStorageError(divisor * scale - 1.0, 1.0) &&
+             std::fmod(coef, divisor) == 0.0));
+  }
+  return true;
 }
 
 bool HPresolve::rowCoefficientsIntegral(HighsInt row, double scale) const {
   for (const HighsSliceNonzero& nz : getRowVector(row))
-    if (!isIntegral(nz.value() * scale)) return false;
+    if (!isIntegral(nz.value(), scale)) return false;
 
   return true;
 }
@@ -2697,9 +2709,7 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
   int64_t gcd = 0;
   for (HighsInt pos : rowpositions) {
     const double val = Avalue[pos] * scale;
-    if (std::abs(val) > maxInteger ||
-        !HighsIntegers::isStorageError(val - std::round(val), val))
-      return;
+    if (std::abs(val) > maxInteger || !isIntegral(Avalue[pos], scale)) return;
     gcd = HighsIntegers::gcd(gcd, static_cast<int64_t>(std::round(val)));
   }
   scale /= static_cast<double>(gcd);
@@ -2947,7 +2957,7 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     const double ratio = std::round(staycoef / substcoef);
     const double change = static_cast<double>(
         static_cast<HighsCDouble>(substcoef) * ratio - staycoef);
-    if (!HighsIntegers::isStorageError(change, staycoef)) return keepRow();
+    if (!isIntegral(staycoef, 1.0 / substcoef)) return keepRow();
     const double roundCoef = ratio * substcoef;
 
     // the side must be a multiple of substcoef. if it misses one by no more
@@ -3732,7 +3742,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           return std::all_of(rowpositions.begin(), rowpositions.end(),
                              [&](HighsInt pos) {
                                return Acol[pos] == continuousCol ||
-                                      isIntegral(Avalue[pos] * intScale);
+                                      isIntegral(Avalue[pos], intScale);
                              });
         };
 
@@ -4022,7 +4032,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             const bool isStorageError =
                 HighsIntegers::isStorageError(absDelta, intCoefs[i]);
             if (lb == -kHighsInf || ub == kHighsInf) {
-              if (isStorageError) continue;
+              if (isStorageError &&
+                  isIntegral(rowCoefs[i], static_cast<double>(scale)))
+                continue;
               return false;
             }
             if (isStorageError)

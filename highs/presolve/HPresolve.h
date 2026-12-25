@@ -280,8 +280,8 @@ class HPresolve {
 
   void addToRowUpper(HighsInt row, const HighsCDouble& delta);
 
-  // whether a scaled coefficient can be taken as an integer
-  bool isIntegral(double val) const;
+  // whether coef * scale can be taken as an integer
+  bool isIntegral(double coef, double scale) const;
 
   bool rowCoefficientsIntegral(HighsInt row, double scale) const;
 

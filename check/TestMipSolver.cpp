@@ -13340,6 +13340,87 @@ TEST_CASE("binary-moves-column-within-rounding", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -8);
 }
 
+TEST_CASE("large-double-is-not-an-integer", "[highs_test_mip_solver]") {
+  // Presolve scaled 30000 x1 + 9e-12 x2 = 30000.0000000000225 by 1 / 9e-12. Any
+  // value of the size of 3.3e15 passed as an integer there, so x2 was taken for
+  // an integer column. It has to be 2.5, and the model ended as infeasible.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  // x0, x1, x2
+  lp.col_cost_ = {8, 4, 1};
+  lp.col_lower_ = {0, -1, 0};
+  lp.col_upper_ = {1, 1, 80};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-1725, 100000, 30000.0000000000225};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 30000.0000000000225};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 2, 0, 2, 1, 2};
+  lp.a_matrix_.value_ = {-300, -690, 10000, 40000, 30000, 0.000000000009};
+  checkOptimumOfPresolve(lp, 6.5);
+}
+
+TEST_CASE("row-scaled-to-large-inexact-integers", "[highs_test_mip_solver]") {
+  // Presolve scaled a row to coefficients of 5e11 that it took for integers,
+  // and its side then missed the optimal point by 7e-3. It used to stop at
+  // 287562047.
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  // x0, x1, x2, x3, x4, x5, x6
+  lp.col_cost_ = {-7, 0, 0, 0, -3, -6, 1};
+  lp.col_lower_ = {0, -62067225602, -3879201602, -30548712602, 0, 0, 0};
+  lp.col_upper_ = {5, 62067225602, 3879201602, 30548712602, 1, 1, 1724089600};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {0, 0, 0, -2549055331, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0, -2549055331, -7647165993};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 10, 14};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 3, 4, 5, 6};
+  lp.a_matrix_.value_ = {
+      -7758403200, 1.25,      -0.2, 3.2, -6.3,           -0.8,           0.2,
+      -68666780,   862044800, -1,   0.6, -206000337.976, 2586134397.976, -3};
+  checkOptimumOfPresolve(lp, 105158295, false, 1e-3);
+}
+
+TEST_CASE("side-close-to-an-integer", "[highs_test_mip_solver]") {
+  // Row r4 gives x7 = 72866452.00000055 at the optimum. Its side misses an
+  // integer by 70 times its rounding error, so x7 is not an integer column.
+  // Rounding x7 moves the next row by 12 times as much, and the search then
+  // stopped at -68146055.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  // x0, x1, x2, x3, x4, x5, x6, x7
+  lp.col_cost_ = {-4, 0, 0, 0, 0, -6, -5, -1};
+  lp.col_lower_ = {0, -2, -2, -2, -2, 0, 0, 0};
+  lp.col_upper_ = {2, 2, 2, 2, 2, 1, 1, 122205380};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kContinuous};
+  lp.row_lower_ = {0, 0, 0, 0, -72866451.99999944767333984375, -kHighsInf};
+  lp.row_upper_ = {0,
+                   0,
+                   0,
+                   0,
+                   -72866451.99999944767333984375,
+                   -874397423.999993372080078125};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 12, 16};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 4, 5, 6, 7};
+  lp.a_matrix_.value_ = {-0.005,   3.2,    -0.95, -6.4,      -0.72,
+                         2.5,      -0.063, -0.16, 0.021,     61102690,
+                         -4720410, -1,     0.252, 733232280, -56644920.002139,
+                         -12};
+  checkOptimumOfPresolve(lp, -72866460, false, 1e-3);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long

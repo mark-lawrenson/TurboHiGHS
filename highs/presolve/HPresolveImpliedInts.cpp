@@ -89,12 +89,19 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   // check if a continuous variable is implied integer
   assert(model->integrality_[col] == HighsVarType::kContinuous);
 
-  // accept only rounding errors in a row side: rounding the column moves the
-  // row by the distance to the integer times the coefficient of the column
-  auto isIntegral = [&](double side) {
-    return fractionality(side) <=
-           std::min(primal_feastol,
-                    std::max(1e-12, kHighsTiny * std::abs(side)));
+  // accept only the error of storing a row side: rounding the column moves its
+  // rows by the distance to the integer times its coefficients, and another row
+  // can have a larger one. a small coefficient magnifies the error of the row
+  // in the column, and there it must stay within the tolerance
+  auto sideIsIntegral = [&](HighsInt row, double side, double scale) {
+    const double error =
+        std::max(kHighsMacheps * std::abs(side),
+                 rowMagnitude[row] == 0.0 ? 0.0 : sideError(row));
+    side *= scale;
+    const double fraction = fractionality(side);
+    return error * std::abs(scale) <= std::max(primal_feastol, error) &&
+           fraction <= primal_feastol &&
+           (fraction <= 1e-12 || HighsIntegers::isStorageError(fraction, side));
   };
 
   bool runDualDetection = true;
@@ -122,7 +129,7 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
       runDualDetection = false;
       double scale = 1.0 / nz.value();
 
-      if (!isIntegral(rowLower * scale)) continue;
+      if (!sideIsIntegral(nz.index(), rowLower, scale)) continue;
 
       if (!rowCoefficientsIntegral(nz.index(), scale)) continue;
 
@@ -141,11 +148,11 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   for (const HighsSliceNonzero& nz : getColumnVector(col)) {
     double scale = 1.0 / nz.value();
     if (model->row_upper_[nz.index()] != kHighsInf &&
-        !isIntegral(model->row_upper_[nz.index()] * scale))
+        !sideIsIntegral(nz.index(), model->row_upper_[nz.index()], scale))
       return StatusResult(false);
 
     if (model->row_lower_[nz.index()] != -kHighsInf &&
-        !isIntegral(model->row_lower_[nz.index()] * scale))
+        !sideIsIntegral(nz.index(), model->row_lower_[nz.index()], scale))
       return StatusResult(false);
 
     if (!rowCoefficientsIntegral(nz.index(), scale)) return StatusResult(false);
