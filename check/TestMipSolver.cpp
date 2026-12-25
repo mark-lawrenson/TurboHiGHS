@@ -4328,28 +4328,28 @@ TEST_CASE("aggregator-magnifies-side-error", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("side-error-of-new-bound", "[highs_test_mip_solver]") {
-  // min 0,  10 c = 4290,  12 a - 0.002 d = 6190.316,  f - 3 d <= -2365
-  // 9 a + 12 f <= 6576,  6.386 b - 6000 c + 3.833 e - 0.008 f = -2573970.631
-  // a = 516, b = 3, c = 429, d = 842, e = 3, f = 161 is feasible, and b, c and
-  // e are integer. The last row gives f a bound with the rounding error of its
-  // side, divided by 0.008. Another row with f is not that exact then, but
-  // presolve did not know that, and HiGHS returned infeasible
+  // min 0,  790 a + 0.001 d <= 27650.0179,  8.781 a >= 307.335
+  // -0.003 b - 830 d <= -14858.575,  10 c - 0.006 b = 226.85
+  // Only a = 35, b = 525, c = 23 and d = 17.9 is feasible, where a, b and c are
+  // integer. With a = 35 the first row gives d a bound with the rounding error
+  // of its side, divided by 0.001. The third row multiplies that by 830 and
+  // divides it by 0.003, which moved the bound of b past 525. Presolve did not
+  // know that the third row is not that exact, and HiGHS returned infeasible
   HighsLp lp;
-  lp.num_col_ = 6;
-  lp.num_row_ = 5;
-  // a, b, c, d, e, f
-  lp.col_cost_.assign(6, 0);
-  lp.col_lower_ = {0, 0, 0, 0, 3, 0};
-  lp.col_upper_ = {891, 7, 466, 969, 4, 725};
-  lp.integrality_.assign(6, HighsVarType::kContinuous);
-  for (HighsInt col : {1, 2, 4}) lp.integrality_[col] = HighsVarType::kInteger;
-  lp.row_lower_ = {4290, 6190.316, -kHighsInf, -kHighsInf, -2573970.631};
-  lp.row_upper_ = {4290, 6190.316, -2365, 6576, -2573970.631};
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  // a, b, d, c
+  lp.col_cost_.assign(4, 0);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {100, 1000, 100, 100};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, 226.85, -kHighsInf, 307.335};
+  lp.row_upper_ = {27650.0179, 226.85, -14858.575, kHighsInf};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 1, 3, 5, 7, 11};
-  lp.a_matrix_.index_ = {2, 0, 3, 3, 5, 0, 5, 1, 2, 4, 5};
-  lp.a_matrix_.value_ = {10, 12,    -0.002, -3,    1,     9,
-                         12, 6.386, -6000,  3.833, -0.008};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 7};
+  lp.a_matrix_.index_ = {0, 2, 1, 3, 1, 2, 0};
+  lp.a_matrix_.value_ = {790, 0.001, -0.006, 10, -0.003, -830, 8.781};
   checkOptimumOfPresolve(lp, 0);
 }
 
@@ -4802,6 +4802,49 @@ TEST_CASE("singleton-row-with-side-error-above-a-unit",
   lp.col_lower_[5] = 54;
   lp.col_upper_[5] = 10000;
   checkOptimum(lp, kHighsOnString, 756);
+
+  // max or min x,  2^-21 x + 3 y = 3e9 + 2^-21 k,  2 y = 2e9
+  // 0 <= x <= 100 integer, with k = 99 or 1. That leaves a row in x alone. With
+  // such a coefficient the feasibility tolerance alone gives room for more than
+  // a unit of x, but it must not take x past the bound that it has. HiGHS would
+  // solve the MIP again. The optima are 100 and 0 within the tolerance
+  const double small = std::ldexp(1.0, -21);
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {100, 4e9};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.a_matrix_.start_ = {0, 2, 3};
+  lp.a_matrix_.index_ = {0, 1, 1};
+  lp.a_matrix_.value_ = {small, 3, 2};
+  for (const bool maximize : {true, false}) {
+    lp.sense_ = maximize ? ObjSense::kMaximize : ObjSense::kMinimize;
+    lp.row_lower_ = {3e9 + small * (maximize ? 99 : 1), 2e9};
+    lp.row_upper_ = lp.row_lower_;
+    checkOptimum(lp, kHighsOnString, maximize ? 100 : 0);
+  }
+
+  // min 28 z,  -67389.261 f + 0.002 x + 81 y = -4891111024.3641
+  // 10 x + 0.0092 z >= 79.5,  f = 72580, y and z integer
+  // The optimum is 0, with x = 7.95, y = 19 and z = 0. Presolve takes f out of
+  // the first row. The side left has the rounding error of 4.9e9, and x gets
+  // that error divided by 0.002. The second row then said z >= 0.7. With room
+  // for half a unit only, z became 1
+  lp.sense_ = ObjSense::kMinimize;
+  lp.num_col_ = 4;
+  // f, x, z, y
+  lp.col_cost_ = {0, 0, 28, 0};
+  lp.col_lower_ = {72580, 0, 0, 0};
+  lp.col_upper_ = {72580, 10, 1, 40};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-4891111024.3641, 79.5};
+  lp.row_upper_ = {-4891111024.3641, kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 3, 1, 2};
+  lp.a_matrix_.value_ = {-67389.261, 0.002, 81, 10, 0.0092};
+  checkOptimumOfPresolve(lp, 0);
 }
 
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
@@ -4888,6 +4931,29 @@ TEST_CASE("sparsify-magnifies-side-error-of-equation",
                          86904.825, -17.12, -0.0000597, 34.24, 85.6,
                          -102.72,   -1.984, 1,          -9030, 3574};
   checkOptimumOfPresolve(lp, 0);
+
+  // min 3 z - 3 y
+  // 3.93748 a + 1.65004 x - 10.5 y + 55.49994 z = -2678462.73666
+  // 18.3750006 a + 7.7 x - 49 y + 259.0000006 z = -12499492.774994
+  // The optimum is -765384, with a = 3, x = 33, y = 255135 and z = 7. The
+  // second row is almost 14 / 3 times the first one. Subtracting that leaves
+  // small coefficients and a side with the rounding error of 1.2e7, and HiGHS
+  // returned infeasible
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  // a, x, y, z
+  lp.col_cost_ = {0, 0, -3, 3};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {10, 100, 1000000, 9};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-12499492.774994, -2678462.73666};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {18.3750006, 7.7,     -49,   259.0000006,
+                         3.93748,    1.65004, -10.5, 55.49994};
+  checkOptimumOfPresolve(lp, -765384);
 }
 
 TEST_CASE("sparsify-magnifies-side-error-in-probing",
