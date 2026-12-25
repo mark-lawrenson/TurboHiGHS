@@ -7750,6 +7750,51 @@ TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-many-dropped-solutions", "[highs_test_mip_solver]") {
+  // The second row is 7 times the first one, but for 1e-7 x1 + 5e-7 x4, so x1
+  // is 637 or 632 in a feasible point. The optimum is -1642963.75. Rows of
+  // size 1e8 allow other values of x1 within the tolerance, and the search
+  // drops hundreds of solutions that are only integral within the tolerance.
+  // It gave up after 100 of them. The second solve, without presolve, gave up
+  // as well, and the model ended as unknown. HiGHS 1.16.1 finds the optimum
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {-3, 6, 5, 17, 15, -4, 18, 4};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {100, 1000, 10000, 1, 1, 1000000, 1000, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.integrality_[6] = HighsVarType::kContinuous;
+  lp.row_lower_ = {14509240, 101564680.0000637, -kHighsInf, -kHighsInf,
+                   72577311.785};
+  lp.row_upper_ = {14509240, 101564680.0000637, 29018479.996888, 14513030.73,
+                   kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7, 14, 21, 28, 34};
+  lp.a_matrix_.index_ = {1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3,
+                         4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 7};
+  lp.a_matrix_.value_ = {
+      1.625,  9,           27,     31,      34,  -8,     -8, 11.3750001, 63,
+      189,    217.0000005, 238,    -56,     -56, 3.25,   18, 54,         62,
+      68,     -16.000004,  -16,    1.619,   9,   26.992, 2,  34.009,     -8,
+      -8.006, 8.125,       44.999, 134.994, 155, 170,    -40};
+  for (const int seed : {8, 11}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    // a point within the tolerance can be better than the optimum
+    REQUIRE(h.getInfo().objective_function_value < -1642963.75 + 1e-3);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
