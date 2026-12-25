@@ -8192,6 +8192,31 @@ TEST_CASE("mip-values-near-largest-double", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-propagated-bound-undefined", "[highs_test_mip_solver]") {
+  // With an infinite bound above 1e20 the columns keep bounds up to 2e299, and
+  // the products with them pass the largest double. Propagation then set an
+  // undefined bound, so that the LP solver refused the LP. HiGHS ended as
+  // infeasible with one thread, and crashed with more. All columns can be zero
+  HighsLp lp = chainOfEquations(23, -9e14, -9e14);
+  double size = 1;
+  for (HighsInt i = 1; i != 22; ++i) {
+    lp.col_lower_[i] = i % 2 == 1 ? -size : -2 * size;
+    lp.col_upper_[i] = i % 2 == 1 ? 2 * size : size;
+    size *= 9e14;
+  }
+  for (const HighsInt threads : {1, 2}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.resetThreadScheduler(true);
+    h.setOptionValue("threads", threads);
+    REQUIRE(h.setOptionValue("infinite_bound", kHighsInf) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25

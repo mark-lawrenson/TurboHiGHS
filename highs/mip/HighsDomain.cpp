@@ -1847,7 +1847,9 @@ HighsInt HighsDomain::propagateRowUpper(
     HighsCDouble boundVal = fixColumns ? actcontribution : Rupper - minresact;
     if (isConflictCut) boundVal += conflictCutSlack(Rindex[i], Rvalue[i]);
     boundVal /= Rvalue[i];
-    if (abs(boundVal) * kHighsTiny > feastol()) continue;
+    // skips a bound that is too large, and one that is undefined because
+    // activities passed the largest double
+    if (!(abs(boundVal) * kHighsTiny <= feastol())) continue;
 
     if (Rvalue[i] > 0) {
       bool accept;
@@ -1916,7 +1918,7 @@ HighsInt HighsDomain::propagateRowLower(
 
     HighsCDouble boundVal =
         (fixColumns ? actcontribution : Rlower - maxresact) / Rvalue[i];
-    if (abs(boundVal) * kHighsTiny > feastol()) continue;
+    if (!(abs(boundVal) * kHighsTiny <= feastol())) continue;
 
     if (Rvalue[i] < 0) {
       bool accept;
@@ -2545,7 +2547,7 @@ void HighsDomain::changeBound(HighsDomainChange boundchg, Reason reason) {
 
 bool HighsDomain::checkChangeBound(HighsBoundType boundtype, HighsInt col,
                                    HighsCDouble boundval, Reason reason) {
-  if (abs(boundval) * kHighsTiny > feastol()) return false;
+  if (!(abs(boundval) * kHighsTiny <= feastol())) return false;
   bool accept;
   double bound = boundtype == HighsBoundType::kLower
                      ? adjustedLb(col, boundval, accept)
