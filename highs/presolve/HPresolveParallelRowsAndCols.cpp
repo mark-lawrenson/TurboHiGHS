@@ -106,10 +106,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
   // whether two coefficients that differ by diff can be taken as equal. in a
   // MIP the difference must come from storing them: a larger one is an error of
-  // the row, and another row can multiply that
+  // the row, and another row can multiply that. an LP allows it if it doesn't
+  // count over the range of the column
   auto isEqual = [&](double diff, double coef, HighsInt col, double error) {
     return isCancelled(diff, col, error, maxMiss) &&
-           (mipsolver == nullptr || HighsIntegers::isStorageError(diff, coef));
+           (HighsIntegers::isStorageError(diff, coef) ||
+            (mipsolver == nullptr && isAccurate(col, 0.0, std::abs(diff))));
   };
 
   const bool debug_report = false;
