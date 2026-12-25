@@ -166,7 +166,7 @@ HPresolveInitialSweep::Result HPresolveInitialSweep::singletonRow(
   bool lowerTightened, upperTightened;
   SingletonRowResult sr = computeSingletonRowBounds(
       val, lp_.row_lower_[row], lp_.row_upper_[row], lp_.col_lower_[col],
-      lp_.col_upper_[col], primal_feastol_, primal_feastol_,
+      lp_.col_upper_[col], primal_feastol_,
       lp_.integrality_[col] != HighsVarType::kContinuous, lb, ub,
       lowerTightened, upperTightened, sideError(row));
   if (sr == SingletonRowResult::kRedundant) {
