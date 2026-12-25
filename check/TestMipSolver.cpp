@@ -8203,7 +8203,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   // 0.05. The repaired solution is optimal, but clearly worse, so the MIP is
   // solved again. Presolve knows that s = 1, because the other coefficients are
   // even. Without it, the search takes thousands of nodes to find that no
-  // solution has s = 0. So it gives up, and the solution may not be optimal
+  // solution has s = 0. It gave up after 100, so that was not proven
   HighsLp lp;
   lp.num_col_ = 16;
   lp.num_row_ = 2;
@@ -8225,16 +8225,13 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
                          66, 126, 32,     124, 152, 100, 146, 182};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  // Several workers explore more nodes before the solve gives up
-  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 11.202) < 1e-6);
-  REQUIRE(h.getInfo().mip_dual_bound < 11.202 - 1e-6);
+  REQUIRE(h.getInfo().mip_gap == 0);
   REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(h.getInfo().mip_node_count < 250);
 
   // 3.2 x - 40 y + 35.9 z = -19921.20001,  x integer
   // -19.2 x + 239.99999999998 y - 215.40000000002 z <= 119527.19999998514
@@ -8301,7 +8298,7 @@ TEST_CASE("mip-solve-again-after-many-nodes", "[highs_test_mip_solver]") {
   // one, but for the coefficients of the third column and errors of 1e-10. This
   // is infeasible. The first solve drops solutions that violate the rows, and
   // ends as infeasible after a few hundred nodes. That is in doubt. The second
-  // solve needs about 1200 nodes to show it, and gives up before
+  // solve needs about 1200 nodes to show it. It used to give up before
   HighsLp lp;
   lp.num_col_ = 7;
   lp.num_row_ = 4;
@@ -8328,14 +8325,11 @@ TEST_CASE("mip-solve-again-after-many-nodes", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  // Several workers explore more nodes before the solve gives up
-  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
-  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
   REQUIRE(h.getInfo().mip_solved_again == 1);
   h.resetThreadScheduler(true);
 }
@@ -8486,7 +8480,7 @@ TEST_CASE("mip-many-dropped-solutions", "[highs_test_mip_solver]") {
   // size 1e8 allow other values of x1 within the tolerance, and the search
   // drops hundreds of solutions that are only integral within the tolerance.
   // It gave up after 100 of them. Now it finds the optimum, as HiGHS 1.16.1
-  // does. The second solve, without presolve, gives up before it has proven it
+  // does, and the second solve, without presolve, proves it
   HighsLp lp;
   lp.num_col_ = 8;
   lp.num_row_ = 5;
@@ -8517,11 +8511,10 @@ TEST_CASE("mip-many-dropped-solutions", "[highs_test_mip_solver]") {
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-    REQUIRE(h.run() == HighsStatus::kWarning);
-    REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
     // a point within the tolerance can be better than the optimum
     REQUIRE(h.getInfo().objective_function_value < -1642963.75 + 1e-3);
-    REQUIRE(h.getInfo().mip_dual_bound <= h.getInfo().objective_function_value);
     h.resetThreadScheduler(true);
   }
 }
@@ -8659,6 +8652,33 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
   REQUIRE(h.run() == HighsStatus::kWarning);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(h.getInfo().mip_node_count < 50000);
+
+  // This model is infeasible because of a coefficient of 9.951e-4 in a row
+  // whose side is -2665600001435003. The third column has no part in that and
+  // no upper bound. The second solve drops a solution for one of its values
+  // after the other and finds none, so it never ended
+  lp.num_col_ = 9;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {1, -1, 0, 0, -5, 5, -2, 0, -2.9};
+  lp.col_lower_ = {-1, 0, 0, 0, 0, -7e8, 0, 0, 0};
+  lp.col_upper_ = {1, 1, kHighsInf, 1, 1, 7e8, 1, 7.8e8, 1};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  for (const HighsInt col : {0, 5, 7})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-2665600001435003, -4, -5716143, -2, 0, -401996400006.2,
+                   -804073803954.47};
+  lp.row_upper_ = {-2665600001435003, -3, -5716143, 1, 0, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 5, 6, 11, 14, 16, 18, 20, 24};
+  lp.a_matrix_.index_ = {0, 5, 6, 0, 1, 6, 2, 3, 4, 5, 6, 2,
+                         3, 4, 0, 6, 1, 3, 5, 6, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {1435000,  5,        10,         -3, 1,        1,
+                         11432286, 5,        -1,         18, 36,       -1,
+                         8,        -2,       3808000,    -2, 7,        -2,
+                         -515.38,  -1030.76, -0.0009951, -3, -5716143, 1};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
   REQUIRE(h.getInfo().mip_node_count < 50000);
   h.resetThreadScheduler(true);
 }
@@ -9016,8 +9036,8 @@ TEST_CASE("mip-bound-in-doubt-of-root-lp", "[highs_test_mip_solver]") {
   // Four rows that are nearly multiples of each other. The root LP of the
   // reduced model is integral, and its optimum violates the model, so it is
   // dropped. A worse solution is found and is optimal in the reduced model. The
-  // second solve gives up, so that is not proven, and HiGHS returns the bound of
-  // the second solve. It used to return "Optimal"
+  // second solve proves the optimum. When it gave up after 100 nodes, HiGHS
+  // returned "Optimal" with a bound that was 2800 below the objective
   HighsLp lp;
   lp.num_col_ = 7;
   lp.num_row_ = 4;
@@ -9048,11 +9068,12 @@ TEST_CASE("mip-bound-in-doubt-of-root-lp", "[highs_test_mip_solver]") {
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
-  REQUIRE(h.getInfo().mip_dual_bound < h.getInfo().objective_function_value);
+  REQUIRE(h.getInfo().mip_gap == 0);
+  REQUIRE(h.getInfo().mip_dual_bound ==
+          Approx(h.getInfo().objective_function_value));
   h.resetThreadScheduler(true);
 }
 

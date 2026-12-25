@@ -3290,20 +3290,16 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
     return true;
   }
 
-  // The MIP is solved again to find a solution that the last run missed. There
-  // may be none, and then the search can take long, or never end if an integer
-  // column has no bound. So if the last run has a result, do not search for
-  // long. Once there is a better one, the search can still drop better ones
-  // without end if there is such a column. If it drops them for one value of a
-  // column after the other, then a range of 1e7 takes about an hour, so a
-  // larger one counts as no bound
+  // The result of the last run is in doubt, so only the limits that the user
+  // has set end the second solve. But it can drop solutions without end if an
+  // integer column has no bound. If it drops them for one value of a column
+  // after the other, then a range of 1e7 takes about an hour, so a larger one
+  // counts as no bound
   const auto endless = [&](HighsInt col) {
     return getDomain().col_upper_[col] - getDomain().col_lower_[col] > 1e7;
   };
-  if (mipsolver.improvedOnLastRun()
-          ? mipsolver.solves_again_ && numDroppedSols >= 10000 &&
-                std::any_of(integral_cols.begin(), integral_cols.end(), endless)
-          : num_nodes + nodeOffset >= mipsolver.max_nodes_without_better_) {
+  if (mipsolver.solves_again_ && numDroppedSols >= 10000 &&
+      std::any_of(integral_cols.begin(), integral_cols.end(), endless)) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
       mipsolver.modelstatus_ = HighsModelStatus::kUnknown;
     return true;

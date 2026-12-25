@@ -163,10 +163,6 @@ class HighsMipSolver {
   double reported_objective_ = kHighsInf;
   // Whether this is the second solve, without presolve
   bool solves_again_ = false;
-  // Objective of the feasible solution of the last run, and the number of nodes
-  // at which this run gives up without a better one
-  double last_objective_ = kHighsInf;
-  int64_t max_nodes_without_better_ = std::numeric_limits<int64_t>::max();
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model
@@ -174,8 +170,6 @@ class HighsMipSolver {
   // The status of a model whose LP relaxation has a ray that improves the
   // objective
   HighsModelStatus statusWithRay() const;
-  // Whether that is better than the solution of the last run
-  bool improvedOnLastRun() const;
   // Whether a solution of the reduced model that violates the model was
   // dropped, although it is better than the incumbent by more than the gap
   bool droppedBetterSolution() const;

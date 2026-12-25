@@ -75,7 +75,6 @@ HighsMipSolver::HighsMipSolver(HighsCallback& callback,
 HighsMipSolver::~HighsMipSolver() = default;
 
 void HighsMipSolver::run(const bool again) {
-  const HighsModelStatus last_status = modelstatus_;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -95,13 +94,7 @@ void HighsMipSolver::run(const bool again) {
       solution_.clear();
       solution_objective_ = kHighsInf;
     }
-    last_objective_ = solution_objective_;
     solves_again_ = true;
-    // After an error, only the limits that the user has set end this run. A
-    // result is mostly right, and then there is no better solution to find
-    if (last_status != HighsModelStatus::kSolveError)
-      max_nodes_without_better_ =
-          last_run->num_nodes + std::max(int64_t{100}, last_run->num_nodes);
     // A restart that solves the model leaves pointers to its own data
     rootbasis = nullptr;
     pscostinit = nullptr;
@@ -319,10 +312,6 @@ HighsModelStatus HighsMipSolver::statusWithRay() const {
   }
   return feasible ? HighsModelStatus::kUnbounded
                   : HighsModelStatus::kUnboundedOrInfeasible;
-}
-
-bool HighsMipSolver::improvedOnLastRun() const {
-  return haveFeasibleSolution() && solution_objective_ != last_objective_;
 }
 
 bool HighsMipSolver::droppedBetterSolution() const {
