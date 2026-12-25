@@ -10893,6 +10893,34 @@ TEST_CASE("node-lp-kernel-near-singular", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-fixed-column", "[highs_test_mip_solver]") {
+  // min y,  y + 1e10 x >= 1,  y >= 0,  x continuous and fixed at 0
+  // The optimum is 1. But a solution of a MIP can miss the bound of x by 1e-10,
+  // and then y = 0 is feasible. The kernel used to skip such a column
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.addVar(0, kHighsInf);
+  h.addVar(0, 0);
+  h.changeColCost(0, 1);
+  const std::vector<HighsInt> index = {0, 1};
+  const std::vector<double> value = {1, 1e10};
+  h.addRow(1, kHighsInf, 2, index.data(), value.data());
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kBasic};
+  REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("objective_bound", 0.5) == HighsStatus::kOk);
+  NodeLpHook kernel;
+  if (kernel.solve(h, 1, false)) {
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(kernel.bound < 0);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
   // min 1e-4 x + 9.5e-7 y + 97 b,  100 x + y + z >= 1e8,  x + 100 y <= 2e10,
   // z <= 2e8 b,  x, y and z >= 0,  b binary

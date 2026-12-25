@@ -360,9 +360,9 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
 
   // Reduced costs, activities and objective from the matrix. The entries of a
   // column are counted up to zero.
-  // A column fixed at zero adds nothing to the bound or its error, and it
-  // passes every test. The search reads its reduced cost only at the optimum of
-  // a node
+  // An integer column fixed at zero adds nothing to the bound, its error or its
+  // charge, and it passes every test. The search reads its reduced cost only at
+  // the optimum of a node
   const bool all_duals = optimal && !branching;
   d_.resize(n);
   spread_.resize(n);
@@ -380,7 +380,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   for (HighsInt j = 0; j < n; j++) {
     const std::ptrdiff_t end = start[j + 1];
     if (!all_duals && col_lower[j] == 0 && col_upper[j] == 0 &&
-        (!optimal || x[j] == 0)) {
+        (!optimal || x[j] == 0) && col_move[j] == 0) {
       d[j] = 0;
       spread[j] = 0;
       begin = end;
