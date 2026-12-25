@@ -10818,6 +10818,58 @@ TEST_CASE("degenerate-dual-proof-dropped-terms", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("degenerate-dual-small-entry", "[highs_test_mip_solver]") {
+  // The first row is 9e9 k <= q. In the root LP both columns are at zero, their
+  // upper bound, and k is basic. The entry of q in its row of the tableau is
+  // 1.1e-10. It used to be taken for zero, although q can move by 1e9 and more,
+  // and k got a reduced cost of 2.7e10. Reduced cost fixing kept k at zero then
+  // once a solution was found, and that solution was returned as optimal. But
+  // every solution has k = -1. HiGHS 1.16.1 has the same fault
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  // Columns a, w, q, k, u
+  lp.col_cost_ = {0, 0, 1, -2.7e10, 0};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.col_lower_ = {0, 0, 0, -1, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 7};
+  lp.a_matrix_.index_ = {2, 3, 0, 1, 1, 2, 4};
+  lp.a_matrix_.value_ = {-1, 9e9, -6, 9, -5, 7.6e-9, 9};
+
+  auto check = [&](const double w_upper, const double q_lower,
+                   const double u_upper, const double side1, const double side2,
+                   const double optimum) {
+    lp.col_upper_ = {1, w_upper, 0, 0, u_upper};
+    lp.col_lower_[2] = q_lower;
+    lp.row_lower_ = {-kHighsInf, side1, side2};
+    lp.row_upper_ = {0, side1, side2};
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("random_seed", seed);
+        h.setOptionValue("mip_rel_gap", 0);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        // The tolerance of the third row lets q move by 1e-6 / 7.6e-9
+        REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+                1e4);
+        h.resetThreadScheduler(true);
+      }
+    }
+  };
+
+  // This one went wrong with presolve: a = 0, w = 5 / 3, u = 1
+  check(3, -2.25e9, 1, 15, -11.4, 2.7e10 + (-11.4 + 25.0 / 3 - 9) / 7.6e-9);
+  // and this one without: a = 1, w = 10 / 3, u = 4
+  check(6, -1.125e9, 7, 24, 12.6, 2.7e10 + (12.6 + 50.0 / 3 - 36) / 7.6e-9);
+}
+
 TEST_CASE("degenerate-dual-proof-rounding-error", "[highs_test_mip_solver]") {
   // The rows are x + b + d + z <= Z + 2 and q z = q Z. The row of the tableau
   // for x is x + b + d <= 2, and its side is the difference of two terms of
