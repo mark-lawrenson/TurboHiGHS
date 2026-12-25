@@ -52,10 +52,12 @@ SingletonRowResult computeSingletonRowBounds(
   // a rounding error in a small coefficient moves the bound by the error
   // divided by the coefficient, so an integer that is this close to the bound
   // and misses the row by at most 1e-9, or the rounding error of its sides if
-  // that is larger, must not be cut off
-  const double integralTol =
-      std::max({boundTol, std::min(1e-9 / std::abs(val), 1e-2),
-                std::min(sideError / std::abs(val), 0.5)});
+  // that is larger, must not be cut off. beyond the feasibility tolerance the
+  // error gives room for the nearest integer only
+  const double integralTol = std::max(
+      {boundTol, std::min(1e-9 / std::abs(val), 1e-2),
+       std::min(sideError, primalFeastol) / std::abs(val),
+       std::min(sideError / std::abs(val), 0.5)});
 
   lowerTightened = newColLower > colLower + boundTol;
   upperTightened = newColUpper < colUpper - boundTol;

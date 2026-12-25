@@ -7386,6 +7386,32 @@ TEST_CASE("reduced-side-of-small-coefficient", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -1);
 }
 
+TEST_CASE("side-error-of-singleton-row-near-one", "[highs_test_mip_solver]") {
+  // max x,  -0.2 a = -191144,  41 a + 4e-9 x <= 39184521.954253476
+  // 4.2 x + 4e-9 y = 2051966149.8000000348
+  // |a| <= 1e6 and x integer,  -15 <= y <= 56
+  // The optimum is 488563369 with a = 955720 and y = 8.7. The second row then
+  // says 4e-9 x <= 1.954253476, and the rounding error of the side is worth
+  // 0.93 of x. The bound was rounded down to 488563368, which left no solution
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  // a, x, y
+  lp.col_cost_ = {0, 1, 0};
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_lower_ = {-1e6, 0, -15};
+  lp.col_upper_ = {1e6, kHighsInf, 56};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-191144, -kHighsInf, 2051966149.8000000348};
+  lp.row_upper_ = {-191144, 39184521.954253476, 2051966149.8000000348};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {0, 0, 1, 1, 2};
+  lp.a_matrix_.value_ = {-0.2, 41, 4e-9, 4.2, 4e-9};
+  checkOptimumOfPresolve(lp, 488563369);
+}
+
 TEST_CASE("mip-scale-row-of-large-terms", "[highs_test_mip_solver]") {
   // Presolve scaled a row so that its largest coefficient of a continuous
   // column became about one, whatever else the row has
