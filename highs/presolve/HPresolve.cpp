@@ -2673,6 +2673,20 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
   rowMagnitude[row] = 0.0;
 }
 
+void HPresolve::scaleToIntegral(HighsInt row, double scale) {
+  assert(isEquation(row));
+  if (mipsolver == nullptr || scale >= 1.0) {
+    scaleStoredRow(row, scale, true);
+    return;
+  }
+  // a scale below 1 would hide what a later reduction leaves in the row: that
+  // can be within the feasibility tolerance of the scaled row, but not within
+  // that of the row before. so only round the side
+  const double side = std::round(model->row_upper_[row] * scale) / scale;
+  changeRowUpper(row, side);
+  changeRowLower(row, side);
+}
+
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   // the scaled coefficients are rounded, and a large bound magnifies that. so
   // the activity of the row is not scaled but added up anew below. from the
@@ -3710,7 +3724,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               HPRESOLVE_CHECKED_CALL(static_cast<Result>(
                   convertImpliedInteger(continuousCol, -1, true)));
 
-              if (intScale != 1.0) scaleStoredRow(row, intScale, true);
+              if (intScale != 1.0) scaleToIntegral(row, intScale);
             }
           }
         } else {
@@ -3824,7 +3838,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             // error. integral points would miss it by more than the tolerance
             if (intScale != 1.0 ||
                 fractionality(model->row_upper_[row]) > primal_feastol)
-              scaleStoredRow(row, intScale, true);
+              scaleToIntegral(row, intScale);
           } else if (intScale != 0.0) {
             roundSidesToMultiples(row, intScale);
           }

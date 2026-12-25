@@ -406,6 +406,10 @@ class HPresolve {
 
   void scaleStoredRow(HighsInt row, double scale, bool integral = false);
 
+  // makes the coefficients of an equation integral, unless that takes a scale
+  // below 1, and the side a multiple of 1 / scale
+  void scaleToIntegral(HighsInt row, double scale);
+
   // if every coefficient of the stored row is a multiple of 1 / scale, then so
   // is its activity at integral points. rounds each side that is within its
   // rounding error of such a multiple. cuts and propagation in the search do
