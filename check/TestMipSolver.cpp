@@ -11945,6 +11945,25 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   REQUIRE(highs.run() != HighsStatus::kError);
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  // Rows without nonzeros. HiGHS solves such an LP without simplex
+  for (const double side : {5.0, -5.0}) {
+    lp = HighsLp();
+    lp.num_col_ = 1;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {-1};
+    lp.col_lower_ = {0};
+    lp.col_upper_ = {kHighsInf};
+    lp.integrality_ = {HighsVarType::kInteger};
+    lp.row_lower_ = {-kHighsInf};
+    lp.row_upper_ = {side};
+    lp.a_matrix_.start_ = {0, 0};
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == (side > 0
+                                           ? HighsModelStatus::kUnbounded
+                                           : HighsModelStatus::kInfeasible));
+  }
 }
 
 TEST_CASE("side-that-is-no-double-cancels", "[highs_test_mip_solver]") {

@@ -1759,8 +1759,9 @@ HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
 
 bool HighsLpRelaxation::rayProven() {
   const HighsLp& lp = lpsolver.getLp();
-  // Then any column without a bound on the side of its cost is a ray
-  if (lp.num_row_ == 0) return true;
+  // Without nonzeros no simplex runs, and there is no ray to ask for. Then any
+  // column without a bound on the side of its cost is one
+  if (lp.num_row_ == 0 || lp.numNz() == 0) return true;
   std::vector<double> ray(lp.num_col_);
   std::vector<HighsInt> basic_variables(lp.num_row_);
   bool has_ray = false;
