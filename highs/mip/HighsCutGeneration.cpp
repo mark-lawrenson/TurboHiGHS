@@ -956,20 +956,6 @@ bool HighsCutGeneration::postprocessCut(const HighsDomain& globaldom) {
   return true;
 }
 
-double HighsCutGeneration::relaxForRounding(double& cutrhs) const {
-  // Propagation divides the right hand side by the coefficient of an integer
-  // column and forgives an error of feastol in the bound. If rounding can have
-  // moved it further, the cut gets the room that makes it valid
-  const double minCoef = rhsError / feastol;
-  bool relax = minCoef > 1.0;
-  for (HighsInt i = 0; !relax && i != rowlen; ++i)
-    relax = std::abs(vals[i]) < minCoef && lpRelaxation.isColIntegral(inds[i]);
-
-  if (!relax) return rhsError;
-  cutrhs += rhsError;
-  return 0.0;
-}
-
 bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
                                                   bool& hasGeneralInts,
                                                   bool& hasContinuous) {
@@ -1278,15 +1264,14 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
   if (violation <= 10 * feastol) return false;
 
   transLp.getGlobaldom().tightenCoefficients(inds, vals, rowlen, rhs_);
-  const double errorLeft = relaxForRounding(rhs_);
+  // the pool, the LP and the cuts that are made from this one take it as exact
+  rhs_ += rhsError;
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool
   HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(), inds_.data(),
                                      vals_.data(), inds_.size(), rhs_,
                                      integralSupport && integralCoefficients);
-
-  if (cutindex != -1) cutpool.setRhsError(cutindex, errorLeft);
 
   // only return true if cut was accepted by the cutpool, i.e. not a duplicate
   // of a cut already in the pool
@@ -1381,13 +1366,12 @@ bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
 
   globaldom.tightenCoefficients(proofinds.data(), proofvals.data(), rowlen,
                                 proofrhs);
-  const double errorLeft = relaxForRounding(proofrhs);
+  // the pool, the LP and the cuts that are made from this one take it as exact
+  proofrhs += rhsError;
 
   HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(),
                                      proofinds.data(), proofvals.data(), rowlen,
                                      proofrhs, cutintegral, true, true, true);
-
-  if (cutindex != -1) cutpool.setRhsError(cutindex, errorLeft);
 
   // only return true if cut was accepted by the cutpool, i.e. not a duplicate
   // of a cut already in the pool
@@ -1443,15 +1427,14 @@ bool HighsCutGeneration::finalizeAndAddCut(const HighsDomain& globaldom,
   if (violation <= 10 * feastol) return false;
 
   globaldom.tightenCoefficients(inds, vals, rowlen, rhs_);
-  const double errorLeft = relaxForRounding(rhs_);
+  // the pool, the LP and the cuts that are made from this one take it as exact
+  rhs_ += rhsError;
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool
   HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(), inds_.data(),
                                      vals_.data(), inds_.size(), rhs_,
                                      integralSupport && integralCoefficients);
-
-  if (cutindex != -1) cutpool.setRhsError(cutindex, errorLeft);
 
   // only return true if cut was accepted by the cutpool, i.e. not a duplicate
   // of a cut already in the pool

@@ -79,10 +79,6 @@ class HighsCutGeneration {
 
   bool postprocessCut(const HighsDomain& globaldom);
 
-  // Gives the right hand side room for its rounding error if propagation of the
-  // cut needs it. Returns the error that is left
-  double relaxForRounding(double& cutrhs) const;
-
   bool preprocessBaseInequality(bool& hasUnboundedInts, bool& hasGeneralInts,
                                 bool& hasContinuous);
 

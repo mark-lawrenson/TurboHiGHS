@@ -5315,22 +5315,20 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
       cutvals.push_back(Avalue[j]);
     }
 
-    // the cut pool does not know how large the side has been. a cut is
-    // redundant, so its side can have room for its rounding error, which a
-    // small coefficient would magnify in the bound of an integer column
+    // the cut pool takes the side as exact, so give it room for its rounding
+    // error if presolve has changed it. an integral side stays one
+    const bool integral = rowsizeInteger[i] + rowsizeImplInt[i] == rowsize[i] &&
+                          rowCoefficientsIntegral(i, 1.0);
     double rhs = model->row_upper_[i];
-    if (std::any_of(rowpositions.begin(), rowpositions.end(), [&](HighsInt j) {
-          return model->integrality_[Acol[j]] != HighsVarType::kContinuous &&
-                 sideError(i) > primal_feastol * std::abs(Avalue[j]);
-        }))
+    if (rowMagnitude[i] != 0.0) {
       rhs += sideError(i);
+      if (integral) rhs = std::floor(rhs + primal_feastol);
+    }
 
     if (mipsolver != nullptr) {
       mipsolver->mipdata_->getCutPool().addCut(
           *mipsolver, cutinds.data(), cutvals.data(), cutinds.size(), rhs,
-          rowsizeInteger[i] + rowsizeImplInt[i] == rowsize[i] &&
-              rowCoefficientsIntegral(i, 1.0),
-          true, false, false);
+          integral, true, false, false);
     }
 
     markRowDeleted(i);

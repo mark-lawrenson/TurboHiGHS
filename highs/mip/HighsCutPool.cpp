@@ -629,7 +629,6 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   if (rowindex == int(rhs_.size())) {
     rhs_.resize(rowindex + 1);
-    rhsError_.resize(rowindex + 1);
     ages_.resize(rowindex + 1);
     numLps_.resize(rowindex + 1);
     ageResetWhileLocked_.resize(rowindex + 1);
@@ -654,7 +653,6 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   // set the right hand side and reset the age
   rhs_[rowindex] = rhs;
-  rhsError_[rowindex] = 0.0;
   ages_[rowindex] = std::max(HighsInt{0}, agelim_ - 5);
   ++ageDistribution[ages_[rowindex]];
   rowintegral[rowindex] = integral;
@@ -696,7 +694,7 @@ std::shared_ptr<const HighsCutCopy> HighsCutPool::copyCut(HighsInt cut) const {
   const std::shared_ptr<const HighsCutCopy> copy(
       new HighsCutCopy{std::vector<HighsInt>(inds, inds + len),
                        std::vector<double>(vals, vals + len), rhs_[cut],
-                       rhsError_[cut], cutIsIntegral(cut), cutIsConflict(cut)});
+                       cutIsIntegral(cut), cutIsConflict(cut)});
   // another worker's copy, if it came first
   if (std::atomic_compare_exchange_strong(&copies_[cut], &shared, copy))
     return copy;
@@ -728,12 +726,10 @@ void HighsCutPool::syncCutPool(const HighsMipSolver& mipsolver,
       // The copy of a conflict cut needs the same slack in propagation. It is
       // marked here and not by addCut, which would also let denser cuts
       // propagate. A cut that syncpool already has keeps its own mark
-      if (synced != -1) {
+      if (synced != -1)
         syncpool.isConflict_[synced] = isConflict_[i];
-        syncpool.rhsError_[synced] = rhsError_[i];
-      } else {
+      else
         synced = duplicate.second;
-      }
       // a node stashed with this worker's cut finds the global copy by its id
       if (synced != -1 && mipsolver.options_mip_->mip_warm_install) {
         if ((HighsInt)syncpool.aliases_.size() <= synced)
