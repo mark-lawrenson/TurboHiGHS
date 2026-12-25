@@ -97,8 +97,8 @@ void HighsMipSolver::run(const bool again) {
     }
     last_objective_ = solution_objective_;
     solves_again_ = true;
-    // Without a result of the last run to fall back on, only the limits that
-    // the user has set end this one
+    // After an error, only the limits that the user has set end this run. A
+    // result is mostly right, and then there is no better solution to find
     if (last_status != HighsModelStatus::kSolveError)
       max_nodes_without_better_ =
           last_run->num_nodes + std::max(int64_t{100}, last_run->num_nodes);
@@ -495,9 +495,8 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   solver.timer_.start();
   solver.runMipPresolve(options.presolve_reduction_limit);
   timer_.stop();
-  // Without the time to finish it, there is no doubt
-  return solver.getPresolveStatus() != HighsPresolveStatus::kInfeasible &&
-         timer_.read() < options_mip_->time_limit;
+  // Without the time to finish it, the doubt remains
+  return solver.getPresolveStatus() != HighsPresolveStatus::kInfeasible;
 }
 
 void HighsMipSolver::cleanupSolve() {
