@@ -3155,8 +3155,8 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
   // better solutions of the reduced model all violate the model, then it drops
   // them one by one. So give up after 1000, and leave it to solveMip to solve
   // the model again without presolve. That solve drops them as well if they are
-  // only integral within the tolerance, and it has the same limit, so a smaller
-  // one here can end a search that was about to finish
+  // only integral within the tolerance, so a smaller limit here can end a
+  // search that was about to finish
   if (!mipsolver.submip && options.presolve != kHighsOffString &&
       numDroppedSols >= 1000 && mipsolver.droppedBetterSolution()) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
@@ -3169,7 +3169,7 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
   // column has no bound. So do not search for long. Once there is one, the
   // search can still drop better ones without end
   if (mipsolver.improvedOnLastRun()
-          ? mipsolver.solvesAgain() && numDroppedSols >= 1000
+          ? mipsolver.solvesAgain() && numDroppedSols >= 10000
           : num_nodes + nodeOffset >= mipsolver.max_nodes_without_better_) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
       mipsolver.modelstatus_ = HighsModelStatus::kUnknown;

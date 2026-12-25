@@ -7633,7 +7633,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
   lp.a_matrix_.value_ = {
       3.2, -40, 35.9, -19.2, 239.99999999998, -215.40000000002};
-  REQUIRE(h.setOptionValue("mip_max_nodes", 5000) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_max_nodes", 20000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kError);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
@@ -7655,12 +7655,55 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4, 8, 11};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2};
   lp.a_matrix_.value_ = {45, 45, -45, -150, 45, 45, -45, 2250, 1, 1, -1};
+  REQUIRE(h.setOptionValue("mip_max_nodes", 50000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kWarning);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
   REQUIRE(h.getInfo().objective_function_value == -2);
   REQUIRE(h.getInfo().mip_dual_bound <= -2);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-after-many-nodes", "[highs_test_mip_solver]") {
+  // The second row is 0.6, the third row 0.7 and the last row 8 times the first
+  // one, but for the coefficients of the third column and errors of 1e-10. This
+  // is infeasible. The first solve drops 100 solutions that violate the rows
+  // and ends with an error. The second solve has nothing to fall back on, and
+  // needs about 1200 nodes to show that there is no solution. It used to give
+  // up after 1000, so HiGHS returned an error
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, -3, -1, -3, 0, 3, 8};
+  lp.col_lower_ = {0, 0, 0, -3, -12, 0, 0};
+  lp.col_upper_ = {2, 507, 1, 1, 1, 10, 7};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_.resize(7, HighsVarType::kContinuous);
+  lp.row_lower_ = {59753.1, -kHighsInf, -kHighsInf, 478024.500000024};
+  lp.row_upper_ = {59753.1, 35693.460000000024, 42687.16999500008, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7, 13, 20, 27};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 4, 5, 6, 0,
+                         1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6};
+  lp.a_matrix_.value_ = {77,           320,          -0.6,
+                         -38,          -0.3,         9660,
+                         240,          46.2,         192,
+                         -90.36,       -0.18,        5796.000000000004,
+                         144,          53.899999992, 224.000000000005,
+                         859.58,       -26.6,        -0.20999999992,
+                         6762,         168,          616,
+                         2560,         -4.8,         -304,
+                         -2.400000004, 77280,        1920.000000004};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
   h.resetThreadScheduler(true);
 }
 
@@ -7793,6 +7836,67 @@ TEST_CASE("mip-many-dropped-solutions", "[highs_test_mip_solver]") {
     REQUIRE(h.getInfo().objective_function_value < -1642963.75 + 1e-3);
     h.resetThreadScheduler(true);
   }
+}
+
+TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
+  // The first solve drops solutions that violate the MIP and ends with an error.
+  // The second solve, without presolve, needs more than 1000 nodes. It gave up
+  // there, so the model ended as unknown, although HiGHS had the optimum
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {3, 3, 0, 3, 20, -2, 12};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {100, 1, 100, 1, 10, 1, 10};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.integrality_[6] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-250.6, -375.8999973, -kHighsInf};
+  lp.row_upper_ = {-250.6, -375.8999973, -501.596};
+  lp.a_matrix_.start_ = {0, 3, 6, 6, 9, 12, 15, 18};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {
+      -5,   -7.5,        -10.007, -13.5, -20.2499993, -26.997,
+      -3.1, -4.6500004,  -6.2,    16.5,  24.75,       33,
+      -15,  -22.5000004, -30,     5,     7.5000004,   10.007};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 307.0606060606) <
+          1e-5);
+
+  // Here the second solve finds its first solution only after 1000 nodes, and
+  // goes on to drop more than 1000. The model ended with an error. The optimum
+  // is 78071.158, and the feasibility tolerance allows better solutions
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {20, -6, 1, 1, 4, 8};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1000, 1, 10, 1, 1000, 10000};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {18544.05, 46360.13791, 37088.09986876};
+  lp.row_upper_ = {18544.05, 46360.13791, 37088.09986876};
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 12, 15, 18};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-2.1,  -5.24999, -4.20000007, -25,          -62.5,
+                         -50,   -18,      -44.99999,   -35.99999993, -0.5,
+                         -1.25, 1,        -34,         -84.99998,    -68,
+                         3.75,  9.375,    7.49999999};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().objective_function_value < 78071.158);
+  h.resetThreadScheduler(true);
 }
 
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
