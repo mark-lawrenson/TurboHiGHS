@@ -9059,6 +9059,54 @@ TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -4518824);
 }
 
+TEST_CASE("mip-warns-of-better-dropped-solution", "[highs_test_mip_solver]") {
+  // min 1.005 x + 1.002 y + 400000 z,  x + y + 100000 z >= 1.05
+  // x and y binary,  z <= 1.  The optimum is 1.202, with y = 1 and z = 5e-7
+  // The search scales the row, and finds z = 0 as well, which misses the row by
+  // 0.05. That is better by 0.2, so the user has to know that it was dropped
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1.005, 1.002, 400000};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {1.05};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {1, 1, 100000};
+  Highs h;
+  h.setOptionValue("log_to_console", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  HighsInt num_warning = 0;
+  h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
+                    HighsCallbackInput*, void*) {
+    if (message.find("dropped a better solution") != std::string::npos)
+      ++num_warning;
+  });
+  REQUIRE(h.startCallback(kCallbackLogging) == HighsStatus::kOk);
+  auto solve = [&](const double optimum) {
+    num_warning = 0;
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    REQUIRE(h.getInfo().mip_gap == 0);
+  };
+  solve(1.202);
+  REQUIRE(num_warning == 1);
+
+  // z = 0 fits here, so nothing is dropped
+  lp.row_lower_ = {1};
+  solve(1.002);
+  REQUIRE(num_warning == 0);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-bound-in-doubt-of-root-lp", "[highs_test_mip_solver]") {
   // Four rows that are nearly multiples of each other. The root LP of the
   // reduced model is integral, and its optimum violates the model, so it is

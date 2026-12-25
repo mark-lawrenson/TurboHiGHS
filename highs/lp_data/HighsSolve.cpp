@@ -1193,6 +1193,16 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
   profiling->start(kSubSolverMip);
   bool solved_again = false;
   const int64_t work_before = HighsWorkClock::read();
+  // Without presolve there is no other solve to try. A drop closes no node, so
+  // the status and the bound stand
+  auto warnIfDroppedBetter = [&]() {
+    if (solver.modelstatus_ == HighsModelStatus::kOptimal &&
+        solver.droppedBetterSolution())
+      highsLogUser(options.log_options, HighsLogType::kWarning,
+                   "MIP solver dropped a better solution, because it violates "
+                   "the MIP by more than the tolerance. So the result may "
+                   "depend on the tolerances\n");
+  };
   const HighsStatus run_status = solveCatchCall(
       options.log_options, "MIP solver", solver.modelstatus_, [&] {
         solver.run();
@@ -1208,7 +1218,10 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         const HighsModelStatus status = solver.modelstatus_;
         const bool infeasible_in_doubt = solver.infeasibleInDoubt();
         solved_again = infeasible_in_doubt || solver.resultInDoubt();
-        if (!solved_again) return HighsStatus::kOk;
+        if (!solved_again) {
+          warnIfDroppedBetter();
+          return HighsStatus::kOk;
+        }
         highsLogUser(options.log_options, HighsLogType::kWarning,
                      "MIP solver ended with \"%s\" after %s. Solving the MIP "
                      "again without presolve\n",
@@ -1229,6 +1242,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         if (status == HighsModelStatus::kInfeasible &&
             solver.modelstatus_ == HighsModelStatus::kUnbounded)
           solver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
+        warnIfDroppedBetter();
         return HighsStatus::kOk;
       });
   const int64_t serial_work = HighsWorkClock::read() - work_before;
