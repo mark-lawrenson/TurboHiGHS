@@ -23,13 +23,34 @@ namespace presolve {
 
 HPresolveInitialSweep::HPresolveInitialSweep(
     HighsLp& lp, const HighsOptions& options,
-    const std::vector<HighsBool>& allow_rule, const double primal_feastol)
+    const std::vector<HighsBool>& allow_rule, const double primal_feastol,
+    std::vector<double>& row_magnitude)
     : lp_(lp),
       options_(options),
       allow_rule_(allow_rule),
       primal_feastol_(primal_feastol),
+      row_magnitude_(row_magnitude),
       num_deleted_rows_(0),
-      num_deleted_cols_(0) {}
+      num_deleted_cols_(0) {
+  row_magnitude_.assign(lp_.num_row_, 0.0);
+}
+
+void HPresolveInitialSweep::increaseRowMagnitude(HighsInt row, double value) {
+  if (std::abs(value) != kHighsInf)
+    row_magnitude_[row] = std::max(row_magnitude_[row], std::abs(value));
+}
+
+double HPresolveInitialSweep::sideMagnitude(HighsInt row) const {
+  double magnitude = row_magnitude_[row];
+  for (const double side : {lp_.row_lower_[row], lp_.row_upper_[row]})
+    if (std::abs(side) != kHighsInf)
+      magnitude = std::max(magnitude, std::abs(side));
+  return magnitude;
+}
+
+double HPresolveInitialSweep::sideError(HighsInt row) const {
+  return kHighsTiny * std::max(1.0, sideMagnitude(row));
+}
 
 HPresolveInitialSweep::Result HPresolveInitialSweep::checkColBounds(
     HighsInt col, bool& isFixed) {
@@ -104,6 +125,11 @@ void HPresolveInitialSweep::removeFixedCol(HighsInt col) {
        iEl < lp_.a_matrix_.start_[col + 1]; iEl++) {
     HighsInt colrow = lp_.a_matrix_.index_[iEl];
     double colval = lp_.a_matrix_.value_[iEl];
+    // a row whose sides stay as they are remains exact
+    if (colval * fixval != 0.0) {
+      increaseRowMagnitude(colrow, sideMagnitude(colrow));
+      increaseRowMagnitude(colrow, colval * fixval);
+    }
     if (lp_.row_lower_[colrow] != -kHighsInf)
       lp_.row_lower_[colrow] -= colval * fixval;
     if (lp_.row_upper_[colrow] != kHighsInf)
@@ -116,8 +142,8 @@ void HPresolveInitialSweep::removeFixedCol(HighsInt col) {
 
 HPresolveInitialSweep::Result HPresolveInitialSweep::emptyRow(
     HighsPostsolveStack& postsolve_stack, HighsInt row) {
-  if (lp_.row_upper_[row] < -primal_feastol_ ||
-      lp_.row_lower_[row] > primal_feastol_)
+  const double tolerance = std::max(primal_feastol_, sideError(row));
+  if (lp_.row_upper_[row] < -tolerance || lp_.row_lower_[row] > tolerance)
     return Result::kPrimalInfeasible;
   postsolve_stack.redundantRow(row);
   return Result::kOk;
@@ -142,7 +168,7 @@ HPresolveInitialSweep::Result HPresolveInitialSweep::singletonRow(
       val, lp_.row_lower_[row], lp_.row_upper_[row], lp_.col_lower_[col],
       lp_.col_upper_[col], primal_feastol_,
       lp_.integrality_[col] != HighsVarType::kContinuous, lb, ub,
-      lowerTightened, upperTightened);
+      lowerTightened, upperTightened, sideError(row));
   if (sr == SingletonRowResult::kRedundant) {
     postsolve_stack.redundantRow(row);
     return Result::kOk;
@@ -151,6 +177,15 @@ HPresolveInitialSweep::Result HPresolveInitialSweep::singletonRow(
     return Result::kPrimalInfeasible;
 
   postsolve_stack.singletonRow(row, col, val, lowerTightened, upperTightened);
+
+  // the row gives the column its value, so its rounding error goes on to the
+  // other rows of the column
+  if (lb == ub && lowerTightened && upperTightened)
+    for (HighsInt iEl = lp_.a_matrix_.start_[col];
+         iEl < lp_.a_matrix_.start_[col + 1]; iEl++)
+      increaseRowMagnitude(
+          lp_.a_matrix_.index_[iEl],
+          lp_.a_matrix_.value_[iEl] / val * sideMagnitude(row));
 
   lp_.col_lower_[col] = lb;
   lp_.col_upper_[col] = ub;
@@ -422,6 +457,10 @@ HPresolveInitialSweep::Result HPresolveInitialSweep::run(
     }
     lp_.row_lower_.resize(num_row);
     lp_.row_upper_.resize(num_row);
+    for (HighsInt iRow = 0; iRow < lp_.num_row_; iRow++)
+      if (newRowIndex[iRow] >= 0)
+        row_magnitude_[newRowIndex[iRow]] = row_magnitude_[iRow];
+    row_magnitude_.resize(num_row);
     if (have_row_names) lp_.row_names_.resize(num_row);
     lp_.num_row_ = num_row;
     lp_.a_matrix_.num_row_ = num_row;

@@ -24,9 +24,12 @@ class HPresolveInitialSweep {
     kDualInfeasible,
   };
 
+  // row_magnitude gets, for each row that is left, the largest side that the
+  // row has had, or 0 if the sweep hasn't changed its sides
   HPresolveInitialSweep(HighsLp& lp, const HighsOptions& options,
                         const std::vector<HighsBool>& allow_rule,
-                        const double primal_feastol);
+                        const double primal_feastol,
+                        std::vector<double>& row_magnitude);
 
   Result run(HighsPostsolveStack& postsolve_stack);
 
@@ -38,12 +41,17 @@ class HPresolveInitialSweep {
   const HighsOptions& options_;
   const std::vector<HighsBool>& allow_rule_;
   const double primal_feastol_;
+  std::vector<double>& row_magnitude_;
   HighsInt num_deleted_rows_;
   HighsInt num_deleted_cols_;
 
   Result checkColBounds(HighsInt col, bool& isFixed);
   Result emptyCol(HighsPostsolveStack& postsolve_stack, HighsInt col);
   void removeFixedCol(HighsInt col);
+  void increaseRowMagnitude(HighsInt row, double value);
+  // the largest side that a row has had
+  double sideMagnitude(HighsInt row) const;
+  double sideError(HighsInt row) const;
   Result emptyRow(HighsPostsolveStack& postsolve_stack, HighsInt row);
   Result singletonRow(HighsPostsolveStack& postsolve_stack, HighsInt row,
                       HighsInt col, double val);

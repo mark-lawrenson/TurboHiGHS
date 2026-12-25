@@ -3844,3 +3844,55 @@ TEST_CASE("row-duals-imply-each-other", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("initial-sweep-side-error", "[highs_test_presolve]") {
+  // Each LP has a solution, and removing its fixed columns takes a large value
+  // from the side of a row. The small side that is left has the rounding error
+  // of the large one. The initial sweep of LP presolve took it as exact, and
+  // found the LP infeasible
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  auto checkPresolve = [&](const HighsLp& lp) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.presolve() == HighsStatus::kOk);
+    REQUIRE(h.getModelPresolveStatus() == HighsPresolveStatus::kReducedToEmpty);
+  };
+
+  // 7.8 x + 5e-6 y = 474075084.60002,  y + z >= 5,  x = 60778857,  y <= 4
+  // The first row gives y = 4, and y = 4.005 in double precision
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1, 1};
+  lp.col_lower_ = {60778857, 0, 0};
+  lp.col_upper_ = {60778857, 4, 9};
+  lp.row_lower_ = {474075084.60002, 5};
+  lp.row_upper_ = {474075084.60002, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {7.8, 5e-6, 1, 1};
+  checkPresolve(lp);
+
+  // A row says that y <= 4
+  lp.num_row_ = 3;
+  lp.col_upper_[1] = 9;
+  lp.row_lower_.push_back(-kHighsInf);
+  lp.row_upper_.push_back(4);
+  lp.a_matrix_.start_.push_back(5);
+  lp.a_matrix_.index_.push_back(1);
+  lp.a_matrix_.value_.push_back(1);
+  checkPresolve(lp);
+
+  // 7.8 x + 5.6 y = 26518913236,  x = 189413096,  y = 4471694837
+  // In double precision the side that is left is 3.8e-6
+  lp.num_row_ = 1;
+  lp.col_lower_ = {189413096, 4471694837, 0};
+  lp.col_upper_ = {189413096, 4471694837, 9};
+  lp.row_lower_ = {26518913236};
+  lp.row_upper_ = {26518913236};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {7.8, 5.6};
+  checkPresolve(lp);
+}

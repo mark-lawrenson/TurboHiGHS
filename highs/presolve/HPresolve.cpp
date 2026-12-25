@@ -141,7 +141,8 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(implColUpper, model->num_col_, kHighsInf)) return false;
     if (!okResize(colImplSourceByRow, model->num_row_)) return false;
     if (!okResize(implRowDualSourceByCol, model->num_col_)) return false;
-    if (!okAssign(rowMagnitude, model->num_row_, 0.0)) return false;
+    // the initial sweep has set the values of the rows that it leaves
+    if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
     if (!okResize(implRowDualLower, model->num_row_, -kHighsInf)) return false;
@@ -4651,7 +4652,8 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
     analysis_.presolveTimerStart(kPresolveClockInitialSweep);
     const bool logging_on = analysis_.logging_on_;
     if (logging_on) analysis_.startPresolveRuleLog(kPresolveRuleInitialSweep);
-    HPresolveInitialSweep sweep(*model, *options, allow_rule_, primal_feastol);
+    HPresolveInitialSweep sweep(*model, *options, allow_rule_, primal_feastol,
+                                rowMagnitude);
     auto sweep_result = sweep.run(postsolve_stack);
     numDeletedCols = sweep.numDeletedCols();
     numDeletedRows = sweep.numDeletedRows();
