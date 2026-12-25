@@ -3371,7 +3371,18 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               rowCoefsInt, options->small_matrix_value,
               options->small_matrix_value);
 
-          if (intScale != 0 && intScale <= 1e3 && !roundsToZero(intScale)) {
+          // the column is a multiple of scale only as far as the side is one of
+          // 1 / intScale. integralScale allows for a small miss, and a side
+          // that presolve has changed has a rounding error as well. a small
+          // coefficient magnifies both in the column
+          auto sideFits = [&]() {
+            double miss = fractionality(rowUpper * intScale) / intScale;
+            if (rowMagnitude[row] != 0.0) miss = std::max(miss, sideError(row));
+            return miss <= primal_feastol * std::abs(continuousCoef);
+          };
+
+          if (intScale != 0 && intScale <= 1e3 && !roundsToZero(intScale) &&
+              sideFits()) {
             double scale = 1.0 / std::abs(continuousCoef * intScale);
             if (scale != 1.0) {
               // printf(

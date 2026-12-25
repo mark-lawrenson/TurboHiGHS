@@ -7225,6 +7225,33 @@ TEST_CASE("integral-scale-rounds-to-zero", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("integral-scale-magnifies-side-error", "[highs_test_mip_solver]") {
+  // min b,  29 a - 200 y = -8411,  40 x + 0.9 z >= 13
+  // 600 b + 8e-11 x - 4000 y = -168799.999999999992
+  // -2 <= a <= 1 and b <= 2 integer,  -15 <= x <= 0.10001,  y <= 43,  z <= 10
+  // The optimum is 0 with a = 1, x = 0.1, y = 42.2 and z = 10. Presolve
+  // substitutes y, and the last row becomes 600 b - 580 a + 8e-11 x = -580.
+  // That made x a multiple of 2.5e11, although no value of x changes the row by
+  // more than 2e-9. So x was fixed at 0, and the model ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  // a, b, x, y, z
+  lp.col_cost_ = {0, 1, 0, 0, 0};
+  lp.col_lower_ = {-2, 0, -15, 0, 0};
+  lp.col_upper_ = {1, 2, 0.10001, 43, 10};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-8411, 13, -168799.999999999992};
+  lp.row_upper_ = {-8411, kHighsInf, -168799.999999999992};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 7};
+  lp.a_matrix_.index_ = {0, 3, 2, 4, 1, 2, 3};
+  lp.a_matrix_.value_ = {29, -200, 40, 0.9, 600, 8e-11, -4000};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("integral-row-large-side", "[highs_test_mip_solver]") {
   // min x + z,  600000 x - 1100000 y + 7 z = 300000000007
   // x, y <= 1e6,  z <= 9,  all integer
