@@ -14373,6 +14373,33 @@ TEST_CASE("value-close-to-a-bound-is-not-at-it", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, -397);
 }
 
+TEST_CASE("parallel-rows-with-large-sides", "[highs_test_mip_solver]") {
+  // the last row is 12 times the one before, up to 0.212 of x5. their sides are
+  // near 8e14, and doubles are 0.125 apart there. once the first three columns
+  // are substituted, the sides of the parallel rows crossed by such a rounding
+  // error, and presolve called the model infeasible.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {6, 0, 0, 0, -7, 6, -6, 1};
+  lp.col_lower_ = {0, -27077734752, -1404657490158, -6292865555902, 0, 0, 0, 0};
+  lp.col_upper_ = {5, 27077734752, 1404657490158, 6292865555902, 1,
+                   1, 1,           3938579600};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  for (HighsInt col : {1, 2, 3})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, 0, 0, 67963830606811, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0, 67963830606811, 815565967281736.212};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 11, 16};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 3, 4, 5, 6, 7};
+  lp.a_matrix_.value_ = {
+      -2166218780, 0.8,       -8.3,    0.16, -5.6, 1.25,     27,
+      1687125,     984644900, 3418400, -1,   324,  20245500, 11815738804.212,
+      41020800,    -12};
+  checkOptimum(lp, kHighsOnString, 102041839);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long
