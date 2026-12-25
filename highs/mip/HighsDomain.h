@@ -674,13 +674,16 @@ class HighsDomain {
   // or greatest activity
   double rowRoundingError(HighsInt row, bool minActivity) const;
 
-  // The size of a term of a row if its coefficient or the bound of its column
-  // has a rounding error, else zero. Integers have none
-  static double inexactTerm(double val, double bound);
+  // What a term of a row adds to its rounding error, in units of
+  // kRowRoundingError. This is the size of the term, or a quarter of it if both
+  // numbers are integers. An integer can be the double nearest to a number that
+  // was none, and that error is at most half a machine epsilon. exactBound says
+  // that the bound has no error, as for an integer column
+  static double termError(double val, double bound, bool exactBound);
 
   // The sum of such terms. The largest one, which can be infinite, is kept
   // apart, so that the sum is known without the column that the row bounds
-  struct InexactTerms {
+  struct TermErrors {
     HighsInt pos = -1;
     double largest = 0.0;
     double others = 0.0;
@@ -699,10 +702,10 @@ class HighsDomain {
     }
   };
 
-  // The terms that give the least or the greatest activity of a row
-  InexactTerms inexactTerms(const HighsInt* inds, const double* vals,
-                            HighsInt len, bool minActivity) const;
-  double activityTerm(HighsInt col, double val, bool minActivity) const;
+  // For the terms that give the least or the greatest activity of a row
+  TermErrors termErrors(const HighsInt* inds, const double* vals, HighsInt len,
+                        bool minActivity) const;
+  double activityTermError(HighsInt col, double val, bool minActivity) const;
 
   // The error that presolve can have left in a model row
   RowError rowError(HighsInt row) const;
@@ -711,10 +714,10 @@ class HighsDomain {
   double rowSideError(HighsInt row) const;
 
   // How far to widen the bound of a column that a row gives, because of
-  // rounding errors. Zero if they do not matter. The side of the row, the terms
-  // of the other columns and the bound itself count if they have such an error.
-  // rowError is what the row has on top of that from presolve. The side of a
-  // cut has room for its error already
+  // rounding errors. Zero if they do not matter. terms is the sum of
+  // termError() over the other columns. The side of the row and the bound
+  // itself count too. rowError is what the row has on top of that from
+  // presolve. The side of a cut has room for its error already
   double boundError(HighsInt col, double side, const RowError& rowError,
                     double terms, double val, double bound,
                     bool isConflictCut) const;

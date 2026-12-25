@@ -1037,7 +1037,7 @@ void HPresolve::passOnRowErrors() {
   for (size_t pos = 0; pos != Avalue.size(); ++pos) {
     if (Avalue[pos] == 0.0 || !isInexact(pos)) continue;
     const HighsInt row = Arow[pos];
-    // propagation takes the product of two integers as exact
+    // propagation counts only the error of storing for an integer
     if (Avalue[pos] == std::floor(Avalue[pos]))
       sideMagnitudes[row] =
           std::max(sideMagnitudes[row],

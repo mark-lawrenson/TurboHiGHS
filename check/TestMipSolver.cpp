@@ -6976,6 +6976,68 @@ TEST_CASE("implied-bound-of-integer-column-rounding",
   checkOptimumOfPresolve(lp, 2);
 }
 
+TEST_CASE("bound-from-stored-side", "[highs_test_mip_solver]") {
+  // min z,  4.5147949e-6 x - 3937118400 u - 957714119.99999809 v - 12 z
+  //         <= -18431352323.999998105  with x, z integer and u, v binary
+  // The point x = 0, u = v = 1, z = 1128043317 misses the row by only 1.5e-8.
+  // The side is stored as the integer -18431352324, which moves it by 1.9e-6,
+  // and the small coefficient makes that 0.42 in the upper bound of x. As
+  // integers counted as exact, that bound fell below zero, and the optimum was
+  // lost
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0, 0, 1};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {100, 1, 1, 2e9};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-18431352323.999998105};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {4.5147949e-6, -3937118400, -957714119.99999809, -12};
+  checkOptimumOfPresolve(lp, 1128043317, false, 1e-4);
+
+  // A continuous column. min x + 9 y,  10000 x - 3e-12 y = 19999.9999999999997,
+  // 90000 y = 9000  with x integer. The side is stored as 20000, so x = 2 gave
+  // y <= 0, and the model was called infeasible
+  lp = HighsLp();
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 9};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {2, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {19999.9999999999997, 9000};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 3};
+  lp.a_matrix_.index_ = {0, 1, 1};
+  lp.a_matrix_.value_ = {10000, -3e-12, 90000};
+  checkOptimumOfPresolve(lp, 2.9);
+
+  // An error far below the tolerance that the next row multiplies by 1e6.
+  // min x,  1000 x + 1e-6 y = 1000.00000000000005,  z = 1e6 y,  z >= 4e-5 w
+  // with x binary and w = 1. The only point is x = 1, y = 5e-8, z = 0.05
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  // Columns x, w, y, z
+  lp.col_cost_ = {1, 0, 0, 0};
+  lp.col_lower_ = {0, 1, 0, 0};
+  lp.col_upper_ = {1, 1, 1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {1000.00000000000005, 0, 0};
+  lp.row_upper_ = {1000.00000000000005, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 2, 2, 3, 1, 3};
+  lp.a_matrix_.value_ = {1000, 1e-6, -1e6, 1, -4e-5, 1};
+  checkOptimumOfPresolve(lp, 1);
+}
+
 TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;

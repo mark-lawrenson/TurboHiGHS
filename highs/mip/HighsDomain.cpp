@@ -1745,30 +1745,32 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
          kHighsTiny * mipsolver->mipdata_->rowMagnitude[row];
 }
 
-double HighsDomain::inexactTerm(double val, double bound) {
+double HighsDomain::termError(double val, double bound, bool exactBound) {
   // propagation asks this for many terms, and a cast is cheaper than a call of
   // round. from 2^53 on, a double can stand for another integer
   auto isInteger = [](double x) {
     return std::fabs(x) < 9007199254740992.0 &&
            x == static_cast<double>(static_cast<int64_t>(x));
   };
-  return isInteger(val) && isInteger(bound) ? 0.0 : std::fabs(val * bound);
+  const double size = std::fabs(val * bound);
+  return exactBound && isInteger(val) && isInteger(bound) ? 0.25 * size : size;
 }
 
-HighsDomain::InexactTerms HighsDomain::inexactTerms(const HighsInt* inds,
-                                                    const double* vals,
-                                                    HighsInt len,
-                                                    bool minActivity) const {
-  InexactTerms terms;
+HighsDomain::TermErrors HighsDomain::termErrors(const HighsInt* inds,
+                                                const double* vals,
+                                                HighsInt len,
+                                                bool minActivity) const {
+  TermErrors terms;
   for (HighsInt i = 0; i != len; ++i)
-    terms.add(i, activityTerm(inds[i], vals[i], minActivity));
+    terms.add(i, activityTermError(inds[i], vals[i], minActivity));
   return terms;
 }
 
-double HighsDomain::activityTerm(HighsInt col, double val,
-                                 bool minActivity) const {
-  return inexactTerm(
-      val, (val > 0) == minActivity ? col_lower_[col] : col_upper_[col]);
+double HighsDomain::activityTermError(HighsInt col, double val,
+                                      bool minActivity) const {
+  return termError(val,
+                   (val > 0) == minActivity ? col_lower_[col] : col_upper_[col],
+                   mipsolver->isColIntegral(col));
 }
 
 HighsDomain::RowError HighsDomain::rowError(HighsInt row) const {
@@ -1784,17 +1786,22 @@ double HighsDomain::boundError(HighsInt col, double side,
                                const RowError& rowError, double terms,
                                double val, double bound,
                                bool isConflictCut) const {
-  terms += inexactTerm(val, bound);
-  double error = kRowRoundingError * (terms + inexactTerm(1.0, side)) +
+  terms += termError(val, bound, true);
+  double error = kRowRoundingError * (terms + termError(1.0, side, true)) +
                  rowError.coef * terms + rowError.side;
   // the slack of a conflict cut already covers some of the error
   if (isConflictCut) error -= conflictCutSlack(col, val);
   error /= std::fabs(val);
   // the bound of an integer column is rounded with feastol, which covers a
   // smaller error. widen the bound of a continuous column by any error: other
-  // rows can derive further bounds from it, and each can multiply the error
-  if (mipsolver->isColIntegral(col) && error <= feastol()) return 0.0;
-  return error;
+  // rows can derive further bounds from it, and each can multiply the error.
+  // only an error that is hardly more than that of storing the bound is left
+  // out, so that rows of small integers give exact bounds. the terms of
+  // continuous columns count in full, and that covers what was left out here
+  const double negligible = mipsolver->isColIntegral(col)
+                                ? feastol()
+                                : 1.5 * kHighsMacheps * std::fabs(bound);
+  return error <= negligible ? 0.0 : error;
 }
 
 bool HighsDomain::withinRowTolerance(HighsInt col, double val) const {
@@ -1844,11 +1851,11 @@ HighsInt HighsDomain::propagateRowUpper(
     const RowError& rowError) const {
   assert(std::isfinite(static_cast<double>(minactivity)));
   if (ninfmin > 1) return 0;
-  InexactTerms terms;
+  TermErrors terms;
   auto errorOfBound = [&](HighsInt i, const HighsCDouble& boundVal) {
-    if (terms.pos == -1) terms = inexactTerms(Rindex, Rvalue, Rlen, true);
+    if (terms.pos == -1) terms = termErrors(Rindex, Rvalue, Rlen, true);
     const double others =
-        terms.without(i, activityTerm(Rindex[i], Rvalue[i], true));
+        terms.without(i, activityTermError(Rindex[i], Rvalue[i], true));
     return boundError(Rindex[i], Rupper, rowError, others, Rvalue[i],
                       static_cast<double>(boundVal), isConflictCut);
   };
@@ -1929,11 +1936,11 @@ HighsInt HighsDomain::propagateRowLower(
     HighsDomainChange* boundchgs, const RowError& rowError) const {
   assert(std::isfinite(static_cast<double>(maxactivity)));
   if (ninfmax > 1) return 0;
-  InexactTerms terms;
+  TermErrors terms;
   auto errorOfBound = [&](HighsInt i, const HighsCDouble& boundVal) {
-    if (terms.pos == -1) terms = inexactTerms(Rindex, Rvalue, Rlen, false);
+    if (terms.pos == -1) terms = termErrors(Rindex, Rvalue, Rlen, false);
     const double others =
-        terms.without(i, activityTerm(Rindex[i], Rvalue[i], false));
+        terms.without(i, activityTermError(Rindex[i], Rvalue[i], false));
     return boundError(Rindex[i], Rlower, rowError, others, Rvalue[i],
                       static_cast<double>(boundVal), false);
   };
@@ -3303,7 +3310,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   // get the coefficient value of the column for which we want to explain
   // the bound change
   double domchgVal = 0;
-  // the terms of the other columns that have a rounding error, when the bound
+  // the rounding errors of the terms of the other columns when the bound
   // changed
   double terms = 0.0;
 
@@ -3324,7 +3331,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
 
     if (vals[i] > 0) {
       double ub = localdom.getColUpperPos(col, domchg.pos, cand.boundPos);
-      terms += inexactTerm(vals[i], ub);
+      terms += termError(vals[i], ub, localdom.mipsolver->isColIntegral(col));
       if (globaldom.col_upper_[col] <= ub || cand.boundPos == -1) continue;
       auto it =
           currentFrontier.find(LocalDomChg{cand.boundPos, HighsDomainChange()});
@@ -3342,7 +3349,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
                               nodequeue.numNodesDown(col));
     } else {
       double lb = localdom.getColLowerPos(col, domchg.pos, cand.boundPos);
-      terms += inexactTerm(vals[i], lb);
+      terms += termError(vals[i], lb, localdom.mipsolver->isColIntegral(col));
       if (globaldom.col_lower_[col] >= lb || cand.boundPos == -1) continue;
       auto it =
           currentFrontier.find(LocalDomChg{cand.boundPos, HighsDomainChange()});
@@ -3423,7 +3430,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // get the coefficient value of the column for which we want to explain
   // the bound change
   double domchgVal = 0;
-  // the terms of the other columns that have a rounding error, when the bound
+  // the rounding errors of the terms of the other columns when the bound
   // changed
   double terms = 0.0;
 
@@ -3444,7 +3451,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
 
     if (vals[i] > 0) {
       double lb = localdom.getColLowerPos(col, domchg.pos, cand.boundPos);
-      terms += inexactTerm(vals[i], lb);
+      terms += termError(vals[i], lb, localdom.mipsolver->isColIntegral(col));
       if (globaldom.col_lower_[col] >= lb || cand.boundPos == -1) continue;
       auto it =
           currentFrontier.find(LocalDomChg{cand.boundPos, HighsDomainChange()});
@@ -3463,7 +3470,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
                               nodequeue.numNodesUp(col));
     } else {
       double ub = localdom.getColUpperPos(col, domchg.pos, cand.boundPos);
-      terms += inexactTerm(vals[i], ub);
+      terms += termError(vals[i], ub, localdom.mipsolver->isColIntegral(col));
       if (globaldom.col_upper_[col] <= ub || cand.boundPos == -1) continue;
       auto it =
           currentFrontier.find(LocalDomChg{cand.boundPos, HighsDomainChange()});
