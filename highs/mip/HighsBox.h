@@ -291,6 +291,34 @@ class HighsBox {
     for (size_t k = 0; k != cols.size(); ++k) full[cols[k]] = point[k];
   }
 
+  static void prefetch(const void* data) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(data);
+#endif
+  }
+
+  // Ask for what fix() reads. Each of the three reads what the one before has
+  // asked for
+  void prefetchColumn(HighsInt col) const {
+    prefetch(fixed_.data() + col);
+    prefetch(lower_.data() + col);
+    prefetch(upper_.data() + col);
+    prefetch(model_.a_matrix_.start_.data() + col);
+  }
+  void prefetchEntries(HighsInt col) const {
+    if (isFixed(col)) return;
+    const HighsInt start = model_.a_matrix_.start_[col];
+    prefetch(model_.a_matrix_.index_.data() + start);
+    prefetch(model_.a_matrix_.value_.data() + start);
+  }
+  void prefetchRows(HighsInt col) const {
+    if (isFixed(col)) return;
+    const HighsInt start = model_.a_matrix_.start_[col];
+    const HighsInt end = model_.a_matrix_.start_[col + 1];
+    for (HighsInt p = start; p != std::min(start + kAhead, end); ++p)
+      prefetch(&row_[model_.a_matrix_.index_[p]]);
+  }
+
  private:
   // The least (0) and the largest (1) activity of a row, each as a finite part
   // and the number of infinite terms, and the largest |a| (upper - lower) of a
@@ -329,6 +357,9 @@ class HighsBox {
     HighsInt col;
     double lower, upper;
   };
+
+  // How many rows ahead of its work a loop asks for their data
+  static constexpr HighsInt kAhead = 8;
 
   // Whether a list of changed columns or rows, which is in random order, is so
   // long that it takes less time to go through all of them in order
@@ -385,6 +416,8 @@ class HighsBox {
     if (!up && !low) return;
     row.queued = true;
     queue_.push_back(r);
+    prefetch(rowIndex(r) + row.start);
+    prefetch(rowValue(r) + row.start);
   }
 
   void touch(HighsInt r) {
@@ -423,7 +456,12 @@ class HighsBox {
     const HighsInt end = model_.a_matrix_.start_[col + 1];
     const HighsInt* index = model_.a_matrix_.index_.data();
     const double* value = model_.a_matrix_.value_.data();
-    for (HighsInt p = start; p != end; ++p) moveRow(index[p], value[p]);
+    for (HighsInt p = start; p != std::min(start + kAhead, end); ++p)
+      prefetch(&row_[index[p]]);
+    for (HighsInt p = start; p != end; ++p) {
+      if (end - p > kAhead) prefetch(&row_[index[p + kAhead]]);
+      moveRow(index[p], value[p]);
+    }
     if (model_.col_cost_[col] != 0.0) moveRow(numRow_, model_.col_cost_[col]);
     const bool fixed = lower == upper;
     if (isInteger(col))

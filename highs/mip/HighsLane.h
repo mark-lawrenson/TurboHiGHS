@@ -207,12 +207,15 @@ class HighsLane {
 
   // Fixes columns at the center until few enough are free: those that come
   // first in random order, then the others. pause() is asked every millisecond
-  // of work. Returns false if it wants to stop; the next call goes on from there.
+  // of work. Returns false if it wants to stop; the next call goes on from
+  // there.
   template <class Pause>
   bool fixColumns(Pause&& pause) {
     const HighsInt size = static_cast<HighsInt>(order_.size());
     int64_t ask = HighsWorkClock::read() + 1000000000;
+    ColumnsAhead ahead(*this);
     for (; next_ != size && box_.numFree() > num_wanted_; ++next_) {
+      ahead.fetch();
       if (HighsWorkClock::read() >= ask) {
         if (pause()) return false;
         ask = HighsWorkClock::read() + 1000000000;
@@ -224,6 +227,53 @@ class HighsLane {
     }
     return true;
   }
+
+  // Asks for the data of the columns that fixColumns() takes next. The random
+  // numbers don't depend on the box, so these are known, but for swaps on the
+  // way. In a large model each step from a place in the order to the column,
+  // its entries and its rows is a cache miss that has to wait for the one
+  // before. Here every step is taken for a later column than the next step, so
+  // that the misses overlap. A wrong guess costs time and changes nothing.
+  class ColumnsAhead {
+   public:
+    explicit ColumnsAhead(const HighsLane& lane)
+        : lane_(lane), random_(lane.random_), at_(lane.next_) {
+      for (int k = 0; k != 4 * kStep; ++k) fetch();
+    }
+
+    // To be called once for every column that is taken
+    void fetch() {
+      const std::vector<HighsInt>& order = lane_.order_;
+      const HighsInt size = static_cast<HighsInt>(order.size());
+      const auto isNext = [&](HighsInt k) {
+        return k >= lane_.next_ && k < size;
+      };
+      if (at_ < size) {
+        const HighsInt end = at_ < lane_.num_first_ ? lane_.num_first_ : size;
+        place_[at_ % kSize] = at_ + random_.integer(end - at_);
+        HighsBox::prefetch(&order[place_[at_ % kSize]]);
+      }
+      HighsInt k = at_ - kStep;
+      if (isNext(k)) {
+        const HighsInt c = order[place_[k % kSize]];
+        col_[k % kSize] = c;
+        HighsBox::prefetch(&(*lane_.center_)[c]);
+        lane_.box_.prefetchColumn(c);
+      }
+      k -= kStep;
+      if (isNext(k)) lane_.box_.prefetchEntries(col_[k % kSize]);
+      k -= kStep;
+      if (isNext(k)) lane_.box_.prefetchRows(col_[k % kSize]);
+      ++at_;
+    }
+
+   private:
+    static constexpr HighsInt kStep = 6, kSize = 4 * kStep;
+    const HighsLane& lane_;
+    HighsRandom random_;
+    HighsInt at_;
+    HighsInt place_[kSize], col_[kSize];
+  };
 
   // Marks the columns that a point of the relaxation wants to leave free, and
   // makes it the center of the box if they are its fractional ones
