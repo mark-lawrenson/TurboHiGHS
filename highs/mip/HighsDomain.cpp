@@ -46,6 +46,16 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
   }
 }
 
+// The change of a bound, by which an activity changes with a coefficient of 1.
+// A bound that is infinite before or after the change counts as 0.
+static inline HighsCDouble boundStep(double oldbound, double newbound,
+                                     double inf) {
+  if (oldbound == inf) return newbound;
+  if (newbound == inf) return -oldbound;
+  return static_cast<HighsCDouble>(newbound) -
+         static_cast<HighsCDouble>(oldbound);
+}
+
 static inline HighsCDouble computeDelta(double val, double oldbound,
                                         double newbound, double inf,
                                         HighsInt& numinfs) {
@@ -2076,12 +2086,9 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
   // binary column (kFlip) changes it by exactly the coefficient.
   const double inf = kLower ? -kHighsInf : kHighsInf;
   const HighsInt addedInfs = oldbound == inf ? -1 : newbound == inf ? 1 : 0;
-  const HighsCDouble step =
-      oldbound == inf   ? static_cast<HighsCDouble>(newbound)
-      : newbound == inf ? static_cast<HighsCDouble>(-oldbound)
-                        : static_cast<HighsCDouble>(newbound) -
-                              static_cast<HighsCDouble>(oldbound);
-  const double sign = newbound - oldbound;
+  using Step = typename std::conditional<kFlip, double, HighsCDouble>::type;
+  const Step step = static_cast<Step>(boundStep(oldbound, newbound, inf));
+  const bool relaxed = kLower ? step <= 0 : step >= 0;
 
   // The range of the column, for the rows whose capacity grows
   const double otherbound = kLower ? col_upper_[col] : col_lower_[col];
@@ -2093,13 +2100,12 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
 
   // A bound that is released by a finite amount can make no row infeasible or
   // propagate, so that only the activities and the thresholds are left to do
-  if (addedInfs == 0 && !recordRows && (kLower ? sign < 0 : sign > 0)) {
+  if (addedInfs == 0 && !recordRows && relaxed) {
     for (HighsInt i = start; i != end; ++i) {
       const HighsInt row = Aindex[i];
       const double val = Avalue[i];
       const bool isMin = (val > 0) == kLower;
-      (isMin ? minAct : maxAct)[row] +=
-          kFlip ? static_cast<HighsCDouble>(sign * val) : step * val;
+      (isMin ? minAct : maxAct)[row] += step * val;
       assert(isRowActivityExact(row, isMin));
       if (hasRange)
         threshold[row] =
@@ -2122,10 +2128,8 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
     const double lower = rowLower[row];
     const double upper = rowUpper[row];
     const bool isMin = (val > 0) == kLower;
-    const HighsCDouble delta =
-        kFlip ? static_cast<HighsCDouble>(sign * val) : step * val;
     if (!kFlip) (isMin ? minInf : maxInf)[row] += addedInfs;
-    (isMin ? minAct : maxAct)[row] += delta;
+    (isMin ? minAct : maxAct)[row] += step * val;
     assert(isRowActivityExact(row, isMin));
 
     if (recordRows && (lower != -kHighsInf) == isMin &&
@@ -2148,7 +2152,7 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
       }
     }
 
-    if (isMin ? delta <= 0 : delta >= 0) {
+    if (relaxed) {
       if (hasRange)
         threshold[row] =
             std::max({threshold[row], std::fabs(val) * range, tol});
