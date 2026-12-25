@@ -3536,6 +3536,16 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   return resolveLinearLeq(M, Mlower, vals);
 }
 
+// Whether a reason is needed, but by less than the tolerance from its base
+// bound. That happens to the bound of a continuous column. Without the reason
+// the row misses by a tiny amount, but the rows that use the explained bound
+// can multiply that. So the reason keeps the bound it has: it is not left out,
+// and it is not relaxed to a bound that says nothing
+static bool neededNearBase(double distance, const HighsCDouble& missed,
+                           double feastol) {
+  return missed > 0.0 && distance <= feastol;
+}
+
 bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
                                                 const double* vals) {
   resolvedDomainChanges.clear();
@@ -3576,6 +3586,10 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
             relaxLb = std::ceil(relaxLb);
 
           if (relaxLb - lb >= -localdom.feastol()) continue;
+          if (localdom.mipsolver->isColContinuous(col) &&
+              neededNearBase(relaxLb - glb, M - reasonDomchg.delta - Mupper,
+                             localdom.feastol()))
+            continue;
 
           locdomchg.domchg.boundval = relaxLb;
 
@@ -3610,6 +3624,10 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
             relaxUb = std::floor(relaxUb);
 
           if (relaxUb - ub <= localdom.feastol()) continue;
+          if (localdom.mipsolver->isColContinuous(col) &&
+              neededNearBase(gub - relaxUb, M - reasonDomchg.delta - Mupper,
+                             localdom.feastol()))
+            continue;
 
           locdomchg.domchg.boundval = relaxUb;
 
@@ -3695,6 +3713,10 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
             relaxLb = std::ceil(relaxLb);
 
           if (relaxLb - lb >= -localdom.feastol()) continue;
+          if (localdom.mipsolver->isColContinuous(col) &&
+              neededNearBase(relaxLb - glb, Mlower - (M - reasonDomchg.delta),
+                             localdom.feastol()))
+            continue;
 
           locdomchg.domchg.boundval = relaxLb;
 
@@ -3729,6 +3751,10 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
             relaxUb = std::floor(relaxUb);
 
           if (relaxUb - ub <= localdom.feastol()) continue;
+          if (localdom.mipsolver->isColContinuous(col) &&
+              neededNearBase(gub - relaxUb, Mlower - (M - reasonDomchg.delta),
+                             localdom.feastol()))
+            continue;
 
           locdomchg.domchg.boundval = relaxUb;
 

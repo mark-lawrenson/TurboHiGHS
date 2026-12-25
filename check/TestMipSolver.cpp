@@ -13645,3 +13645,73 @@ TEST_CASE("mip-trivial-point-outside-implied-integer-bounds",
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 48) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-conflict-needed-reason-near-global-bound",
+          "[highs_test_mip_solver]") {
+  // min z over 0.16 p = 161817284.1 a,  1.6 q = 0.3 p,  1.6 r = 0.3 q,
+  // 0.03 r + 32 s = 0,  0.3 s + 1e5 (b + c) - z = -1000,  a, b, c binary
+  // a = 1 gives s = -33333 and needs b or c, so the optimum is a = 0, z = 1000.
+  // Propagation made s <= -3333, and at the end p > 0 with a = 0. To explain
+  // that, a conflict needed only s <= -5e-10, which the rows between turn into a
+  // violation of more than 1e-6 in the first row. But it is within 1e-9 of the
+  // global bound 0, so it was left out, and the conflict became q <= 189627733.5
+  // alone. It forced a = 1, and 91000 was returned as optimal
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  // Columns a, p, q, r, s, b, c, z
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 1};
+  lp.col_lower_ = {0, -2022716052, -379259260, -71111112, -66667, 0, 0, 0};
+  lp.col_upper_ = {1, 2022716052, 379259260, 71111112, 66667, 1, 1, 1000000};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger};
+  lp.row_lower_ = {0, 0, 0, 0, -1000};
+  lp.row_upper_ = {0, 0, 0, 0, -1000};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 12};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7};
+  lp.a_matrix_.value_ = {-161817284.1, 0.16, -0.3, 1.6,    -0.3,   1.6,
+                         -0.03,        -32,  0.3,  100000, 100000, -1};
+
+  auto check = [&]() {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      for (const bool jump : {false, true}) {
+        for (HighsInt seed = 0; seed < 10; ++seed) {
+          Highs h;
+          h.setOptionValue("output_flag", dev_run);
+          h.setOptionValue("presolve", presolve);
+          h.setOptionValue("mip_heuristic_run_feasibility_jump", jump);
+          h.setOptionValue("random_seed", seed);
+          h.setOptionValue("mip_rel_gap", 0);
+          REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+          REQUIRE(h.run() == HighsStatus::kOk);
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+          REQUIRE(std::fabs(h.getInfo().objective_function_value - 1000) <
+                  1e-3);
+          h.resetThreadScheduler(true);
+        }
+      }
+    }
+  };
+  check();
+
+  // Another binary d, and 0.9 s + 300000.001 b + 3e5 c + 3e6 d - 3 z <= -3000.
+  // This one went wrong in HiGHS 1.16.1 too
+  lp.num_col_ = 9;
+  lp.num_row_ = 6;
+  lp.col_cost_.push_back(0);
+  lp.col_lower_.push_back(0);
+  lp.col_upper_.push_back(1);
+  lp.integrality_.push_back(HighsVarType::kInteger);
+  lp.row_lower_.push_back(-kHighsInf);
+  lp.row_upper_.push_back(-3000);
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 13, 18};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 8, 7, 4, 5, 6, 8, 7};
+  lp.a_matrix_.value_ = {-161817284.1, 0.16,    -0.3, 1.6, -0.3,
+                         1.6,          -0.03,   -32,  0.3, 100000,
+                         100000,       1000000, -1,   0.9, 300000.001,
+                         300000,       3000000, -3};
+  check();
+}
