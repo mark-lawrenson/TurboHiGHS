@@ -135,6 +135,8 @@ struct HighsMipSolverData {
   std::vector<double> presolveMagnitude;
   std::vector<double> colLowerError;
   std::vector<double> colUpperError;
+  std::vector<double> colLowerValueError;
+  std::vector<double> colUpperValueError;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;

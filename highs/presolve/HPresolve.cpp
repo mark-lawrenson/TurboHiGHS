@@ -150,6 +150,8 @@ bool HPresolve::okSetupPresolveDataStructures() {
       costError.push_back(kCoefficientError * std::abs(model->col_cost_[col]));
     if (!okResize(colLowerError, model->num_col_, 0.0)) return false;
     if (!okResize(colUpperError, model->num_col_, 0.0)) return false;
+    if (!okResize(colLowerValueError, model->num_col_, 0.0)) return false;
+    if (!okResize(colUpperValueError, model->num_col_, 0.0)) return false;
     // one side of a row can be the other one minus or plus a range. it has the
     // rounding error of the larger side then, and a small coefficient magnifies
     // that in its column. integers have no such error, and a sub-MIP can only
@@ -173,6 +175,8 @@ bool HPresolve::okSetupPresolveDataStructures() {
       copyPrevious(mipsolver->mipdata_->costError, costError);
       copyPrevious(mipsolver->mipdata_->colLowerError, colLowerError);
       copyPrevious(mipsolver->mipdata_->colUpperError, colUpperError);
+      copyPrevious(mipsolver->mipdata_->colLowerValueError, colLowerValueError);
+      copyPrevious(mipsolver->mipdata_->colUpperValueError, colUpperValueError);
     }
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
@@ -1011,6 +1015,28 @@ double HPresolve::usedBoundError(HighsInt col) const {
       implColUpper[col] < model->col_upper_[col] ? 0.0 : colUpperError[col]);
 }
 
+double HPresolve::impliedBoundError(HighsInt row, HighsInt col) const {
+  if (row == -1 || model->integrality_[col] != HighsVarType::kContinuous)
+    return 0.0;
+  double val = 0.0;
+  for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+    if (nonzero.index() == row) val = nonzero.value();
+  if (val == 0.0) return 0.0;
+  double error = std::max(sideError(row), termError(row, col));
+  for (double activity :
+       {impliedRowBounds.getResidualSumLowerOrig(row, col, val),
+        impliedRowBounds.getResidualSumUpperOrig(row, col, val)})
+    if (std::abs(activity) != kHighsInf)
+      error = std::max(error, kHighsTiny * std::abs(activity));
+  error *= 2.0 / std::abs(val);
+  // as in updateColImpliedBounds, the sides of a row that presolve has not
+  // changed are exact but for the rounding of their decimals
+  if (rowMagnitude[row] == 0.0 &&
+      error * getMaxAbsColVal(col) <= primal_feastol)
+    return 0.0;
+  return error;
+}
+
 HPresolve::TermErrors HPresolve::termErrors(HighsInt row) const {
   TermErrors errors;
   errors.coefficients = 0.0;
@@ -1507,6 +1533,8 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         costError[newColIndex[i]] = costError[i];
         colLowerError[newColIndex[i]] = colLowerError[i];
         colUpperError[newColIndex[i]] = colUpperError[i];
+        colLowerValueError[newColIndex[i]] = colLowerValueError[i];
+        colUpperValueError[newColIndex[i]] = colUpperValueError[i];
         model->col_lower_[newColIndex[i]] = model->col_lower_[i];
         model->col_upper_[newColIndex[i]] = model->col_upper_[i];
         assert(!std::isnan(model->col_lower_[newColIndex[i]]));
@@ -1614,6 +1642,8 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   costError.resize(model->num_col_);
   colLowerError.resize(model->num_col_);
   colUpperError.resize(model->num_col_);
+  colLowerValueError.resize(model->num_col_);
+  colUpperValueError.resize(model->num_col_);
   rowMagnitude.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
   rowShrinkage.resize(model->num_row_);
@@ -1741,6 +1771,8 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   rowShrinkage.resize(model->num_row_);
   colLowerError = merging.mergeBoundErrors(colLowerError);
   colUpperError = merging.mergeBoundErrors(colUpperError);
+  colLowerValueError = merging.mergeBoundErrors(colLowerValueError);
+  colUpperValueError = merging.mergeBoundErrors(colUpperValueError);
   merging.addReduction(postsolve_stack);
   rebuildMipData(postsolve_stack, merging.newColIndex(), merging.newRowIndex());
   mipsolver->mipdata_->debugSolution.shrink(merging.newColIndex());
@@ -2081,11 +2113,12 @@ void HPresolve::markColDeleted(HighsInt col) {
 }
 
 HPresolve::Result HPresolve::changeColUpper(HighsInt col, double newUpper,
-                                            double error) {
+                                            double error, double valueError) {
   // the bound of an integer column is rounded
   const bool isContinuous =
       model->integrality_[col] == HighsVarType::kContinuous;
   colUpperError[col] = isContinuous ? error : 0.0;
+  colUpperValueError[col] = isContinuous ? valueError : 0.0;
   if (!isContinuous) {
     newUpper = std::floor(newUpper + primal_feastol);
     if (newUpper == model->col_upper_[col]) return Result::kOk;
@@ -2126,11 +2159,12 @@ HPresolve::Result HPresolve::changeColUpper(HighsInt col, double newUpper,
 }
 
 HPresolve::Result HPresolve::changeColLower(HighsInt col, double newLower,
-                                            double error) {
+                                            double error, double valueError) {
   // the bound of an integer column is rounded
   const bool isContinuous =
       model->integrality_[col] == HighsVarType::kContinuous;
   colLowerError[col] = isContinuous ? error : 0.0;
+  colLowerValueError[col] = isContinuous ? valueError : 0.0;
   if (!isContinuous) {
     newLower = std::ceil(newLower - primal_feastol);
     if (newLower == model->col_lower_[col]) return Result::kOk;
@@ -2764,9 +2798,12 @@ HPresolve::Result HPresolve::transformColumn(
   transformBound(implColUpper[col]);
   colLowerError[col] *= std::abs(boundScale);
   colUpperError[col] *= std::abs(boundScale);
+  colLowerValueError[col] *= std::abs(boundScale);
+  colUpperValueError[col] *= std::abs(boundScale);
 
   if (scale < 0) {
     std::swap(colLowerError[col], colUpperError[col]);
+    std::swap(colLowerValueError[col], colUpperValueError[col]);
     std::swap(model->col_lower_[col], model->col_upper_[col]);
     std::swap(implColLower[col], implColUpper[col]);
     std::swap(colLowerSource[col], colUpperSource[col]);
@@ -3212,11 +3249,16 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       primal_feastol * std::min(1.0, std::abs(substcoef / staycoef));
   bool lowerTightened = stayImplLower > oldStayLower + boundTol;
   bool upperTightened = stayImplUpper < oldStayUpper - boundTol;
+  const double stayValueError =
+      std::abs(substcoef / staycoef) *
+      std::max(colLowerValueError[substcol], colUpperValueError[substcol]);
   if (lowerTightened)
-    HPRESOLVE_CHECKED_CALL(changeColLower(staycol, stayImplLower, stayError));
+    HPRESOLVE_CHECKED_CALL(
+        changeColLower(staycol, stayImplLower, stayError, stayValueError));
 
   if (upperTightened)
-    HPRESOLVE_CHECKED_CALL(changeColUpper(staycol, stayImplUpper, stayError));
+    HPRESOLVE_CHECKED_CALL(
+        changeColUpper(staycol, stayImplUpper, stayError, stayValueError));
 
   postsolve_stack.doubletonEquation(
       row, substcol, staycol, substcoef, staycoef, rhs, substLower, substUpper,
@@ -3248,15 +3290,15 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       offset = std::round(offset);
     else if (offset <= substLower && offset >= substLower - error) {
       offset = substLower;
-      passOnError(substcol, colLowerError[substcol]);
+      passOnError(substcol, errorAtLower(substcol));
     } else if (offset >= substUpper && offset <= substUpper + error) {
       offset = substUpper;
-      passOnError(substcol, colUpperError[substcol]);
+      passOnError(substcol, errorAtUpper(substcol));
     } else {
       passOnSideError(row, substcol, substcoef);
       passOnError(substcol,
                   std::abs(staycoef / substcoef) *
-                      std::min(colLowerError[staycol], colUpperError[staycol]));
+                      std::min(errorAtLower(staycol), errorAtUpper(staycol)));
     }
     scale = 0.0;
   }
@@ -3355,10 +3397,12 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
     HPRESOLVE_CHECKED_CALL(changeColLower(col, lb, boundError));
   // update bounds, or remove as fixed column directly
   if (ub == lb) {
-    if (upperTightened)
+    if (upperTightened) {
       colUpperError[col] = model->integrality_[col] == HighsVarType::kContinuous
                                ? boundError
                                : 0.0;
+      colUpperValueError[col] = 0.0;
+    }
     postsolve_stack.removedFixedCol(col, lb, model->col_cost_[col],
                                     getColumnVector(col));
     HPRESOLVE_CHECKED_CALL(removeFixedCol(col));
@@ -3804,7 +3848,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             // for values that differ from them by the miss
             if (model->integrality_[col] == HighsVarType::kContinuous)
               passOnError(
-                  col, miss / std::abs(Avalue[rowiter]) + usedBoundError(col));
+                  col, miss / std::abs(Avalue[rowiter]) +
+                           std::max(errorAtLower(col), errorAtUpper(col)));
 
             auto remDoubletonEq = [&](HighsInt col, HighsInt binCol,
                                       HighsInt direction, double lower,
@@ -6056,6 +6101,8 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     mipsolver->mipdata_->costError = costError;
     mipsolver->mipdata_->colLowerError = colLowerError;
     mipsolver->mipdata_->colUpperError = colUpperError;
+    mipsolver->mipdata_->colLowerValueError = colLowerValueError;
+    mipsolver->mipdata_->colUpperValueError = colUpperValueError;
     // The rounding error of a side can be larger than the feasibility
     // tolerance. The side gets room for all of it then, or the search can cut
     // off a point that fits in the rows of the original model. The tolerance
@@ -6226,7 +6273,7 @@ HPresolve::Result HPresolve::fixColToLower(HighsPostsolveStack& postsolve_stack,
   if (logging_on) analysis_.startPresolveRuleLog(kPresolveRuleFixedCol);
   postsolve_stack.fixedColAtLower(col, fixval, model->col_cost_[col],
                                   getColumnVector(col));
-  Result result = removeFixedCol(col, fixval, colLowerError[col]);
+  Result result = removeFixedCol(col, fixval, errorAtLower(col));
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleFixedCol);
   return result;
@@ -6243,7 +6290,7 @@ HPresolve::Result HPresolve::fixColToUpper(HighsPostsolveStack& postsolve_stack,
   if (logging_on) analysis_.startPresolveRuleLog(kPresolveRuleFixedCol);
   postsolve_stack.fixedColAtUpper(col, fixval, model->col_cost_[col],
                                   getColumnVector(col));
-  Result result = removeFixedCol(col, fixval, colUpperError[col]);
+  Result result = removeFixedCol(col, fixval, errorAtUpper(col));
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleFixedCol);
   return result;
@@ -6286,7 +6333,7 @@ HPresolve::Result HPresolve::removeFixedCol(HighsInt col) {
   // the value is as good as the better one of the two bounds
   const Result result =
       removeFixedCol(col, model->col_lower_[col],
-                     std::min(colLowerError[col], colUpperError[col]));
+                     std::min(errorAtLower(col), errorAtUpper(col)));
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleFixedCol);
   return result;

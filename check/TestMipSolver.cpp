@@ -4543,6 +4543,37 @@ TEST_CASE("scaled-column-keeps-exact-sides", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("implied-bound-with-room-as-value", "[highs_test_mip_solver]") {
+  // min x0,  0.2 x0 + x1 >= 0.1666666666
+  // 57393577.9157 x5 - x1 >= 9591901709.1613625,  1.4 x5 <= 233.9750015871
+  // 2.25 x5 - 0.8888888888 x2 - 0.7 x3 - 0.2 x4 = 154381.5423611112
+  // The second row bounds x5 by 167.125, less room for its rounding error of
+  // 2e-12. The equation then forced x5 to that bound, and the second row
+  // multiplied the miss by 5.7e7. The model was called infeasible
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0, -770032, 144};
+  lp.col_upper_ = {1, 1, 1, 1, -770031, 191};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0.1666666666, 9591901709.1613625, -233.9750015871,
+                   154381.5423611112};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 154381.5423611112};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 9};
+  lp.a_matrix_.index_ = {0, 1, 1, 5, 5, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {0.2,           1,    -1,   57393577.9157, -1.4,
+                         -0.8888888888, -0.7, -0.2, 2.25};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
   // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
   // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152

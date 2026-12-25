@@ -211,11 +211,13 @@ HPresolve::Result HPresolve::prepareProbing(
   for (HighsInt i = 0; i != model->num_col_; ++i) {
     if (std::abs(implColLower[i]) <= hugeBound &&
         implColLower[i] > model->col_lower_[i])
-      HPRESOLVE_CHECKED_CALL(changeColLower(i, implColLower[i]));
+      HPRESOLVE_CHECKED_CALL(changeColLower(
+          i, implColLower[i], 0.0, impliedBoundError(colLowerSource[i], i)));
 
     if (std::abs(implColUpper[i]) <= hugeBound &&
         implColUpper[i] < model->col_upper_[i])
-      HPRESOLVE_CHECKED_CALL(changeColUpper(i, implColUpper[i]));
+      HPRESOLVE_CHECKED_CALL(changeColUpper(
+          i, implColUpper[i], 0.0, impliedBoundError(colUpperSource[i], i)));
   }
 
   // prepare for domain propagation

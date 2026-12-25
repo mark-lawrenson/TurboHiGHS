@@ -455,6 +455,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
     costError.push_back(static_cast<double>(kCoefficientError));
     colLowerError.push_back(0.0);
     colUpperError.push_back(0.0);
+    colLowerValueError.push_back(0.0);
+    colUpperValueError.push_back(0.0);
     model->col_lower_.push_back(-kHighsInf);
     model->col_upper_.push_back(kHighsInf);
     model->integrality_.push_back(HighsVarType::kContinuous);

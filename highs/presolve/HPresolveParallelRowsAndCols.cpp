@@ -452,6 +452,14 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
                          colScale * model->col_lower_[duplicateCol];
           }
 
+          double lowerValueError = colLowerValueError[duplicateCol];
+          double upperValueError = colUpperValueError[duplicateCol];
+          if (colScale < 0) std::swap(lowerValueError, upperValueError);
+          lowerValueError =
+              colLowerValueError[col] + std::abs(colScale) * lowerValueError;
+          upperValueError =
+              colUpperValueError[col] + std::abs(colScale) * upperValueError;
+
           presolveCliqueTable.eliminateCol(col);
 
           // change bounds
@@ -459,6 +467,10 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
               col, mergeLower, mergeUpper,
               colLowerError[col] + std::abs(colScale) * lowerError,
               colUpperError[col] + std::abs(colScale) * upperError));
+          if (model->integrality_[col] == HighsVarType::kContinuous) {
+            colLowerValueError[col] = lowerValueError;
+            colUpperValueError[col] = upperValueError;
+          }
 
           // mark duplicate column as deleted
           markColDeleted(duplicateCol);

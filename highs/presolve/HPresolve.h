@@ -73,6 +73,11 @@ class HPresolve {
   // takes it for good if the column is fixed at the bound
   std::vector<double> colLowerError;
   std::vector<double> colUpperError;
+  // the same for a bound that has room for its error. it is valid, so the other
+  // rows need no room for it, or the bounds of a chain of columns grow without
+  // end. but it is off as a value, if the column is fixed there
+  std::vector<double> colLowerValueError;
+  std::vector<double> colUpperValueError;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -458,9 +463,11 @@ class HPresolve {
                   bool rowDualBoundRelaxed);
 
   // the errors are those of the new bounds
-  Result changeColUpper(HighsInt col, double newUpper, double error = 0.0);
+  Result changeColUpper(HighsInt col, double newUpper, double error = 0.0,
+                        double valueError = 0.0);
 
-  Result changeColLower(HighsInt col, double newLower, double error = 0.0);
+  Result changeColLower(HighsInt col, double newLower, double error = 0.0,
+                        double valueError = 0.0);
 
   Result changeColBounds(HighsInt col, double newLower, double newUpper,
                          double lowerError = 0.0, double upperError = 0.0);
@@ -678,6 +685,19 @@ class HPresolve {
   // error of the bounds of a column that the activities of its rows use. an
   // implied bound that is tighter has room for its error already
   double usedBoundError(HighsInt col) const;
+
+  // error of the value that a column has if it is fixed at the bound
+  double errorAtLower(HighsInt col) const {
+    return std::max(colLowerError[col], colLowerValueError[col]);
+  }
+  double errorAtUpper(HighsInt col) const {
+    return std::max(colUpperError[col], colUpperValueError[col]);
+  }
+
+  // how far a bound that the row implies for the column can be off as a value.
+  // it has moved by the error of the row, to be valid, and the right one can be
+  // as far again
+  double impliedBoundError(HighsInt row, HighsInt col) const;
 
   // bounds on the rounding errors of the terms of a row: the error of a
   // coefficient counts over the bounds of its column, and that of a bound times
