@@ -4513,6 +4513,36 @@ TEST_CASE("bound-error-of-free-column", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, 86.9);
 }
 
+TEST_CASE("scaled-column-keeps-exact-sides", "[highs_test_mip_solver]") {
+  // min k + x + y + z,  4 x + 7 k + 7 y = 50,  20 x + 9 k + 35 y = 200
+  // x + 7 z <= 1e12,  k <= 9 integer,  z <= 2
+  // Without presolve, HiGHS still scales the model. It divides the third row by
+  // 8 and multiplies x by 2, and its side is exactly 1.25e11. The scaling of x
+  // counted as a rounding error of the side, so it got room of 3e-5
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  // x, k, y, z
+  lp.col_cost_.assign(4, 1);
+  lp.col_lower_ = {-kHighsInf, 0, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 9, kHighsInf, 2};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {50, 200, -kHighsInf};
+  lp.row_upper_ = {50, 200, 1e12};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 3};
+  lp.a_matrix_.value_ = {4, 7, 7, 20, 9, 35, 1, 7};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  REQUIRE(h.getPresolvedLp().row_upper_.back() == 1.25e11);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
   // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
   // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152
@@ -9048,8 +9078,9 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
 
   // This model is infeasible because of a coefficient of 9.951e-4 in a row
   // whose side is -2665600001435003. The third column has no part in that and
-  // no upper bound. The second solve drops a solution for one of its values
-  // after the other and finds none, so it never ended
+  // no upper bound. The second solve dropped a solution for one of its values
+  // after the other and found none, so it never ended. Now it has the exact
+  // side and proves that there is none
   lp.num_col_ = 9;
   lp.num_row_ = 7;
   lp.col_cost_ = {1, -1, 0, 0, -5, 5, -2, 0, -2.9};
@@ -9069,8 +9100,8 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
                          8,        -2,       3808000,    -2, 7,        -2,
                          -515.38,  -1030.76, -0.0009951, -3, -5716143, 1};
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
   REQUIRE(h.getInfo().mip_node_count < 50000);
   h.resetThreadScheduler(true);
 }

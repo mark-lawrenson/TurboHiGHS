@@ -2785,14 +2785,17 @@ HPresolve::Result HPresolve::transformColumn(
     double val = Avalue[pos];
     HighsInt row = Arow[pos];
     double rowConstant = val * constant;
-    increaseRowMagnitude(row, model->row_lower_[row]);
-    increaseRowMagnitude(row, model->row_upper_[row]);
-    increaseRowMagnitude(row, rowConstant);
-    passOnCoefficientError(pos, constant);
-    if (model->row_lower_[row] != -kHighsInf)
-      model->row_lower_[row] -= rowConstant;
-    if (model->row_upper_[row] != kHighsInf)
-      model->row_upper_[row] -= rowConstant;
+    // the sides stay as exact as they are if the column is only scaled
+    if (rowConstant != 0.0) {
+      increaseRowMagnitude(row, model->row_lower_[row]);
+      increaseRowMagnitude(row, model->row_upper_[row]);
+      increaseRowMagnitude(row, rowConstant);
+      passOnCoefficientError(pos, constant);
+      if (model->row_lower_[row] != -kHighsInf)
+        model->row_lower_[row] -= rowConstant;
+      if (model->row_upper_[row] != kHighsInf)
+        model->row_upper_[row] -= rowConstant;
+    }
     if (val * scale == 0.0) {
       vanished.push_back(pos);
     } else {
