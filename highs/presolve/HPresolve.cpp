@@ -880,8 +880,8 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, double val,
                               double error) {
   const HighsInt pos = findNonzero(row, col);
   if (pos != -1) {
+    error = errorOfSum(Avalue[pos], Aerror[pos], val, error);
     val += Avalue[pos];
-    error += Aerror[pos];
   }
   val *= rowUnit[row];
   error *= rowUnit[row];
@@ -893,9 +893,16 @@ double HPresolve::substitutionError(HighsInt substcol, HighsInt staycol,
                                     double offset, double scale, HighsInt row) {
   // the scale is the ratio of the coefficients of the row, or a difference of
   // bounds
-  if (row != -1)
-    return kCoefficientError + relativeError(findNonzero(row, substcol)) +
-           relativeError(findNonzero(row, staycol));
+  const bool integral = scale == std::floor(scale);
+  if (row != -1) {
+    const HighsInt substpos = findNonzero(row, substcol);
+    const HighsInt staypos = findNonzero(row, staycol);
+    if (integral && isExactInteger(Avalue[substpos], Aerror[substpos]) &&
+        isExactInteger(Avalue[staypos], Aerror[staypos]))
+      return 0.0;
+    return kCoefficientError + relativeError(substpos) + relativeError(staypos);
+  }
+  if (integral && offset == std::floor(offset)) return 0.0;
   return kCoefficientError *
          std::max(1.0, std::max(std::abs(offset), std::abs(offset + scale)) /
                            std::abs(scale));
@@ -921,18 +928,31 @@ bool HPresolve::substitutionIsAccurate(HighsInt row, HighsInt col) {
   const HighsInt pivot = findNonzero(row, col);
   for (HighsInt pos = colhead[col]; pos != -1; pos = Anext[pos]) {
     if (pos == pivot) continue;
-    const double scale = std::abs(Avalue[pos] / Avalue[pivot]);
-    const double scaleError = relativeError(pivot) + relativeError(pos);
     for (HighsInt rowiter : rowpositions)
       if (rowiter != pivot &&
           !staysAccurate(
               Arow[pos], Acol[rowiter],
               -Avalue[pos] / Avalue[pivot] * Avalue[rowiter],
-              scale * (Aerror[rowiter] +
-                       std::abs(Avalue[rowiter]) * scaleError)))
+              errorOfProduct(getCoefficient(pos), getCoefficient(pivot),
+                             getCoefficient(rowiter))))
         return false;
   }
   return true;
+}
+
+double HPresolve::errorOfProduct(const Coefficient& coef,
+                                 const Coefficient& pivot,
+                                 const Coefficient& other) {
+  const double product =
+      std::abs(coef.first / pivot.first * other.first);
+  if (std::abs(pivot.first) == 1.0 &&
+      isExactInteger(pivot.first, pivot.second) &&
+      isExactInteger(coef.first, coef.second) &&
+      isExactInteger(other.first, other.second))
+    return kCoefficientError * product;
+  return product * (coef.second / std::abs(coef.first) +
+                    pivot.second / std::abs(pivot.first) +
+                    other.second / std::abs(other.first));
 }
 
 double HPresolve::termError(HighsInt row) const {
@@ -1698,7 +1718,7 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
 
   } else {
     const double sum = Avalue[pos] + val;
-    const double sumError = Aerror[pos] + error;
+    const double sumError = errorOfSum(Avalue[pos], Aerror[pos], val, error);
     if (isCancelled(sum, row, col, sumError))
       relaxRowForTerm(row, col, sum, sumError);
     setNonzero(pos, sum, sumError);

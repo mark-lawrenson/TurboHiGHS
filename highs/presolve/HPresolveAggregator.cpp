@@ -300,7 +300,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
   assert(Arow[pos] == row);
   assert(Acol[pos] == col);
   double substrowscale = -1.0 / Avalue[pos];
-  double pivotError = relativeError(pos);
+  const Coefficient pivot = getCoefficient(pos);
   assert(isImpliedFree(col));
 
   markRowDeleted(row);
@@ -320,8 +320,6 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
   // substitute the column in each row where it occurs
   for (HighsInt coliter = colhead[col]; coliter != -1;) {
     HighsInt colrow = Arow[coliter];
-    double colval = Avalue[coliter];
-    double scaleError = pivotError + relativeError(coliter);
 
     // walk to the next position before doing any modifications, because
     // the current position will be deleted in the loop below
@@ -331,7 +329,8 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
 
     // skip the row that is used for substitution
     if (row == colrow) continue;
-    colval *= restoreUnit(colrow);
+    restoreUnit(colrow);
+    const Coefficient coef = getCoefficient(colpos);
 
     assert(findNonzero(colrow, col) != -1);
     passOnCoefficientError(colpos, rhs * substrowscale);
@@ -344,7 +343,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
     // debugPrintRow(colrow);
 
     // determine the scale for the substitution row for addition to this row
-    double scale = colval * substrowscale;
+    double scale = coef.first * substrowscale;
 
     // adjust the sides
     addToRowLower(colrow, static_cast<HighsCDouble>(scale) * rhs);
@@ -356,8 +355,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
 
       if (Acol[rowiter] != col)
         addToMatrix(colrow, Acol[rowiter], scale * Avalue[rowiter],
-                    std::abs(scale) * (Aerror[rowiter] +
-                                       std::abs(Avalue[rowiter]) * scaleError));
+                    errorOfProduct(coef, pivot, getCoefficient(rowiter)));
     }
 
     // check if this is an equation row and it now has a different size

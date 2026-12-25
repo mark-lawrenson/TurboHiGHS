@@ -549,6 +549,34 @@ class HPresolve {
     return Aerror[pos] > 2.0 * kCoefficientError * std::abs(Avalue[pos]);
   }
 
+  // whether a coefficient is an integer that no rounding has touched. sums and
+  // products of such integers are exact, so their errors don't add up
+  static bool isExactInteger(double val, double error) {
+    return val == std::floor(val) && std::abs(val) <= 9007199254740992.0 &&
+           error <= 2.0 * kCoefficientError * std::abs(val);
+  }
+
+  // error bound of the sum of two coefficients
+  static double errorOfSum(double val1, double error1, double val2,
+                           double error2) {
+    return isExactInteger(val1, error1) && isExactInteger(val2, error2)
+               ? kCoefficientError * std::abs(val1 + val2)
+               : error1 + error2;
+  }
+
+  // a coefficient and its error bound
+  using Coefficient = std::pair<double, double>;
+  Coefficient getCoefficient(HighsInt pos) const {
+    return {Avalue[pos], Aerror[pos]};
+  }
+
+  // error bound of what the substitution of a column adds to a row: coef is the
+  // coefficient of the column there, pivot that in the equation, and other that
+  // of another column in the equation
+  static double errorOfProduct(const Coefficient& coef,
+                               const Coefficient& pivot,
+                               const Coefficient& other);
+
   // whether a reduction may leave the coefficient val in a column, given the
   // error that it has at most. each later reduction reads it as exact. so it
   // must be known about as well as a coefficient of the model, or its error
