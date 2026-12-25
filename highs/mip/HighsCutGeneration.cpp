@@ -729,9 +729,13 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
   HighsCDouble scale = 1.0 / HighsCDouble(bestdelta);
   HighsCDouble scalrhs = rhs * scale;
-  double downrhs = floor(double(scalrhs));
+  // the floor is taken without a cast to double, since a cast of 1e14 or more
+  // can round up to the next integer. A negative f0 gives an invalid cut
+  double downrhs = double(floor(scalrhs));
 
   HighsCDouble f0 = scalrhs - downrhs;
+  // the loops above work in doubles, so their f0 can be another one
+  if (f0 < f0min || f0 > f0max) return false;
   HighsCDouble oneoveroneminusf0 = 1.0 / (1.0 - f0);
 
   // an error in the row acts as a continuous column with coefficient -1
@@ -751,7 +755,9 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
       }
     } else {
       HighsCDouble scalaj = scale * vals[j];
-      double downaj = floor(double(scalaj + kHighsTiny));
+      // no tolerance is needed: just below an integer the coefficient of the cut
+      // is just below its coefficient at the integer
+      HighsCDouble downaj = floor(scalaj);
       HighsCDouble fj = scalaj - downaj;
       HighsCDouble aj = downaj;
       if (fj > f0) aj += (fj - f0) * oneoveroneminusf0;

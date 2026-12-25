@@ -10453,6 +10453,30 @@ TEST_CASE("network-cut-small-demand", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("cmir-large-side", "[highs_test_mip_solver]") {
+  // scaled for a cMIR cut, a side becomes 1.8e15, where doubles are 0.25 apart.
+  // rounded to a double it reached the next integer, and the cut removed the
+  // optimum of -998. HiGHS then returned 2
+  const std::string model_file =
+      std::string(HIGHS_DIR) + "/check/instances/cmir-large-side.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    for (HighsInt seed = 0; seed != 3; ++seed) {
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("random_seed", seed);
+      h.clearSolver();
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value + 998) < 1e-6);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
   // max x + y with x + y <= 2 as the model row; the cut x + y <= 1 lives in
   // the pools of the workers
