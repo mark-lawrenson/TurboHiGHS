@@ -8925,15 +8925,6 @@ TEST_CASE("mip-infeasible-lp-with-side-in-doubt", "[highs_test_mip_solver]") {
   // 2 b - 20 c - 2.25 d = -10198852.25
   // -1.34991 a + 3.00005 b - 29.99996 c - 3.375 d = -15298698.04805
   // a = 326, b = 1, c = 509939, d = 33 is feasible, and b, c and d are integer.
-  // Simplex finds the root LP infeasible after presolve, because one column has
-  // to miss its bound by more than the tolerance, and HiGHS returned that
-}
-
-  // Simplex found the root LP infeasible after presolve, because one column had
-  // to miss its bound by more than the tolerance, and HiGHS returned that. Now
-  // presolve keeps the rows, and the first solve finds the solution
-}
-
   // Presolve leaves a row whose side has the rounding error of the old ones,
   // and whose coefficients are small. Simplex found the root LP infeasible,
   // because one column had to miss its bound by more than the tolerance, and
@@ -8949,11 +8940,12 @@ TEST_CASE("mip-infeasible-lp-with-side-in-doubt", "[highs_test_mip_solver]") {
   lp.integrality_[0] = HighsVarType::kContinuous;
   lp.row_lower_ = {-10199145.65, -10198852.25, -15298698.04805};
   lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 4, 7, 11};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3};
   lp.a_matrix_.value_ = {-0.9,  2,        -20,     -2.25,     2,     -20,
                          -2.25, -1.34991, 3.00005, -29.99996, -3.375};
-  checkOptimumOfPresolve(lp, 0, true);
+  checkOptimumOfPresolve(lp, 0);
 }
 
 TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
