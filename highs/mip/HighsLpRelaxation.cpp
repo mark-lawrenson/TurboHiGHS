@@ -28,6 +28,7 @@
 #include "mip/MipTimer.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsHash.h"
+#include "util/HighsIntegers.h"
 #include "util/HighsSolverSelect.h"
 
 // Cap on IPM iterations in MIP LP solves. Of 1309 IPM solves on the benchmark
@@ -1282,8 +1283,10 @@ double HighsLpRelaxation::rowRoundingError(
   double largest = 0.0;
   auto add = [&](const double value, const double factor) {
     double term = std::fabs(value * factor);
+    // most terms are smaller than one before them, whatever part of them counts
+    if (!(term > largest)) return;
     // an integer can be the double nearest to a number that was none
-    if (value == std::round(value)) term *= 0.25;
+    if (HighsIntegers::isInteger(value)) term *= 0.25;
     if (term > largest && term < kHighsInf) largest = term;
   };
   // a side of the model has the rounding error of the largest side before it
@@ -1310,7 +1313,7 @@ double HighsLpRelaxation::boundRoundingError(const HighsInt col,
   // Domain propagation moves a bound of a continuous column if that makes no
   // difference to it
   if (bound != model_bound) return mipsolver.mipdata_->epsilon;
-  return bound == std::round(bound) ? 0.0 : kHighsTiny * std::fabs(bound);
+  return HighsIntegers::isInteger(bound) ? 0.0 : kHighsTiny * std::fabs(bound);
 }
 
 double HighsLpRelaxation::lowerRoundingError(const HighsInt col,

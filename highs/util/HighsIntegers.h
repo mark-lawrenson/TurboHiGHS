@@ -29,6 +29,13 @@ class HighsIntegers {
     return (int64_t)(x + std::copysign(0.5, x));
   }
 
+  // the same as x == std::round(x), but without a call of the library. from
+  // 2^53 on, all doubles are integers
+  static bool isInteger(double x) {
+    return std::abs(x) >= 9007199254740992.0 ||
+           x == static_cast<double>(static_cast<int64_t>(x));
+  }
+
   static bool isIntegral(double x, double eps) {
     double y = std::fabs(x - std::trunc(x));
     return std::min(y, 1.0 - y) <= eps;
