@@ -11375,6 +11375,68 @@ TEST_CASE("mip-restart-bound-near-objective-step", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-restart-reduces-to-empty-with-open-gap",
+          "[highs_test_mip_solver]") {
+  // The search gives up leaves with a bound of -32363948, because the LP solver
+  // can't solve their LPs. Then it restarts, and presolve reduces what is left
+  // to empty. HiGHS returned the optimum of -102013511 as optimal, but with the
+  // dual bound of the leaves
+  HighsLp lp;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.num_col_ = 9;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {3, 0, 0, 0, 0, 1, -1, -1, -1};
+  lp.col_lower_ = {-1, -5508323428, -189348617837, -10603522599, -99408025,
+                   -1, 0,           -1,            0};
+  lp.col_upper_ = {0, 5508323428, 189348617837, 10603522599, 99408025, 0, 1, 0,
+                   942662300};
+  lp.integrality_ = {
+      HighsVarType::kInteger,    HighsVarType::kContinuous,
+      HighsVarType::kContinuous, HighsVarType::kContinuous,
+      HighsVarType::kContinuous, HighsVarType::kInteger,
+      HighsVarType::kInteger,    HighsVarType::kInteger,
+      HighsVarType::kInteger};
+  lp.row_lower_ = {0, 0, 0, 0, 1394404.3125, -17134440191.999919744};
+  lp.row_upper_ = {0, 0, 0, 0, 1394404.3125, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 13, 18};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8};
+  lp.a_matrix_.value_ = {70506539877.904,
+                         25.6,
+                         -176,
+                         5.12,
+                         0.448,
+                         -8,
+                         0.00375,
+                         0.4,
+                         -0.06875,
+                         -58916393.75,
+                         -2638363.75,
+                         -10408612.5,
+                         -0.0625,
+                         844.8,
+                         723964646400,
+                         32420213760,
+                         127901030399.999919744,
+                         768};
+  for (int seed = 0; seed < 10; seed++) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_heuristic_run_feasibility_jump", false) ==
+            HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 102013511) < 1);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 102013511) < 1);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   // With s = 1 this is the last model above: its optimum of 4999 has no proof,
   // so the search has to give up leaves. With s = 0 it is three equations of

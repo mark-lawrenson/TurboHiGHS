@@ -599,15 +599,23 @@ void HighsMipSolver::cleanupSolve() {
   dual_bound_ = std::min(dual_bound_, primal_bound_);
   primal_dual_integral_ = mipdata_->primal_dual_integral.value;
 
+  // However the search ended, the incumbent is optimal only if the bounds meet.
+  // They need not if the presolve of a restart reduces the rest of the model to
+  // empty, because the bound of a node given up before it stays
+  const bool open_gap =
+      (optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
+      mipdata_->clearlyBetter(dual_bound_ - model_->offset_,
+                              primal_bound_ - model_->offset_);
+
   // adjust objective sense in case of maximization problem
   if (orig_model_->sense_ == ObjSense::kMaximize) {
     dual_bound_ = -dual_bound_;
     primal_bound_ = -primal_bound_;
   }
 
-  if ((optimal || modelstatus_ == HighsModelStatus::kNotset ||
-       modelstatus_ == HighsModelStatus::kInfeasible) &&
-      gaveUpBetterNode())
+  if (open_gap || ((modelstatus_ == HighsModelStatus::kNotset ||
+                    modelstatus_ == HighsModelStatus::kInfeasible) &&
+                   gaveUpBetterNode()))
     // Neither the incumbent nor that there is none is proven
     modelstatus_ = HighsModelStatus::kUnknown;
   else if (optimal)
