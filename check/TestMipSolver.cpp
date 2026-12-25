@@ -7179,6 +7179,31 @@ TEST_CASE("term-within-rounding-error", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("dropped-term-of-equation", "[highs_test_mip_solver]") {
+  // min w,  1.00000000000005 y + z - 2e-12 w = 0,  y + z = 0
+  // y <= 1e6 and 20000 <= w <= 1e6 integer,  z free
+  // The optimum is 20000 with y = 800000 and z = -800000. Presolve substitutes
+  // z and drops the 5e-14 y that is left, since 5e-14 can be a rounding error.
+  // The row then said that w is 0, so presolve found the model infeasible, and
+  // HiGHS had to solve it again without presolve
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  // y, z, w
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {0, -kHighsInf, 20000};
+  lp.col_upper_ = {1e6, kHighsInf, 1e6};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {0, 0};
+  lp.row_upper_ = {0, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1};
+  lp.a_matrix_.value_ = {1.00000000000005, 1, -2e-12, 1, 1};
+  checkOptimumOfPresolve(lp, 20000);
+}
+
 TEST_CASE("integral-scale-rounds-to-zero", "[highs_test_mip_solver]") {
   // min x - y + 2 z - u
   // x + 1.0000000000015 y + 0.5 z + w = 5,  y + w = 0,  x - z + u >= -4
