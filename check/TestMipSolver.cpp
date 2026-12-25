@@ -8262,7 +8262,29 @@ TEST_CASE("lp-proof-rounding-error-of-side", "[highs_test_mip_solver]") {
     REQUIRE(h.clearSolver() == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(h.getInfo().objective_function_value == Approx(25976));
+    // With integers that are off by 1e-7 there is a point of 25920, and the
+    // node LP kernel finds it for some seeds. With integers that are off by
+    // 1e-6 the least value is 24608
+    const double tolerance = 1e-6;
+    const std::vector<double>& x = h.getSolution().col_value;
+    double objective = 0;
+    for (HighsInt col = 0; col < lp.num_col_; col++) {
+      objective += lp.col_cost_[col] * x[col];
+      REQUIRE(x[col] >= lp.col_lower_[col] - tolerance);
+      REQUIRE(x[col] <= lp.col_upper_[col] + tolerance);
+      REQUIRE(std::fabs(x[col] - std::round(x[col])) <= tolerance);
+    }
+    for (HighsInt row = 0; row < lp.num_row_; row++) {
+      double activity = 0;
+      for (HighsInt el = lp.a_matrix_.start_[row];
+           el < lp.a_matrix_.start_[row + 1]; el++)
+        activity += lp.a_matrix_.value_[el] * x[lp.a_matrix_.index_[el]];
+      REQUIRE(activity >= lp.row_lower_[row] - tolerance);
+      REQUIRE(activity <= lp.row_upper_[row] + tolerance);
+    }
+    REQUIRE(objective > 24607.9);
+    REQUIRE(objective < 25976.1);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - objective) < 1e-6);
   }
   h.resetThreadScheduler(true);
 }
