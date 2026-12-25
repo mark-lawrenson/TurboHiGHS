@@ -6443,8 +6443,9 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
 
   // min 2 x0 + x1 - x2 + 5 x3,  x integer
   // The same with presolve as well. The solution misses the last row by 6.1e-5.
-  // Postsolve divides a rounding error by 2e-6, so x3 isn't integral, and the
-  // MIP is solved again
+  // Postsolve divides a rounding error by 2e-6, so x3 isn't integral. The LP
+  // that repairs the solution allows for the rounding errors of the rows. It used
+  // to find no point, and the MIP was solved again
   lp.num_col_ = 4;
   lp.num_row_ = 4;
   lp.col_cost_ = {2, 1, -1, 5};
@@ -6457,7 +6458,7 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
   lp.a_matrix_.start_ = {0, 2, 4, 6, 7};
   lp.a_matrix_.index_ = {1, 2, 0, 2, 2, 3, 2};
   lp.a_matrix_.value_ = {0.0000004, -2, -72, 42, 1.1, 0.000002, -622.999994};
-  checkOptimumOfPresolve(lp, -1337848507, true);
+  checkOptimumOfPresolve(lp, -1337848507);
 }
 
 TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
@@ -7153,6 +7154,30 @@ TEST_CASE("repair-lp-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {1, 2};
   lp.a_matrix_.value_ = {5e-10, -5e-10};
   checkOptimumOfPresolve(lp, 2);
+}
+
+TEST_CASE("repair-lp-rounding-error", "[highs_test_mip_solver]") {
+  // min x,  100 x + 0.007 y = 91500.007,  300 y + 7 z = 7118,  600 z <= 584400
+  // with x <= 1000 integer, y <= 5 and z <= 1000. The only solution is x = 915,
+  // y = 1 and z = 974. The double of the first side is 2.2e-12 too small. The
+  // rows multiply this error, so that the third is violated by 8.1e-6. The LP
+  // that repairs the solution has no freedom to correct that, and HiGHS ended
+  // as infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {1000, 5, 1000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {91500.007, 7118, -kHighsInf};
+  lp.row_upper_ = {91500.007, 7118, 584400};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 5};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2};
+  lp.a_matrix_.value_ = {100, 0.007, 300, 7, 600};
+  checkOptimumOfPresolve(lp, 915);
 }
 
 TEST_CASE("mip-solve-again-without-presolve", "[highs_test_mip_solver]") {

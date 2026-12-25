@@ -1604,6 +1604,34 @@ try_again:
     Highs tmpSolver;
     this->total_repair_lp_iterations +=
         solveLpOfModel(std::move(fixedModel), tmpSolver);
+    // If the rows leave no freedom, as in a chain of equations, then the
+    // rounding errors of the matrix values and sides can leave no point at all,
+    // though the model has one. So give each row room for its rounding error.
+    // With this freedom, simplex can also find points that use the tolerance
+    // and are much better than the optimum. So make the tolerance strict
+    if (tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit) {
+      const HighsLp& lp = *mipsolver.orig_model_;
+      const std::vector<double> room =
+          rowRoundingErrors(lp, original_space_solution.col_value);
+      std::vector<double> lower = lp.row_lower_;
+      std::vector<double> upper = lp.row_upper_;
+      for (HighsInt i = 0; i != lp.num_row_; ++i) {
+        lower[i] -= room[i];
+        upper[i] += room[i];
+      }
+      tmpSolver.changeRowsBounds(0, lp.num_row_ - 1, lower.data(),
+                                 upper.data());
+      tmpSolver.setOptionValue(
+          "primal_feasibility_tolerance",
+          std::max(1e-3 * mipsolver.options_mip_->mip_feasibility_tolerance,
+                   1e-10));
+      tmpSolver.clearSolver();
+      tmpSolver.setOptionValue("presolve", kHighsOffString);
+      tmpSolver.optimizeLp();
+      this->total_repair_lp_iterations +=
+          tmpSolver.getInfo().simplex_iteration_count;
+    }
     if (tmpSolver.getInfo().primal_solution_status == kSolutionStatusFeasible) {
       this->total_repair_lp_feasible++;
       auto getRepairedSolution = [&]() {

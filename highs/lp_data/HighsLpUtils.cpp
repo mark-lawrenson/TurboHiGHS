@@ -3178,6 +3178,19 @@ bool mipRowFeasible(const double lower, const double value, const double upper,
   return value >= lower - withRoom(lower) && value <= upper + withRoom(upper);
 }
 
+std::vector<double> rowRoundingErrors(const HighsLp& lp,
+                                      const std::vector<double>& col_value) {
+  assert(lp.a_matrix_.isColwise());
+  std::vector<double> rounding_errors(lp.num_row_, 0);
+  for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+    for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+         iEl < lp.a_matrix_.start_[iCol + 1]; iEl++)
+      rounding_errors[lp.a_matrix_.index_[iEl]] +=
+          kRowRoundingError *
+          std::fabs(lp.a_matrix_.value_[iEl] * col_value[iCol]);
+  return rounding_errors;
+}
+
 bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
                     const HighsInt iRow, const double value,
                     const double tolerance,
@@ -3185,16 +3198,8 @@ bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
   const double lower = lp.row_lower_[iRow];
   const double upper = lp.row_upper_[iRow];
   if (mipRowFeasible(lower, value, upper, tolerance)) return true;
-  if (rounding_errors.empty()) {
-    rounding_errors.assign(lp.num_row_, 0);
-    assert(lp.a_matrix_.isColwise());
-    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
-      for (HighsInt iEl = lp.a_matrix_.start_[iCol];
-           iEl < lp.a_matrix_.start_[iCol + 1]; iEl++)
-        rounding_errors[lp.a_matrix_.index_[iEl]] +=
-            kRowRoundingError *
-            std::fabs(lp.a_matrix_.value_[iEl] * col_value[iCol]);
-  }
+  if (rounding_errors.empty())
+    rounding_errors = rowRoundingErrors(lp, col_value);
   return mipRowFeasible(lower, value, upper, tolerance, rounding_errors[iRow]);
 }
 

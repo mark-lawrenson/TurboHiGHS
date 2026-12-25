@@ -285,6 +285,10 @@ HighsStatus calculateRowValuesQuad(const HighsLp& lp, HighsSolution& solution,
 // machine precision
 const double kRowRoundingError = 2 * kHighsMacheps;
 
+// The room for rounding errors in each row of lp at a solution
+std::vector<double> rowRoundingErrors(const HighsLp& lp,
+                                      const std::vector<double>& col_value);
+
 // Whether the activity of a row of a MIP is feasible. A solution of a MIP can
 // miss a side by exactly the feasibility tolerance and, as the matrix values
 // and sides are rounded to doubles, then seem to miss it by more. So the
