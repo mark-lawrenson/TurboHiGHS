@@ -2904,6 +2904,11 @@ double HEkkDual::computeExactDualObjectiveValue(HVector& dual_col,
     const bool quad_precision = false;
     const double expected_density = 1;
     simplex_nla->btran(dual_col, expected_density);
+    // The dual of a basic row is zero, but its rounding error can be large if
+    // the basis is nearly singular. Any row duals give a bound, so use zero
+    // before the error gets into the duals of the columns
+    for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+      if (!basis.nonbasicFlag_[lp.num_col_ + iRow]) dual_col.array[iRow] = 0;
     lp.a_matrix_.priceByColumn(quad_precision, dual_row, dual_col);
   }
   // Compute dual infeasibilities
@@ -2919,8 +2924,12 @@ double HEkkDual::computeExactDualObjectiveValue(HVector& dual_col,
   double norm_dual = 0;
   double norm_delta_dual = 0;
   for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
-    if (!basis.nonbasicFlag_[iCol]) continue;
     double exact_dual = sense * lp.col_cost_[iCol] - dual_row.array[iCol];
+    // For the same reason the dual of a basic column can be large, and the
+    // bound has to allow for it
+    if (!basis.nonbasicFlag_[iCol] &&
+        fabs(exact_dual) <= ekk_instance_.options_->small_matrix_value)
+      continue;
     // The active value must be decided based on the exact dual. For a nonbasic
     // column the bound that must be used may flip due to cost perturbation
     // flipping the sign of its dual and for a basic variable we may need to add

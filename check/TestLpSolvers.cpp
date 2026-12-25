@@ -1345,3 +1345,47 @@ TEST_CASE("infeasibility-proof-large-bounds", "[highs_lp_solver]") {
                          -1e5, -3, -1, 1, -1000, 1, -1e10, 1};
   check(lp);
 }
+
+TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
+  // The last two rows are nearly multiples of the first two. After a new bound
+  // of the last column simplex gets to a basis that is nearly singular, where
+  // the dual of a basic row was a large rounding error. HiGHS 1.16.1 then
+  // claims that the optimum, 3737097, is above 4000000
+  const double inf = kHighsInf;
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-15, 0, -8, 1};
+  lp.col_lower_ = {0, 1168, 0, 0};
+  lp.col_upper_ = {900, 4000, 6, 5000000};
+  lp.row_lower_ = {-262412047, -221340000, -inf, -inf};
+  lp.row_upper_ = {inf, inf, -735033400.71514893, 207455315.36560574};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 13};
+  lp.a_matrix_.index_ = {0, 1, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {89,
+                         10,
+                         -70,
+                         -99,
+                         4,
+                         -59,
+                         249.29485928821799,
+                         28.010658346990787,
+                         -196.07460342893552,
+                         -70.3608,
+                         -7.9057,
+                         0.03,
+                         55.339959474011501};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.changeColBounds(3, 0, 3750000) == HighsStatus::kOk);
+  highs.setOptionValue("objective_bound", 4000000.0);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - 3737097) < 1);
+
+  highs.resetThreadScheduler(true);
+}
