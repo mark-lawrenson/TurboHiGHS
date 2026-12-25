@@ -7683,12 +7683,13 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.getInfo().mip_node_count < 250);
 
-  // 3.2 x - 40 y + 35.9 z = -19921.20001,  -3 <= x <= 900 integer,  y <= 900
+  // 3.2 x - 40 y + 35.9 z = -19921.20001,  x integer
   // -19.2 x + 239.99999999998 y - 215.40000000002 z <= 119527.19999998514
   // The second row is -6 times the first one, but for its side, which is 6e-5
   // smaller, so this is infeasible. Presolve finds a solution that violates it,
   // which ends the first solve with an error. The second solve has to refuse a
-  // solution for each value of x, and gives up before it has done so
+  // solution for each value of x. With -3 <= x <= 900 it gets to the end, and
+  // with -3 <= x <= 20000 it gives up before that, so the error stands
   lp.num_col_ = 3;
   lp.num_row_ = 2;
   lp.col_cost_.assign(3, 0);
@@ -7703,6 +7704,11 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {
       3.2, -40, 35.9, -19.2, 239.99999999998, -215.40000000002};
   REQUIRE(h.setOptionValue("mip_max_nodes", 20000) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+
+  lp.col_upper_ = {20000, 20000, kHighsInf};
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kError);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolveError);
@@ -8098,6 +8104,34 @@ TEST_CASE("mip-solve-again-scaled-lp", "[highs_test_mip_solver]") {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-solve-again-undecided-repair", "[highs_test_mip_solver]") {
+  // min -2 x,  0.4 x + 803000 y = 750804999.6,  890000 y >= 832150000.000005
+  // -1 <= x <= 1 integer,  y >= 0
+  // This is infeasible: x = -1 gives y = 935, which misses the last row by 5e-6.
+  // The first solve drops that solution and ends with an error, and the second
+  // one shows that there is no other. The LP that repairs the solution ends as
+  // unknown, so HiGHS returned the error
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-2, 0};
+  lp.col_lower_ = {-1, 0};
+  lp.col_upper_ = {1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {750804999.6, 832150000.000005};
+  lp.row_upper_ = {750804999.6, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 3};
+  lp.a_matrix_.index_ = {0, 0, 1};
+  lp.a_matrix_.value_ = {0.4, 803000, 890000};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);

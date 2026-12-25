@@ -326,10 +326,6 @@ bool HighsMipSolver::droppedBetterSolution() const {
                                  mipdata_->upper_bound);
 }
 
-bool HighsMipSolver::repairUndecided() const {
-  return mipdata_->repair_undecided;
-}
-
 bool HighsMipSolver::resultInDoubt() const {
   if (options_mip_->presolve == kHighsOffString || !mipdata_->numDroppedSols)
     return false;

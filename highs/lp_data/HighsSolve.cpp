@@ -1240,12 +1240,9 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
             return HighsStatus::kError;
           if (status == HighsModelStatus::kSolveError) {
             // The error stands if this solve gives up without a feasible
-            // solution, or if the MIP may have one for the same values of the
-            // integer columns as a solution that was dropped
-            if ((solver.modelstatus_ == HighsModelStatus::kUnknown &&
-                 !solver.haveFeasibleSolution()) ||
-                (solver.modelstatus_ == HighsModelStatus::kInfeasible &&
-                 solver.repairUndecided()))
+            // solution
+            if (solver.modelstatus_ == HighsModelStatus::kUnknown &&
+                !solver.haveFeasibleSolution())
               solver.modelstatus_ = status;
             // A solution that violates the model is not returned
             if (solver.modelstatus_ == HighsModelStatus::kInfeasible)
