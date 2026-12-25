@@ -10913,6 +10913,35 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
+  // min 7 z + b, a = b, 0.3 a + 0.001 z = 0.299999999998 b with z binary and
+  // free a and b. With z = 1 the last two are -0.001 / 2e-12, and nothing else
+  // stops them. The basis with a and b is nearly singular, simplex took them
+  // for a ray, and HiGHS returned "Unbounded"
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {7, 0, 1};
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {1, kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {0, 0};
+  lp.row_upper_ = {0, 0};
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {0.001, 1, 0.3, -1, -0.299999999998};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() != HighsStatus::kError);
+  const HighsModelStatus status = highs.getModelStatus();
+  REQUIRE(status != HighsModelStatus::kUnbounded);
+  REQUIRE(status != HighsModelStatus::kUnboundedOrInfeasible);
+  REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
+}
+
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
   // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
   // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the

@@ -1687,6 +1687,47 @@ HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
                        std::move(rest));
 }
 
+bool HighsLpRelaxation::rayProven() {
+  const HighsLp& lp = lpsolver.getLp();
+  // Then any column without a bound on the side of its cost is a ray
+  if (lp.num_row_ == 0) return true;
+  std::vector<double> ray(lp.num_col_);
+  bool has_ray = false;
+  lpsolver.getPrimalRay(has_ray, ray.data());
+  if (!has_ray) return false;
+  double largest = 0.0;
+  HighsCDouble objective = 0.0;
+  double objective_size = 0.0;
+  std::vector<HighsCDouble> activity(lp.num_row_);
+  std::vector<double> activity_size(lp.num_row_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (ray[i] == 0) continue;
+    largest = std::max(largest, std::fabs(ray[i]));
+    const HighsCDouble value = ray[i];
+    objective += value * lp.col_cost_[i];
+    objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      const HighsInt row = lp.a_matrix_.index_[el];
+      activity[row] += value * lp.a_matrix_.value_[el];
+      activity_size[row] += std::fabs(ray[i] * lp.a_matrix_.value_[el]);
+    }
+  }
+  auto keeps = [](const double lower, const double upper, const double change,
+                  const double size) {
+    return (lower == -kHighsInf || change >= -kHighsTiny * size) &&
+           (upper == kHighsInf || change <= kHighsTiny * size);
+  };
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], largest))
+      return false;
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
+               static_cast<double>(activity[i]), activity_size[i]))
+      return false;
+  return static_cast<double>(objective) < -kHighsTiny * objective_size;
+}
+
 double HighsLpRelaxation::objectiveTolerance(const double obj) const {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   return mipdata.objectiveFunction.isIntegral()

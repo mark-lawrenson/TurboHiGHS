@@ -1708,7 +1708,8 @@ HighsSearch::NodeResult HighsSearch::branch() {
     auto lpUnbounded = [&]() {
       if (lp->getStatus() != HighsLpRelaxation::Status::kUnbounded ||
           lp->getLpSolver().getInfo().primal_solution_status !=
-              kSolutionStatusFeasible)
+              kSolutionStatusFeasible ||
+          !lp->rayProven())
         return false;
       mipsolver.mipdata_->unbounded_node_found.store(
           true, std::memory_order_relaxed);

@@ -2539,7 +2539,9 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
                       lower_bound);
           return HighsLpRelaxation::Status::kError;
         }
-        mipsolver.modelstatus_ = mipsolver.statusWithRay();
+        mipsolver.modelstatus_ = getLp().rayProven()
+                                     ? mipsolver.statusWithRay()
+                                     : HighsModelStatus::kUnknown;
         pruned_treeweight = 1.0;
         num_nodes += 1;
         num_leaves += 1;
