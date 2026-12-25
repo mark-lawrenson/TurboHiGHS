@@ -11242,6 +11242,29 @@ TEST_CASE("implied-bound-of-decimal-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("doubleton-chain-with-large-bounds", "[highs_test_mip_solver]") {
+  // x_k = 1e14 x_(k-1), and x1 has bounds of 1000. Presolve passes them on
+  // to x4 as bounds of 1e45. The activity of the last row in probing then lost
+  // the term of y, and the solver ended with y = 0
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-9, 0, 3, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, -kHighsInf, -1000, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {1, 10, kHighsInf, 1000, kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {0, 0, 0, 0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0, 0, 0, 10};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12};
+  lp.a_matrix_.index_ = {1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 0, 6};
+  lp.a_matrix_.value_ = {-1, 1, -1e14, 1, -1e14, 1, -1e14, 1, -1e14, 1, 2, -3};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  checkOptimumOfPresolve(lp, -9);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

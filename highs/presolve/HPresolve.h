@@ -57,6 +57,10 @@ class HPresolve {
   // the row. A side keeps the rounding error of its former values, also when a
   // large term has moved to it and left a small one
   std::vector<double> rowMagnitude;
+
+  // whether a substituted column had a bound that counts as infinite for the
+  // column that stays
+  bool droppedBound = false;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 

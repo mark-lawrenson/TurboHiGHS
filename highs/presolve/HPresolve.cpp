@@ -2818,6 +2818,26 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     stayImplUpper += stayError;
   }
 
+  // in a MIP, a bound can count as infinite by now. pass it on as such, as when
+  // a model is loaded. next to a finite one, the activity of a row would lose
+  // all its other terms
+  if (mipsolver != nullptr) {
+    const bool sameDirection =
+        std::signbit(substcoef) != std::signbit(staycoef);
+    if (stayImplLower <= -options->infinite_bound) {
+      if (std::isfinite(sameDirection ? substLower : substUpper) &&
+          oldStayLower == -kHighsInf)
+        droppedBound = true;
+      stayImplLower = -kHighsInf;
+    }
+    if (stayImplUpper >= options->infinite_bound) {
+      if (std::isfinite(sameDirection ? substUpper : substLower) &&
+          oldStayUpper == kHighsInf)
+        droppedBound = true;
+      stayImplUpper = kHighsInf;
+    }
+  }
+
   // possibly tighten bounds of the column that stays. a bound that is not
   // tightened lets the substituted column miss its own bound by the difference
   // times the ratio of the coefficients, so allow the feasibility tolerance
@@ -5458,6 +5478,14 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   analysis_.stopPresolveRuleLog();
   assert(analysis_.analysePresolveRuleLog());
   analysis_.analysePresolveRuleLog(true);
+
+  auto valuesTooLarge = [&]() {
+    highsLogUser(options->log_options, HighsLogType::kWarning,
+                 "Presolve leads to values that are too large\n");
+    presolve_status_ = HighsPresolveStatus::kMatrixValueError;
+    return HighsModelStatus::kPresolveError;
+  };
+
   switch (result) {
     case Result::kOk:
     case Result::kStopped:
@@ -5468,6 +5496,12 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
       reportProfiling();
       return HighsModelStatus::kInfeasible;
     case Result::kDualInfeasible:
+      // a bound that was dropped can be what limits the objective
+      if (droppedBound) {
+        reportReductions();
+        reportProfiling();
+        return valuesTooLarge();
+      }
       presolve_status_ = HighsPresolveStatus::kUnboundedOrInfeasible;
       reportReductions();
       reportProfiling();
@@ -5537,12 +5571,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
 
   reportProfiling();
 
-  if (!reducedModelIsAccepted()) {
-    highsLogUser(options->log_options, HighsLogType::kWarning,
-                 "Presolve leads to values that are too large\n");
-    presolve_status_ = HighsPresolveStatus::kMatrixValueError;
-    return HighsModelStatus::kPresolveError;
-  }
+  if (!reducedModelIsAccepted()) return valuesTooLarge();
 
   if (model->num_col_ == 0) {
     // Reduced to empty
