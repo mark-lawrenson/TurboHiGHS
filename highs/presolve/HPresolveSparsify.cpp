@@ -35,7 +35,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   // whether the rounding error of a large side of the equation would be too
   // much for the row. the row would lose digits of its own side
   auto losesSide = [&](HighsInt eqrow, HighsInt row, double scale) {
-    return sideError(eqrow) * std::abs(scale) > rowTolerance(row);
+    return sideError(eqrow) * std::abs(scale) * rowUnit[row] >
+           rowTolerance(row);
   };
 
   // whether adding scale times the equation leaves an integer column with a
@@ -293,6 +294,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
         sparsifyRows.end());
     if (sparsifyRows.empty()) continue;
 
+    for (auto& sparsifyRow : sparsifyRows)
+      sparsifyRow.value *= restoreUnit(sparsifyRow.index);
     postsolve_stack.equalityRowAdditions(eqrow, getStoredRow(), sparsifyRows);
     double rhs = model->row_lower_[eqrow];
     for (const auto& sparsifyRow : sparsifyRows) {

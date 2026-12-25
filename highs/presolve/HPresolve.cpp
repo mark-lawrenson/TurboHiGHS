@@ -143,6 +143,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(implRowDualSourceByCol, model->num_col_)) return false;
     // the initial sweep has set the values of the rows that it leaves
     if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
+    if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
     // after a restart, the rows of the model come first and the cuts follow. the
     // model has fewer rows than before if the LP was refused
     if (mipsolver != nullptr) {
@@ -882,6 +883,8 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, double val,
     val += Avalue[pos];
     error += Aerror[pos];
   }
+  val *= rowUnit[row];
+  error *= rowUnit[row];
   // addToMatrix counts a term that it drops
   return isCancelled(val, row, col, error) || isAccurate(col, val, error);
 }
@@ -1423,6 +1426,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         assert(!std::isnan(model->row_lower_[newRowIndex[i]]));
         assert(!std::isnan(model->row_upper_[newRowIndex[i]]));
         rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
+        rowUnit[newRowIndex[i]] = rowUnit[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
         rowDualUpper[newRowIndex[i]] = rowDualUpper[i];
         implRowDualLower[newRowIndex[i]] = implRowDualLower[i];
@@ -1479,6 +1483,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
+  rowUnit.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
   rowDualUpper.resize(model->num_row_);
   implRowDualLower.resize(model->num_row_);
@@ -1792,6 +1797,7 @@ bool HPresolve::addToMatrix(
 
   // initialise row sizes
   if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
+  if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
   if (!okResize(rowsize, model->num_row_, HighsInt{0})) return false;
   if (!okResize(rowsizeInteger, model->num_row_, HighsInt{0})) return false;
@@ -2675,16 +2681,32 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
 
 void HPresolve::scaleToIntegral(HighsInt row, double scale) {
   assert(isEquation(row));
-  if (mipsolver == nullptr || scale >= 1.0) {
-    scaleStoredRow(row, scale, true);
-    return;
+  scaleStoredRow(row, scale, true);
+  if (mipsolver == nullptr) return;
+  double unit = std::max(1.0, rowUnit[row] / std::abs(scale));
+  if (HighsIntegers::isStorageError(unit - std::round(unit), unit))
+    unit = std::round(unit);
+  rowUnit[row] = unit;
+}
+
+double HPresolve::restoreUnit(HighsInt row) {
+  const double unit = rowUnit[row];
+  if (unit == 1.0) return 1.0;
+  // the caller can hold the positions of another row
+  std::vector<HighsInt> positions;
+  positions.swap(rowpositions);
+  storeRow(row);
+  // scaling down has rounded the coefficients, and that must not be magnified
+  for (HighsInt pos : rowpositions) {
+    const double val = std::round(Avalue[pos]);
+    if (val != Avalue[pos] &&
+        HighsIntegers::isStorageError(val - Avalue[pos], val))
+      setNonzero(pos, val, Aerror[pos]);
   }
-  // a scale below 1 would hide what a later reduction leaves in the row: that
-  // can be within the feasibility tolerance of the scaled row, but not within
-  // that of the row before. so only round the side
-  const double side = std::round(model->row_upper_[row] * scale) / scale;
-  changeRowUpper(row, side);
-  changeRowLower(row, side);
+  scaleStoredRow(row, unit);
+  positions.swap(rowpositions);
+  rowUnit[row] = 1.0;
+  return unit;
 }
 
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
@@ -2963,7 +2985,8 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
   // a small coefficient magnifies the rounding error of the side. it must not
   // round the bound of an integer column past an integer, or move that of any
   // column of a MIP past a feasible value
-  const double stayError = sideError(row) / std::abs(staycoef);
+  const double stayError =
+      std::max(sideError(row), termError(row)) / std::abs(staycoef);
   if (model->integrality_[staycol] != HighsVarType::kContinuous) {
     const double tolerance = std::max(primal_feastol, stayError);
     stayImplLower = std::ceil(stayImplLower - tolerance);
@@ -3079,6 +3102,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
 
   // printf("singleton row\n");
   // debugPrintRow(row);
+  const double rowError = std::max(sideError(row), termError(row));
   // delete row singleton nonzero directly, we have all information that we
   // need in local variables
   markRowDeleted(row);
@@ -3095,7 +3119,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
       val, model->row_lower_[row], model->row_upper_[row],
       model->col_lower_[col], model->col_upper_[col], primal_feastol,
       model->integrality_[col] != HighsVarType::kContinuous, lb, ub,
-      lowerTightened, upperTightened, sideError(row));
+      lowerTightened, upperTightened, rowError);
   if (sr == SingletonRowResult::kRedundant) {
     postsolve_stack.redundantRow(row);
     analysis_.logging_on_ = logging_on;
@@ -3109,7 +3133,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   // move the bound of a continuous column of a MIP past a feasible value. the
   // row is removed, so a solution may miss it by a small part of the
   // feasibility tolerance only
-  const double error = sideError(row) / std::abs(val);
+  const double error = rowError / std::abs(val);
   if (mipsolver != nullptr && error > primal_feastol &&
       model->integrality_[col] == HighsVarType::kContinuous) {
     const double room = std::min(error, 0.1 * primal_feastol / std::abs(val));
@@ -5604,10 +5628,12 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     model->row_lower_[newRowIndex[i]] = model->row_lower_[i];
     model->row_upper_[newRowIndex[i]] = model->row_upper_[i];
     rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
+    if (!rowUnit.empty()) rowUnit[newRowIndex[i]] = rowUnit[i];
   }
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
+  rowUnit.resize(model->num_row_, 1.0);
   model->row_names_.resize(model->num_row_);
 
   for (size_t i = 0; i < Avalue.size(); ++i) {
@@ -5869,6 +5895,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
   // substitute the column in each row where it occurs
   for (HighsInt coliter = colhead[substcol]; coliter != -1;) {
     HighsInt colrow = Arow[coliter];
+    restoreUnit(colrow);
     double colval = Avalue[coliter];
     double error =
         std::abs(scale) * (Aerror[coliter] + std::abs(colval) * scaleError);

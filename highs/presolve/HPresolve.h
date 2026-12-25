@@ -57,6 +57,9 @@ class HPresolve {
   // the row. A side keeps the rounding error of its former values, also when a
   // large term has moved to it and left a small one
   std::vector<double> rowMagnitude;
+  // what a value of one in the row was before the row was scaled down to
+  // integers, or one. as long as the row is integral, such a scale hides nothing
+  std::vector<double> rowUnit;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -406,9 +409,14 @@ class HPresolve {
 
   void scaleStoredRow(HighsInt row, double scale, bool integral = false);
 
-  // makes the coefficients of an equation integral, unless that takes a scale
-  // below 1, and the side a multiple of 1 / scale
+  // makes the coefficients and the side of an equation integral
   void scaleToIntegral(HighsInt row, double scale);
+
+  // takes back the scales below 1 that made the row integral, since a reduction
+  // is about to add to it. what that leaves could be within the tolerances of
+  // the scaled row, but not within those of the row before. if the row is
+  // integral afterwards, it is scaled again. returns the factor
+  double restoreUnit(HighsInt row);
 
   // if every coefficient of the stored row is a multiple of 1 / scale, then so
   // is its activity at integral points. rounds each side that is within its
@@ -616,7 +624,8 @@ class HPresolve {
       return false;
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
       if (nonzero.index() != row &&
-          std::abs(nonzero.value()) * error > rowTolerance(nonzero.index()))
+          std::abs(nonzero.value()) * rowUnit[nonzero.index()] * error >
+              rowTolerance(nonzero.index()))
         return false;
     return true;
   }

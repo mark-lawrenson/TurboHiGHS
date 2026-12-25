@@ -331,6 +331,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
 
     // skip the row that is used for substitution
     if (row == colrow) continue;
+    colval *= restoreUnit(colrow);
 
     assert(findNonzero(colrow, col) != -1);
     passOnCoefficientError(colpos, rhs * substrowscale);

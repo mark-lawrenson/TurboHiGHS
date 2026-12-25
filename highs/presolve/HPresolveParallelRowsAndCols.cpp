@@ -106,12 +106,13 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
   // whether two coefficients that differ by diff can be taken as equal. a
   // difference within their rounding errors still counts over the range of the
-  // column, unless it comes from storing them
-  auto isEqual = [&](double diff, double coef, HighsInt col, double error) {
+  // column, unless it comes from storing them. unit is that of the row
+  auto isEqual = [&](double diff, double coef, HighsInt col, double error,
+                     double unit) {
     return isCancelled(diff, col, error, maxMiss) &&
            (mipsolver == nullptr || diff == 0.0 ||
             HighsIntegers::isStorageError(diff, coef) ||
-            isAccurate(col, 0.0, std::abs(diff)));
+            isAccurate(col, 0.0, unit * std::abs(diff)));
   };
 
   const bool debug_report = false;
@@ -377,7 +378,8 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             Avalue[duplicateColRowPos], duplicateCol,
             Aerror[duplicateColRowPos] +
                 std::abs(colScale) *
-                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError));
+                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError),
+            rowUnit[Arow[coliter]]);
         if (!parallel) break;
       }
 
@@ -591,6 +593,9 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
           relativeError(findNonzero(i, rowMax[i].second)) +
           relativeError(
               findNonzero(parallelRowCand, rowMax[parallelRowCand].second));
+      // a difference counts in either row
+      const double unit = std::max(rowUnit[parallelRowCand],
+                                   rowUnit[i] / std::abs(rowScale));
       for (HighsInt rowiter : rowpositions) {
         if (colsize[Acol[rowiter]] == 1)  // skip singletons
           continue;
@@ -605,7 +610,8 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             Avalue[nzPos], Acol[rowiter],
             Aerror[nzPos] +
                 std::abs(rowScale) *
-                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError));
+                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError),
+            unit);
         if (!parallel) break;
       }
       if (!parallel) continue;
@@ -783,6 +789,7 @@ HPresolve::Result HPresolve::equalityRowAddition(
     HighsPostsolveStack& postsolve_stack, HighsInt stayrow, HighsInt removerow,
     double scale, const HighsMatrixSlice<RowStorageFormat>& rowvector) {
   assert(!may_require_basis_postsolve_);
+  scale *= restoreUnit(removerow);
   // extract non-zero positions
   std::vector<HighsInt> stay_rowpositions;
   getRowPositions(stayrow, stay_rowpositions);
