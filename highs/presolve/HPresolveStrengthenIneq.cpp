@@ -77,6 +77,8 @@ HPresolve::Result HPresolve::strengthenInequalities(
     stack.push_back(rowroot[row]);
 
     bool skiprow = false;
+    // whether every term is a binary column, or its complement, times one
+    bool unitTerms = true;
 
     while (!stack.empty()) {
       // pop element from stack
@@ -118,6 +120,9 @@ HPresolve::Result HPresolve::strengthenInequalities(
       magnitude = std::max(
           magnitude, weight * std::abs(comp == 1 ? model->col_upper_[col]
                                                  : model->col_lower_[col]));
+
+      unitTerms = unitTerms && weight == 1.0 && ub == 1.0 &&
+                  model->integrality_[col] != HighsVarType::kContinuous;
 
       if (model->integrality_[col] == HighsVarType::kContinuous) {
         continuouscontribution += weight * ub;
@@ -163,6 +168,15 @@ HPresolve::Result HPresolve::strengthenInequalities(
     const double smallVal =
         std::max({100 * primal_feastol,
                   primal_feastol * static_cast<double>(maxviolation), error});
+
+    // set packing, set covering and cardinality rows can't be strengthened. in
+    // each step below, one of the terms and an integer slack form the cover,
+    // and the violation decreases by one. so the violation stays the number of
+    // terms left, or more, and no coefficient of one is above it
+    if (unitTerms && smallVal < 0.5 &&
+        fractionality(static_cast<double>(maxviolation)) == 0.0)
+      continue;
+
     while (true) {
       if (maxviolation - continuouscontribution - smallcontribution <=
               smallVal ||
