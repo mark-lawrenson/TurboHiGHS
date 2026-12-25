@@ -5508,9 +5508,12 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
         const double magnitude = std::max(
             {std::abs(rhs), static_cast<double>(abs(residual)),
              rowMagnitude[triplet.row]});
-        tol = std::max(tol, std::max(kHighsTiny * magnitude,
-                                     termError(triplet.row)) /
-                                absVal);
+        tol = std::max(tol, kHighsTiny * magnitude / absVal);
+        // a row can have many columns. so look at its terms only if the bound
+        // is tighter than that of the column
+        if (isLowerBound ? std::ceil(bound - tol) > model->col_lower_[col]
+                         : std::floor(bound + tol) < model->col_upper_[col])
+          tol = std::max(tol, termError(triplet.row) / absVal);
       }
       bound = isLowerBound ? std::ceil(bound - tol) : std::floor(bound + tol);
     }
