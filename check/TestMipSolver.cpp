@@ -11860,6 +11860,41 @@ TEST_CASE("root-lp-doubleton-equation-rounding", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -2298606.6);
 }
 
+TEST_CASE("fourier-motzkin-sides-that-cancel", "[highs_test_mip_solver]") {
+  // Presolve eliminates the continuous column x. The sides of the new row are
+  // 1e9 to 1e12 and cancel to a small number, with a rounding error that is
+  // larger than the feasibility tolerance. The optimum satisfies the row with
+  // no slack at all
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+
+  // a = 1, b = 0 needs x = 6517000000. The solver used to end with a = 0, and
+  // HiGHS 1.16.1 finds the optimum
+  lp.col_cost_ = {-5, 5, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 6517000000};
+  lp.row_lower_ = {-kHighsInf, 5389558999.927};
+  lp.row_upper_ = {599564000000.083, kHighsInf};
+  lp.a_matrix_.value_ = {0.083, 2820, 92, -0.073, 4850, 0.827};
+  checkOptimumOfPresolve(lp, -5);
+
+  // the only solution is a = b = 1, x = -350299999928. The new row was called
+  // infeasible
+  lp.col_cost_ = {1, 2, 0};
+  lp.col_lower_ = {0, 0, -350300000000};
+  lp.col_upper_ = {1, 1, 0};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-52194699989.213, 318772999455.496};
+  lp.a_matrix_.value_ = {-0.004, 0.063, 0.149, 0.016, -479, -0.91};
+  checkOptimumOfPresolve(lp, 3);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

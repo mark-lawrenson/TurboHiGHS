@@ -138,6 +138,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
   struct newRow {
     std::vector<newRowEntry> entries;
     double upper;
+    // the largest side that went into upper
+    double magnitude;
     HighsInt plusIndex;
     HighsInt minusIndex;
     double plusScale;
@@ -149,6 +151,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     HighsInt minusRow;
     double plusScale;
     double minusScale;
+    double magnitude;
   };
 
   auto finalise = [&]() {
@@ -338,7 +341,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
     double upper = upperFinite ? static_cast<double>(impliedUpper) : kHighsInf;
 
     // check for infeasibility
-    if (lower > nr.upper + primal_feastol) return Result::kPrimalInfeasible;
+    if (lower > nr.upper + std::max(primal_feastol, kHighsTiny * nr.magnitude))
+      return Result::kPrimalInfeasible;
 
     // check for redundancy
     isRedundant = upper <= nr.upper + primal_feastol;
@@ -735,7 +739,15 @@ HPresolve::Result HPresolve::fourierMotzkin(
         double new_upper =
             static_cast<double>(static_cast<HighsCDouble>(pScale) * pBound +
                                 static_cast<HighsCDouble>(mScale) * mBound);
-        newRows.push_back({newRowEntries, new_upper, pRow, mRow,
+        // the sides can cancel, and then only their size still tells how large
+        // the rounding error of the difference is
+        double magnitude =
+            std::max(std::abs(pScale * pBound), std::abs(mScale * mBound));
+        if (pRow >= 0)
+          magnitude = std::max(magnitude, pScale * rowMagnitude[pRow]);
+        if (mRow >= 0)
+          magnitude = std::max(magnitude, mScale * rowMagnitude[mRow]);
+        newRows.push_back({newRowEntries, new_upper, magnitude, pRow, mRow,
                            pDirection * pScale, mDirection * mScale});
 
         // clear vector
@@ -777,8 +789,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
       rowIndices.push_back(std::move(indices));
       rowValues.push_back(std::move(values));
       rowErrors.push_back(std::move(errors));
-      newRowOrigins.push_back(
-          {nr.plusIndex, nr.minusIndex, nr.plusScale, nr.minusScale});
+      newRowOrigins.push_back({nr.plusIndex, nr.minusIndex, nr.plusScale,
+                               nr.minusScale, nr.magnitude});
     }
 
     // serialize row data for postsolve before addToMatrix invalidates slices
@@ -808,12 +820,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     for (HighsInt k = 0; k < static_cast<HighsInt>(newRowOrigins.size()); ++k) {
       HighsInt newModelRow = firstNewRow + k;
       const auto& origin = newRowOrigins[k];
-      if (origin.plusRow >= 0)
-        increaseRowMagnitude(newModelRow,
-                             origin.plusScale * rowMagnitude[origin.plusRow]);
-      if (origin.minusRow >= 0)
-        increaseRowMagnitude(newModelRow,
-                             origin.minusScale * rowMagnitude[origin.minusRow]);
+      increaseRowMagnitude(newModelRow, origin.magnitude);
       HighsInt pIdx = findRowIndex(origin.plusRow, plusRows);
       HighsInt mIdx = findRowIndex(origin.minusRow, minusRows);
       inheritAncestry(rowAncestry, newModelRow, origin.plusRow, pIdx, stepIdx,
