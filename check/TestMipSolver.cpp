@@ -7096,6 +7096,48 @@ TEST_CASE("bound-from-stored-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 1);
 }
 
+TEST_CASE("lp-proof-stored-side", "[highs_test_mip_solver]") {
+  // min -1e6 y,  n x + y + z = n + e,  y <= z  with x binary and y, z <= 1. The
+  // side is stored as the integer n. So x = 1 leaves nothing for y instead of
+  // e / 2, and the cost makes 0.1 or more of that. An LP proof that takes n as
+  // exact shows that no point is better than zero. A solver can't know the
+  // optimum, but it must not state a larger dual bound
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  // Columns x, y, z
+  lp.col_cost_ = {0, -1e6, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 1, 2};
+  double optimum;
+  SECTION("proof of a node") {
+    lp.row_upper_ = {3000000000.0000002264, 0};
+    optimum = -0.1132;
+  }
+  SECTION("proof of the model itself") {
+    lp.row_upper_ = {7000000000.0000004529, 0};
+    optimum = -0.22645;
+  }
+  lp.row_lower_ = {lp.row_upper_[0], -kHighsInf};
+  lp.a_matrix_.value_ = {std::round(lp.row_upper_[0]), 1, 1, 1, -1};
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    highs.setOptionValue("mip_rel_gap", 0);
+    highs.setOptionValue("mip_abs_gap", 0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() != HighsModelStatus::kInfeasible);
+    REQUIRE(highs.getInfo().mip_dual_bound <= optimum + 1e-6);
+  }
+}
+
 TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
@@ -11288,9 +11330,13 @@ TEST_CASE("degenerate-dual-columns-miss-row", "[highs_test_mip_solver]") {
   const double W = 4503599627370497;
   REQUIRE(degenerateDualOfB(-1, 13510798882111490, 1, 0.25, -kHighsInf, W,
                             false) == 0);
-  // Here the columns meet both rows
+  // Here the columns meet both rows. But a side as large as W can be the double
+  // nearest to a number that leaves room for b, so there is no dual either
+  REQUIRE(degenerateDualOfB(-1, 3 * (W - 1), 1, 0.25, -kHighsInf, W - 1,
+                            false) == 0);
+  // A smaller side leaves none
   const double dual =
-      degenerateDualOfB(-1, 3 * (W - 1), 1, 0.25, -kHighsInf, W - 1, false);
+      degenerateDualOfB(-1, 3000, 1, 0.25, -kHighsInf, 1000, false);
   REQUIRE(std::fabs(dual - 999) < 1e-6);
 }
 

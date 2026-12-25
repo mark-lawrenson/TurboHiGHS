@@ -1366,11 +1366,12 @@ double HighsSearch::boundOfOwnModel() {
                                     zeros.data(), zeros.data()};
 
   // The rows are what the user gave, up to the rounding of a number like 0.1 to
-  // a double. Near the point of the LP that moves the side of a row, or the
+  // a double. An integer can also be the double nearest to a number that was
+  // none. Near the point of the LP that moves the side of a row, or the
   // objective, by the sum of the errors of its terms
   auto rounded = [](const double value) {
     const double size = std::fabs(value);
-    return size == std::round(size) || size >= kHighsInf
+    return size == 0.0 || size >= kHighsInf
                ? 0.0
                : 0.5 * (std::nextafter(size, kHighsInf) - size);
   };
