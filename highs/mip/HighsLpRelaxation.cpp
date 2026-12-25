@@ -1990,8 +1990,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       for (const double entry : rhs)
         largest = std::max(largest, std::fabs(entry));
       if (largest == 0.0 || !std::isfinite(largest)) return false;
-      // The solve takes values below kHighsTiny as zero, so scale them up
-      const double scale = std::exp2(-std::ilogb(largest));
+      // The solve takes values below kHighsTiny as zero, so scale them up. The
+      // scale of a denormal value would be infinite
+      const double scale = std::exp2(std::min(-std::ilogb(largest), 1023));
       for (double& entry : rhs) entry *= scale;
       if (solver.getBasisTransposeSolve(rhs.data(), change.data()) !=
           HighsStatus::kOk)

@@ -193,11 +193,15 @@ class HighsLpProofSum {
   // Written so that a NaN proves nothing
   HighsLpProof proof() const {
     HighsLpProof proof;
+    const double rounding =
+        1e-15 * std::max(magnitude_, std::fabs(sum())) + rounded_;
+    const double bound = sum() - rounding;
+    // Without a proof there is no charge either: -infinity minus NaN is NaN
+    if (endless_ || !std::isfinite(bound) || !std::isfinite(charge_))
+      return proof;
+    proof.bound = bound;
     proof.charge = charge_;
-    proof.rounding = 1e-15 * std::max(magnitude_, std::fabs(sum())) + rounded_;
-    const double bound = sum() - proof.rounding;
-    if (!endless_ && std::isfinite(bound) && std::isfinite(charge_))
-      proof.bound = bound;
+    proof.rounding = rounding;
     return proof;
   }
 

@@ -612,6 +612,8 @@ void HighsMipSolver::cleanupSolve() {
   discarded_heuristic_lp_iterations_ =
       mipdata_->discarded_heuristic_lp_iterations;
   discarded_sepa_lp_iterations_ = mipdata_->discarded_sepa_lp_iterations;
+  // Every comparison with NaN is false, so it would pass for a closed gap
+  if (std::isnan(dual_bound_)) dual_bound_ = -kHighsInf;
   dual_bound_ = std::min(dual_bound_, primal_bound_);
   primal_dual_integral_ = mipdata_->primal_dual_integral.value;
 

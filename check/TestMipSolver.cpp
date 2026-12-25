@@ -11447,6 +11447,7 @@ TEST_CASE("mip-lp-proof", "[highs_test_mip_solver]") {
   upper_move[0] = 1;
   REQUIRE(std::fabs(prove({1 + 1e-9, 0}, false).charge - 3e-9) < 1e-15);
   REQUIRE(prove({1, std::nan("")}, false).bound == -kHighsInf);
+  REQUIRE(prove({1, std::nan("")}, false).lowerBound(0) == -kHighsInf);
   lp.col_upper_[0] = kHighsInf;
   // The coefficients of x count at its value in the LP: 1 for its cost, 1 and
   // 0.5 for the rows
@@ -14771,4 +14772,30 @@ TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
             1e-5);
   }
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-dual-bound-is-a-number", "[highs_test_mip_solver]") {
+  // The multipliers of a root LP leave residuals below 2^-1023. They were
+  // scaled up by an infinite factor, which made the dual bound NaN. Every
+  // comparison with that is false, so the MIP ended as optimal with any
+  // incumbent
+  const std::string filename =
+      std::string(HIGHS_DIR) + "/check/instances/dual-bound-nan.mps";
+  for (int seed = 0; seed < 4; seed++) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_abs_gap", 0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 573.4921875) <
+            1e-5);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - 573.4921875) < 1e-5);
+    h.resetThreadScheduler(true);
+  }
 }
