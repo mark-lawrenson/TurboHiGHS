@@ -7815,6 +7815,88 @@ TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -4518824);
 }
 
+TEST_CASE("mip-bound-in-doubt-of-root-lp", "[highs_test_mip_solver]") {
+  // Four rows that are nearly multiples of each other. The root LP of the
+  // reduced model is integral, and its optimum violates the model, so it is
+  // dropped. A worse solution is found and is optimal in the reduced model. The
+  // second solve gives up, and HiGHS returned "Optimal" with a bound that was
+  // 2800 below the objective
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-1, 15, 0, 18, 1, 0, 17};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {1000, 1000000, 1, 10, 1000, 10000, 10000};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  for (const HighsInt col : {0, 3, 4})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {78760485.7782, 39380242.12483113, 23632333.1749272,
+                   157520968.41648692};
+  lp.row_upper_ = {78760485.7782, 39380242.12483113, kHighsInf,
+                   157520968.41648692};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7, 14, 21, 28};
+  for (HighsInt row = 0; row != 4; ++row)
+    for (HighsInt col = 0; col != 7; ++col) lp.a_matrix_.index_.push_back(col);
+  lp.a_matrix_.value_ = {-35,    85,           54.9991,      21.875,
+                         15,     31.2506,      -14.5,        -17.49999997,
+                         42.5,   27.5,         10.9375,      7.5,
+                         15.625, -7.25000006,  -10.5,        25.5,
+                         16.5,   6.56249998,   4.49999992,   9.375,
+                         -3,     -69.99999995, 169.99999991, 110.00000009,
+                         43.75,  30,           62.49999993,  -29};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().mip_gap == 0);
+  REQUIRE(h.getInfo().mip_dual_bound ==
+          Approx(h.getInfo().objective_function_value));
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-bound-of-repaired-solution", "[highs_test_mip_solver]") {
+  // min 11 z,  440 a - 0.003 v = 3519.9721,  -6 v - w = -62.8
+  // 9 w - 8 x = -396.2,  10 x + 1.966 y = 581.864,  6 y - 0.001 z = 23.9536
+  // z <= 46.4. The rows fix all columns, with z = 46.4 and the objective 510.4.
+  // But an error of 1e-6 in the first row grows on the way to z, so that z = 0
+  // is feasible within the tolerance. Repairing the solution of the reduced
+  // model leads there, and HiGHS returned the objective 0 with a bound of 510.4
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 6;
+  // a, v, w, x, y, z
+  lp.col_cost_ = {0, 0, 0, 0, 0, 11};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {100, 10, 10, 100, 10, 1000};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {3519.9721, -62.8, -396.2, 581.864, 23.9536, -kHighsInf};
+  lp.row_upper_ = {3519.9721, -62.8, -396.2, 581.864, 23.9536, 185.6};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 11};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5};
+  lp.a_matrix_.value_ = {440, -0.003, -6, -1, 9, -8, 10, 1.966, 6, -0.001, 4};
+  for (const ObjSense sense : {ObjSense::kMinimize, ObjSense::kMaximize}) {
+    const double sign = sense == ObjSense::kMinimize ? 1 : -1;
+    lp.sense_ = sense;
+    lp.col_cost_[5] = 11 * sign;
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(sign * h.getInfo().mip_dual_bound <=
+            sign * h.getInfo().objective_function_value + 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   // min x + s,  a + 1000 x >= 1000,  y + x + 2e-4 z = 301
   // y + x - 2e-4 z = 301.0000000005

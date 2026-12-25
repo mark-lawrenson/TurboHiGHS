@@ -580,9 +580,16 @@ void HighsMipSolver::cleanupSolve() {
   // better than the dropped one. If that makes it doubtful whether the
   // incumbent is optimal, then solveMip looks for a better one
   if (!submip && options_mip_->presolve != kHighsOffString &&
-      !(optimal && droppedBetterSolution()))
+      !((optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
+        droppedBetterSolution()))
     dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   primal_bound_ = mipdata_->upper_bound + model_->offset_;
+  // A solution that is repaired uses the tolerances of the model, and can be
+  // better there than in the reduced model. The bounds must not contradict it
+  if (feasible)
+    primal_bound_ =
+        std::min(primal_bound_, static_cast<HighsInt>(orig_model_->sense_) *
+                                    solution_objective_);
   node_count_ = mipdata_->num_nodes;
   total_lp_iterations_ = mipdata_->total_lp_iterations;
   discarded_nodes_ = mipdata_->discarded_nodes;
