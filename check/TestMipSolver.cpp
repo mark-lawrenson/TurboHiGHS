@@ -11845,6 +11845,39 @@ TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
                          7,     4,      70,    -1,   -0.009, 6,      2,
                          0.005, 4.499,  350,   0.547};
   checkOptimum(lp, kHighsOffString, 19146.5, false, 0.01);
+
+  // 29 y + 9e-11 z = 8.7 and -56.4 y + 4e-12 z <= -16.92, so y = 0.3 and z = 0.
+  // With z = 12 the first row is missed by 1.1e-9 and the objective is -45.9.
+  // Simplex can't tell whether the LP of the steps from there is optimal, and
+  // so that point did not count, although the duals prove -45.9
+  lp = HighsLp();
+  lp.num_col_ = 13;
+  lp.num_row_ = 4;
+  lp.col_cost_.assign(13, 0);
+  lp.col_cost_[0] = 7;
+  lp.col_cost_[1] = -4;
+  lp.col_lower_.assign(13, 0);
+  lp.col_upper_.assign(13, 1);
+  lp.col_upper_[1] = 40;
+  lp.integrality_.assign(13, HighsVarType::kInteger);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-1.20000000015, -kHighsInf, 8.7, 5582};
+  lp.row_upper_ = {kHighsInf, -16.92, 8.7, 5582};
+  lp.a_matrix_.start_ = {0, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
+  lp.a_matrix_.value_ = {-0.0000000005, -56.4, 29,  -0.1, 4e-12, 9e-11,
+                         602,           539,   69,  663,  514,   932,
+                         535,           828,   448, 238,  749};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value > -45.9 - 1e-4);
+  REQUIRE(h.getInfo().objective_function_value < 2.1 + 1e-4);
+  h.resetThreadScheduler(true);
 }
 
 TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {

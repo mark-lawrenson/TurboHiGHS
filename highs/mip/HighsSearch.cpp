@@ -1513,9 +1513,7 @@ double HighsSearch::boundOfOwnModel() {
     // If the node has no point, then one that is only within the tolerance is
     // left to the search. But one that misses its rows by no more than rounding
     // errors counts, or the search could go on without end
-    if ((!has_point && miss > 0.0) ||
-        solver.getModelStatus() != HighsModelStatus::kOptimal)
-      return true;
+    if (!has_point && miss > 0.0) return true;
     std::vector<double> solution = point;
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       if (!mipsolver.isColIntegral(i)) continue;
