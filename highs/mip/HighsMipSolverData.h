@@ -121,6 +121,8 @@ struct HighsMipSolverData {
   std::vector<double> rowMagnitude;
   // How far presolve has scaled each row of the model down, see HPresolve
   std::vector<double> rowShrinkage;
+  // Bound on the rounding error of each cost of the model, see HPresolve
+  std::vector<double> costError;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;

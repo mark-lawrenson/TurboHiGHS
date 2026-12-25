@@ -604,7 +604,8 @@ bool HighsColumnMerging::findClasses(double min_reduction,
 }
 
 void HighsColumnMerging::mergeModel(HighsLp& lp,
-                                    std::vector<double>& row_magnitude) {
+                                    std::vector<double>& row_magnitude,
+                                    std::vector<double>& cost_error) {
   assert(&lp == &lp_);
   const HighsInt num_cell = numCells();
   // columns that stay keep their order, and new ones come behind them
@@ -703,6 +704,11 @@ void HighsColumnMerging::mergeModel(HighsLp& lp,
 
   const HighsInt num_col = static_cast<HighsInt>(kept_cols.size());
   std::vector<double> col_cost(num_col);
+  // the columns of a class have the same cost, but maybe not the same error
+  std::vector<double> max_error(numCells(), 0.0);
+  for (HighsInt col = 0; col != num_col_; ++col)
+    max_error[cell_[col]] = std::max(max_error[cell_[col]], cost_error[col]);
+  cost_error.resize(num_col);
   std::vector<double> col_lower(num_col);
   std::vector<double> col_upper(num_col);
   std::vector<HighsVarType> integrality(num_col);
@@ -713,6 +719,7 @@ void HighsColumnMerging::mergeModel(HighsLp& lp,
     const bool is_sum = isMergeable(cell) && isInteger(cell);
     const double size = cell_size_[cell];
     col_cost[new_col] = lp.col_cost_[col] * (is_sum ? 1.0 : size);
+    cost_error[new_col] = max_error[cell] * (is_sum ? 1.0 : size);
     col_lower[new_col] = lp.col_lower_[col] * (is_sum ? size : 1.0);
     col_upper[new_col] = lp.col_upper_[col] * (is_sum ? size : 1.0);
     // the common value of columns that are implied integer need not be whole

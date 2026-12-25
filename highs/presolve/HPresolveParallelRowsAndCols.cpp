@@ -473,6 +473,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
             reinsertEquation(colrow);
           }
+          // the cost of col now counts for both. so it can be off by the error
+          // of the other cost too, and by the difference of the two
+          costError[col] = std::max(
+              costError[col],
+              (costError[duplicateCol] + std::abs(objDiff) / kRoundingShare) /
+                  std::abs(colScale));
           // set cost to zero
           model->col_cost_[duplicateCol] = 0;
           delCol = duplicateCol;

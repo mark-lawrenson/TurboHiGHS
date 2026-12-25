@@ -145,6 +145,9 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
     if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
     if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
+    for (HighsInt col = static_cast<HighsInt>(costError.size());
+         col < model->num_col_; ++col)
+      costError.push_back(kCoefficientError * std::abs(model->col_cost_[col]));
     // after a restart, the rows of the model come first and the cuts follow. the
     // model has fewer rows than before if the LP was refused
     if (mipsolver != nullptr) {
@@ -155,6 +158,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
       };
       copyPrevious(mipsolver->mipdata_->rowMagnitude, rowMagnitude);
       copyPrevious(mipsolver->mipdata_->rowShrinkage, rowShrinkage);
+      copyPrevious(mipsolver->mipdata_->costError, costError);
     }
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
@@ -971,6 +975,22 @@ double HPresolve::errorOfProduct(const Coefficient& coef,
                     other.second / std::abs(other.first));
 }
 
+void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error) {
+  // an error bound counts kCoefficientError for each rounding. that leaves room
+  // for coefficients. a cost that is not zero can add up over the range of its
+  // column however small it is, and one that should be zero makes a column
+  // without a bound unbounded. so count the size of a rounding here
+  double& cost = model->col_cost_[col];
+  const double term = static_cast<double>(val);
+  const bool exact =
+      isExactInteger(cost, costError[col]) && isExactInteger(term, error);
+  error = errorOfSum(cost, costError[col], term, error);
+  cost = static_cast<double>(cost + val);
+  if (!exact) error += kCoefficientError * std::abs(cost);
+  costError[col] = error;
+  if (std::abs(cost) <= kRoundingShare * error) cost = 0.0;
+}
+
 double HPresolve::termError(HighsInt row) const {
   double error = 0.0;
   const auto rowVector = getRowVector(row);
@@ -1417,6 +1437,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
       newColIndex[i] = model->num_col_++;
       if (newColIndex[i] < i) {
         model->col_cost_[newColIndex[i]] = model->col_cost_[i];
+        costError[newColIndex[i]] = costError[i];
         model->col_lower_[newColIndex[i]] = model->col_lower_[i];
         model->col_upper_[newColIndex[i]] = model->col_upper_[i];
         assert(!std::isnan(model->col_lower_[newColIndex[i]]));
@@ -1521,6 +1542,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   rowDeleted.assign(model->num_row_, false);
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
+  costError.resize(model->num_col_);
   rowMagnitude.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
   rowShrinkage.resize(model->num_row_);
@@ -1639,7 +1661,7 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   const HighsInt num_row = model->num_row_;
   HighsColumnMerging merging(*model);
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
-  merging.mergeModel(*model, rowMagnitude);
+  merging.mergeModel(*model, rowMagnitude, costError);
   for (HighsInt row = 0; row != num_row; ++row)
     if (merging.newRowIndex()[row] != -1)
       rowShrinkage[merging.newRowIndex()[row]] = rowShrinkage[row];
@@ -1928,11 +1950,14 @@ bool HPresolve::addToMatrix(
 bool HPresolve::addToMatrix(HighsPostsolveStack& postsolve_stack,
                             double row_lower, double row_upper,
                             const std::vector<HighsInt>& row_indices,
-                            const std::vector<double>& row_values) {
+                            const std::vector<double>& row_values,
+                            const std::vector<double>& row_errors) {
+  std::vector<std::vector<double>> errors;
+  if (!row_errors.empty()) errors.push_back(row_errors);
   return addToMatrix(postsolve_stack, std::vector<double>{row_lower},
                      std::vector<double>{row_upper},
                      std::vector<std::vector<HighsInt>>{row_indices},
-                     std::vector<std::vector<double>>{row_values});
+                     std::vector<std::vector<double>>{row_values}, errors);
 }
 
 HighsTripletListSlice HPresolve::getColumnVector(HighsInt col) const {
@@ -2659,7 +2684,12 @@ HPresolve::Result HPresolve::transformColumn(
   }
 
   model->offset_ += model->col_cost_[col] * constant;
+  const bool exactCost = scale == std::floor(scale) &&
+                         isExactInteger(model->col_cost_[col], costError[col]);
   model->col_cost_[col] *= scale;
+  costError[col] *= std::abs(scale);
+  if (!exactCost)
+    costError[col] += kCoefficientError * std::abs(model->col_cost_[col]);
 
   std::vector<HighsInt> vanished;
   for (HighsInt pos = colhead[col]; pos != -1; pos = Anext[pos]) {
@@ -5922,6 +5952,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     if (mipsolver->mipdata_->numRestarts != 0) moveCutsToPool(postsolve_stack);
     mipsolver->mipdata_->rowMagnitude = rowMagnitude;
     mipsolver->mipdata_->rowShrinkage = rowShrinkage;
+    mipsolver->mipdata_->costError = costError;
     // The rounding error of a side can be larger than the feasibility
     // tolerance. The side gets room for all of it then, or the search can cut
     // off a point that fits in the rows of the original model. The tolerance
@@ -6061,14 +6092,10 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     model->offset_ += model->col_cost_[substcol] * offset;
     assert(std::isfinite(model->offset_));
 
-    const double costShift = scale * model->col_cost_[substcol];
-    model->col_cost_[staycol] += costShift;
-
-    // drop the cost only if rounding errors may have left it. a small cost
-    // that is not zero can still add up over the range of the column
-    if (std::abs(model->col_cost_[staycol]) <=
-        std::min(options->small_matrix_value, 1e-12 * std::abs(costShift)))
-      model->col_cost_[staycol] = 0.0;
+    addToCost(
+        staycol, scale * model->col_cost_[substcol],
+        std::abs(scale) * (costError[substcol] +
+                           std::abs(model->col_cost_[substcol]) * scaleError));
     model->col_cost_[substcol] = 0.0;
   }
 

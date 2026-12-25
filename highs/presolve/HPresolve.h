@@ -66,6 +66,8 @@ class HPresolve {
   // down since the start of the MIP solve, also before a restart. a clique can
   // follow from a row before that and outlive it, see redundancyTolerance
   std::vector<double> rowShrinkage;
+  // bound on the absolute error of the cost of each column, as in Aerror
+  std::vector<double> costError;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -527,6 +529,9 @@ class HPresolve {
   // accurate to a few percent
   static constexpr double kCoefficientError = 1e-14;
 
+  // the size of a rounding, for each kCoefficientError in an error bound
+  static constexpr double kRoundingShare = 2.220446049250313e-16 / 1e-14;
+
   void increaseRowMagnitude(HighsInt row, double value) {
     if (std::abs(value) != kHighsInf)
       rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
@@ -577,6 +582,10 @@ class HPresolve {
                ? kCoefficientError * std::abs(val1 + val2)
                : error1 + error2;
   }
+
+  // adds a term with an error bound to the cost of a column. what may only be
+  // the rounding error of the costs that cancelled is dropped
+  void addToCost(HighsInt col, const HighsCDouble& val, double error);
 
   // a coefficient and its error bound
   using Coefficient = std::pair<double, double>;
@@ -811,7 +820,8 @@ class HPresolve {
 
   bool addToMatrix(HighsPostsolveStack& postsolve_stack, double row_lower,
                    double row_upper, const std::vector<HighsInt>& row_indices,
-                   const std::vector<double>& row_values);
+                   const std::vector<double>& row_values,
+                   const std::vector<double>& row_errors = {});
 
   Result normaliseCliqueRows(HighsPostsolveStack& postsolve_stack);
 

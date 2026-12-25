@@ -2968,6 +2968,63 @@ TEST_CASE("doubleton-equation-tolerances", "[highs_test_presolve]") {
   h.resetThreadScheduler(true);
 }
 
+static void checkOptimum(const HighsLp& lp, const double optimum) {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    h.setOptionValue("presolve", presolve);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-4);
+  }
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("doubleton-equation-costs-cancel", "[highs_test_presolve]") {
+  // The equations leave x2 a cost of -57481.195 - 125 + 57603 + 3.195 = 0. In
+  // doubles it is 7.6e-12, and x2 has no bounds: the model looked unbounded
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {-3, -172443.585, -125, 4431, -31.95};
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {1, kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, 2, 1, 0, -kHighsInf};
+  lp.row_upper_ = {4, 2, 1, 0, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 7, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 2, 3, 2, 4, 0, 1};
+  lp.a_matrix_.value_ = {2, -3, 1, -13, 1, 0.1, 1, 0.4, 1e-5};
+  checkOptimum(lp, 119390.39);
+}
+
+TEST_CASE("doubleton-equation-small-cost-stays", "[highs_test_presolve]") {
+  // x1 = x2 leaves x1 a cost of 5.08e-11, which is no rounding error. Each unit
+  // of x3 lets x1 fall by one, and x3 can be 5e9. At the optimum x0 = 1 and
+  // x1 = -5000000742
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-15, -69.1499999999492, 69.15, 5.08e-12};
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {1, kHighsInf, kHighsInf, 5e9};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, -742};
+  lp.row_upper_ = {0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {1, 2, 1, 3};
+  lp.a_matrix_.value_ = {-1, 1, 1, 1};
+  checkOptimum(lp, -15.2286000376936);
+}
+
 TEST_CASE("aggregator-small-costs", "[highs_test_presolve]") {
   // min -3 * 2^-34 x + 2^-35 y, 7 x + 7 y <= 7 * 2^21, 2 x + y >= 2^22,
   //   x <= 2^21, and an integer column of its own
@@ -3632,7 +3689,9 @@ TEST_CASE("merge-columns-model", "[highs_test_presolve]") {
   // the largest sides that the rows had: those of the two kinds of items, then
   // those of the bins
   std::vector<double> row_magnitude = {5, 3, 1, 9, 2, 4, 10, 20, 30};
-  merging.mergeModel(merged, row_magnitude);
+  std::vector<double> cost_error(lp.num_col_);
+  std::iota(cost_error.begin(), cost_error.end(), 0.0);
+  merging.mergeModel(merged, row_magnitude, cost_error);
   presolve::HighsPostsolveStack stack;
   stack.initializeIndexMaps(lp.num_row_, lp.num_col_);
   merging.addReduction(stack);
@@ -3641,6 +3700,8 @@ TEST_CASE("merge-columns-model", "[highs_test_presolve]") {
   // a row of items is multiplied by the number of items, and a merged row is as
   // exact as the least exact one of its class
   REQUIRE(row_magnitude == std::vector<double>{10, 36, 10, 20, 30});
+  // so is the cost of a merged column. the new columns come last
+  REQUIRE(cost_error == std::vector<double>{0, 1, 2, 6, 7, 8, 18, 19, 20});
   const std::vector<double> size = {2, 2, 2, 4, 4, 4};
   for (HighsInt col = 3; col < 9; col++) {
     REQUIRE(merged.integrality_[col] == HighsVarType::kInteger);

@@ -372,19 +372,13 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
         static_cast<HighsCDouble>(model->col_cost_[col]) * substrowscale;
     model->offset_ = static_cast<double>(model->offset_ - objscale * rhs);
     assert(std::isfinite(model->offset_));
+    const Coefficient cost(model->col_cost_[col], costError[col]);
     for (HighsInt rowiter : rowpositions) {
       // printf("changing col cost to %g = %g + %g * %g\n",
       // double(model->col_cost_[Acol[rowiter]] + objscale * Avalue[rowiter]),
       // model->col_cost_[Acol[rowiter]], double(objscale), Avalue[rowiter]);
-      const HighsCDouble costShift = objscale * Avalue[rowiter];
-      model->col_cost_[Acol[rowiter]] =
-          static_cast<double>(model->col_cost_[Acol[rowiter]] + costShift);
-      // drop the cost only if rounding errors may have left it. a small cost
-      // that is not zero can still add up over the range of the column
-      if (std::abs(model->col_cost_[Acol[rowiter]]) <=
-          std::min(options->small_matrix_value,
-                   1e-12 * std::abs(static_cast<double>(costShift))))
-        model->col_cost_[Acol[rowiter]] = 0.0;
+      addToCost(Acol[rowiter], objscale * Avalue[rowiter],
+                errorOfProduct(cost, pivot, getCoefficient(rowiter)));
     }
     assert(std::abs(model->col_cost_[col]) <=
            std::max(options->dual_feasibility_tolerance,

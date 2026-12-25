@@ -452,6 +452,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
 
     // extend model vectors
     model->col_cost_.push_back(1.0);
+    costError.push_back(static_cast<double>(kCoefficientError));
     model->col_lower_.push_back(-kHighsInf);
     model->col_upper_.push_back(kHighsInf);
     model->integrality_.push_back(HighsVarType::kContinuous);
@@ -484,21 +485,28 @@ HPresolve::Result HPresolve::fourierMotzkin(
     double offset = model->offset_;
     std::vector<HighsInt> objIndices;
     std::vector<double> objValues;
+    std::vector<double> objErrors;
     for (HighsInt j = 0; j < zCol; ++j) {
       if (!colDeleted[j] && model->col_cost_[j] != 0.0) {
         objIndices.push_back(j);
         objValues.push_back(model->col_cost_[j]);
+        objErrors.push_back(costError[j]);
       }
     }
     objIndices.push_back(zCol);
     objValues.push_back(-1.0);
+    objErrors.push_back(static_cast<double>(kCoefficientError));
 
     // zero out original costs and offset
-    for (HighsInt j = 0; j < zCol; ++j) model->col_cost_[j] = 0.0;
+    for (HighsInt j = 0; j < zCol; ++j) {
+      model->col_cost_[j] = 0.0;
+      costError[j] = 0.0;
+    }
     model->offset_ = 0.0;
 
     // add the constraint row to the matrix
-    addToMatrix(postsolve_stack, -kHighsInf, -offset, objIndices, objValues);
+    addToMatrix(postsolve_stack, -kHighsInf, -offset, objIndices, objValues,
+                objErrors);
 
     // register reduction so getReducedPrimalSolution can compute z
     std::vector<HighsPostsolveStack::Nonzero> costEntries;
