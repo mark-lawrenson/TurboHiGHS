@@ -879,10 +879,17 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
                                    rowMagnitude[row]}) /
                          std::abs(val);
     // the implied bound of a continuous column can be used in rows that magnify
-    // an error of any size, unless the sides of this row are exact
+    // an error of any size. sides that presolve has not changed are exact but
+    // for the rounding of their decimals, so there only a large coefficient in
+    // the column counts. skip the search for it if the bound is of no use
+    const bool tighter = direction * val > 0
+                             ? impliedBound < implColUpper[col] - threshold
+                             : impliedBound > implColLower[col] + threshold;
     if (error > primal_feastol ||
-        (rowMagnitude[row] != 0.0 && mipsolver != nullptr &&
-         model->integrality_[col] == HighsVarType::kContinuous))
+        (mipsolver != nullptr &&
+         model->integrality_[col] == HighsVarType::kContinuous &&
+         (rowMagnitude[row] != 0.0 ||
+          (tighter && error * getMaxAbsColVal(col) > primal_feastol))))
       impliedBound += direction * val > 0 ? error : -error;
 
     // do not keep a bound of an integer column that misses an integer by less

@@ -11220,6 +11220,28 @@ TEST_CASE("doubleton-equation-ratio", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("implied-bound-of-decimal-side", "[highs_test_mip_solver]") {
+  // x4 = 1 leaves 1.46e-7 x2 = 1.2556e-6, so x2 = 8.6 and x1 = 0. The side is
+  // no double, and the rounding error moves the bound of x2 from the first row
+  // by 2.5e-10. The second row multiplies that by 779500. Presolve used to say
+  // infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {55000000, 8.6, 1};
+  lp.row_lower_ = {-2.9999987444, -6703700};
+  lp.row_upper_ = {-2.9999987444, -6703700};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1};
+  lp.a_matrix_.value_ = {4e-10, 1.46e-7, -3, 20, -779500};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;
