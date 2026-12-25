@@ -11078,6 +11078,58 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
 }
 
+TEST_CASE("side-that-is-no-double-cancels", "[highs_test_mip_solver]") {
+  // Presolve allows for the rounding error of sides that are no doubles. Then a
+  // redundant row stays, its side of 3e10 cancels when a column is substituted,
+  // and coefficients of the size of the rounding error are left. Presolve used
+  // to fix integer columns with them
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  SECTION("lost optimum") {
+    // at the optimum x1 = 1, x5 = 581.25 and x4 = 0.39125
+    lp.num_col_ = 6;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {1, 0, 0, 0, 1, -1};
+    lp.col_lower_ = {0, 0, 0, 0, 0, 386.75};
+    lp.col_upper_ = {1, 1, 1, 1, 1, 775.75};
+    lp.integrality_.assign(6, HighsVarType::kInteger);
+    lp.integrality_[4] = HighsVarType::kContinuous;
+    lp.integrality_[5] = HighsVarType::kContinuous;
+    lp.row_lower_ = {6.565, -509.666666615, -kHighsInf};
+    lp.row_upper_ = {kHighsInf, -509.666666615, 28777429162.0425};
+    lp.a_matrix_.start_ = {0, 3, 6, 8};
+    lp.a_matrix_.index_ = {0, 3, 4, 1, 2, 5, 0, 5};
+    lp.a_matrix_.value_ = {3, 5, 4, 7, -2, -0.8888888888, -7, 49509555.5476};
+    checkOptimumOfPresolve(lp, -580.85875, false, 1e-4);
+  }
+
+  SECTION("called infeasible") {
+    // x = (1, 0, 0, 1, 1, 1, 1, -2, 431.25) is optimal
+    lp.num_col_ = 9;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {0, 0, 0.02, 0.02, 0.02, 0, 0, 0.03, 7};
+    lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, -2, 0};
+    lp.col_upper_ = {1, 1, 1, 1, 1, 1, 1, 4, 1725};
+    lp.integrality_.assign(9, HighsVarType::kInteger);
+    lp.integrality_[8] = HighsVarType::kContinuous;
+    lp.row_lower_ = {-kHighsInf, -kHighsInf, -64706076.26120001,
+                     -23370038802.13842, -kHighsInf};
+    lp.row_upper_ = {309.41817, -13724481503.923292, -64706076.26120001,
+                     kHighsInf, 23360857002.15237};
+    lp.a_matrix_.start_ = {0, 4, 9, 15, 18, 24};
+    lp.a_matrix_.index_ = {1, 4, 6, 7, 0, 1, 4, 5, 8, 0, 3, 4,
+                           5, 6, 8, 3, 7, 8, 1, 3, 4, 5, 7, 8};
+    lp.a_matrix_.value_ = {
+        85.91,   65.317,         54.681,        15.418,        6.648,
+        -1.77,   78.777,         48.949,        -31861012.572, -72.192,
+        -13.638, -83.831,        -97.449,       -64706384.1512, 1.3333333333,
+        -3.737e-05, 9.142e-05,   -54191394.3238, 1.5,          -1.6,
+        0.75,    -7473,          -1.2857142857, 54076575.8934};
+    checkOptimumOfPresolve(lp, 3018.73, false, 1e-4);
+  }
+}
+
 TEST_CASE("mip-restart-bound-near-objective-step", "[highs_test_mip_solver]") {
   // min 1.351 y + 5.7 z + 0.56 b - 56.887708 with 2 y + 1e5 z >= 9.4, almost the
   // same row again, and an equation in b and ten more binary columns. At the
