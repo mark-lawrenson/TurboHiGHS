@@ -1405,14 +1405,18 @@ void HighsMipSolverData::runSetup() {
   getDomain().setupObjectivePropagation();
   getDomain().computeRowActivities();
   getDomain().propagate();
-  if (getDomain().infeasible()) {
+  // The domain has the cutoff of an incumbent. So if it is empty, then there is
+  // no better solution, or none at all
+  auto closedByDomain = [&]() {
+    if (!getDomain().infeasible()) return false;
     mipsolver.modelstatus_ = HighsModelStatus::kInfeasible;
 
     updateLowerBound(kHighsInf);
 
     pruned_treeweight = 1.0;
-    return;
-  }
+    return true;
+  };
+  if (closedByDomain()) return;
 
   if (model.num_col_ == 0) {
     mipsolver.modelstatus_ = HighsModelStatus::kOptimal;
@@ -1424,6 +1428,9 @@ void HighsMipSolverData::runSetup() {
 
   for (HighsInt col : getDomain().getChangedCols())
     implications.cleanupVarbounds(col);
+  // A variable bound can be tighter than the propagated bound of a continuous
+  // column, which has room for its rounding error
+  if (closedByDomain()) return;
   getDomain().clearChangedCols();
 
   getLp().getLpSolver().setOptionValue("presolve", kHighsOffString);

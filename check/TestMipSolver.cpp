@@ -14029,3 +14029,45 @@ TEST_CASE("mip-conflict-needed-reason-near-global-bound",
                          300000,       3000000, -3};
   check();
 }
+
+TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
+  // max 18 x - 0.0002 y
+  // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,
+  // -5 a + b + c + 2 y = 696,  36 c + 21 e <= 510
+  // a <= 6, b, d <= 1 and c <= 7 integer, 7 <= e <= 13 integer
+  // 0 <= x <= 10000000,  348 <= y <= 30348
+  // The second run starts from the solution of the first one. Its cutoff and a
+  // variable bound of x leave no better solution, but the room for rounding
+  // errors in the bound of x hides that from propagation. The dual bound used
+  // to stay infinite, so the MIP was solved again without presolve.
+  HighsLp lp;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 18, -0.0002};
+  lp.col_lower_ = {0, 0, 0, 0, 7, 0, 348};
+  lp.col_upper_ = {6, 1, 7, 1, 13, 10000000, 30348};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_.resize(7, HighsVarType::kContinuous);
+  lp.row_lower_ = {0, 8807876, 696, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 696, 510};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 6, 7, 9, 11, 12};
+  lp.a_matrix_.index_ = {2, 1, 2, 0, 2, 3, 1, 1, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {-5, 1, 1, 40000000, 1, 36, 20000000, 1, 21, -4, -2, 2};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  for (HighsInt run = 0; run < 2; run++) {
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const HighsInfo& info = h.getInfo();
+    REQUIRE(info.mip_solved_again == 0);
+    REQUIRE(std::fabs(info.objective_function_value - 100729241.9304) < 1e-5);
+    REQUIRE(std::fabs(info.mip_dual_bound - info.objective_function_value) <
+            1e-5);
+  }
+  h.resetThreadScheduler(true);
+}
