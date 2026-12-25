@@ -2129,12 +2129,27 @@ bool HighsLpRelaxation::limitProven() {
 }
 
 bool HighsLpRelaxation::infeasibilityProven() {
-  if (!hasdualray) return false;
+  // That of the LP can be smaller than that of the MIP
+  const double tolerance = lpsolver.getOptions().primal_feasibility_tolerance;
+  if (!hasdualray) {
+    // Presolve can round the sides of an integral row past each other. Highs
+    // finds that before it calls simplex, so there is no ray, and no multiplier
+    // could use both sides
+    const HighsLp& lp = lpsolver.getLp();
+    const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    const HighsDomain& globaldomain = (worker_ && mipdata.parallelLockActive())
+                                          ? worker_->getGlobalDomain()
+                                          : mipdata.getDomain();
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (lp.row_lower_[i] > lp.row_upper_[i] &&
+          sidesExclude(lp.row_lower_[i], lp.row_upper_[i],
+                       rowRoundingError(i, globaldomain), tolerance))
+        return true;
+    return false;
+  }
   std::vector<double> ray(lpsolver.getNumRow());
   for (HighsInt i = 0; i != row_ep.count; ++i)
     ray[row_ep.index[i]] = row_ep.array[row_ep.index[i]];
-  // That of the LP can be smaller than that of the MIP
-  const double tolerance = lpsolver.getOptions().primal_feasibility_tolerance;
   const HighsLpProof proof = prove<double>(ray, true);
   if (provesInfeasible(proof, tolerance)) return true;
   return provesInfeasible(proveAgain(std::move(ray), true), tolerance);

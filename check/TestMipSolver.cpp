@@ -12000,9 +12000,22 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
     REQUIRE(highs.getModelStatus() == status);
     return highs.getInfo().objective_function_value;
   };
+  // 140 x - 420 z = 2780938859.99991 has no integral solution, and its sides
+  // are rounded past each other. So the LP is infeasible without a ray
+  HighsLp lp;
+  lp.col_cost_ = {-2, -2, 0};
+  lp.col_lower_ = {0, -kHighsInf, -6621283};
+  lp.col_upper_ = {3, kHighsInf, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, 2780938859.99991};
+  lp.row_upper_ = {-3178226.84, 2780938859.99991};
+  lp.a_matrix_.start_ = {0, 2, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 0, 1};
+  lp.a_matrix_.value_ = {-0.48, 140, 0.64, 0.48, -420};
+  solve(lp, HighsModelStatus::kInfeasible);
+
   // 8.89 x >= 383059547.57001 needs x > 43088813. The free columns have costs,
   // so the primal simplex solver finds that
-  HighsLp lp;
+  lp = HighsLp();
   lp.col_cost_ = {5, 2, -2};
   lp.col_lower_ = {43088811, -kHighsInf, -kHighsInf};
   lp.col_upper_ = {43088813, kHighsInf, kHighsInf};

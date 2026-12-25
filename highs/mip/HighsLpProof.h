@@ -76,6 +76,13 @@ inline bool provesInfeasible(const HighsLpProof& proof,
   return proof.bound > std::max(tolerance, proof.charge);
 }
 
+// Whether no solution of the MIP is between the sides of this row, although
+// each of them can be missed by move and by the tolerance
+inline bool sidesExclude(const double lower, const double upper,
+                         const double move, const double tolerance) {
+  return lower - upper > tolerance + 2 * move;
+}
+
 // The bounds of the columns that a proof can use, and how far a solution of the
 // MIP can miss each of them. The errors of the coefficients of a column count
 // over its range, and that is not known for a column that lacks a bound. Then
@@ -98,8 +105,8 @@ class HighsLpProofSum {
   // A little more than 2^-53, by which a double is off at most
   static constexpr double kRounding = 1.2e-16;
   // An error of the second order, as a part of one of the first. That is what a
-  // d_j can miss zero by after a refinement in extended precision. A column
-  // would have to move by 1e25 to gain anything from it
+  // d_j can miss zero by after a refinement in extended precision. If its terms
+  // add up to s, a column would have to move by 1e25 / s to gain one from it
   static constexpr double kSecondOrder = 1e-9;
 
   explicit HighsLpProofSum(const double offset)
