@@ -11330,6 +11330,138 @@ TEST_CASE("side-of-row-scaled-to-integers", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -57250000000);
 }
 
+TEST_CASE("large-bound-after-division", "[highs_test_mip_solver]") {
+  // Presolve or probing divides a side or a bound, and the quotient is an
+  // integer above 1e10. Its rounding error is larger than the feasibility
+  // tolerance, and the integer used to be rounded away with it
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  const HighsVarType integer = HighsVarType::kInteger;
+  const HighsVarType continuous = HighsVarType::kContinuous;
+
+  // solves the model, and again with column col replaced by its negative
+  auto check = [&](HighsInt col, double optimum) {
+    checkOptimumOfPresolve(lp, optimum);
+    lp.col_cost_[col] *= -1;
+    std::swap(lp.col_lower_[col], lp.col_upper_[col]);
+    lp.col_lower_[col] *= -1;
+    lp.col_upper_[col] *= -1;
+    for (size_t i = 0; i < lp.a_matrix_.index_.size(); i++)
+      if (lp.a_matrix_.index_[i] == col) lp.a_matrix_.value_[i] *= -1;
+    checkOptimumOfPresolve(lp, optimum);
+  };
+
+  SECTION("scaled column") {
+    // x1 = 37800000 is z = 352800000000 in units of the second row
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, 0, -1};
+    lp.col_lower_ = {0, 0, 0, 0};
+    lp.col_upper_ = {1, 37800000, 1, 1};
+    lp.integrality_ = {integer, continuous, integer, integer};
+    lp.row_lower_ = {-504000000, -882000003};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.start_ = {0, 2, 6};
+    lp.a_matrix_.index_ = {1, 3, 0, 1, 2, 3};
+    lp.a_matrix_.value_ = {-16, 100800000, -0.063, -28, -2.937, 176400000};
+    check(1, -1);
+  }
+
+  SECTION("row with one column") {
+    // x0 <= 9464000000 / 0.14 = 67600000000
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, -1};
+    lp.col_lower_ = {0, 0};
+    lp.col_upper_ = {202800000000, 1};
+    lp.integrality_ = {continuous, integer};
+    lp.row_lower_ = {-kHighsInf, 1688813100000};
+    lp.row_upper_ = {9464000000, 1688813100000};
+    lp.a_matrix_.start_ = {0, 1, 3};
+    lp.a_matrix_.index_ = {0, 0, 1};
+    lp.a_matrix_.value_ = {0.14, 25, -1186900000};
+    check(0, -1);
+  }
+
+  SECTION("equation with two columns") {
+    // x2 = 1000 x1 <= 96200000000
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, 0, 0};
+    lp.col_lower_ = {0, 0, 0, 0};
+    lp.col_upper_ = {1, 96200000, 97000000000, 1};
+    lp.integrality_ = {integer, continuous, integer, integer};
+    lp.row_lower_ = {0, 10581999.59103};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.start_ = {0, 2, 5};
+    lp.a_matrix_.index_ = {1, 2, 0, 1, 3};
+    lp.a_matrix_.value_ = {0.005, -0.000005, -0.409, 0.11, 0.00003};
+    // both columns change their sign
+    for (const double sign : {1.0, -1.0}) {
+      lp.a_matrix_.value_[3] = sign * 0.11;
+      lp.col_lower_[1] = sign > 0 ? 0 : -96200000;
+      lp.col_upper_[1] = sign > 0 ? 96200000 : 0;
+      lp.col_lower_[2] = sign > 0 ? 0 : -97000000000;
+      lp.col_upper_[2] = sign > 0 ? 97000000000 : 0;
+      checkOptimumOfPresolve(lp, 0);
+    }
+  }
+
+  SECTION("bound of a dual argument") {
+    // x1 <= 691670000000 / 0.041 = 16870000000000
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, -1, 0};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {1, 134960000000000, 1};
+    lp.integrality_ = {integer, continuous, integer};
+    lp.row_lower_ = {151830000000, -kHighsInf};
+    lp.row_upper_ = {151830000000, 691670000000};
+    lp.a_matrix_.start_ = {0, 3, 4};
+    lp.a_matrix_.index_ = {0, 1, 2, 1};
+    lp.a_matrix_.value_ = {-0.007, 0.009, -3038000000, 0.041};
+    check(1, -16870000000000);
+  }
+
+  SECTION("bound that depends on a binary column") {
+    // x3 <= 9860000000 / 0.17 x1 = 58000000000 x1
+    lp.num_col_ = 6;
+    lp.num_row_ = 4;
+    lp.col_cost_ = {0, 750000000, 900000000, -1, -1, -3};
+    lp.col_lower_ = {0, 0, 0, 0, 0, 0};
+    lp.col_upper_ = {1, 1, 1, 58000000000, 90600000000, 68600000000};
+    lp.integrality_.assign(6, integer);
+    lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+    lp.row_upper_ = {0, 0, 195000000000, 0};
+    lp.a_matrix_.start_ = {0, 2, 4, 7, 9};
+    lp.a_matrix_.index_ = {2, 4, 1, 3, 0, 4, 5, 0, 5};
+    lp.a_matrix_.value_ = {-8154000000, 0.09, -9860000000,   0.17, 7300000000,
+                           2,           4,    -617400000000, 9};
+    check(3, -198025000000);
+  }
+
+  SECTION("a bound without a rounding error keeps its fraction") {
+    // x0 is just below 352800000000 and 2 x0 = x1 is integer, so x2 has to be 0
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {std::nextafter(352800000000, 0), 800000000000, 1};
+    lp.integrality_ = {continuous, integer, integer};
+    lp.row_lower_ = {0, 705599999999};
+    lp.row_upper_ = {0, kHighsInf};
+    lp.a_matrix_.start_ = {0, 2, 4};
+    lp.a_matrix_.index_ = {0, 1, 1, 2};
+    lp.a_matrix_.value_ = {2, -1, 1, -1};
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getInfo().objective_function_value == 0);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

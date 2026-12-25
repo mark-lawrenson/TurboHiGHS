@@ -2598,16 +2598,15 @@ HPresolve::Result HPresolve::transformColumn(
     impliedRowBounds.remove(nonzero.index(), col, nonzero.value());
   impliedDualRowBounds.clear(col);
 
-  model->col_upper_[col] -= constant;
-  model->col_lower_[col] -= constant;
-  implColLower[col] -= constant;
-  implColUpper[col] -= constant;
-
-  double boundScale = 1.0 / scale;
-  model->col_lower_[col] *= boundScale;
-  model->col_upper_[col] *= boundScale;
-  implColLower[col] *= boundScale;
-  implColUpper[col] *= boundScale;
+  const double boundScale = 1.0 / scale;
+  auto transformBound = [&](double& bound) {
+    const double shifted = bound - constant;
+    bound = removeQuotientError(shifted * boundScale, shifted, scale);
+  };
+  transformBound(model->col_lower_[col]);
+  transformBound(model->col_upper_[col]);
+  transformBound(implColLower[col]);
+  transformBound(implColUpper[col]);
 
   if (scale < 0) {
     std::swap(model->col_lower_[col], model->col_upper_[col]);
@@ -2984,6 +2983,17 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                                               staycoef);
   }
 
+  const bool oppositeSign = std::signbit(substcoef) != std::signbit(staycoef);
+  auto stayNumerator = [&](double substBound) {
+    return rhs - static_cast<HighsCDouble>(substcoef) * substBound;
+  };
+  stayImplLower = removeQuotientError(
+      stayImplLower, stayNumerator(oppositeSign ? substLower : substUpper),
+      staycoef);
+  stayImplUpper = removeQuotientError(
+      stayImplUpper, stayNumerator(oppositeSign ? substUpper : substLower),
+      staycoef);
+
   // a small coefficient magnifies the rounding error of the side. it must not
   // round the bound of an integer column past an integer, or move that of any
   // column of a MIP past a feasible value
@@ -3130,6 +3140,13 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   }
   if (sr == SingletonRowResult::kPrimalInfeasible)
     return Result::kPrimalInfeasible;
+
+  if (lowerTightened)
+    lb = removeQuotientError(
+        lb, val > 0 ? model->row_lower_[row] : model->row_upper_[row], val);
+  if (upperTightened)
+    ub = removeQuotientError(
+        ub, val > 0 ? model->row_upper_[row] : model->row_lower_[row], val);
 
   // a small coefficient magnifies the rounding error of the side. it must not
   // move the bound of a continuous column of a MIP past a feasible value. the
@@ -5504,8 +5521,9 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
                                         boundCol, triplet.kval, boundColValue);
       if (residual == kHighsInf) return -std::copysign(kHighsInf, triplet.jval);
     }
-    double bound = static_cast<double>(
-        (static_cast<HighsCDouble>(rhs) - residual) / triplet.jval);
+    const HighsCDouble numerator = static_cast<HighsCDouble>(rhs) - residual;
+    double bound = removeQuotientError(
+        static_cast<double>(numerator / triplet.jval), numerator, triplet.jval);
     // round bounds on integer columns. implied bounds hold for every feasible
     // solution, so they are rounded with the primal feasibility tolerance. a
     // small coefficient magnifies the rounding error of the row, so an integer

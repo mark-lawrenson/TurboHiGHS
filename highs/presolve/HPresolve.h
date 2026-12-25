@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <list>
 #include <queue>
 #include <set>
@@ -672,6 +673,23 @@ class HPresolve {
 
   double relativeError(HighsInt pos) const {
     return pos == -1 ? kCoefficientError : Aerror[pos] / std::abs(Avalue[pos]);
+  }
+
+  // returns the bound num / den of a column without the rounding error of the
+  // division, if that error alone can keep it from being an integer. from 1e9
+  // on a few units in the last place are more than the feasibility tolerance,
+  // and rounding the bound of an integer column would cut the integer off. a
+  // bound that the division gives exactly keeps its fraction
+  double removeQuotientError(double bound, const HighsCDouble& num,
+                             double den) const {
+    const double integer = std::round(bound);
+    const double error = std::abs(bound - integer);
+    if (mipsolver == nullptr || !(error > primal_feastol) ||
+        error > std::min(0.25, 4 * std::numeric_limits<double>::epsilon() *
+                                   std::abs(bound)) ||
+        static_cast<HighsCDouble>(bound) * den - num == 0.0)
+      return bound;
+    return integer;
   }
 
   // whether the coefficient val of column col can be dropped from a row. the

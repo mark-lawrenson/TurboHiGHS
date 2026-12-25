@@ -11,6 +11,7 @@
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/MipTimer.h"
+#include "util/HighsIntegers.h"
 
 bool HighsImplications::computeImplications(HighsInt col, bool val) {
   HighsDomain& globaldomain = mipsolver.mipdata_->getDomain();
@@ -525,7 +526,12 @@ void HighsImplications::strengthenVarBound(VarBound& vbnd,
   bool loosened = false;
   auto round = [&](const HighsCDouble& bound) {
     const double value = static_cast<double>(multiplier * bound);
-    const double rounded = std::floor(value + mipsolver.mipdata_->feastol);
+    double rounded = std::floor(value + mipsolver.mipdata_->feastol);
+    // from 1e9 on the rounding error of a division can be more than the
+    // tolerance, and it must not cut off the integer that the bound allows
+    const double nearest = std::round(value);
+    if (HighsIntegers::isStorageError(nearest - value, value))
+      rounded = std::max(rounded, nearest);
     if (rounded > value + kHighsTiny * std::max(1.0, std::abs(value)))
       loosened = true;
     return multiplier * rounded;
