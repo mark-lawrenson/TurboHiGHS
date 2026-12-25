@@ -4574,6 +4574,37 @@ TEST_CASE("implied-bound-with-room-as-value", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("fixed-at-bound-with-larger-error", "[highs_test_mip_solver]") {
+  // min y + x0,  1.4 x0 >= 823.2,  0.1 x0 - 0.8888888888 z = 58.8
+  // 447671.8899 x1 + y >= 4434638.7413494,  1.4 x1 >= 13.8684
+  // x0 + 0.01 x1 <= 588.09906,  so x0 = 588, x1 = 9.906, y = 1 and z = 0
+  // The last row gives x1 an upper bound that is 1e-11 too small, and the third
+  // one a lower bound of 9.906, which was moved there. x1 counted with the
+  // error of the third row, and presolve called the model infeasible
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 5;
+  // z, y, x0, x1
+  lp.col_cost_ = {0, 1, 1, 0};
+  lp.col_lower_ = {0, 0, 565, 9};
+  lp.col_upper_ = {1, 1, 590, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {823.2, 58.8, 4434638.7413494, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 58.8, kHighsInf, -13.8684, 588.09906};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 6, 8};
+  lp.a_matrix_.index_ = {2, 0, 2, 1, 3, 3, 2, 3};
+  lp.a_matrix_.value_ = {1.4, -0.8888888888, 0.1, 1, 447671.8899, -1.4, 1,
+                         0.01};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.presolve() == HighsStatus::kOk);
+  REQUIRE(h.getModelPresolveStatus() != HighsPresolveStatus::kInfeasible);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
   // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
   // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152

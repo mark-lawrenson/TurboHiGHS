@@ -3392,7 +3392,12 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   postsolve_stack.singletonRow(row, col, val, lowerTightened, upperTightened);
 
   // just update bounds (and row activities). a new bound comes with the
-  // rounding error of the row
+  // rounding error of the row. but if it meets the other bound of the column,
+  // it can have been moved there. the right value is then off by the error of
+  // either
+  if (ub == lb && lowerTightened != upperTightened)
+    boundError = std::max(
+        boundError, lowerTightened ? errorAtUpper(col) : errorAtLower(col));
   if (lowerTightened)
     HPRESOLVE_CHECKED_CALL(changeColLower(col, lb, boundError));
   // update bounds, or remove as fixed column directly
