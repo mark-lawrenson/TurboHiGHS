@@ -2170,12 +2170,32 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   return rest;
 }
 
-HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double> multipliers,
+HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
                                            const bool ray) {
   std::vector<double> rest =
       repairMultipliers(lpsolver, proof_col_lower, proof_col_upper,
                         std::numeric_limits<double>::max(), ray, multipliers);
   return prove<HighsCDouble>(multipliers, ray, std::move(rest));
+}
+
+void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual) {
+  const HighsLp& lp = lpsolver.getLp();
+  HighsSolution& solution = const_cast<HighsSolution&>(lpsolver.getSolution());
+  for (HighsInt row = 0; row != lp.num_row_; ++row) {
+    // a proof leaves out a dual on an infinite side
+    const double side =
+        row_dual[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
+    const double dual = std::fabs(side) == kHighsInf ? 0.0 : row_dual[row];
+    const double change = solution.row_dual[row] - dual;
+    if (change == 0.0) continue;
+    solution.row_dual[row] = dual;
+    HighsInt len;
+    const HighsInt* inds;
+    const double* vals;
+    getRow(row, len, inds, vals);
+    for (HighsInt j = 0; j != len; ++j)
+      solution.col_dual[inds[j]] += change * vals[j];
+  }
 }
 
 double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
@@ -2187,10 +2207,11 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
   const double negligible = negligibleCharge(lp_objective);
   const HighsLpProof proof = prove<double>(solution.row_dual, false);
   double bound = proof.lowerBound(negligible);
-  if (bound >= lp_objective - tolerance) return lp_objective;
-  if (bound == -kHighsInf || proof.rounding > tolerance) {
-    bound = proveAgain(solution.row_dual, false).lowerBound(negligible);
-  }
+  std::vector<double> multipliers = solution.row_dual;
+  if (bound < lp_objective - tolerance &&
+      (bound == -kHighsInf || proof.rounding > tolerance))
+    bound = proveAgain(multipliers, false).lowerBound(negligible);
+  setRowDuals(multipliers);
   return bound >= lp_objective - tolerance ? lp_objective : bound;
 }
 
@@ -2203,10 +2224,9 @@ bool HighsLpRelaxation::limitProven() {
   if (proof.bound != -kHighsInf &&
       proof.lowerBound(negligible) + proof.rounding <= objective_limit)
     return false;
-  const bool proven =
-      proveAgain(solution.row_dual, false).lowerBound(negligible) >
-      objective_limit;
-  return proven;
+  std::vector<double> multipliers = solution.row_dual;
+  return proveAgain(multipliers, false).lowerBound(negligible) >
+         objective_limit;
 }
 
 bool HighsLpRelaxation::infeasibilityProven() {
@@ -2233,7 +2253,7 @@ bool HighsLpRelaxation::infeasibilityProven() {
     ray[row_ep.index[i]] = row_ep.array[row_ep.index[i]];
   const HighsLpProof proof = prove<double>(ray, true);
   if (provesInfeasible(proof, tolerance)) return true;
-  return provesInfeasible(proveAgain(std::move(ray), true), tolerance);
+  return provesInfeasible(proveAgain(ray, true), tolerance);
 }
 
 void HighsLpRelaxation::storeUnprovenRayCols() {

@@ -14433,6 +14433,41 @@ TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, 175786987);
 }
 
+TEST_CASE("reduced-costs-of-the-bound", "[highs_test_mip_solver]") {
+  // The LP of the root ends with a dual of 2e-6 on the last row, for a lower
+  // side that this row does not have. The bound left it out, the reduced costs
+  // didn't, and that is 1e-5 for x5. So reduced cost fixing raised its lower
+  // bound to 1, and -26 was returned. The optimum has x0 = 2, x2 = x4 = 1 and
+  // x3 = x5 = 0. HiGHS 1.16.1 returns -25 for most seeds.
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-7, 0, -7, 9, -6, -1};
+  lp.col_lower_ = {0, -kHighsInf, 0, 0, 0, 0};
+  lp.col_upper_ = {4, kHighsInf, 1, 1, 1, 5};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.row_lower_ = {23759998211.249996, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {23759998211.250004, 65119992649.25, -248.80125};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 7, 13};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {7920000000, 9,   37,  32560000000, 32560000000,
+                         3,          0.5, -57, -0.001,      -33,
+                         -5,         -40, 5};
+  for (HighsInt seed = 0; seed != 5; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 27) < 1e-4);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long

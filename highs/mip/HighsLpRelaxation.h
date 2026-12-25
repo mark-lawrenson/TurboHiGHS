@@ -177,7 +177,11 @@ class HighsLpRelaxation {
                      std::vector<double> rest = {}) const;
   // The same in extended precision and with repaired multipliers, after a proof
   // in doubles that is not enough
-  HighsLpProof proveAgain(std::vector<double> multipliers, bool ray);
+  HighsLpProof proveAgain(std::vector<double>& multipliers, bool ray);
+  // Gives the LP solution the row duals that its bound has been proven with,
+  // and the reduced costs that belong to them. Reduced cost fixing is only
+  // right if the bound and the reduced costs come from the same duals
+  void setRowDuals(const std::vector<double>& row_dual);
   mutable std::vector<double> proof_row_moves;  // for the current rows
   mutable int64_t proof_rows_version = -1;
   mutable std::vector<double> proof_col_lower;
