@@ -523,7 +523,8 @@ void HighsTransformedLp::setScreenTerms(HighsInt col) {
 
   if (range < mip.options_mip_->small_matrix_value) {
     kinds[0] = kinds[1] = ScreenKind::kContinuous;
-    terms[0] = terms[1] = ScreenTerm{std::min(lb, ub), 0.0, kHighsInf, 0.0};
+    terms[0] = ScreenTerm{std::min(lb, ub), 0.0, kHighsInf, 0.0};
+    terms[1] = ScreenTerm{std::max(lb, ub), 0.0, kHighsInf, 0.0};
     return;
   }
 
