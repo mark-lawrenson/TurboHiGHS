@@ -535,8 +535,23 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       }
     };
     computeRowAp(false);
-    row_ap.cleanup(
-        [eps](HighsInt, double val) { return std::fabs(val) <= eps; });
+    // The degenerate dual moves the row duals by a multiple of the row of the
+    // inverse. The bound then changes by this multiple times the entry of var,
+    // which is one, but for these errors: small entries, that are taken for
+    // zero, times the range of their columns, and entries of columns and rows
+    // that are not exactly at the bound that is meant, var among them
+    double error =
+        std::fabs(solution.col_value[var] -
+                  (sign > 0 ? lp.col_lower_[var] : lp.col_upper_[var]));
+    row_ap.cleanup([&](HighsInt col, double val) {
+      if (std::fabs(val) > eps) return false;
+      const double range = lp.col_upper_[col] - lp.col_lower_[col];
+      if (range < kHighsInf)
+        error += std::fabs(val) * range;
+      else if (std::fabs(val) > kHighsTiny)
+        error = kHighsInf;
+      return true;
+    });
 
     for (HighsInt iCol : row_ap.nonzeroinds) {
       if (iCol == var) continue;
@@ -548,15 +563,21 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
       double val = sign * row_ap.getValue(iCol);
       if (val > mipsolver.mipdata_->epsilon) {
-        if (solution.col_value[iCol] - lb > mipsolver.mipdata_->feastol) {
+        double distance = solution.col_value[iCol] - lb;
+        if (distance > mipsolver.mipdata_->feastol) {
           degenerateColDual = std::min(degenerateColDual, -dual / val);
           if (degenerateColDual < threshold) break;
+          distance = ub - solution.col_value[iCol];
         }
+        error += val * std::fabs(distance);
       } else if (val < -mipsolver.mipdata_->epsilon) {
-        if (ub - solution.col_value[iCol] > mipsolver.mipdata_->feastol) {
+        double distance = ub - solution.col_value[iCol];
+        if (distance > mipsolver.mipdata_->feastol) {
           degenerateColDual = std::min(degenerateColDual, -dual / val);
           if (degenerateColDual < threshold) break;
+          distance = solution.col_value[iCol] - lb;
         }
+        error -= val * std::fabs(distance);
       }
     }
 
@@ -623,7 +644,25 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       continue;
     }
 
-    solution.col_dual[var] = sign * double(degenerateColDual);
+    // The errors of the rows. At a basis that is nearly singular the row of the
+    // inverse can be off by any amount, or large
+    error += std::fabs(1.0 - row_ap.getValue(var));
+    for (HighsInt i = 0; i < row_ep.count; ++i) {
+      const HighsInt iRow = row_ep.index[i];
+      const double val = std::fabs(row_ep.array[iRow]);
+      if (val == 0) continue;
+      // Every row with an entry is at a side
+      const double value = solution.row_value[iRow];
+      error += val * (std::min(std::fabs(value - lp.row_lower_[iRow]),
+                               std::fabs(lp.row_upper_[iRow] - value)) +
+                      rowRoundingError(iRow, globaldom));
+    }
+    // All of it is in units of var. If var, which is integral, leaves its bound
+    // by d >= 1, then the bound rises by the dual times d - error, and so by at
+    // least the dual times 1 - error for each unit
+    if (!(error < 1.0)) continue;
+
+    solution.col_dual[var] = sign * double(degenerateColDual * (1.0 - error));
   }
 }
 
