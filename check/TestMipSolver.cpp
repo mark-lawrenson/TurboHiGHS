@@ -4847,6 +4847,88 @@ TEST_CASE("singleton-row-with-side-error-above-a-unit",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("large-terms-that-cancel", "[highs_test_mip_solver]") {
+  // Only small coefficients are left in a row once its large terms cancel. The
+  // rounding error of the large ones stays, and a small coefficient magnifies
+  // it. Presolve looked for that error in the sides and the activity of the
+  // row, which are small
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // min 0,  -220000.000003 x + 0.000003 y + 2 w = 0,  2 z + 9 w >= 990010
+  // x = 1, y = 1, z = 5 and w = 110000 is feasible. HiGHS returned infeasible:
+  // the first row gives y >= 1.000005 as doubles
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  // x, y, z, w
+  lp.col_cost_.assign(4, 0);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {1, 1, 6, 110000};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {0, 990010};
+  lp.row_upper_ = {0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 3, 2, 3};
+  lp.a_matrix_.value_ = {-220000.000003, 0.000003, 2, 2, 9};
+  checkOptimum(lp, kHighsOnString, 0);
+
+  // min 6 z,  5.68e-9 x + 4 z = 54.528,  9.6e9 y - x >= 0
+  // The optimum is 0, with x = 9.6e9 and y = 1. In terms of y and z the second
+  // row is 9.6e9 y + 4 / 5.68e-9 z >= 9.6e9, and y = 1 misses it by a rounding
+  // error. HiGHS returned 6
+  lp.num_col_ = 3;
+  // x, y, z
+  lp.col_cost_ = {0, 0, 6};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {9.6e9, 1, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {54.528, 0};
+  lp.row_upper_ = {54.528, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 2, 0, 1};
+  lp.a_matrix_.value_ = {5.68e-9, 4, -1, 9.6e9};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("coefficient-left-by-substitution", "[highs_test_mip_solver]") {
+  // A substitution would leave a coefficient that is the small difference of two
+  // large ones, with their rounding error. The row that is left has another
+  // coefficient of that size, so the error took the bound of its column past an
+  // integer. Presolve must not do such a substitution
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.num_row_ = 1;
+
+  // min -2 x,  1500000.000001 x - 0.000001 y - 2 z = 0
+  // The optimum is -2, with x = 1, y = 1 and z = 750000. It was 0. Probing finds
+  // that z is a multiple of x
+  lp.num_col_ = 3;
+  lp.col_cost_ = {-2, 0, 0};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {1, 1, 800000};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {0};
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {1500000.000001, -0.000001, -2};
+  checkOptimumOfPresolve(lp, -2);
+
+  // min -z,  3 y - 276270 z = 0,  0.000004 x - 4 y + 368360.000004 z = 0.000004
+  // The optimum is -1, with x = 0, y = 92090 and z = 1. It was 0. Here the first
+  // row gives the substitution of y
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, -1};
+  lp.col_upper_ = {1, 400000, 1};
+  lp.row_lower_ = {0, 0.000004};
+  lp.row_upper_ = {0, 0.000004};
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {3, -276270, 0.000004, -4, 368360.000004};
+  checkOptimumOfPresolve(lp, -1);
+}
+
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   // min 7 b + 3 c
   //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12
@@ -8528,16 +8610,36 @@ TEST_CASE("mip-objective-beyond-largest-double", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
+  // min -c,  -0.00005 a - 7 c - d = -900000284
+  // -0.03 a + 0.008 b - 0.001 c - d = -900002400.04
+  // a <= 1e6,  b <= 5,  c <= 100,  all integer,  d free
+  // The optimum is -40, with a = 80000, b = 0 and d = 9e8. Presolve substitutes
+  // d, which leaves a row whose side has the rounding error of the old ones, and
+  // whose coefficients are small. The search then found no solution, and HiGHS
+  // returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, -1, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf};
+  lp.col_upper_ = {1e6, 5, 100, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-900000284, -900002400.04};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-0.00005, -7, -1, -0.03, 0.008, -0.001, -1};
+  checkOptimumOfPresolve(lp, -40, true);
+
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
   // -1.34991 a + 3.00005 b - 29.99996 c - 3.375 d = -15298698.04805
   // a = 326, b = 1, c = 509939, d = 33 is feasible, and b, c and d are integer.
-  // Presolve leaves a row whose side has the rounding error of the old ones,
-  // and whose coefficients are small. Simplex found the root LP infeasible,
-  // because one column had to miss its bound by more than the tolerance, and
-  // HiGHS returned that
-  HighsLp lp;
-  lp.num_col_ = 4;
+  // Simplex found the root LP infeasible after presolve, because one column had
+  // to miss its bound by more than the tolerance, and HiGHS returned that. Now
+  // presolve keeps the rows, and the first solve finds the solution
   lp.num_row_ = 3;
   lp.col_cost_.assign(4, 0);
   lp.col_lower_.assign(4, 0);
@@ -8546,12 +8648,11 @@ TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   lp.integrality_[0] = HighsVarType::kContinuous;
   lp.row_lower_ = {-10199145.65, -10198852.25, -15298698.04805};
   lp.row_upper_ = lp.row_lower_;
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 4, 7, 11};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3};
   lp.a_matrix_.value_ = {-0.9,  2,        -20,     -2.25,     2,     -20,
                          -2.25, -1.34991, 3.00005, -29.99996, -3.375};
-  checkOptimumOfPresolve(lp, 0, true);
+  checkOptimumOfPresolve(lp, 0);
 }
 
 TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",

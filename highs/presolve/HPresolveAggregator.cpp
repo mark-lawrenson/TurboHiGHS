@@ -100,6 +100,10 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
     // we always do the substitution since the fillin can never be problematic
     if (rowsize[row] == 2 || colsize[col] == 2) {
       storeRow(row);
+      if (!substitutionIsAccurate(row, col)) {
+        substitutionOpportunities[i].first = -1;
+        continue;
+      }
       substituteFreeCol(postsolve_stack, row, col, true);
       substitutionOpportunities[i].first = -1;
       HPRESOLVE_CHECKED_CALL(removeRowSingletons(postsolve_stack));
@@ -138,6 +142,10 @@ HPresolve::Result HPresolve::aggregator(HighsPostsolveStack& postsolve_stack) {
     }
 
     nfail = 0;
+    if (!substitutionIsAccurate(row, col)) {
+      substitutionOpportunities[i].first = -1;
+      continue;
+    }
     substituteFreeCol(postsolve_stack, row, col, true);
     substitutionOpportunities[i].first = -1;
     HPRESOLVE_CHECKED_CALL(removeRowSingletons(postsolve_stack));
@@ -325,6 +333,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
     if (row == colrow) continue;
 
     assert(findNonzero(colrow, col) != -1);
+    passOnCoefficientError(colpos, rhs * substrowscale);
 
     // cancels out and bounds of dual row for this column do not need to be
     // updated

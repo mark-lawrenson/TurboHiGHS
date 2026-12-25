@@ -46,7 +46,7 @@ void HPresolve::extractVarBounds(HighsInt row) {
   // return if there is no binary variable
   if (binCol == -1) return;
 
-  const double rowError = sideError(row);
+  const double rowError = std::max(sideError(row), termError(row));
 
   for (const auto& nonzero : getRowVector(row)) {
     // skip fixed variables

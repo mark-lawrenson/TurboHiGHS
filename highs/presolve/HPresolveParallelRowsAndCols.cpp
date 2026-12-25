@@ -9,6 +9,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HPresolve.h"
 #include "presolve/HPresolveUtils.h"
+#include "util/HighsIntegers.h"
 
 namespace presolve {
 
@@ -102,6 +103,16 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
   // bound of an integer column past an integer, so allow only rounding errors
   const double maxMiss =
       mipsolver == nullptr ? options->small_matrix_value : kHighsTiny;
+
+  // whether two coefficients that differ by diff can be taken as equal. a
+  // difference within their rounding errors still counts over the range of the
+  // column, unless it comes from storing them
+  auto isEqual = [&](double diff, double coef, HighsInt col, double error) {
+    return isCancelled(diff, col, error, maxMiss) &&
+           (mipsolver == nullptr || diff == 0.0 ||
+            HighsIntegers::isStorageError(diff, coef) ||
+            isAccurate(col, 0.0, std::abs(diff)));
+  };
 
   const bool debug_report = false;
   for (HighsInt i = 0; i != model->num_col_; ++i) {
@@ -359,15 +370,14 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         parallel = duplicateColRowPos != -1;
         if (!parallel) break;
 
-        parallel = isCancelled(
+        parallel = isEqual(
             static_cast<double>(Avalue[duplicateColRowPos] -
                                 static_cast<HighsCDouble>(colScale) *
                                     Avalue[coliter]),
-            duplicateCol,
+            Avalue[duplicateColRowPos], duplicateCol,
             Aerror[duplicateColRowPos] +
                 std::abs(colScale) *
-                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError),
-            maxMiss);
+                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError));
         if (!parallel) break;
       }
 
@@ -588,15 +598,14 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         parallel = nzPos != -1;
         if (!parallel) break;
 
-        parallel = isCancelled(
+        parallel = isEqual(
             static_cast<double>(Avalue[nzPos] -
                                 static_cast<HighsCDouble>(rowScale) *
                                     Avalue[rowiter]),
-            Acol[rowiter],
+            Avalue[nzPos], Acol[rowiter],
             Aerror[nzPos] +
                 std::abs(rowScale) *
-                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError),
-            maxMiss);
+                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError));
         if (!parallel) break;
       }
       if (!parallel) continue;

@@ -214,7 +214,7 @@ HPresolve::Result HPresolve::prepareProbing(
   }
 
   // prepare for domain propagation
-  mipsolver->mipdata_->rowMagnitude = rowMagnitude;
+  mipsolver->mipdata_->rowMagnitude = rowMagnitudeWithTerms();
   mipsolver->mipdata_->setupDomainPropagation();
 
   domain.propagate();
@@ -363,6 +363,10 @@ HPresolve::Result HPresolve::applyConflictGraphSubstitutions(
     // in finaliseProbing, keep the fixing of a fixed substituted column, which
     // is removed by the fixed-column loop after the substitutions
     if (domain != nullptr && domain->isFixed(substitution.substcol)) continue;
+    // the rows that imply the substitution stay in the model
+    if (!substitutionIsAccurate(substitution.substcol, substitution.staycol,
+                                substitution.offset, substitution.scale))
+      continue;
 
     ++numDelCol;
 

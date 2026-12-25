@@ -147,6 +147,8 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
         // substitute variable
         double offset = otherColBound;
         double scale = colBound - otherColBound;
+        if (!substitutionIsAccurate(col, rowNz.index(), offset, scale))
+          continue;
         postsolve_stack.doubletonEquation(
             -1, col, rowNz.index(), 1.0, -scale, offset, model->col_lower_[col],
             model->col_upper_[col], 0.0, false, false,

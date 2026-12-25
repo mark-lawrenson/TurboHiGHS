@@ -157,7 +157,8 @@ HPresolve::Result HPresolve::strengthenInequalities(
 
     // bound on the rounding error of maxviolation. a small difference of large
     // values has the error of the large ones
-    const double error = kHighsTiny * std::max(1.0, magnitude);
+    const double error =
+        std::max(kHighsTiny * std::max(1.0, magnitude), termError(row));
     const double smallVal =
         std::max({100 * primal_feastol,
                   primal_feastol * static_cast<double>(maxviolation), error});
@@ -288,7 +289,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
                                     : model->col_upper_[col]});
     }
 
-    if (replaceNonzeros(row, scale > 0, changes))
+    if (replaceNonzeros(
+            row, scale > 0, changes,
+            std::max(rowMagnitude[row] == 0.0
+                         ? 0.0
+                         : kHighsTiny * std::max(1.0, magnitude),
+                     termError(row))))
       num_strengthened += indices.size();
   }
 

@@ -230,7 +230,9 @@ class HPresolve {
   bool checkUpdateColImpliedBounds(HighsInt row, double* rowLower = nullptr,
                                    double* rowUpper = nullptr) const;
 
-  Result updateColImpliedBounds(HighsInt row, HighsInt col, double val);
+  // rowTermError is termError(row), or negative if it is not known yet
+  Result updateColImpliedBounds(HighsInt row, HighsInt col, double val,
+                                double& rowTermError);
 
   Result updateColImpliedBounds(HighsInt row);
 
@@ -270,6 +272,11 @@ class HPresolve {
   void addToRowUpper(HighsInt row, const HighsCDouble& delta);
 
   bool rowCoefficientsIntegral(HighsInt row, double scale) const;
+
+  // whether the row still holds if val * scale is rounded to an integer. a miss
+  // of the row counts 1 / factor times
+  bool roundingIsAccurate(HighsInt col, double val, double scale,
+                          double factor = 1.0) const;
 
   bool isBinary(HighsInt col) const;
 
@@ -524,6 +531,53 @@ class HPresolve {
     return kHighsTiny * std::max(1.0, sideMagnitude(row));
   }
 
+  // whether the coefficient at pos has a larger error than one of the model,
+  // because it is what is left of others
+  bool isInexact(HighsInt pos) const {
+    return Aerror[pos] > 2.0 * kCoefficientError * std::abs(Avalue[pos]);
+  }
+
+  // whether a reduction may leave the coefficient val in a column, given the
+  // error that it has at most. each later reduction reads it as exact. so it
+  // must be known about as well as a coefficient of the model, or its error
+  // must not count over the bounds of the column. else the reduction isn't done
+  bool isAccurate(HighsInt col, double val, double error) const;
+
+  // whether the coefficient stays accurate if val is added to it
+  bool staysAccurate(HighsInt row, HighsInt col, double val, double error);
+
+  // relative error of the factor in substcol = scale * staycol + offset. row is
+  // the equation that it comes from, or -1 if the bounds of substcol are the
+  // values of the two sides
+  double substitutionError(HighsInt substcol, HighsInt staycol, double offset,
+                           double scale, HighsInt row = -1);
+
+  // whether the substitution leaves accurate coefficients only
+  bool substitutionIsAccurate(HighsInt substcol, HighsInt staycol,
+                              double offset, double scale, HighsInt row = -1);
+
+  // the same for a free column that is substituted by the stored row
+  bool substitutionIsAccurate(HighsInt row, HighsInt col);
+
+  // a term of a row moves to its sides, with the error of the coefficient
+  void passOnCoefficientError(HighsInt pos, double value) {
+    if (isInexact(pos))
+      increaseRowMagnitude(Arow[pos], Aerror[pos] * value / kHighsTiny);
+  }
+
+  // largest value of a column that is known, or zero. as long as a column has
+  // no bound, a row that holds it can only give this column one
+  double largestValue(HighsInt col) const;
+
+  // bound on the rounding error of the terms of a row: the error of a
+  // coefficient counts over the bounds of its column. if large terms cancel,
+  // then neither the sides nor the activity of the row show it
+  double termError(HighsInt row) const;
+
+  // the error that a row has, for the domain propagation and the cuts. they
+  // know the values of the matrix, but not the errors of its coefficients
+  std::vector<double> rowMagnitudeWithTerms() const;
+
   // how far a row may miss its sides: the feasibility tolerance, or the
   // rounding error of the sides if that is larger
   double rowTolerance(HighsInt row) const {
@@ -636,8 +690,9 @@ class HPresolve {
     double val;
     double colBound;
   };
+  // error is that of the new values, in addition to that of storing them.
   bool replaceNonzeros(HighsInt row, bool isUpper,
-                       const std::vector<NonzeroChange>& changes);
+                       const std::vector<NonzeroChange>& changes, double error);
 
   bool addToMatrix(HighsPostsolveStack& postsolve_stack,
                    const std::vector<double>& row_lower,

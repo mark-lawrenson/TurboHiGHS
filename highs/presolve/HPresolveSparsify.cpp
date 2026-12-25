@@ -72,6 +72,16 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     return false;
   };
 
+  auto losesAccuracy = [&](HighsInt row, double scale) {
+    return mipsolver != nullptr &&
+           std::any_of(rowpositions.begin(), rowpositions.end(),
+                       [&](HighsInt eqPos) {
+                         return !staysAccurate(row, Acol[eqPos],
+                                               scale * Avalue[eqPos],
+                                               std::abs(scale) * Aerror[eqPos]);
+                       });
+  };
+
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
   for (HighsInt eqrow : tmpEquations) {
     if (rowDeleted[eqrow]) continue;
@@ -276,7 +286,9 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
         std::remove_if(sparsifyRows.begin(), sparsifyRows.end(),
                        [&](const HighsPostsolveStack::Nonzero& sparsifyRow) {
                          return magnifiesSideError(eqrow, sparsifyRow.index,
-                                                   sparsifyRow.value);
+                                                   sparsifyRow.value) ||
+                                losesAccuracy(sparsifyRow.index,
+                                              sparsifyRow.value);
                        }),
         sparsifyRows.end());
     if (sparsifyRows.empty()) continue;
