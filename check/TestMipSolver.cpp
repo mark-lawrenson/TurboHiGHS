@@ -11833,6 +11833,33 @@ TEST_CASE("clique-of-row-with-large-term", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -1938000000004.1, false, 1e3);
 }
 
+TEST_CASE("root-lp-doubleton-equation-rounding", "[highs_test_mip_solver]") {
+  // The only solution is x2 = 1, x3 = 15324. Subtracting multiples of the first
+  // row leaves coefficients of 2.6e-5 in the others, and sides of 1e-9 that are
+  // rounding errors. The presolve of the root LP took such a row for a proof
+  // that the model is infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 4, -6.6, -150, 2};
+  lp.col_lower_ = {0, 0, 0, 13709, 0};
+  lp.col_upper_ = {1, 1, 1, 24718, 1};
+  lp.row_lower_ = {13709, -6854500, -12338099.999973999};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 15};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {-1833, -6349, -1615, 1, -1212,
+                         // second row
+                         916500.00002599997, 3174500.0000260002, 807500,
+                         -500.00000000000006, 606000.00002599997,
+                         // third row
+                         1649699.999974, 5714100, 1453500.000026,
+                         -900.00000000000011, 1090800};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  checkOptimumOfPresolve(lp, -2298606.6);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

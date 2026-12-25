@@ -3010,9 +3010,20 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     const double tolerance = std::max(primal_feastol, stayError);
     stayImplLower = std::ceil(stayImplLower - tolerance);
     stayImplUpper = std::floor(stayImplUpper + tolerance);
-  } else if (mipsolver != nullptr && stayError > primal_feastol) {
-    stayImplLower -= stayError;
-    stayImplUpper += stayError;
+  } else if (mipsolver != nullptr) {
+    if (stayError > primal_feastol) {
+      stayImplLower -= stayError;
+      stayImplUpper += stayError;
+    }
+  } else {
+    // an LP uses the bounds as they are, but one that crosses the other bound
+    // of the column by no more than that error doesn't prove infeasibility
+    if (stayImplLower > oldStayUpper + primal_feastol &&
+        stayImplLower <= oldStayUpper + stayError)
+      stayImplLower = oldStayUpper;
+    if (stayImplUpper < oldStayLower - primal_feastol &&
+        stayImplUpper >= oldStayLower - stayError)
+      stayImplUpper = oldStayLower;
   }
 
   // in a MIP, a bound can count as infinite by now. pass it on as such, as when
