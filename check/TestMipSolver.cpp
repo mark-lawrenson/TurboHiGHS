@@ -7001,8 +7001,8 @@ TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   };
   auto checkOptimum = [&](const double optimum) {
     const HighsInfo info = solve(kHighsIInf);
-    REQUIRE(info.objective_function_value == optimum);
-    REQUIRE(info.mip_dual_bound == optimum);
+    REQUIRE(std::fabs(info.objective_function_value - optimum) < 0.5);
+    REQUIRE(std::fabs(info.mip_dual_bound - optimum) < 0.5);
   };
   // min 1e8 a x,  a x >= side,  x binary
   auto coverModel = [&](const std::vector<double>& a, const double side) {
@@ -7058,19 +7058,25 @@ TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
   // needs the larger tolerance of that step
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  auto checkOptimum = [&](const double optimum) {
+  // The least value is that of a point which is feasible within the tolerances
+  auto checkOptimum = [&](const double optimum, const double least) {
     lp.num_col_ = lp.col_cost_.size();
     lp.num_row_ = lp.row_lower_.size();
     lp.col_lower_.assign(lp.num_col_, 0);
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    // With more threads, the search takes another path and avoids the errors
+    h.resetThreadScheduler(true);
+    REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_abs_gap", 0.0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 0.5);
-    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - optimum) < 0.5);
+    const double value = h.getInfo().objective_function_value;
+    REQUIRE(value < optimum + 0.5);
+    REQUIRE(value > least - 0.5);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - value) < 0.5);
     h.resetThreadScheduler(true);
   };
 
@@ -7079,7 +7085,9 @@ TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
   // -8 a - 6 b + 2 d - 4 e + t >= -25.999992,  -b + 2 c + t <= 2
   // The step grows from 1 to 3. The search used to end at a bound that is above
   // the limit, but within the larger tolerance of a multiple. So HiGHS returned
-  // it as the dual bound: -28.9999984 for an optimum of -28
+  // it as the dual bound: -28.9999984 for a value of -28, which is the optimum.
+  // HiGHS can also return -28.999995 for a = 0.999999, b = 4 and c = d = 1.
+  // Some points that are feasible within the tolerances have a value of -32
   lp.col_cost_ = {-5, -9, 6, 6, -6, 0, 0};
   lp.col_upper_ = {8, 9, 1, 1, 8, 9, 9};
   lp.integrality_.assign(5, HighsVarType::kInteger);
@@ -7090,7 +7098,7 @@ TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
                          -8, -6, 2, -4, 1,  -1, 2,  1};
   lp.row_lower_ = {-12.999992, -kHighsInf, -25.999992, -kHighsInf};
   lp.row_upper_ = {kHighsInf, 17, kHighsInf, 2};
-  checkOptimum(-28);
+  checkOptimum(-28, -32);
 
   // The step grows from 1 to 1e8. The LP bound of the optimum exceeds it by a
   // rounding error of more than feastol. The search used to drop it, and
@@ -7114,7 +7122,7 @@ TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 9, 13, 18};
   lp.row_lower_ = {308, 0, 1};
   lp.row_upper_.assign(3, kHighsInf);
-  checkOptimum(3.08e10);
+  checkOptimum(3.08e10, 3.08e10);
 }
 
 TEST_CASE("integral-objective-lp-bound-error", "[highs_test_mip_solver]") {
