@@ -11305,6 +11305,29 @@ TEST_CASE("dropped-term-of-large-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("implied-integer-of-decimal-side", "[highs_test_mip_solver]") {
+  // The second equation is 20 x0 + 22 x1 + 5e-7 x3 = 9614631382.0000002, and
+  // x3 = 0.4 at the optimum. The side has no .0000002 as a double, so presolve
+  // took x3 for a multiple of 2e6 and fixed it at 0. Then the model looked
+  // infeasible. Points within the tolerances reach -480796686
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-1, -1, 2, -5, 0};
+  lp.col_lower_ = {-1e9, -651151, 0, 0, 0};
+  lp.col_upper_ = {1e9, -651146, 3, 1, 38};
+  lp.row_lower_ = {-28.88686978, 5873663579.68, 9614631382.0000002, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 5873663579.68, 9614631382.0000002, 1278.752167};
+  lp.a_matrix_.start_ = {0, 4, 5, 7, 9, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 2, 0, 3, 1, 2, 1, 3};
+  lp.a_matrix_.value_ = {-6e-8, 12.2, 20,   -1e-6, 22, 1e-7,
+                         880,   42.7, 5e-7, 18.3,  720};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  checkOptimumOfPresolve(lp, -480796684, false, 2.5);
+}
+
 TEST_CASE("unbounded-without-dropped-bound", "[highs_test_mip_solver]") {
   // Presolve gives y a bound of at least 1e20, which counts as infinite. The LP
   // of the reduced model then has a ray, and the solver ended with kUnbounded
