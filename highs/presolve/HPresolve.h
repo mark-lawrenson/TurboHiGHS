@@ -765,7 +765,9 @@ class HPresolve {
   // that dropping the term does not cut off a point. The row would be too tight
   // by at most small_matrix_value, but if it holds another coefficient of that
   // size, an integer column can have to move by one to make up for it
-  void relaxRowForTerm(HighsInt row, HighsInt col, double val, double error);
+  // An equation keeps equal sides, unless relax_equation is set
+  void relaxRowForTerm(HighsInt row, HighsInt col, double val, double error,
+                       bool relax_equation = false);
 
   void addToMatrix(const HighsInt row, const HighsInt col, const double val) {
     addToMatrix(row, col, val, kCoefficientError * std::abs(val));

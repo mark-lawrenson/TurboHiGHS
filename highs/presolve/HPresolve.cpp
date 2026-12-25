@@ -1652,7 +1652,7 @@ bool HPresolve::isCancelled(double val, HighsInt col, double error,
 }
 
 void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
-                                double error) {
+                                double error, bool relax_equation) {
   // Without integer columns a miss of small_matrix_value stays that small
   if (mipsolver == nullptr || val == 0.0) return;
   const double atLower = val * model->col_lower_[col];
@@ -1664,7 +1664,7 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
   // term would make it a ranged row. Such terms count as an error of the sides,
   // and add up. error is a multiple of the rounding error that val can have. A
   // small part of it covers that
-  if (std::abs(val) <= error || isEquation(row)) {
+  if (std::abs(val) <= error || (isEquation(row) && !relax_equation)) {
     const double term = std::max(std::abs(atLower), std::abs(atUpper)) *
                         (1.0 + 0.05 * error / std::abs(val));
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
@@ -5140,20 +5140,38 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral. also remove the smallest values if their terms stay within the
-  // feasibility tolerance, and count what the rows then miss
-  if (mipsolver != nullptr)
+  // integral. also remove the smallest values if all that a row loses stays
+  // within the feasibility tolerance, because a solution can miss the row by
+  // that. a restart doesn't know what its rows have lost, so it keeps the rest.
+  // the sides are relaxed for the terms, and that can make an equation a ranged
+  // row. the LP or a cut would take the sides of an equation as they are and
+  // divide the miss by another small coefficient
+  if (mipsolver != nullptr) {
+    std::vector<double> loss(model->num_row_, 0.0);
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
+      const double size = std::abs(Avalue[pos]);
+      if (size > options->small_matrix_value) continue;
       const HighsInt row = Arow[pos];
       const HighsInt col = Acol[pos];
+      const double miss =
+          size * (model->col_upper_[col] - model->col_lower_[col]) +
+          std::min(sideError(row), 0.1 * primal_feastol);
       if (!isCancelled(Avalue[pos], row, col, 0.0) &&
-          (std::abs(Avalue[pos]) > kDefaultMipSmallMatrixValue ||
-           !isCancelled(Avalue[pos], col, 0.0, primal_feastol)))
+          (size > kDefaultMipSmallMatrixValue ||
+           mipsolver->mipdata_->numRestarts != 0 ||
+           !isCancelled(Avalue[pos], col, 0.0, primal_feastol) ||
+           loss[row] + miss > primal_feastol))
         continue;
-      relaxRowForTerm(row, col, Avalue[pos], 0.0);
+      loss[row] += miss;
+      relaxRowForTerm(row, col, Avalue[pos], 0.0, true);
       unlink(pos);
+      if (!isEquation(row) && eqiters[row] != equations.end()) {
+        equations.erase(eqiters[row]);
+        eqiters[row] = equations.end();
+      }
       reinsertEquation(row);
     }
+  }
 
   // initialize substitution opportunities
   analysis_.presolveTimerStart(kPresolveClockSetupSubstitutionOpportunities);

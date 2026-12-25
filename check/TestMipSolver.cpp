@@ -12759,6 +12759,167 @@ TEST_CASE("small-coefficient-of-unbounded-column", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("small-terms-of-equations", "[highs_test_mip_solver]") {
+  // The term of the last coefficient of each model is within the feasibility
+  // tolerance, so presolve drops it, also if it is off. The equation used to
+  // keep its sides then. The LP divided the miss by the other small coefficient
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // 2e-10 x = 0,  2e-10 x + 2e-13 y = 1.5e-7,  and an integer column in no row
+  // y = 750000 is feasible. Without y, x had to be 750, and the model ended as
+  // infeasible
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1500, 1500000, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {0, 1.5e-7};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 1, 3};
+  lp.a_matrix_.index_ = {0, 0, 1};
+  lp.a_matrix_.value_ = {2e-10, 2e-10, 2e-13};
+  checkOptimumOfPresolve(lp, 0);
+
+  // min b,  2 b + 3e-10 x - 1e-12 y = 1.9999994,  b binary
+  // The solutions have b = 1. Without y, x had to be -2000, and the model ended
+  // as infeasible
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_upper_ = {1, 8000, 600000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {1.9999994};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {2, 3e-10, -1e-12};
+  checkOptimumOfPresolve(lp, 1);
+
+  // min b,  3e-10 x + 5e-13 y = 3.5e-7,  x <= 400000 b,  b binary
+  // The optimum is 0, with y = 700000. Without y, x had to be 1167, and the
+  // model ended at 1
+  lp.num_row_ = 2;
+  lp.col_upper_ = {1, 400000, 1400000};
+  lp.row_lower_ = {3.5e-7, -kHighsInf};
+  lp.row_upper_ = {3.5e-7, 0};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {1, 2, 0, 1};
+  lp.a_matrix_.value_ = {3e-10, 5e-13, -400000, 1};
+  checkOptimumOfPresolve(lp, 0);
+
+  // min b,  2 b + 3e-10 x - 1e-12 (y1 + y2 + y3) = 1.9999976,  y <= 800000
+  // The solutions have b = 1 and all y at their upper bounds. Without the three
+  // terms, a solution could miss the equation by 2.4e-6. So presolve drops only
+  // one. If it is on, other steps add to the miss, and the MIP is solved again
+  lp.num_col_ = 5;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 8000, 800000, 800000, 800000};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {1.9999976};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {2, 3e-10, -1e-12, -1e-12, -1e-12};
+  checkOptimum(lp, kHighsOffString, 1);
+}
+
+namespace {
+// appends binary columns that are only in equations of their own
+void addBinaryEquations(HighsLp& lp, const std::vector<double>& costs,
+                        const std::vector<std::vector<double>>& rows,
+                        const std::vector<double>& sides) {
+  for (const std::vector<double>& row : rows) {
+    for (size_t i = 0; i != row.size(); ++i) {
+      lp.a_matrix_.index_.push_back(lp.num_col_ + static_cast<HighsInt>(i));
+      lp.a_matrix_.value_.push_back(row[i]);
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+  }
+  lp.row_lower_.insert(lp.row_lower_.end(), sides.begin(), sides.end());
+  lp.row_upper_.insert(lp.row_upper_.end(), sides.begin(), sides.end());
+  lp.num_row_ += static_cast<HighsInt>(rows.size());
+  for (const double cost : costs) {
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(1);
+    lp.integrality_.push_back(HighsVarType::kInteger);
+  }
+  lp.num_col_ += static_cast<HighsInt>(costs.size());
+}
+}  // namespace
+
+TEST_CASE("small-term-in-scaled-row", "[highs_test_mip_solver]") {
+  // 1e-12 x0 + 50 x2 + 3e-12 s x3 = 1e-12 s,  x2 = 0,  0 <= x0 <= s integer
+  // x0 = s and x3 = 0 are feasible. Presolve drops the term of x0, also if it
+  // is off, and the equation used to keep its sides. Then x3 had to be 1 / 3,
+  // but 2.32 / s x0 + 30000 x2 + 30 x3 <= 4.02 allows only 0.134. The path
+  // separator scaled the equation by 4.7e8 and cut off every solution. If s is
+  // 1, then the term of x3 is dropped as well now. If s is 1000, it stays
+  for (const double s : {1.0, 1000.0}) {
+    HighsLp lp;
+    lp.num_col_ = 4;
+    lp.num_row_ = 4;
+    lp.col_cost_ = {-1 / s, 3, 0, 4};
+    lp.col_lower_ = {0, 0, 0, 0};
+    lp.col_upper_ = {s, 4, 11, 1};
+    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                       HighsVarType::kContinuous, HighsVarType::kContinuous};
+    lp.row_lower_ = {1e-12 * s, 21, -kHighsInf, 0};
+    lp.row_upper_ = {1e-12 * s, kHighsInf, 4.02, 0};
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 3, 5, 8, 9};
+    lp.a_matrix_.index_ = {0, 2, 3, 1, 3, 0, 2, 3, 2};
+    lp.a_matrix_.value_ = {1e-12,    50,    3e-12 * s, 7,     380000,
+                           2.32 / s, 30000, 30,        139000};
+    addBinaryEquations(
+        lp, {-2, 5, 0, -3, 8, -5, 0, 7, 5, -1, 5, -1, 7},
+        {{54, 20, 45, 64, 35, 38, 86, 94, 97, 34, 89, 67, 52},
+         {14, 89, 30, 75, 60, 72, 36, 57, 72, 97, 73, 24, 12}},
+        {577, 533});
+    // The binaries cost 23. If the first row holds exactly, then x1 = 3 for
+    // s = 1, and x0 = 999 for s = 1000. Within the tolerance, x0 = s and
+    // x3 = 21 / 380000
+    checkOptimumWithinTolerance(lp, s == 1.0 ? 31 : 22.0023333,
+                                22 + 84.0 / 380000);
+  }
+}
+
+TEST_CASE("small-term-within-error-of-side", "[highs_test_mip_solver]") {
+  // min -x0 + x1,  8e-11 x1 + 4e-10 x2 + 3300 x3 = 46199.99999999208,
+  // 0.03 x0 + 0.04 x1 + 36.7 x2 = -734.02,  x2 >= -20,  x3 <= 14
+  // The solution is x0 = -2, x1 = 1, x2 = -20 and x3 = 14. The term of x1 is
+  // below the bound on the rounding error of the side, so presolve drops it.
+  // The side still tells x1 = 0 from x1 = 1, and without room for the term the
+  // path separator cut off every solution
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, 1, 0, 0};
+  lp.col_lower_ = {-2, 0, -20, 0};
+  lp.col_upper_ = {1, 1, kHighsInf, 14};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {46199.99999999208, -734.02};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {1, 2, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {8e-11, 4e-10, 3300, 0.03, 0.04, 36.7};
+  addBinaryEquations(lp, std::vector<double>(12, 0),
+                     {{21, 97, 46, 76, 29, 15, 8, 88, 44, 91, 88, 91},
+                      {21, 98, 28, 1, 24, 82, 80, 96, 19, 92, 68, 41}},
+                     {441, 429});
+  // Within the tolerance, x0 = -1 and x1 = 0 are feasible as well
+  checkOptimumWithinTolerance(lp, 3, 1);
+}
+
 TEST_CASE("dropped-term-of-large-side", "[highs_test_mip_solver]") {
   // The term of x0 is negligible and is dropped. The side used to get room of
   // 2.7e-5 for that. The solution used all of it and was refused, and the
