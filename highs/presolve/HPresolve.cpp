@@ -2924,10 +2924,18 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     if (!HighsIntegers::isStorageError(change, staycoef)) return keepRow();
     const double roundCoef = ratio * substcoef;
 
-    // the side must be a multiple of substcoef
+    // the side must be a multiple of substcoef. if it misses one by no more
+    // than what rounding the ratio hides over the bounds of the column, a point
+    // of the row can still exist
     const double roundRhs = std::round(rhs / substcoef) * substcoef;
-    if (std::fabs(rhs - roundRhs) > rowTolerance(row))
-      return Result::kPrimalInfeasible;
+    const double miss = std::fabs(rhs - roundRhs);
+    const double hidden =
+        change == 0.0
+            ? 0.0
+            : std::fabs(change) * std::max(std::fabs(model->col_lower_[staycol]),
+                                           std::fabs(model->col_upper_[staycol]));
+    if (miss > rowTolerance(row) + hidden) return Result::kPrimalInfeasible;
+    if (miss > rowTolerance(row)) return keepRow();
     staycoef = roundCoef;
     rhs = roundRhs;
   }
