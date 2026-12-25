@@ -568,7 +568,7 @@ class HighsDomain {
   HighsHashTable<HighsInt> redundantRows_;
   bool recordRedundantRows_ = false;
   bool dualFixProbingActive_ = false;
-  bool keepBoundsWithinTolerance_ = false;
+  bool propagateLooseRows_ = false;
 
  public:
   std::vector<double> col_lower_;
@@ -686,12 +686,9 @@ class HighsDomain {
   double explanationSlack(HighsInt col, double side, double activity,
                           double val, bool isConflictCut) const;
 
-  // whether to keep the bound of an integer column although a row implies
-  // boundVal, because the row is then violated by no more than feastol. unless
-  // keepBoundsWithinTolerance_ is set, only if that holds for each value of the
-  // column
-  bool withinRowTolerance(HighsInt col, double colBound, double boundVal,
-                          double val) const;
+  // whether no value of an integer column changes the activity of a row by more
+  // than feastol
+  bool withinRowTolerance(HighsInt col, double val) const;
 
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
@@ -1007,11 +1004,22 @@ class HighsDomain {
 
   void setDualFixProbingActive(const bool val) { dualFixProbingActive_ = val; }
 
-  // Propagate no bound of an integer column that a row implies only because of
-  // a violation within feastol. Presolve removes a row that no point violates
-  // by more than that, and what is derived here can outlive the row
-  void setKeepBoundsWithinTolerance(const bool val) {
-    keepBoundsWithinTolerance_ = val;
+  // Propagate as if each side of a row was looser by feastol. Presolve removes
+  // a row that no point violates by more than that. If a clique, an implication
+  // or a variable bound follows from trying a value, it outlives the row, so it
+  // must not depend on such a violation
+  void setPropagateLooseRows(const bool val) { propagateLooseRows_ = val; }
+
+  // How far the bound of a column moves if the row that implies it is looser by
+  // feastol. val is the coefficient of the column, and change is how much
+  // tighter the bound is than the one before. The bound of an integer column is
+  // rounded, so any shift can matter. That of a continuous column is exact, and
+  // so is a variable bound that follows. A small shift would only spoil it, so
+  // there is none unless it takes away a thousandth of what the row implies
+  static double looseRowShift(const bool isIntegral, const double change,
+                              const double val, const double feastol) {
+    if (!isIntegral && std::fabs(val) * change >= 1000.0 * feastol) return 0.0;
+    return feastol / std::fabs(val);
   }
 
   bool getDualFixProbingActive() const { return dualFixProbingActive_; }

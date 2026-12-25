@@ -1326,6 +1326,13 @@ void HighsCliqueTable::extractCliques(
             static_cast<HighsCDouble>(globaldom.col_upper_[col]) -
             globaldom.col_lower_[col];
         HighsCDouble implcolub = impliedub / vals[perm[j]];
+        // the variable bound can outlive the row. what the row says about the
+        // column can be due to the binary or to the bound of the column
+        implcolub += HighsDomain::looseRowShift(
+            mipsolver.isColIntegral(col),
+            std::min(static_cast<double>(colub - implcolub),
+                     vals[perm[i]] / vals[perm[j]]),
+            vals[perm[j]], feastol);
         if (mipsolver.isColIntegral(col))
           implcolub = std::floor(static_cast<double>(implcolub) +
                                  mipsolver.mipdata_->feastol);

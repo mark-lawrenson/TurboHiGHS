@@ -1771,17 +1771,14 @@ double HighsDomain::boundError(HighsInt col, double side,
                                                                         : 0.0;
 }
 
-bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
-                                     double boundVal, double val) const {
-  if (!mipsolver->isColIntegral(col)) return false;
+bool HighsDomain::withinRowTolerance(HighsInt col, double val) const {
   // the row says nothing about a column if no value of the column changes its
   // activity by more than the tolerance. take the range of a fixed column as 1:
   // with a larger coefficient, its bounds can show that the row misses its side
   // by the tolerance
-  double change = std::max(1.0, col_upper_[col] - col_lower_[col]);
-  if (keepBoundsWithinTolerance_)
-    change = std::min(change, std::fabs(boundVal - colBound));
-  return std::fabs(val) * change <= feastol();
+  return mipsolver->isColIntegral(col) &&
+         std::fabs(val) * std::max(1.0, col_upper_[col] - col_lower_[col]) <=
+             feastol();
 }
 
 double HighsDomain::conflictCutSlack(HighsInt col, double val) const {
@@ -1847,6 +1844,14 @@ HighsInt HighsDomain::propagateRowUpper(
     HighsCDouble boundVal = fixColumns ? actcontribution : Rupper - minresact;
     if (isConflictCut) boundVal += conflictCutSlack(Rindex[i], Rvalue[i]);
     boundVal /= Rvalue[i];
+    if (propagateLooseRows_) {
+      const double shift = looseRowShift(
+          mipsolver->isColIntegral(Rindex[i]),
+          Rvalue[i] > 0 ? col_upper_[Rindex[i]] - static_cast<double>(boundVal)
+                        : static_cast<double>(boundVal) - col_lower_[Rindex[i]],
+          Rvalue[i], feastol());
+      boundVal += Rvalue[i] > 0 ? shift : -shift;
+    }
     // skips a bound that is too large, and one that is undefined because
     // activities passed the largest double
     if (!(abs(boundVal) * kHighsTiny <= feastol())) continue;
@@ -1855,9 +1860,7 @@ HighsInt HighsDomain::propagateRowUpper(
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error = boundError(Rindex[i], sideMagnitude, minresact,
                                         Rvalue[i], isConflictCut);
@@ -1871,9 +1874,7 @@ HighsInt HighsDomain::propagateRowUpper(
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error = boundError(Rindex[i], sideMagnitude, minresact,
                                         Rvalue[i], isConflictCut);
@@ -1918,15 +1919,21 @@ HighsInt HighsDomain::propagateRowLower(
 
     HighsCDouble boundVal =
         (fixColumns ? actcontribution : Rlower - maxresact) / Rvalue[i];
+    if (propagateLooseRows_) {
+      const double shift = looseRowShift(
+          mipsolver->isColIntegral(Rindex[i]),
+          Rvalue[i] < 0 ? col_upper_[Rindex[i]] - static_cast<double>(boundVal)
+                        : static_cast<double>(boundVal) - col_lower_[Rindex[i]],
+          Rvalue[i], feastol());
+      boundVal += Rvalue[i] < 0 ? shift : -shift;
+    }
     if (!(abs(boundVal) * kHighsTiny <= feastol())) continue;
 
     if (Rvalue[i] < 0) {
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error =
             boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);
@@ -1939,9 +1946,7 @@ HighsInt HighsDomain::propagateRowLower(
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error =
             boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);

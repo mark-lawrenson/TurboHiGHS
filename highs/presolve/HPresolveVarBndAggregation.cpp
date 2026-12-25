@@ -102,28 +102,45 @@ void HPresolve::extractVarBounds(HighsInt row) {
     // compute coefficient for binary variable
     double vbCoef = -binCoef / nonzero.value();
 
+    // a variable bound can outlive the row, which is removed if no point
+    // violates it by more than the tolerance. what the row says about the
+    // column can be due to the binary or to the bound of the column, which may
+    // be loose so far
+    const bool isint =
+        model->integrality_[nonzero.index()] != HighsVarType::kContinuous;
+    const double vlbShift = HighsDomain::looseRowShift(
+        isint,
+        std::min(vlbConstant + std::max(vbCoef, 0.0) -
+                     model->col_lower_[nonzero.index()],
+                 std::abs(vbCoef)),
+        nonzero.value(), primal_feastol);
+    const double vubShift = HighsDomain::looseRowShift(
+        isint,
+        std::min(model->col_upper_[nonzero.index()] - vubConstant -
+                     std::min(vbCoef, 0.0),
+                 std::abs(vbCoef)),
+        nonzero.value(), primal_feastol);
+
     // only record origin for size-2 one-sided rows that can be safely
     // rewritten. a cut row cannot, since the row that replaces rows of the
     // model must stay, and neither can a row that says more than its bound
-    HighsInt origin =
-        rowsize[row] == 2 && !isRanged(row) && !isCutRow(row) && !relax ? row
-                                                                        : -1;
+    const bool rewritable =
+        rowsize[row] == 2 && !isRanged(row) && !isCutRow(row) && !relax;
+    const double maxShift = isint ? primal_feastol : 0.0;
 
     // add VLB
     if (vlbConstant != -kHighsInf)
       mipsolver->mipdata_->implications.addVLB(
-          nonzero.index(), binCol, vbCoef, vlbConstant,
-          model->col_lower_[nonzero.index()],
-          model->integrality_[nonzero.index()] != HighsVarType::kContinuous,
-          origin);
+          nonzero.index(), binCol, vbCoef, vlbConstant - vlbShift,
+          model->col_lower_[nonzero.index()], isint,
+          rewritable && vlbShift <= maxShift ? row : -1);
 
     // add VUB
     if (vubConstant != kHighsInf)
       mipsolver->mipdata_->implications.addVUB(
-          nonzero.index(), binCol, vbCoef, vubConstant,
-          model->col_upper_[nonzero.index()],
-          model->integrality_[nonzero.index()] != HighsVarType::kContinuous,
-          origin);
+          nonzero.index(), binCol, vbCoef, vubConstant + vubShift,
+          model->col_upper_[nonzero.index()], isint,
+          rewritable && vubShift <= maxShift ? row : -1);
 
     // stop if no additional variable bounds can be found
     if (!useLhs && !useRhs) break;

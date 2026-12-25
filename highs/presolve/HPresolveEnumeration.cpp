@@ -340,8 +340,10 @@ HPresolve::Result HPresolve::enumerateSolutions(
   auto handleSolution =
       [&](size_t numVars, size_t& numSolutions, size_t& numWorstCaseBounds,
           size_t& minNumActiveCols, size_t& maxNumActiveCols) {
-        // propagate
+        // propagate. the cliques and bounds found here can outlive the rows
+        domain.setPropagateLooseRows(true);
         domain.propagate();
+        domain.setPropagateLooseRows(false);
         if (domain.infeasible()) return;
         // handling of worst-case bounds
         if (numSolutions == 0) {

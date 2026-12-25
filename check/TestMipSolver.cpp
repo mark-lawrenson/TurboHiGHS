@@ -5027,6 +5027,84 @@ TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("clique-through-continuous-column", "[highs_test_mip_solver]") {
+  // Rows with small coefficients that points miss by less than the feasibility
+  // tolerance. A continuous column carries such a miss on to an integer column.
+  // Presolve stored the clique or variable bound that follows and removed the
+  // row as redundant. What it had stored then cut off the optimum
+  auto check = [&](const HighsLp& lp, const double relaxed,
+                   const double optimum) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().objective_function_value > relaxed - 1e-6);
+      REQUIRE(h.getInfo().objective_function_value < optimum + 1e-6);
+    }
+  };
+
+  // Probing, min -4 a - b
+  // b >= 0,  1.0107e-6 b - 5.51e-8 y <= 0,  2 a + 0.1034482758 y <= 3
+  // The optimum is -4, or -5 within the tolerance. It used to be -1
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-4, -1, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 29};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {0, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 0, 3};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {1, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {1, 1.0107e-6, -5.51e-8, 2, 0.1034482758};
+  check(lp, -5, -4);
+
+  // Enumeration, min -a - 9 i - 7 b
+  // 1.0211e-6 a + 4.15e-8 i + 7.6e-8 y <= 1.9e-6,  -2 i + 0.12 y >= 0,
+  // b + 0.04 y <= 1,  b - 0.08 y <= 0.5,  6 a - 3 i + 8 b <= 7
+  // The optimum is -9, or -10 within the tolerance. It used to be -1
+  lp.num_col_ = 4;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {-1, -9, -7, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {1, 3, 1, 25};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {-1.9e-6, 0, -1, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 0.5, 7};
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 9, 12};
+  lp.a_matrix_.index_ = {0, 1, 3, 1, 3, 2, 3, 2, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {-1.0211e-6, -4.15e-8, -7.6e-8, -2, 0.12, -1,
+                         -0.04,      1,        -0.08,   6,  -3,   8};
+  check(lp, -10, -9);
+
+  // Variable bound of a row, min -a - b - c + y
+  // 5e-7 c + 0.3 w - 2e-5 y <= 0,  a + y <= 1,  b <= 2 y,  c + y <= 1
+  // The first row gives y >= 0.025 c, which was merged into another row after
+  // the first one was removed. The optimum is -1, or -2 within the tolerance.
+  // It used to be -0.5
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-1, -1, -1, 0, 1};
+  lp.col_lower_ = {0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 2, 1e5};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_.push_back(HighsVarType::kContinuous);
+  lp.row_lower_ = {-kHighsInf, -2, 0, -kHighsInf};
+  lp.row_upper_ = {0, kHighsInf, kHighsInf, 1};
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 9};
+  lp.a_matrix_.index_ = {2, 3, 4, 0, 4, 1, 4, 2, 4};
+  lp.a_matrix_.value_ = {5e-7, 0.3, -2e-5, -2, -2, -1, 2, 1, 1};
+  check(lp, -2, -1);
+}
+
 TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
   // Presolve merged two columns or two rows whose coefficients differ by less
   // than 1e-9. The merged row missed by that much, a later step divided the
