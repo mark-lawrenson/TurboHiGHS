@@ -104,15 +104,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
   const double maxMiss =
       mipsolver == nullptr ? options->small_matrix_value : kHighsTiny;
 
-  // whether two coefficients that differ by diff can be taken as equal. a
-  // difference within their rounding errors still counts over the range of the
-  // column, unless it comes from storing them. unit is that of the row
-  auto isEqual = [&](double diff, double coef, HighsInt col, double error,
-                     double unit) {
+  // whether two coefficients that differ by diff can be taken as equal. in a
+  // MIP the difference must come from storing them: a larger one is an error of
+  // the row, and another row can multiply that
+  auto isEqual = [&](double diff, double coef, HighsInt col, double error) {
     return isCancelled(diff, col, error, maxMiss) &&
-           (mipsolver == nullptr || diff == 0.0 ||
-            HighsIntegers::isStorageError(diff, coef) ||
-            isAccurate(col, 0.0, unit * std::abs(diff)));
+           (mipsolver == nullptr || HighsIntegers::isStorageError(diff, coef));
   };
 
   const bool debug_report = false;
@@ -378,8 +375,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             Avalue[duplicateColRowPos], duplicateCol,
             Aerror[duplicateColRowPos] +
                 std::abs(colScale) *
-                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError),
-            rowUnit[Arow[coliter]]);
+                    (Aerror[coliter] + std::abs(Avalue[coliter]) * scaleError));
         if (!parallel) break;
       }
 
@@ -593,9 +589,6 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
           relativeError(findNonzero(i, rowMax[i].second)) +
           relativeError(
               findNonzero(parallelRowCand, rowMax[parallelRowCand].second));
-      // a difference counts in either row
-      const double unit = std::max(rowUnit[parallelRowCand],
-                                   rowUnit[i] / std::abs(rowScale));
       for (HighsInt rowiter : rowpositions) {
         if (colsize[Acol[rowiter]] == 1)  // skip singletons
           continue;
@@ -610,8 +603,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
             Avalue[nzPos], Acol[rowiter],
             Aerror[nzPos] +
                 std::abs(rowScale) *
-                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError),
-            unit);
+                    (Aerror[rowiter] + std::abs(Avalue[rowiter]) * scaleError));
         if (!parallel) break;
       }
       if (!parallel) continue;
