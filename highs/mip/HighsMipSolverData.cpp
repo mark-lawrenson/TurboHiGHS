@@ -601,15 +601,21 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
       const double tolerance =
           (mipsolver.mipdata_->feastol / 10) * std::min(boundRange, 1.0);
 
-      if (analyticCenter[i] <= mipsolver.model_->col_lower_[i] + tolerance) {
+      // The centre has to lie within the tolerance on either side of the bound.
+      // The interior point solver may miss a bound by its feasibility tolerance
+      // times the size of the largest bound. A centre further outside than the
+      // tolerance here shows an error of at least that distance, so it doesn't
+      // say where in a small range the column is
+      if (std::fabs(analyticCenter[i] - mipsolver.model_->col_lower_[i]) <=
+          tolerance) {
         mipsolver.mipdata_->getDomain().changeBound(
             HighsBoundType::kUpper, i, mipsolver.model_->col_lower_[i],
             HighsDomain::Reason::unspecified());
         if (mipsolver.mipdata_->getDomain().infeasible()) return;
         ++nfixed;
         if (mipsolver.isColInteger(i)) ++nintfixed;
-      } else if (analyticCenter[i] >=
-                 mipsolver.model_->col_upper_[i] - tolerance) {
+      } else if (std::fabs(analyticCenter[i] -
+                           mipsolver.model_->col_upper_[i]) <= tolerance) {
         mipsolver.mipdata_->getDomain().changeBound(
             HighsBoundType::kLower, i, mipsolver.model_->col_upper_[i],
             HighsDomain::Reason::unspecified());

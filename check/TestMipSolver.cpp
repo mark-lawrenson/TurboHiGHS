@@ -1073,6 +1073,93 @@ TEST_CASE("no-analytic-centre", "[highs_test_mip_solver]") {
   solve(highs, kHighsOnString, require_model_status, optimal_objective);
 }
 
+TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
+  auto checkOptimum = [&](const HighsLp& lp, const double optimum) {
+    for (HighsInt seed = 0; seed < 20; ++seed) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("random_seed", seed);
+      h.setOptionValue("mip_rel_gap", 0);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-3);
+    }
+  };
+
+  // The only optimum has x5 at -4.4999999125, between its bounds of -4.5 and
+  // -4.4999999. The interior point solver puts x5 3.7e-7 below the lower bound.
+  // That counted as sitting at the bound, so x5 was fixed there, a cut then
+  // rounded off the optimum, and the model ended one unit higher for six of
+  // these seeds. The second model is the first with x4 and the sides moved by
+  // a whole number. HiGHS 1.16.1 gets that one wrong too
+  struct Shifted {
+    double lower4;
+    double side0;
+    double side1;
+    double side2;
+  };
+  for (const Shifted& shifted :
+       {Shifted{-730942, 6619144.2697778374, 26224186226.0467509654,
+                -44715377.101},
+        Shifted{-7309411, 66088504.0297778375, 26251157948.9467509654,
+                -447153218.176}}) {
+    HighsLp lp;
+    lp.num_col_ = 7;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {-1, 0, -1, 2, 0, -1, -23};
+    lp.col_lower_ = {0, 0, 0, 0, shifted.lower4, -4.5, 348};
+    lp.col_upper_ = {1, 1, 1, 1, shifted.lower4 + 1, -4.4999999, 349};
+    lp.integrality_.assign(5, HighsVarType::kInteger);
+    lp.integrality_.resize(7, HighsVarType::kContinuous);
+    lp.row_lower_ = {shifted.side0, -kHighsInf, shifted.side2};
+    lp.row_upper_ = {shifted.side0, shifted.side1, kHighsInf};
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 5, 7, 11};
+    lp.a_matrix_.index_ = {1, 2, 3, 4, 5, 4, 6, 0, 1, 2, 4};
+    lp.a_matrix_.value_ = {8.13,     -0.34, 4.34,  -9.04, -2539, -4.1,
+                           75294000, -70,   -58.8, 70,    61.175};
+    checkOptimum(lp, -8005.26645508757);
+  }
+
+  // min x18 - 35421.466697 with x18 and x19 as slacks of the rows 3 and 4. The
+  // sides of up to 9.2e6 allow the interior point solver a large error, and it
+  // measures its gap against the constant in the objective. So it puts x0 at
+  // -0.03. That counted as sitting at 0, x0 was fixed there, and the model
+  // ended as infeasible for most seeds, although x0 = 1 has solutions. HiGHS
+  // 1.16.1 has the same error
+  HighsLp lp;
+  lp.num_col_ = 20;
+  lp.num_row_ = 8;
+  lp.offset_ = -35421.466697;
+  lp.col_cost_.assign(20, 0);
+  lp.col_cost_[18] = 1;
+  lp.col_lower_.assign(20, 0);
+  lp.col_upper_ = {1, 1, 5, 5, 5, 1, 5, 1, 1,         1,
+                   1, 1, 1, 1, 1, 1, 1, 1, kHighsInf, kHighsInf};
+  lp.integrality_.assign(20, HighsVarType::kInteger);
+  for (const HighsInt col : {8, 18, 19})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, 564,     -919992,    677.94,
+                   439630.5,   42972.6, -kHighsInf, -9199800.0013};
+  lp.row_upper_ = {-459996.53, 564,     kHighsInf, 677.94,
+                   439630.5,   42972.6, -919993,   kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 12, 15, 25, 35, 45, 48, 52};
+  lp.a_matrix_.index_ = {0, 1,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 0,
+                         2, 8,  2,  3,  4,  6,  7,  8,  11, 14, 16, 18, 2,
+                         3, 4,  6,  7,  10, 11, 13, 14, 19, 2,  4,  5,  6,
+                         7, 10, 11, 13, 14, 16, 0,  2,  8,  0,  1,  2,  8};
+  lp.a_matrix_.value_ = {
+      1,     2,     -1e6,   18,    56,   80,      12,    108,   180,
+      108,   186,   94,     2,     2,    -2e6,    64,    85,    61,
+      65,    21,    -1,     93,    84,   12,      10,    41334, 38730,
+      54567, 13845, 8876.8, 89787, 7635, 2046.7,  39393, -10,   648.2,
+      9954,  8143,  2139,   1778,  7368, 1408,    2056,  5640,  7849,
+      1,     2,     -2e6,   20,    120,  19.9999, -2e7};
+  checkOptimum(lp, -35417.026697);
+}
+
 TEST_CASE("issue-2290", "[highs_test_mip_solver]") {
   std::string filename =
       std::string(HIGHS_DIR) + "/check/instances/issue-2290.mps";
