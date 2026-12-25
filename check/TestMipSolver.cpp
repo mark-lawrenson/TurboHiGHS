@@ -11121,9 +11121,11 @@ TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
   // the objective of simplex are then wrong by far more than a tolerance, and
   // HiGHS cut off the optimum
   auto solve = [](const HighsLp& lp, const std::string& presolve,
-                  const HighsInt seed, const double optimum) {
+                  const HighsInt seed, const double optimum,
+                  const double tolerance = 1e-6) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_feasibility_tolerance", tolerance);
     highs.setOptionValue("presolve", presolve);
     highs.setOptionValue("random_seed", seed);
     highs.setOptionValue("mip_rel_gap", 0.0);
@@ -11206,6 +11208,31 @@ TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {3, 0, 3, 0, 1, 2, 1};
   lp.a_matrix_.value_ = {3, 1, -1, 1, -1, 1, 1};
   solve(lp, kHighsOffString, 0, 21277.804185896);
+
+  // The optimum is 2514.32, at (36.12, 81, 57.7, 47, 1, 29). The third row has
+  // a range, so its lower side is the upper one less 0.001. That is rounded
+  // once more than the upper side, and the multiplier of the row is 1.2e7.
+  // HiGHS charged for one rounding and closed the leaf as infeasible. With the
+  // default tolerance it finds a point that misses the rows by a little
+  lp = HighsLp();
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {6, 19, 8, -1, -4, 12};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {100000, kHighsInf, 1000, 50, 1, 50};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  std::fill_n(lp.integrality_.begin(), 3, HighsVarType::kContinuous);
+  lp.row_lower_ = {-kHighsInf, -293671.9201154, 256564.33712 - 0.001,
+                   -49378760.0047};
+  lp.row_upper_ = {-48945320, -293671.9201154, 256564.33712, kHighsInf};
+  lp.a_matrix_.start_ = {0, 4, 7, 10, 14, 15, 19};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 3, 0, 1, 3,
+                         0, 1, 2, 3, 2, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-6000,   -36,    0.001, -18000,       -38000,
+                         -228,    -38000, 2000,  11.999998,    2000,
+                         -954000, -5724,  606.1, -954000.0001, 485.6,
+                         -32000,  -192,   7848,  -32000};
+  solve(lp, kHighsOffString, 0, 2514.32, 1e-8);
 
   // min 3.4e7 (1 - x) + z with x, y1 and y2 at most 1, and the row gives
   // z >= 4367 / 1024. Its terms are 4e12, so the LP ends at 4368 / 1024. The

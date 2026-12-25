@@ -1376,9 +1376,17 @@ double HighsSearch::boundOfOwnModel() {
   };
   std::vector<double> row_moves(lp.num_row_);
   double cost_error = rounded(lp.offset_);
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    row_moves[i] =
-        std::max(rounded(lp.row_lower_[i]), rounded(lp.row_upper_[i]));
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    const double row_lower = lp.row_lower_[i];
+    const double row_upper = lp.row_upper_[i];
+    row_moves[i] = std::max(rounded(row_lower), rounded(row_upper));
+    // One of two sides can be the other one minus or plus a range. Then it has
+    // the errors of both of these numbers, and that of their difference
+    if (row_lower != row_upper && row_lower != -kHighsInf &&
+        row_upper != kHighsInf)
+      row_moves[i] = rounded(row_lower) + rounded(row_upper) +
+                     rounded(row_upper - row_lower);
+  }
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     const double size = std::fabs(
         std::min(std::max(solution.col_value[i], lower[i]), upper[i]));
