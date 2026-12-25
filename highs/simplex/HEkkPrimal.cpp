@@ -17,6 +17,10 @@
 
 using std::min;
 
+// Any nonzero value gives a variable at its upper bound another hash entry
+// than a basic one
+const uint64_t kAtUpperHashValue = 1;
+
 HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
   // Initialise control data for a particular solve
   initialiseSolve();
@@ -138,7 +142,8 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
   correctPrimal(true);
   // Cycling is a return to an earlier basis under the same costs. A basis
   // visited under other costs, in the other phase or by the dual simplex
-  // before this solve, is no evidence of it
+  // before this solve, is no evidence of it. Nor is one visited with other
+  // nonbasic variables at their upper bound
   HighsInt phase_of_visited_bases = kSolvePhaseUnknown;
   // The solve can go round through both phases without end. It then starts a
   // phase again from a basis that it has started this phase from before. If the
@@ -155,6 +160,7 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
     // computed from scratch in rebuild() isn't checked against the
     // updated value
     status.has_primal_objective_value = false;
+    bool backtracked = false;
     if (solve_phase == kSolvePhaseUnknown) {
       // Determine the number of primal infeasibilities, and hence the solve
       // phase
@@ -167,24 +173,34 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
         ekk_instance_.initialiseNonbasicValueAndMove();
         // Can now forget that we might have been backtracking
         info.backtracking_ = false;
+        // The bounds have changed with the basis, so start a new record
+        backtracked = true;
       }
     }
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
-    if (solve_phase != phase_of_visited_bases) {
-      if (!phase_start_bases.insert(ekk_instance_.basis_.hash ^ solve_phase)) {
-        if (refactored || info.update_count == 0) {
-          restarted_phase = true;
-        } else {
-          refactored = true;
-          rebuild_reason = kRebuildReasonForceRefactor;
-          phase_start_bases.clear();
-        }
+    const bool new_phase = solve_phase != phase_of_visited_bases;
+    if (new_phase &&
+        !phase_start_bases.insert(ekk_instance_.basis_.hash ^ solve_phase)) {
+      if (refactored || info.update_count == 0) {
+        restarted_phase = true;
+      } else {
+        refactored = true;
+        rebuild_reason = kRebuildReasonForceRefactor;
+        phase_start_bases.clear();
       }
-      if (!restarted_phase) {
+    }
+    if (new_phase || backtracked) {
+      if (!restarted_phase || backtracked) {
         ekk_instance_.visited_basis_.clear();
         ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
       }
-      ekk_instance_.visited_basis_.insert(ekk_instance_.basis_.hash);
+      ekk_instance_.at_upper_hash_ = 0;
+      for (HighsInt iVar = 0; iVar < num_tot; iVar++)
+        if (ekk_instance_.basis_.nonbasicMove_[iVar] == kNonbasicMoveDn)
+          HighsHashHelpers::sparse_combine(ekk_instance_.at_upper_hash_, iVar,
+                                           kAtUpperHashValue);
+      ekk_instance_.visited_basis_.insert(ekk_instance_.basis_.hash +
+                                          ekk_instance_.at_upper_hash_);
       phase_of_visited_bases = solve_phase;
     }
     if (solve_phase == kSolvePhase1) {
@@ -1504,6 +1520,7 @@ void HEkkPrimal::update() {
   // Perform update operations that are independent of phase
   HighsSimplexInfo& info = ekk_instance_.info_;
   assert(!rebuild_reason);
+  ekk_instance_.at_upper_hash_ = atUpperHashAfterStep();
   bool flipped = row_out < 0;
   if (flipped) {
     variable_out = variable_in;
@@ -3108,7 +3125,33 @@ HighsDebugStatus HEkkPrimal::debugPrimalSteepestEdgeWeights(
   return HighsDebugStatus::kOk;
 }
 
+uint64_t HEkkPrimal::atUpperHashAfterStep() const {
+  const HighsLp& lp = ekk_instance_.lp_;
+  const int8_t move = ekk_instance_.basis_.nonbasicMove_[variable_in];
+  uint64_t hash = ekk_instance_.at_upper_hash_;
+  if (move == kNonbasicMoveDn)
+    HighsHashHelpers::sparse_inverse_combine(hash, variable_in,
+                                             kAtUpperHashValue);
+  if (row_out < 0) {
+    // The entering variable goes to its other bound
+    if (move == kNonbasicMoveUp)
+      HighsHashHelpers::sparse_combine(hash, variable_in, kAtUpperHashValue);
+  } else if (move_out == 1) {
+    // An equation has no upper bound of its own, also if its bounds are
+    // perturbed: see adjustPerturbedEquationOut()
+    const HighsInt iRow = variable_out - num_col;
+    const bool equation =
+        iRow < 0 ? lp.col_lower_[variable_out] == lp.col_upper_[variable_out]
+                 : lp.row_lower_[iRow] == lp.row_upper_[iRow];
+    if (!equation)
+      HighsHashHelpers::sparse_combine(hash, variable_out, kAtUpperHashValue);
+  }
+  return hash;
+}
+
 bool HEkkPrimal::isBadBasisChange() {
+  if (rebuild_reason || variable_in < 0 || row_out < 0) return false;
   return ekk_instance_.isBadBasisChange(SimplexAlgorithm::kPrimal, variable_in,
-                                        row_out, rebuild_reason);
+                                        row_out, rebuild_reason,
+                                        atUpperHashAfterStep());
 }

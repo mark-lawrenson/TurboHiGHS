@@ -1815,6 +1815,7 @@ void HEkk::initialiseForSolve() {
   bool dual_feasible = info_.num_dual_infeasibilities == 0;
   visited_basis_.clear();
   singular_basis_.clear();
+  at_upper_hash_ = 0;
   visited_basis_.insert(basis_.hash);
   model_status_ = HighsModelStatus::kNotset;
   if (primal_feasible && dual_feasible)
@@ -2041,13 +2042,14 @@ bool HEkk::getNonsingularInverse(const HighsInt solve_phase) {
     // Rank deficient basis, so backtrack to last full rank basis
     //
     // Get the last nonsingular basis - so long as there is one
-    uint64_t deficient_hash = basis_.hash;
+    const uint64_t deficient_hash = basis_.hash;
+    const uint64_t deficient_state = basis_.hash + at_upper_hash_;
     if (!getBacktrackingBasis()) return false;
     // Record that backtracking is taking place
     info_.backtracking_ = true;
     visited_basis_.clear();
-    visited_basis_.insert(basis_.hash);
-    visited_basis_.insert(deficient_hash);
+    visited_basis_.insert(basis_.hash + at_upper_hash_);
+    visited_basis_.insert(deficient_state);
     singular_basis_.insert(deficient_hash);
     this->updateStatus(LpAction::kBacktracking);
     HighsInt backtrack_rank_deficiency = computeFactor();
@@ -3673,7 +3675,7 @@ void HEkk::updatePivots(const HighsInt variable_in, const HighsInt row_out,
   // update hash value of basis
   HighsHashHelpers::sparse_inverse_combine(basis_.hash, variable_out);
   HighsHashHelpers::sparse_combine(basis_.hash, variable_in);
-  visited_basis_.insert(basis_.hash);
+  visited_basis_.insert(basis_.hash + at_upper_hash_);
 
   // Incoming variable
   basis_.basicIndex_[row_out] = variable_in;
@@ -3714,7 +3716,8 @@ void HEkk::updatePivots(const HighsInt variable_in, const HighsInt row_out,
 
 bool HEkk::isBadBasisChange(const SimplexAlgorithm algorithm,
                             const HighsInt variable_in, const HighsInt row_out,
-                            const HighsInt rebuild_reason) {
+                            const HighsInt rebuild_reason,
+                            const uint64_t at_upper_hash) {
   if (rebuild_reason) return false;
   if (variable_in == -1 || row_out == -1) return false;
   uint64_t currhash = basis_.hash;
@@ -3732,7 +3735,8 @@ bool HEkk::isBadBasisChange(const SimplexAlgorithm algorithm,
   }
 
   bool cycling_detected = false;
-  const bool posible_cycling = visited_basis_.find(currhash) != nullptr;
+  const bool posible_cycling =
+      visited_basis_.find(currhash + at_upper_hash) != nullptr;
   if (posible_cycling) {
     if (iteration_count_ == previous_iteration_cycling_detected + 1) {
       // Cycling detected on successive iterations suggests infinite cycling

@@ -850,6 +850,125 @@ TEST_CASE("primal-loop-through-both-phases", "[highs_lp_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("primal-cycling-other-bounds", "[highs_lp_solver]") {
+  // An infeasible LP: y >= 71, but y <= 4. The primal simplex solver returned
+  // to two bases in a row, each with another nonbasic variable at its upper
+  // bound than before, while the sum of infeasibilities fell. That looked like
+  // cycling, so the only pivot was taboo and the status was unknown
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, 4};
+  lp.row_lower_ = {-4.75, 1, -kHighsInf};
+  lp.row_upper_ = {-3.75, kHighsInf, -71};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 2};
+  lp.a_matrix_.value_ = {-2, 1, -1, -1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("primal-cycling-basic-or-at-upper", "[highs_lp_solver]") {
+  // Here variables enter from their upper bound while others leave at theirs.
+  // The set of variables that are basic or at their upper bound is then the
+  // same as before, but the state isn't, so that is no cycling
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {1, -3, 0, -2, -2};
+  lp.col_lower_ = {0, 0, 0, 0, 0};
+  lp.col_upper_ = {3, 4, 3, 3, kHighsInf};
+  lp.row_lower_.assign(6, -kHighsInf);
+  lp.row_upper_ = {10, 2, 10, 2, 0, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 11, 14};
+  lp.a_matrix_.index_ = {0, 2, 3, 1, 2, 3, 0, 1, 2, 0, 1, 0, 2, 3};
+  lp.a_matrix_.value_ = {1, -1, -2, 3, 3, 3, -2, -2, -2, 3, -2, 2, 3, -2};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("primal-cycling-true-cycle", "[highs_lp_solver]") {
+  // An LP of Kuhn on which Dantzig pricing comes back to the same basis with
+  // the same bounds every six iterations, if the bounds aren't perturbed. The
+  // test for cycling must end that
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-2, -3, 1, 12};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, kHighsInf);
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_ = {0, 0, 2};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 12};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-2, 1.0 / 3, 2, -9, 1, 3, 1, -1.0 / 3, -1, 9, -2, -12};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  h.setOptionValue("simplex_primal_edge_weight_strategy", 0);
+  h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  h.setOptionValue("primal_simplex_bound_perturbation_multiplier", 0.0);
+  h.setOptionValue("simplex_iteration_limit", 1000);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(-2));
+
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("primal-backtrack-singular-basis", "[highs_lp_solver]") {
+  // Primal simplex meets a singular basis, goes back to the last basis that
+  // wasn't, and then has to refuse the singular one. If the state is recorded
+  // there instead of the basis alone, the refusal fails and the solve ends in
+  // an error
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {3, 0, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {10, 20, kHighsInf};
+  lp.row_lower_ = {0, 0};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 0, 1};
+  lp.a_matrix_.value_ = {-100000, 1, 700000, -700000.0000003, 7};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kSolveError);
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("primal-ratio-test-large-side", "[highs_lp_solver]") {
   // max x + y,  3 x + 2 y <= 1e12,  x >= 0,  y >= 0
   // The distance of 1e12 to the side doesn't change when the feasibility

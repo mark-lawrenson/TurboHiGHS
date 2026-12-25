@@ -221,6 +221,11 @@ class HEkk {
   HighsHashTable<uint64_t> visited_basis_;
   // Those that were found to be singular in this solve
   HighsHashTable<uint64_t> singular_basis_;
+  // Hash of the nonbasic variables that primal simplex has at their upper
+  // bound, which is added to the hash of each visited basis. Its entries have
+  // a value, so that a variable at its upper bound differs from a basic one.
+  // Dual simplex leaves it alone, as there the basis determines the bounds
+  uint64_t at_upper_hash_ = 0;
   HighsRandom random_;
   // The generators that the random vectors of the current solve are drawn
   // from, their dimension, and whether they have been drawn
@@ -496,7 +501,8 @@ class HEkk {
                     const HighsInt move_out);
   bool isBadBasisChange(const SimplexAlgorithm algorithm,
                         const HighsInt variable_in, const HighsInt row_out,
-                        const HighsInt rebuild_reason);
+                        const HighsInt rebuild_reason,
+                        const uint64_t at_upper_hash);
   void updateMatrix(const HighsInt variable_in, const HighsInt variable_out);
 
   void computeInfeasibilitiesForReporting(

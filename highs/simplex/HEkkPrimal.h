@@ -110,6 +110,7 @@ class HEkkPrimal {
   HighsDebugStatus debugPrimalSteepestEdgeWeights(
       const HighsInt alt_debug_level = -1);
 
+  uint64_t atUpperHashAfterStep() const;
   bool isBadBasisChange();
 
   // References:
