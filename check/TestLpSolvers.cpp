@@ -1301,3 +1301,47 @@ TEST_CASE("status-after-simplex-error", "[highs_lp_solver]") {
   REQUIRE((highs.getModelStatus() == HighsModelStatus::kSolveError) ==
           (status == HighsStatus::kError));
 }
+
+TEST_CASE("infeasibility-proof-large-bounds", "[highs_lp_solver]") {
+  // Infeasible, also if each row and bound may be violated by 1e-6. Rounding
+  // leaves a coefficient of about 1e-17 in the proof for a column with a bound
+  // of 1e16, or without one. Its rows limit it to about 10, but the proof was
+  // refused, and the status was kUnknown
+  auto check = [&](const HighsLp& lp) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("presolve", presolve);
+      highs.setOptionValue("solver", kSimplexString);
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+    }
+  };
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 8;
+  lp.col_cost_ = {1, 0, 0, 0, 0, -2};
+  lp.col_lower_ = {0, 0, -10, -kHighsInf, -kHighsInf, -1e7};
+  lp.col_upper_ = {10, 10, 1e16, kHighsInf, kHighsInf, 1e17};
+  lp.row_lower_ = {0, 0, 0, 0, -kHighsInf, 9, -2.5, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0, 0, -0.5, kHighsInf, kHighsInf, 1.5};
+  lp.a_matrix_.start_ = {0, 2, 5, 9, 11, 13, 16};
+  lp.a_matrix_.index_ = {6, 7, 0, 5, 6, 0, 1, 4, 6, 1, 2, 2, 3, 3, 5, 7};
+  lp.a_matrix_.value_ = {-2, 2, -1,    2, -2,     1, -2.5e5, 1,
+                         2,  1, -1000, 1, -1.1e8, 1, -1,     1};
+  check(lp);
+
+  lp.num_col_ = 7;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-8, 0, 2, 1, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf, -10, -1e14, -kHighsInf};
+  lp.col_upper_ = {1, 10, 10, kHighsInf, 1e6, 10, kHighsInf};
+  lp.row_lower_ = {1, 0, 0, 0, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {1, 0, 0, 0, 2.25, 14.5};
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 11, 13, 15, 16};
+  lp.a_matrix_.index_ = {4, 5, 0, 5, 0, 4, 5, 0, 1, 4, 5, 1, 2, 2, 3, 3};
+  lp.a_matrix_.value_ = {-8, 1,    -2, 3,  -0.5, 1,     -2, 1,
+                         -1e5, -3, -1, 1, -1000, 1, -1e10, 1};
+  check(lp);
+}

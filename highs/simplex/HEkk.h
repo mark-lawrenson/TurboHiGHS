@@ -142,6 +142,7 @@ class HEkk {
   static void resetBuffer(HVector& vector, const HighsInt dim);
 
   bool proofOfPrimalInfeasibility();
+  void tightenByRows(const HighsInt iCol, double& lower, double& upper) const;
   bool proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
                                   const HighsInt row_out);
 

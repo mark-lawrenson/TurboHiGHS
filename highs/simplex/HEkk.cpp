@@ -4675,6 +4675,50 @@ bool HEkk::proofOfPrimalInfeasibility() {
   return proofOfPrimalInfeasibility(row_ep, move_out, row_out);
 }
 
+void HEkk::tightenByRows(const HighsInt iCol, double& lower,
+                         double& upper) const {
+  // Tighten the bounds of the column by those that each of its rows implies
+  // with the bounds of the other columns. A row may be violated by the
+  // feasibility tolerance
+  const HighsLp& lp = this->lp_;
+  assert(status_.has_ar_matrix);
+  for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+       iEl < lp.a_matrix_.start_[iCol + 1]; iEl++) {
+    const HighsInt iRow = lp.a_matrix_.index_[iEl];
+    const double coefficient = lp.a_matrix_.value_[iEl];
+    // Activity bounds of the other columns
+    double min_activity = 0.0;
+    double max_activity = 0.0;
+    double size = 0.0;
+    for (HighsInt k = ar_matrix_.start_[iRow]; k < ar_matrix_.start_[iRow + 1];
+         k++) {
+      const HighsInt jCol = ar_matrix_.index_[k];
+      if (jCol == iCol) continue;
+      const double value = ar_matrix_.value_[k];
+      const double at_lower = value * lp.col_lower_[jCol];
+      const double at_upper = value * lp.col_upper_[jCol];
+      min_activity += value > 0 ? at_lower : at_upper;
+      max_activity += value > 0 ? at_upper : at_lower;
+      if (std::isfinite(at_lower)) size += std::fabs(at_lower);
+      if (std::isfinite(at_upper)) size += std::fabs(at_upper);
+    }
+    auto room = [&](const double side) {
+      return options_->primal_feasibility_tolerance +
+             1e-14 * (size + std::fabs(side));
+    };
+    double low = lp.row_lower_[iRow] - max_activity;
+    double high = lp.row_upper_[iRow] - min_activity;
+    if (std::isfinite(low)) low -= room(lp.row_lower_[iRow]);
+    if (std::isfinite(high)) high += room(lp.row_upper_[iRow]);
+    low /= coefficient;
+    high /= coefficient;
+    if (coefficient < 0) std::swap(low, high);
+    // No comparison with an undefined value holds
+    if (low > lower) lower = low;
+    if (high < upper) upper = high;
+  }
+}
+
 bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
                                       const HighsInt row_out) {
   // To be called from inside HEkkDual
@@ -4831,31 +4875,14 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       }
     }
   }
-  HighsCDouble implied_upper = 0.0;
-  HighsCDouble sumInf = 0.0;
-  for (HighsInt i = 0; i < proof_num_nz; ++i) {
-    const HighsInt iCol = proof_index[i];
-    const double value = proof_value[i];
-    const double bound = value > 0 ? lp.col_upper_[iCol] : lp.col_lower_[iCol];
-    if (highs_isInfinity(std::fabs(bound))) {
-      sumInf += std::fabs(value);
-      if (sumInf > options_->small_matrix_value) break;
-      continue;
-    }
-    const HighsCDouble term = static_cast<HighsCDouble>(value) * bound;
-    implied_upper += term;
-    proof_size += std::fabs(value);
-    proof_terms += std::fabs(static_cast<double>(term));
-  }
-  bool infinite_implied_upper = sumInf > options_->small_matrix_value;
   // The multipliers are rounded, so a proof constraint coefficient that is
-  // zero for the true multipliers can have either sign. Charge what this
-  // is worth at the larger finite bound of each column
-  double multiplier_rounding = 0.0;
-  if (!infinite_implied_upper && row_ep.count) {
+  // zero for the true multipliers can have either sign. Bound its rounding
+  // error by that of the sum of its terms
+  std::vector<double> rounding;
+  auto computeRounding = [&]() {
     // Created when the multipliers were first used
     assert(status_.has_ar_matrix);
-    std::vector<double> spread(lp.num_col_, 0.0);
+    rounding.assign(lp.num_col_, 0.0);
     std::vector<HighsInt> num_term(lp.num_col_, 0);
     for (HighsInt iX = 0; iX < row_ep.count; iX++) {
       const HighsInt iRow = row_ep.index[iX];
@@ -4864,48 +4891,113 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       for (HighsInt iEl = ar_matrix_.start_[iRow];
            iEl < ar_matrix_.start_[iRow + 1]; iEl++) {
         const HighsInt iCol = ar_matrix_.index_[iEl];
-        spread[iCol] += multiplier * std::fabs(ar_matrix_.value_[iEl]);
+        rounding[iCol] += multiplier * std::fabs(ar_matrix_.value_[iEl]);
         num_term[iCol]++;
       }
     }
-    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
-      if (!num_term[iCol]) continue;
-      double bound = 0.0;
-      if (!highs_isInfinity(-lp.col_lower_[iCol]))
-        bound = std::fabs(lp.col_lower_[iCol]);
-      if (!highs_isInfinity(lp.col_upper_[iCol]))
-        bound = std::max(bound, std::fabs(lp.col_upper_[iCol]));
-      multiplier_rounding +=
-          kHighsMacheps * (num_term[iCol] + 2) * spread[iCol] * bound;
-    }
-  }
-  // The gap is only evidence of infeasibility if it is not due to
-  // errors in the data of the LP. Row sides and column bounds may be
-  // violated by the feasibility tolerance, so the proof must at least
-  // survive moving each of them by a small fraction of it. When the
-  // basis matrix is nearly singular the multipliers can be so large that
-  // changes near machine precision remove the gap
-  //
-  // Small coefficients of columns at an infinite bound are charged at a
-  // large value
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+      rounding[iCol] *= kHighsMacheps * (num_term[iCol] + 2);
+  };
   const double tolerance = options_->primal_feasibility_tolerance;
-  const double gap = double(proof_lower - implied_upper) -
-                     kHighsMacheps * proof_terms - multiplier_rounding -
-                     kInfeasibilityProofLargeValue * double(sumInf);
-  const bool gap_ok =
-      gap > tolerance * std::max(1.0, kInfeasibilityProofMargin * proof_size);
-  if (!infinite_implied_upper && !gap_ok &&
-      double(proof_lower - implied_upper) > tolerance)
-    refused_infeasibility_ = true;
-  const bool proof_of_primal_infeasibility = !infinite_implied_upper && gap_ok;
+  const double row_size = proof_size;
+  const double row_terms = proof_terms;
+  double gap = 0.0;
+  bool infinite_implied_upper = false;
+  auto gapIsProof = [&](const std::vector<double>& lower,
+                        const std::vector<double>& upper) {
+    HighsCDouble implied_upper = 0.0;
+    HighsCDouble sumInf = 0.0;
+    proof_size = row_size;
+    proof_terms = row_terms;
+    for (HighsInt i = 0; i < proof_num_nz; ++i) {
+      const HighsInt iCol = proof_index[i];
+      const double value = proof_value[i];
+      const double bound = value > 0 ? upper[iCol] : lower[iCol];
+      if (highs_isInfinity(std::fabs(bound))) {
+        sumInf += std::fabs(value);
+        if (sumInf > options_->small_matrix_value) break;
+        continue;
+      }
+      const HighsCDouble term = static_cast<HighsCDouble>(value) * bound;
+      implied_upper += term;
+      proof_size += std::fabs(value);
+      proof_terms += std::fabs(static_cast<double>(term));
+    }
+    infinite_implied_upper = sumInf > options_->small_matrix_value;
+    // Charge what the rounding of the multipliers is worth at the larger
+    // finite bound of each column
+    double multiplier_rounding = 0.0;
+    if (!infinite_implied_upper && row_ep.count) {
+      if (rounding.empty()) computeRounding();
+      for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+        if (!rounding[iCol]) continue;
+        double bound = 0.0;
+        if (!highs_isInfinity(-lower[iCol])) bound = std::fabs(lower[iCol]);
+        if (!highs_isInfinity(upper[iCol]))
+          bound = std::max(bound, std::fabs(upper[iCol]));
+        multiplier_rounding += rounding[iCol] * bound;
+      }
+    }
+    // The gap is only evidence of infeasibility if it is not due to
+    // errors in the data of the LP. Row sides and column bounds may be
+    // violated by the feasibility tolerance, so the proof must at least
+    // survive moving each of them by a small fraction of it. When the
+    // basis matrix is nearly singular the multipliers can be so large that
+    // changes near machine precision remove the gap
+    //
+    // Small coefficients of columns at an infinite bound are charged at a
+    // large value
+    gap = double(proof_lower - implied_upper) - kHighsMacheps * proof_terms -
+          multiplier_rounding -
+          kInfeasibilityProofLargeValue * double(sumInf);
+    const bool gap_ok =
+        gap > tolerance * std::max(1.0, kInfeasibilityProofMargin * proof_size);
+    if (!infinite_implied_upper && !gap_ok &&
+        double(proof_lower - implied_upper) > tolerance)
+      refused_infeasibility_ = true;
+    return !infinite_implied_upper && gap_ok;
+  };
+  bool proof_of_primal_infeasibility =
+      gapIsProof(lp.col_lower_, lp.col_upper_);
+  if (!proof_of_primal_infeasibility && row_ep.count) {
+    // The rounding error of a coefficient can be worth more than the gap, if the
+    // column has a large bound or none. Its rows can imply a small one
+    if (rounding.empty()) computeRounding();
+    std::vector<double> coefficient(lp.num_col_, 0.0);
+    for (HighsInt i = 0; i < proof_num_nz; ++i)
+      coefficient[proof_index[i]] = proof_value[i];
+    std::vector<double> lower, upper;
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      if (!rounding[iCol] || std::fabs(coefficient[iCol]) > rounding[iCol] ||
+          std::max(-lp.col_lower_[iCol], lp.col_upper_[iCol]) <=
+              kInfeasibilityProofLargeValue)
+        continue;
+      if (lower.empty()) {
+        lower = lp.col_lower_;
+        upper = lp.col_upper_;
+      }
+      double row_lower = lower[iCol];
+      double row_upper = upper[iCol];
+      tightenByRows(iCol, row_lower, row_upper);
+      // A column without a bound is charged at the large value, so a larger
+      // bound is of no use
+      if (row_lower >= -kInfeasibilityProofLargeValue ||
+          !highs_isInfinity(-lower[iCol]))
+        lower[iCol] = row_lower;
+      if (row_upper <= kInfeasibilityProofLargeValue ||
+          !highs_isInfinity(upper[iCol]))
+        upper[iCol] = row_upper;
+    }
+    if (!lower.empty())
+      proof_of_primal_infeasibility = gapIsProof(lower, upper);
+  }
 
   const double local_report = false;
   if (!proof_of_primal_infeasibility && local_report) {
     printf(
-        "HEkk::proofOfPrimalInfeasibility: row %6d; gap = %11.4g (%s); "
-        "sumInf = %11.4g (%s) so proof is %s\n",
-        (int)row_out, gap, highsBoolToString(gap_ok).c_str(), (double)sumInf,
-        highsBoolToString(infinite_implied_upper).c_str(),
+        "HEkk::proofOfPrimalInfeasibility: row %6d; gap = %11.4g; "
+        "infinite implied upper bound is %s so proof is %s\n",
+        (int)row_out, gap, highsBoolToString(infinite_implied_upper).c_str(),
         highsBoolToString(proof_of_primal_infeasibility).c_str());
   }
   if (debug_proof_report) {
