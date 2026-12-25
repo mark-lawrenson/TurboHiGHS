@@ -1080,7 +1080,8 @@ TEST_CASE("no-analytic-centre", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
-  auto checkOptimum = [&](const HighsLp& lp, const double optimum) {
+  auto checkOptimum = [&](const HighsLp& lp, const double optimum,
+                          const double tolerance = 1e-3) {
     for (HighsInt seed = 0; seed < 20; ++seed) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
@@ -1089,7 +1090,8 @@ TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
       REQUIRE(h.run() == HighsStatus::kOk);
       REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-3);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+              tolerance);
     }
   };
 
@@ -1187,6 +1189,40 @@ TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
       8e-6,  -38300000.000008, -36184000.000024, 4,  6.2e6,
       8e-6,  9.575e6,          9.046e6,          -1};
   checkOptimum(lp, 78875007.3);
+
+  // min -x0 - 5 x1. The second row is 7 times the first, apart from the terms
+  // 5e-5 x1 and -9e-9 x2, so x1 = -3 + 1.8e-4 x2. With x0 = 1, x2 can be 0.3.
+  // The other rows only keep presolve from solving the model. Presolve scales
+  // x1 to a range of 9.5e-7. IPX moved it onto its lower bound, as it does with
+  // any variable within 1e-9 of a bound. x1 was fixed at -3, and the model
+  // ended at 14 for half of the seeds
+  lp.clear();
+  lp.num_col_ = 14;
+  lp.num_row_ = 5;
+  lp.col_cost_.assign(14, 0);
+  lp.col_cost_[0] = -1;
+  lp.col_cost_[1] = -5;
+  lp.col_lower_.assign(14, 0);
+  lp.col_lower_[1] = -3;
+  lp.col_upper_.assign(14, 1);
+  lp.integrality_.assign(14, HighsVarType::kInteger);
+  for (const HighsInt col : {1, 2, 3})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, -0.00015, 203, 283, 219};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 17, 27, 37};
+  lp.a_matrix_.index_ = {0,  2,  3,  0,  1, 2, 3, 4,  5,  6,  7,  8,  9,
+                         10, 11, 12, 13, 4, 5, 6, 7,  8,  9,  10, 11, 12,
+                         13, 4,  5,  6,  7, 8, 9, 10, 11, 12, 13};
+  lp.a_matrix_.value_ = {-9,   30, 8.5, -63, 5e-5, 209.999999991,
+                         59.5, 12, 74,  40,  73,   38,
+                         98,   37, 42,  88,  59,   77,
+                         91,   24, 27,  36,  91,   33,
+                         46,   85, 56,  74,  3,    27,
+                         46,   19, 56,  50,  73,   15,
+                         83};
+  checkOptimum(lp, 13.99973, 1e-5);
 }
 
 TEST_CASE("issue-2290", "[highs_test_mip_solver]") {

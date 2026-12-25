@@ -159,6 +159,10 @@ HighsStatus solveLpIpx(const HighsOptions& options, HighsTimer& timer,
   }
 
   parameters.run_centring = options.run_centring ? 1 : 0;
+  // IPX moves a basic variable that is within ipm_drop_primal of a bound onto
+  // the bound. That can be a large part of the range of the variable, and the
+  // MIP solver fixes a column that the analytic centre has at a bound
+  if (options.run_centring) parameters.ipm_drop_primal = 0;
   parameters.max_centring_steps = options.max_centring_steps;
   parameters.centring_ratio_tolerance = options.centring_ratio_tolerance;
 
