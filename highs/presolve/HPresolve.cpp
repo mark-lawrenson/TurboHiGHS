@@ -2443,40 +2443,17 @@ HPresolve::Result HPresolve::transformColumn(
   // contributions to the constraint activities will change as follows:
   // a * lb --> (a * scale) * (lb - constant) / scale = a * (lb - constant)
   // a * ub --> (a * scale) * (ub - constant) / scale = a * (ub - constant).
-  // therefore, for now the scaling can be neglected and the bounds on
-  // constraint activities can be updated using the constant term.
-  if (constant != 0.0) {
-    double oldLower = model->col_lower_[col];
-    double oldUpper = model->col_upper_[col];
-    model->col_upper_[col] -= constant;
-    model->col_lower_[col] -= constant;
+  // the new coefficients and bounds are rounded, though, and a large bound
+  // magnifies that. so take the terms out of the activities here and add the
+  // new ones below. the activity of the dual row is added up anew
+  for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+    impliedRowBounds.remove(nonzero.index(), col, nonzero.value());
+  impliedDualRowBounds.clear(col);
 
-    for (const HighsSliceNonzero& nonzero : getColumnVector(col)) {
-      impliedRowBounds.updatedVarLower(nonzero.index(), col, nonzero.value(),
-                                       oldLower);
-      impliedRowBounds.updatedVarUpper(nonzero.index(), col, nonzero.value(),
-                                       oldUpper);
-    }
-
-    double oldImplLower = implColLower[col];
-    double oldImplUpper = implColUpper[col];
-    implColLower[col] -= constant;
-    implColUpper[col] -= constant;
-
-    for (const HighsSliceNonzero& nonzero : getColumnVector(col)) {
-      impliedRowBounds.updatedImplVarLower(nonzero.index(), col,
-                                           nonzero.value(), oldImplLower,
-                                           colLowerSource[col]);
-      impliedRowBounds.updatedImplVarUpper(nonzero.index(), col,
-                                           nonzero.value(), oldImplUpper,
-                                           colUpperSource[col]);
-    }
-  }
-
-  // now apply the scaling, which does not change the contributions to the
-  // implied row bounds, but requires adjusting the implied bounds of the
-  // columns dual constraint
-  impliedDualRowBounds.sumScaled(col, scale);
+  model->col_upper_[col] -= constant;
+  model->col_lower_[col] -= constant;
+  implColLower[col] -= constant;
+  implColUpper[col] -= constant;
 
   double boundScale = 1.0 / scale;
   model->col_lower_[col] *= boundScale;
@@ -2493,9 +2470,8 @@ HPresolve::Result HPresolve::transformColumn(
   model->offset_ += model->col_cost_[col] * constant;
   model->col_cost_[col] *= scale;
 
-  for (HighsInt coliter = colhead[col]; coliter != -1;) {
-    const HighsInt pos = coliter;
-    coliter = Anext[pos];
+  std::vector<HighsInt> vanished;
+  for (HighsInt pos = colhead[col]; pos != -1; pos = Anext[pos]) {
     double val = Avalue[pos];
     HighsInt row = Arow[pos];
     double rowConstant = val * constant;
@@ -2506,14 +2482,17 @@ HPresolve::Result HPresolve::transformColumn(
       model->row_lower_[row] -= rowConstant;
     if (model->row_upper_[row] != kHighsInf)
       model->row_upper_[row] -= rowConstant;
-    // the product can underflow, and a stored coefficient is never zero
     if (val * scale == 0.0) {
-      unlink(pos);
-      continue;
+      vanished.push_back(pos);
+    } else {
+      Avalue[pos] *= scale;
+      Aerror[pos] *= std::abs(scale);
     }
-    Avalue[pos] *= scale;
-    Aerror[pos] *= std::abs(scale);
+    impliedRowBounds.add(row, col, Avalue[pos]);
+    impliedDualRowBounds.add(col, row, Avalue[pos]);
   }
+  // the product can underflow, and a stored coefficient is never zero
+  for (HighsInt pos : vanished) unlink(pos);
 
   // finally, use utility methods for rounding scaled bounds of
   // integer-constrained variables and updating bounds on constraint activities
@@ -2564,6 +2543,13 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
 }
 
 void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
+  // the scaled coefficients are rounded, and a large bound magnifies that. so
+  // the activity of the row is not scaled but added up anew below. from the
+  // activities of the dual rows, take the terms of the row out here
+  impliedRowBounds.clear(row);
+  for (HighsInt pos : rowpositions)
+    impliedDualRowBounds.remove(Acol[pos], row, Avalue[pos]);
+
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
   rowMagnitude[row] *= std::abs(scale);
@@ -2577,12 +2563,15 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
     Aerror[rowpositions[j]] *= std::abs(scale);
   }
 
-  impliedRowBounds.sumScaled(row, scale);
   if (scale < 0) {
     std::swap(rowDualLower[row], rowDualUpper[row]);
     std::swap(implRowDualLower[row], implRowDualUpper[row]);
     std::swap(rowDualLowerSource[row], rowDualUpperSource[row]);
     std::swap(model->row_lower_[row], model->row_upper_[row]);
+  }
+  for (HighsInt pos : rowpositions) {
+    impliedRowBounds.add(row, Acol[pos], Avalue[pos]);
+    impliedDualRowBounds.add(Acol[pos], row, Avalue[pos]);
   }
 
   // remove tiny coefficients only after the row is completely scaled, since

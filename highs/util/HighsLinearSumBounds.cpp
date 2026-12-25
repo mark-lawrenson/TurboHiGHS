@@ -23,6 +23,17 @@ static HighsCDouble directedTerm(HighsInt direction, double bound,
   return static_cast<HighsCDouble>(direction * bound) * coefficient;
 }
 
+void HighsLinearSumBounds::clear(HighsInt sum) {
+  sumLowerOrig[sum] = 0.0;
+  sumUpperOrig[sum] = 0.0;
+  sumLower[sum] = 0.0;
+  sumUpper[sum] = 0.0;
+  numInfSumLowerOrig[sum] = 0;
+  numInfSumUpperOrig[sum] = 0;
+  numInfSumLower[sum] = 0;
+  numInfSumUpper[sum] = 0;
+}
+
 void HighsLinearSumBounds::add(HighsInt sum, HighsInt var, double coefficient) {
   addOrRemove(sum, var, coefficient, HighsInt{1});
 }

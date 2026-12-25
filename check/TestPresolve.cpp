@@ -3970,6 +3970,59 @@ TEST_CASE("equations-beyond-largest-double", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
 }
 
+TEST_CASE("row-activity-after-scaling", "[highs_test_presolve]") {
+  // Presolve scales a row or a column, and the scaled coefficients are rounded.
+  // The stored activity of the row then missed the sum of the rounded terms,
+  // with a large bound by more than the feasibility tolerance
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0);
+  auto check = [&](const HighsLp& lp, const double optimum) {
+    for (const std::string presolve : {"off", "on"}) {
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    }
+  };
+
+  // the row is scaled: min -8 x + 8 y + 2 z, 21 x - 72 y - 300000 z = -299979,
+  // x and y binary, z in [0, 2e7]. The optimum is -6 at x = z = 1, y = 0. HiGHS
+  // ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-8, 8, 2};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 2e7};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-299979};
+  lp.row_upper_ = {-299979};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {21, -72, -300000};
+  check(lp, -6);
+
+  // a column is scaled: min x_4 over six integer columns, one of them fixed.
+  // The optimum is 56, and HiGHS ended with 57
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0, 0, 1, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {0, 100, 1, 1e6, 80, 3};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.row_lower_ = {-5862.05, 11800, -11733.09834};
+  lp.row_upper_ = {-5862.05, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 8, 12};
+  lp.a_matrix_.index_ = {0, 1, 3, 1, 2, 3, 4, 5, 1, 2, 3, 5};
+  lp.a_matrix_.value_ = {366.1, -70.56, 43.45,   141,     -1,   -80,
+                         2,     3,      -141.12, 0.00166, 86.9, -3};
+  check(lp, 56);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("coefficient-underflow", "[highs_test_presolve]") {
   // min -y,  x_0 = z_0 + z_1,  x_k = 1e14 x_(k-1)  for k = 1, ..., 24,
   // 6 y + 6 z_0 - x_24 <= -16,  y + 2 z_0 <= 0.25,  y in [0, 1]
