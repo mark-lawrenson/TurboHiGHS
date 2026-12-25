@@ -6271,10 +6271,10 @@ TEST_CASE("dynamic-row-matrix-columns", "[highs_test_mip_solver]") {
         visited.emplace_back(row, value);
         return true;
       };
-      matrix.forEachPositiveColumnEntry(col, visit);
+      matrix.forEachColumnEntry<true>(col, visit);
       REQUIRE(visited == positive);
       visited.clear();
-      matrix.forEachNegativeColumnEntry(col, visit);
+      matrix.forEachColumnEntry<false>(col, visit);
       REQUIRE(visited == negative);
     }
   }

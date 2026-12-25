@@ -103,14 +103,14 @@ class HighsDynamicRowMatrix {
   /// calls the given function object for each entry in the given column.
   /// The function object should accept the row index as first argument and
   /// the nonzero value of the column in that row as the second argument.
-  template <typename Func>
-  void forEachPositiveColumnEntry(HighsInt col, Func&& f) const {
-    forEachEntry(colsPos_, col, f);
+  /// It visits the positive or the negative entries, until it returns false.
+  template <bool kPositive, typename Func>
+  void forEachColumnEntry(HighsInt col, Func&& f) const {
+    forEachEntry(kPositive ? colsPos_ : colsNeg_, col, f);
   }
 
-  template <typename Func>
-  void forEachNegativeColumnEntry(HighsInt col, Func&& f) const {
-    forEachEntry(colsNeg_, col, f);
+  bool hasColumnEntries(HighsInt col) const {
+    return colsPos_.cols[col].size != 0 || colsNeg_.cols[col].size != 0;
   }
 
   HighsInt getNumRows() const { return ARrange_.size(); }

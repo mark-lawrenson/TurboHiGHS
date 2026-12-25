@@ -568,132 +568,87 @@ void HighsDomain::CutpoolPropagation::markPropagateCut(HighsInt cut) {
   }
 }
 
-void HighsDomain::CutpoolPropagation::updateActivityLbChange(
+// The change of a lower (kLower) or upper bound moves the minimal activity of
+// the cuts in which the column has a positive (kLower) or negative coefficient
+template <bool kLower>
+void HighsDomain::CutpoolPropagation::updateActivity(
     HighsInt col, double oldbound, double newbound, bool threshold,
     bool activity, bool infeasdomain) {
-  if (!infeasdomain) assert(!domain->infeasible_);
+  assert(infeasdomain || !domain->infeasible_);
+  const HighsDynamicRowMatrix& matrix = cutpool->getMatrix();
+  if (!matrix.hasColumnEntries(col)) return;
 
-  if (newbound < oldbound && threshold) {
-    cutpool->getMatrix().forEachNegativeColumnEntry(
-        col, [&](HighsInt row, double val) {
-          domain->updateThresholdLbChange(col, newbound, val,
-                                          capacityThreshold_[row]);
-          return true;
-        });
-  }
+  // What the loops do not change is computed before them
+  const double tol = domain->feastol();
+  const double otherbound =
+      kLower ? domain->col_upper_[col] : domain->col_lower_[col];
+  const bool hasRange = newbound != otherbound;
+  const double range =
+      !hasRange ? 0.0
+      : kLower
+          ? boundRange(otherbound, newbound, tol, domain->variableType(col))
+          : boundRange(newbound, otherbound, tol, domain->variableType(col));
+  double* thresholds = capacityThreshold_.data();
+  auto raiseThreshold = [&](HighsInt row, double val) {
+    if (hasRange)
+      thresholds[row] =
+          std::max({thresholds[row], std::fabs(val) * range, tol});
+    return true;
+  };
+
+  if (threshold && (kLower ? newbound < oldbound : newbound > oldbound))
+    matrix.forEachColumnEntry<!kLower>(col, raiseThreshold);
 
   if (!activity) return;
 
+  // The step of a binary column that is fixed or released is 1 or -1
+  const double inf = kLower ? -kHighsInf : kHighsInf;
+  const HighsInt addedInfs = oldbound == inf ? -1 : newbound == inf ? 1 : 0;
+  const HighsCDouble step = boundStep(oldbound, newbound, inf);
+  const double flip = static_cast<double>(step);
+  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
+                      (oldbound == 1.0 && newbound == 0.0);
+  const bool relaxed = kLower ? step <= 0 : step >= 0;
+  HighsCDouble* activities = activitycuts_.data();
+  HighsInt* numInfs = activitycutsinf_.data();
+
   if (!infeasdomain) {
-    cutpool->getMatrix().forEachPositiveColumnEntry(
-        col, [&](HighsInt row, double val) {
-          assert(val > 0);
-          HighsCDouble deltamin = computeDelta(
-              val, oldbound, newbound, -kHighsInf, activitycutsinf_[row]);
-          activitycuts_[row] += deltamin;
+    const double* rhs = cutpool->getRhs().data();
+    matrix.forEachColumnEntry<kLower>(col, [&](HighsInt row, double val) {
+      assert((val > 0) == kLower);
+      numInfs[row] += addedInfs;
+      if (isFlip)
+        activities[row] += flip * val;
+      else
+        activities[row] += step * val;
 
-          if (deltamin <= 0) {
-            domain->updateThresholdLbChange(col, newbound, val,
-                                            capacityThreshold_[row]);
-            return true;
-          }
+      if (relaxed) return raiseThreshold(row, val);
 
-          if (activitycutsinf_[row] == 0 &&
-              activitycuts_[row] - cutpool->getRhs()[row] > domain->feastol()) {
-            domain->mipsolver->mipdata_->debugSolution.nodePruned(*domain);
-            domain->infeasible_ = true;
-            domain->infeasible_pos = domain->domchgstack_.size();
-            domain->infeasible_reason = Reason::cut(cutpoolindex, row);
-            return false;
-          }
+      if (numInfs[row] == 0 && activities[row] - rhs[row] > tol) {
+        domain->mipsolver->mipdata_->debugSolution.nodePruned(*domain);
+        domain->infeasible_ = true;
+        domain->infeasible_pos = domain->domchgstack_.size();
+        domain->infeasible_reason = Reason::cut(cutpoolindex, row);
+        return false;
+      }
 
-          markPropagateCut(row);
-
-          return true;
-        });
+      markPropagateCut(row);
+      return true;
+    });
   }
 
   if (domain->infeasible_) {
-    // assert(domain->infeasible_reason.type == cutpoolindex);
+    // Undo the change up to the cut that is infeasible, if it is in this pool
     assert(domain->infeasible_reason.index >= 0);
-    std::swap(oldbound, newbound);
-    cutpool->getMatrix().forEachPositiveColumnEntry(
-        col, [&](HighsInt row, double val) {
-          assert(val > 0);
-          activitycuts_[row] += computeDelta(val, oldbound, newbound,
-                                             -kHighsInf, activitycutsinf_[row]);
-
-          if (domain->infeasible_reason.index == row &&
-              domain->infeasible_reason.type == cutpoolindex)
-            return false;
-
-          return true;
-        });
-  }
-}
-
-void HighsDomain::CutpoolPropagation::updateActivityUbChange(
-    HighsInt col, double oldbound, double newbound, bool threshold,
-    bool activity, bool infeasdomain) {
-  if (!infeasdomain) assert(!domain->infeasible_);
-
-  if (newbound > oldbound && threshold) {
-    cutpool->getMatrix().forEachPositiveColumnEntry(
-        col, [&](HighsInt row, double val) {
-          domain->updateThresholdUbChange(col, newbound, val,
-                                          capacityThreshold_[row]);
-          return true;
-        });
-  }
-
-  if (!activity) return;
-
-  if (!infeasdomain) {
-    cutpool->getMatrix().forEachNegativeColumnEntry(
-        col, [&](HighsInt row, double val) {
-          assert(val < 0);
-          HighsCDouble deltamin = computeDelta(
-              val, oldbound, newbound, kHighsInf, activitycutsinf_[row]);
-
-          activitycuts_[row] += deltamin;
-
-          if (deltamin <= 0) {
-            domain->updateThresholdUbChange(col, newbound, val,
-                                            capacityThreshold_[row]);
-            return true;
-          }
-
-          if (activitycutsinf_[row] == 0 &&
-              activitycuts_[row] - cutpool->getRhs()[row] > domain->feastol()) {
-            domain->mipsolver->mipdata_->debugSolution.nodePruned(*domain);
-            domain->infeasible_ = true;
-            domain->infeasible_pos = domain->domchgstack_.size();
-            domain->infeasible_reason = Reason::cut(cutpoolindex, row);
-            return false;
-          }
-
-          markPropagateCut(row);
-
-          return true;
-        });
-  }
-
-  if (domain->infeasible_) {
-    // assert(domain->infeasible_reason.type == cutpoolindex);
-    assert(domain->infeasible_reason.index >= 0);
-    std::swap(oldbound, newbound);
-    cutpool->getMatrix().forEachNegativeColumnEntry(
-        col, [&](HighsInt row, double val) {
-          assert(val < 0);
-          activitycuts_[row] += computeDelta(val, oldbound, newbound, kHighsInf,
-                                             activitycutsinf_[row]);
-
-          if (domain->infeasible_reason.index == row &&
-              domain->infeasible_reason.type == cutpoolindex)
-            return false;
-
-          return true;
-        });
+    matrix.forEachColumnEntry<kLower>(col, [&](HighsInt row, double val) {
+      numInfs[row] -= addedInfs;
+      if (isFlip)
+        activities[row] += -flip * val;
+      else
+        activities[row] += -step * val;
+      return domain->infeasible_reason.index != row ||
+             domain->infeasible_reason.type != cutpoolindex;
+    });
   }
 }
 
@@ -2018,32 +1973,6 @@ HighsInt HighsDomain::propagateRowLower(
   return numchgs;
 }
 
-void HighsDomain::updateThresholdLbChange(HighsInt col, double newbound,
-                                          double val, double& threshold) const {
-  if (newbound != col_upper_[col]) {
-    double thresholdNew =
-        std::fabs(val) *
-        boundRange(col_upper_[col], newbound, feastol(), variableType(col));
-
-    // the new threshold is now the maximum of the new threshold and the current
-    // one
-    threshold = std::max({threshold, thresholdNew, feastol()});
-  }
-}
-
-void HighsDomain::updateThresholdUbChange(HighsInt col, double newbound,
-                                          double val, double& threshold) const {
-  if (newbound != col_lower_[col]) {
-    double thresholdNew =
-        std::fabs(val) *
-        boundRange(newbound, col_lower_[col], feastol(), variableType(col));
-
-    // the new threshold is now the maximum of the new threshold and the current
-    // one
-    threshold = std::max({threshold, thresholdNew, feastol()});
-  }
-}
-
 bool HighsDomain::isRowActivityExact(HighsInt row, bool isMin) const {
   HighsInt ninf;
   HighsCDouble activity;
@@ -2254,17 +2183,17 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
     HighsInt ncutpoolprop = static_cast<HighsInt>(cutpoolpropagation.size());
     for (HighsInt i = 0; i != ncutpoolprop; ++i) {
       if (!infeasible_) {
-        cutpoolpropagation[i].updateActivityLbChange(col, oldbound, newbound,
-                                                     true, true, infeasible_);
+        cutpoolpropagation[i].updateActivity<true>(col, oldbound, newbound,
+                                                   true, true, infeasible_);
         if (infeasible_) infeascutpool = i;
       } else {
-        cutpoolpropagation[i].updateActivityLbChange(col, oldbound, newbound,
-                                                     true, false, infeasible_);
+        cutpoolpropagation[i].updateActivity<true>(col, oldbound, newbound,
+                                                   true, false, infeasible_);
       }
     }
     for (HighsInt i = 0; i < infeascutpool; ++i) {
-      cutpoolpropagation[i].updateActivityLbChange(col, oldbound, newbound,
-                                                   false, true, infeasible_);
+      cutpoolpropagation[i].updateActivity<true>(col, oldbound, newbound, false,
+                                                 true, infeasible_);
     }
   }
 
@@ -2326,17 +2255,17 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
     HighsInt ncutpoolprop = static_cast<HighsInt>(cutpoolpropagation.size());
     for (HighsInt i = 0; i != ncutpoolprop; ++i) {
       if (!infeasible_) {
-        cutpoolpropagation[i].updateActivityUbChange(col, oldbound, newbound,
-                                                     true, true, infeasible_);
+        cutpoolpropagation[i].updateActivity<false>(col, oldbound, newbound,
+                                                    true, true, infeasible_);
         if (infeasible_) infeascutpool = i;
       } else {
-        cutpoolpropagation[i].updateActivityUbChange(col, oldbound, newbound,
-                                                     true, false, infeasible_);
+        cutpoolpropagation[i].updateActivity<false>(col, oldbound, newbound,
+                                                    true, false, infeasible_);
       }
     }
     for (HighsInt i = 0; i < infeascutpool; ++i) {
-      cutpoolpropagation[i].updateActivityUbChange(col, oldbound, newbound,
-                                                   false, true, infeasible_);
+      cutpoolpropagation[i].updateActivity<false>(col, oldbound, newbound,
+                                                  false, true, infeasible_);
     }
   }
 

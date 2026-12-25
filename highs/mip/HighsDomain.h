@@ -215,13 +215,9 @@ class HighsDomain {
 
     void markPropagateCut(HighsInt cut);
 
-    void updateActivityLbChange(HighsInt col, double oldbound, double newbound,
-                                bool threshold, bool activity,
-                                bool infeasdomain);
-
-    void updateActivityUbChange(HighsInt col, double oldbound, double newbound,
-                                bool threshold, bool activity,
-                                bool infeasdomain);
+    template <bool kLower>
+    void updateActivity(HighsInt col, double oldbound, double newbound,
+                        bool threshold, bool activity, bool infeasdomain);
   };
 
   struct ConflictPoolPropagation {
@@ -594,12 +590,6 @@ class HighsDomain {
   void updateActivityLbChange(HighsInt col, double oldbound, double newbound);
 
   void updateActivityUbChange(HighsInt col, double oldbound, double newbound);
-
-  void updateThresholdLbChange(HighsInt col, double newbound, double val,
-                               double& threshold) const;
-
-  void updateThresholdUbChange(HighsInt col, double newbound, double val,
-                               double& threshold) const;
 
   // Goes over a row or a cut once before it is propagated. Returns its capacity
   // threshold, and puts the positions of the entries that do not fit in the
