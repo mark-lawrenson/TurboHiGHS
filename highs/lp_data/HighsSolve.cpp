@@ -1219,6 +1219,9 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         solver.global_lower_bound_ = -kHighsInf;
         const HighsModelStatus status = solver.modelstatus_;
         const bool infeasible_in_doubt = solver.infeasibleInDoubt();
+        // A solution from the search beside presolve can show that the result
+        // is wrong
+        const bool denied = solver.earlySolutionDeniesResult();
         solved_again = infeasible_in_doubt || solver.resultInDoubt();
         if (!solved_again) {
           warnIfDroppedBetter();
@@ -1231,6 +1234,8 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                      status == HighsModelStatus::kPresolveError
                          ? "an error in presolve"
                      : infeasible_in_doubt ? "presolve, which is in doubt"
+                     : denied
+                         ? "the search beside presolve found a better solution"
                      : status == HighsModelStatus::kUnknown
                          ? "it left a part of the search tree without a proof"
                          : "it dropped a solution that violates the MIP");

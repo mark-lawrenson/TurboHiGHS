@@ -94,6 +94,7 @@ void HighsMipSolver::run(const bool again) {
       solution_.clear();
       solution_objective_ = kHighsInf;
     }
+    if (earlySolutionIsBetter()) useEarlySolution();
     solves_again_ = true;
     // A restart that solves the model leaves pointers to its own data
     rootbasis = nullptr;
@@ -119,6 +120,11 @@ void HighsMipSolver::run(const bool again) {
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);
   mipdata_->mergeColumns = !submip && options_mip_->mip_merge_columns;
+  if (options_mip_->mip_heuristic_run_early_search && !submip && !again &&
+      solution_objective_ == kHighsInf &&
+      options_mip_->presolve != kHighsOffString && getMaxNumWorkers() > 1 &&
+      orig_model_->a_matrix_.numNz() >= HighsEarlySearch::kMinNonzeros)
+    early_search_.reset(new HighsEarlySearch(*this));
   presolveKeepingSymmetry(options_mip_->presolve_reduction_limit);
   profiling_->stop(kMipClockRunPresolve);
   profiling_->stop(kPresolveTime);
@@ -246,7 +252,9 @@ restart:
         return;
       }
     }
-    // End of pre-root-node heuristics
+    // End of pre-root-node heuristics. The parallel search only gives its tasks
+    // threads of their own if no other task is open: see ownThreads
+    endEarlySearch();
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                    "MIP-Timing: %11.2g - starting evaluate root node\n",
@@ -346,6 +354,7 @@ bool HighsMipSolver::resultInDoubt() const {
   if (modelstatus_ == HighsModelStatus::kPresolveError) return true;
   // A part of the search tree is left without a proof
   if (modelstatus_ == HighsModelStatus::kUnknown) return true;
+  if (earlySolutionDeniesResult()) return true;
   if (!mipdata_->numDroppedSols) return false;
   return modelstatus_ == HighsModelStatus::kSolveError ||
          modelstatus_ == HighsModelStatus::kInfeasible ||
@@ -511,10 +520,52 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   return solver.getPresolveStatus() != HighsPresolveStatus::kInfeasible;
 }
 
+bool HighsMipSolver::earlySolutionIsBetter() const {
+  const int sense = static_cast<int>(orig_model_->sense_);
+  return early_solution_.exists() &&
+         (solution_objective_ == kHighsInf ||
+          sense * early_solution_.objective < sense * solution_objective_);
+}
+
+bool HighsMipSolver::earlySolutionDeniesResult() const {
+  if (!early_solution_.exists()) return false;
+  return modelstatus_ == HighsModelStatus::kInfeasible ||
+         (modelstatus_ == HighsModelStatus::kOptimal &&
+          mipdata_->clearlyBetter(mipdata_->reportedUpperBound(),
+                                  mipdata_->upper_bound));
+}
+
+void HighsMipSolver::useEarlySolution() {
+  solution_ = early_solution_.x;
+  solution_objective_ = early_solution_.objective;
+  bound_violation_ = early_solution_.bound_violation;
+  integrality_violation_ = early_solution_.integrality_violation;
+  row_violation_ = early_solution_.row_violation;
+}
+
+void HighsMipSolver::endEarlySearch() {
+  if (!early_search_) return;
+  early_search_->stop();
+  reportEarlySolution();
+  early_search_.reset();
+}
+
+void HighsMipSolver::reportEarlySolution() {
+  if (!early_search_) return;
+  if (solution_objective_ != kHighsInf) early_search_->requestStop();
+  if (!early_search_->hasNews()) return;
+  early_solution_ = early_search_->take();
+  if (!earlySolutionIsBetter()) return;
+  mipdata_->reportImprovingSolution(early_solution_.objective,
+                                    early_solution_.x);
+  mipdata_->printDisplayLine(early_solution_.source);
+}
+
 void HighsMipSolver::cleanupSolve() {
   for (HighsMipWorker& worker : mipdata_->workers) {
     assert(worker.solutions_.empty());
   }
+  endEarlySearch();
   if (mipdata_->terminatorActive()) {
     if (mipdata_->terminatorTerminated()) {
       // Indicate that this instance has been interrupted
@@ -548,6 +599,13 @@ void HighsMipSolver::cleanupSolve() {
        modelstatus_ == HighsModelStatus::kInfeasible)) {
     modelstatus_ = statusWithRay();
     mipdata_->lower_bound = -kHighsInf;
+  }
+
+  // A limit has stopped the search before it had a better solution
+  if (earlySolutionIsBetter() &&
+      highsStatusFromHighsModelStatus(modelstatus_) == HighsStatus::kWarning) {
+    useEarlySolution();
+    mipdata_->upper_bound = mipdata_->reportedUpperBound();
   }
 
   bool havesolution = solution_objective_ != kHighsInf;
@@ -705,6 +763,8 @@ void HighsMipSolver::returnAfterException() {
       mipdata_ ? mipdata_->discarded_sepa_lp_iterations : 0;
   primal_dual_integral_ = mipdata_ ? mipdata_->primal_dual_integral.value : 0;
 
+  // Waits for the search beside presolve, and drops its solution
+  early_search_.reset();
   // Returning the solution allocates
   mipdata_.reset();
 }

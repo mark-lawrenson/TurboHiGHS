@@ -325,6 +325,12 @@ struct HighsMipSolverData {
 
   bool checkLimits(int64_t nodeOffset = 0,
                    const char* message = "MIP check limits") const;
+  // The upper bound that the user sees: that of the search, or of the solution
+  // of the search beside presolve if that is better
+  double reportedUpperBound() const;
+  // Tells the user about an improving solution
+  void reportImprovingSolution(double objective,
+                               const std::vector<double>& solution);
   void limitsToBounds(double& dual_bound, double& primal_bound,
                       double& mip_rel_gap) const;
   void updateLowerBound(double new_lower_bound,

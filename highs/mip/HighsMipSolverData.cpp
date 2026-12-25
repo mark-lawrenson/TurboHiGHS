@@ -2478,7 +2478,8 @@ void HighsMipSolverData::printDisplayLine(const int solution_source) {
 
   double lb;
   double ub;
-  double gap = limitsToGap(lower_bound, upper_bound, lb, ub);
+  const double reported_upper_bound = reportedUpperBound();
+  double gap = limitsToGap(lower_bound, reported_upper_bound, lb, ub);
   gap *= 1e2;
   if (mipsolver.options_mip_->objective_bound < ub)
     ub = mipsolver.options_mip_->objective_bound;
@@ -2486,7 +2487,7 @@ void HighsMipSolverData::printDisplayLine(const int solution_source) {
   auto print_lp_iters = convertToPrintString(total_lp_iterations);
   HighsInt dynamic_constraints_in_lp =
       getLp().numRows() > 0 ? getLp().numRows() - getLp().getNumModelRows() : 0;
-  if (upper_bound != kHighsInf) {
+  if (reported_upper_bound != kHighsInf) {
     std::array<char, 22> gap_string = {};
     if (gap >= 9999.)
       std::strcpy(gap_string.data(), "Large");
@@ -3320,6 +3321,9 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
                                      const char* message) const {
   const HighsOptions& options = *mipsolver.options_mip_;
 
+  if (!mipsolver.submip && !parallelLockActive())
+    mipsolver.reportEarlySolution();
+
   // This MIP instance may have been terminated
   if (terminatorActive())
     if (this->terminatorTerminated()) return true;
@@ -3495,20 +3499,32 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
   // If the MIP is solved again, the first solve may have reported the solution
   // that the second one starts from
   if (mipsolver.solution_objective_ == mipsolver.reported_objective_) return;
+  // The user already has a better one from the search beside presolve
+  if (mipsolver.earlySolutionIsBetter()) return;
   mipsolver.reported_objective_ = mipsolver.solution_objective_;
+  reportImprovingSolution(mipsolver.solution_objective_, mipsolver.solution_);
+}
 
+double HighsMipSolverData::reportedUpperBound() const {
+  if (!mipsolver.early_solution_.exists()) return upper_bound;
+  return std::min(upper_bound, static_cast<int>(mipsolver.orig_model_->sense_) *
+                                       mipsolver.early_solution_.objective -
+                                   mipsolver.model_->offset_);
+}
+
+void HighsMipSolverData::reportImprovingSolution(
+    const double objective, const std::vector<double>& solution) {
   if (mipsolver.callback_->user_callback) {
     if (mipsolver.callback_->active[kCallbackMipImprovingSolution]) {
       mipsolver.callback_->clearHighsCallbackOutput();
-      mipsolver.callback_->data_out.mip_solution = mipsolver.solution_;
+      mipsolver.callback_->data_out.mip_solution = solution;
       // The user can have asked for an interrupt before the solution came. It
       // stays asked for, but is no answer to this callback
       bool& user_interrupt = mipsolver.callback_->data_in.user_interrupt;
       const bool interrupted = user_interrupt;
       user_interrupt = false;
       const bool interrupt = interruptFromCallbackWithData(
-          kCallbackMipImprovingSolution, mipsolver.solution_objective_,
-          "Improving solution");
+          kCallbackMipImprovingSolution, objective, "Improving solution");
       assert(!interrupt);
       user_interrupt = user_interrupt || interrupted;
     }
@@ -3516,25 +3532,25 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
 
   if (mipsolver.options_mip_->mip_improving_solution_save) {
     HighsObjectiveSolution record;
-    record.objective = mipsolver.solution_objective_;
-    record.col_value = mipsolver.solution_;
+    record.objective = objective;
+    record.col_value = solution;
     mipsolver.saved_objective_and_solution_.push_back(record);
   }
   FILE* file = mipsolver.improving_solution_file_;
   if (file) {
     writeLpObjective(file, mipsolver.options_mip_->log_options,
-                     *(mipsolver.orig_model_), mipsolver.solution_);
+                     *(mipsolver.orig_model_), solution);
     writePrimalSolution(
         file, mipsolver.options_mip_->log_options, *(mipsolver.orig_model_),
-        mipsolver.solution_,
-        mipsolver.options_mip_->mip_improving_solution_report_sparse);
+        solution, mipsolver.options_mip_->mip_improving_solution_report_sparse);
   }
 }
 
 void HighsMipSolverData::limitsToBounds(double& dual_bound,
                                         double& primal_bound,
                                         double& mip_rel_gap) const {
-  mip_rel_gap = limitsToGap(lower_bound, upper_bound, dual_bound, primal_bound);
+  mip_rel_gap =
+      limitsToGap(lower_bound, reportedUpperBound(), dual_bound, primal_bound);
   primal_bound =
       std::min(mipsolver.options_mip_->objective_bound, primal_bound);
   // Adjust objective sense in case of maximization problem

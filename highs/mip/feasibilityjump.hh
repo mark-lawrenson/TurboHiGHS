@@ -465,6 +465,9 @@ class FeasibilityJumpSolver {
   const HighsLogOptions& logOptions;
 
  public:
+  // The effort between two calls of the callback, without a new solution
+  size_t callbackEffort = 500000;
+
   FeasibilityJumpSolver(const HighsLogOptions& _logOptions, int seed = 0,
                         double equalityTolerance = 1e-5,
                         double violationTolerance = 1e-5,
@@ -806,9 +809,8 @@ class FeasibilityJumpSolver {
   bool user_terminate(
       const std::function<CallbackControlFlow(FJStatus)>& callback,
       double* solution) {
-    const int CALLBACK_EFFORT = 500000;  // Originally 500000
     if (solution != nullptr ||
-        totalEffort - effortAtLastCallback > CALLBACK_EFFORT) {
+        totalEffort - effortAtLastCallback > callbackEffort) {
       highsLogDev(logOptions, HighsLogType::kVerbose,
                   FJ_LOG_PREFIX "calling user termination.\n");
       effortAtLastCallback = totalEffort;

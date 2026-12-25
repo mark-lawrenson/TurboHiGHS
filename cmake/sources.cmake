@@ -380,6 +380,7 @@ set(highs_sources
     mip/HighsCutPool.cpp
     mip/HighsDebugSol.cpp
     mip/HighsDomain.cpp
+    mip/HighsEarlySearch.cpp
     mip/HighsDynamicRowMatrix.cpp
     mip/HighsFeasibilityJump.cpp
     mip/HighsGFkSolve.cpp
@@ -536,6 +537,7 @@ set(highs_headers
     mip/HighsDebugSol.h
     mip/HighsDomain.h
     mip/HighsDomainChange.h
+    mip/HighsEarlySearch.h
     mip/HighsDynamicRowMatrix.h
     mip/HighsGFkSolve.h
     mip/HighsImplications.h

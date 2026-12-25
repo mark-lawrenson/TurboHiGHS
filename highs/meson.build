@@ -264,6 +264,7 @@ _srcs = [
     'mip/HighsCutPool.cpp',
     'mip/HighsDebugSol.cpp',
     'mip/HighsDomain.cpp',
+    'mip/HighsEarlySearch.cpp',
     'mip/HighsDynamicRowMatrix.cpp',
     'mip/HighsFeasibilityJump.cpp',
     'mip/HighsGFkSolve.cpp',

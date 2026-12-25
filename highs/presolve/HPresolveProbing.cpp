@@ -229,6 +229,8 @@ HPresolve::Result HPresolve::runProbing(HighsPostsolveStack& postsolve_stack) {
 
       if (probingContingent - numProbed < 0) break;
 
+      mipsolver->reportEarlySolution();
+
       HighsInt numBoundChgs = 0;
       HighsInt numNewCliques = -cliquetable.numCliques();
       domain.setDualFixProbingActive(dualFixProbingEnabled);

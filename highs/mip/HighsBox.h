@@ -8,6 +8,7 @@
 #ifndef HIGHS_BOX_H_
 #define HIGHS_BOX_H_
 
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -157,6 +158,12 @@ class HighsBox {
     objLimit_ = objLimit;
     queueRow(numRow_);
   }
+
+  // Propagation ends, as if no point were left, once this is true
+  void setStop(const std::atomic<bool>* stop) { stop_ = stop; }
+  // The row in which propagation last found that no point is left. The
+  // objective is the row after the last one
+  HighsInt conflictRow() const { return conflictRow_; }
 
   bool isFixed(HighsInt col) const { return lower_[col] == upper_[col]; }
   bool isInteger(HighsInt col) const {
@@ -477,7 +484,10 @@ class HighsBox {
     for (size_t q = 0; q != queue_.size(); ++q) {
       const HighsInt r = queue_[q];
       queued_[r] = 0;
-      if (!infeasible_) propagateRow(r);
+      if (infeasible_) continue;
+      propagateRow(r);
+      if (infeasible_) conflictRow_ = r;
+      if (stop_ && stop_->load(std::memory_order_relaxed)) infeasible_ = true;
     }
     queue_.clear();
   }
@@ -488,6 +498,8 @@ class HighsBox {
   HighsInt numRow_ = 0;  // the objective is row numRow_
   double objLimit_ = kHighsInf;
   bool infeasible_ = false;
+  HighsInt conflictRow_ = 0;
+  const std::atomic<bool>* stop_ = nullptr;
   HighsInt numFree_ = 0, baseFree_ = 0;
   std::vector<double> baseLower_, baseUpper_, lower_, upper_;
   std::vector<Activity> base_, act_;

@@ -11,6 +11,7 @@
 #include "Highs.h"
 #include "lp_data/HighsCallback.h"
 #include "lp_data/HighsOptions.h"
+#include "mip/HighsEarlySearch.h"
 #include "parallel/HighsParallel.h"
 
 struct HighsMipSolverData;
@@ -159,10 +160,26 @@ class HighsMipSolver {
 
   mutable HighsTimer timer_;
   HighsProfiling* profiling_ = nullptr;
+  std::unique_ptr<HighsEarlySearch> early_search_;
   // Objective of the last improving solution that was reported
   double reported_objective_ = kHighsInf;
   // Whether this is the second solve, without presolve
   bool solves_again_ = false;
+
+  // The best solution of the search beside presolve. The MIP search never sees
+  // it: see HighsEarlySearch
+  HighsEarlySolution early_solution_;
+  // Reports a new solution of the search beside presolve to the user. For the
+  // main thread
+  void reportEarlySolution();
+  // Ends the search beside presolve and reports what it found last
+  void endEarlySearch();
+  // Whether that solution is better than the incumbent
+  bool earlySolutionIsBetter() const;
+  // Whether it shows that the model status is wrong
+  bool earlySolutionDeniesResult() const;
+  // Makes it the incumbent in the original space
+  void useEarlySolution();
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model

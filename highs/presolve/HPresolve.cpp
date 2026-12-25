@@ -5595,6 +5595,7 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
 
 HPresolve::Result HPresolve::checkTimeLimit() {
   assert(timer);
+  if (mipsolver != nullptr) mipsolver->reportEarlySolution();
   if (options->time_limit < kHighsInf && timer->read() >= options->time_limit)
     return Result::kStopped;
   return Result::kOk;

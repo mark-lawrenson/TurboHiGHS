@@ -3,6 +3,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <thread>
 
 #include "HCheckConfig.h"
 #include "Highs.h"
@@ -15411,5 +15412,86 @@ TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
   h.setOptionValue("mip_node_lp_second_try", false);
   samePath(8);
   REQUIRE(iterations != twice);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-early-search", "[highs_test_mip_solver]") {
+  // Generalised assignment: every job goes to one machine with enough room
+  const HighsInt num_job = 400, num_machine = 8;
+  const HighsInt num_col = num_job * num_machine;
+  HighsRandom random(1);
+  Highs h;
+  h.resetThreadScheduler(true);
+  h.setOptionValue("log_to_console", dev_run);
+  h.setOptionValue("threads", 4);
+  h.setOptionValue("parallel", kHighsOnString);
+  std::vector<double> size(num_col);
+  double sum = 0;
+  for (HighsInt i = 0; i < num_col; i++) {
+    h.addVar(0, 1);
+    h.changeColIntegrality(i, HighsVarType::kInteger);
+    size[i] = random.integer(5, 26);
+    h.changeColCost(i, 30 - size[i] + random.integer(0, 10));
+    sum += size[i] / num_machine;
+  }
+  for (HighsInt job = 0; job < num_job; job++) {
+    std::vector<HighsInt> index;
+    for (HighsInt k = 0; k < num_machine; k++)
+      index.push_back(num_machine * job + k);
+    h.addRow(1, 1, num_machine, index.data(),
+             std::vector<double>(num_machine, 1.0).data());
+  }
+  for (HighsInt k = 0; k < num_machine; k++) {
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+    for (HighsInt job = 0; job < num_job; job++) {
+      index.push_back(num_machine * job + k);
+      value.push_back(size[index.back()]);
+    }
+    h.addRow(-kHighsInf, std::floor(sum / num_machine), num_job, index.data(),
+             value.data());
+  }
+  // The search starts before the first message of presolve, and here has a
+  // second alone
+  bool waited = false, stop = false;
+  h.setCallback(
+      [&](int, const std::string& message, const HighsCallbackOutput*,
+          HighsCallbackInput*, void*) {
+        if (waited || message.find("Presolving model") == std::string::npos)
+          return;
+        waited = true;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (stop) throw std::runtime_error("test");
+      },
+      nullptr);
+  h.startCallback(kCallbackLogging);
+
+  SECTION("a limit in presolve returns the solution") {
+    h.setOptionValue("time_limit", 0.5);
+    for (const bool early : {false, true}) {
+      waited = false;
+      h.clearSolver();
+      h.setOptionValue("mip_heuristic_run_early_search", early);
+      REQUIRE(h.run() == HighsStatus::kWarning);
+      REQUIRE(waited);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kTimeLimit);
+      const HighsInfo& info = h.getInfo();
+      REQUIRE(info.primal_solution_status ==
+              (early ? kSolutionStatusFeasible : kSolutionStatusNone));
+      if (!early) continue;
+      double objective = 0;
+      for (HighsInt i = 0; i < num_col; i++)
+        objective += h.getLp().col_cost_[i] * h.getSolution().col_value[i];
+      REQUIRE(std::fabs(info.objective_function_value - objective) < 1e-9);
+      REQUIRE(info.max_integrality_violation == 0);
+    }
+  }
+
+  SECTION("an exception ends the search") {
+    stop = true;
+    h.setOptionValue("mip_heuristic_run_early_search", true);
+    REQUIRE(h.run() == HighsStatus::kError);
+    REQUIRE(waited);
+  }
   h.resetThreadScheduler(true);
 }
