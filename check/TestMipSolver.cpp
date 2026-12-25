@@ -4349,6 +4349,32 @@ TEST_CASE("side-error-of-new-bound", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
+  // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
+  // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152
+  // y + 11383 c - 13691 d <= 700891,  -4 d >= 0
+  // f and g are fixed at 1, and y = 700891 gives the optimum of 0. Presolve
+  // cancels a, b and c in the second row and complements y. The side left is a
+  // rounding error, but z had to be 1 to cover it. The optimum became 18
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 4;
+  // y, a, d, b, c, z, f, g
+  lp.col_cost_ = {0, 0, 0, 0, 0, 18, 0, 0};
+  lp.col_lower_ = {687003, 0, 0, 0, 0, 0, 1, 1};
+  lp.col_upper_ = {714779, 1, 1, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {109530.09, -kHighsInf, -kHighsInf, 0};
+  lp.row_upper_ = {109530.09, -5.0464152, 700891, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 13, 14};
+  lp.a_matrix_.index_ = {1, 3, 4, 6, 7, 0, 1, 3, 4, 5, 0, 2, 4, 2};
+  lp.a_matrix_.value_ = {-5,      4,      3,        66520.66, 43009.43,
+                         -7.2e-6, 152.59, -122.072, -91.554,  -0.192,
+                         1,       -13691, 11383,    -4};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("side-size-after-presolve", "[highs_test_mip_solver]") {
   // min 9 z,  a + 6 b - 2 c - 5 d + 45280.045 f + 31285.849 g = 76565.894
   // -4.08e-6 y - 133.824 b + 111.52 d <= -3.46640472
