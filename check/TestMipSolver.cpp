@@ -4485,6 +4485,34 @@ TEST_CASE("side-error-of-new-bound", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("bound-error-of-free-column", "[highs_test_mip_solver]") {
+  // min 4 a - 5 b + 7 f,  4 a + 7 k + 2 b + 7 f = 177.9
+  // 20 a + 34.9999 k + 10.00002 b + 35 f = 889.49882
+  // -1e12 <= a <= 1e12 (a row),  f >= -1000,  k <= 18 integer,  b binary
+  // The second row less five times the first is -0.0001 k + 0.00002 b =
+  // -0.00118, so k = 12 and b = 1. The third row is a bound of a that no other
+  // row needs. Its rounding error of about 1e-4 was put on both equations.
+  // Presolve then did not subtract them, gave them that much room and returned
+  // k = 18. Without presolve, a can be 1e12 in magnitude, where doubles are too
+  // coarse to tell the values of k apart
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  // a, k, b, f
+  lp.col_cost_ = {4, 0, -5, 7};
+  lp.col_lower_ = {-kHighsInf, 0, 0, -1000};
+  lp.col_upper_ = {kHighsInf, 18, 1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {177.9, 889.49882, -1e12};
+  lp.row_upper_ = {177.9, 889.49882, 1e12};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0};
+  lp.a_matrix_.value_ = {4, 7, 2, 7, 20, 34.9999, 10.00002, 35, 1};
+  checkOptimum(lp, kHighsOnString, 86.9);
+}
+
 TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
   // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
   // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152

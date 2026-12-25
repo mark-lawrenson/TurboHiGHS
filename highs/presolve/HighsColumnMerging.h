@@ -58,6 +58,10 @@ class HighsColumnMerging {
   void mergeModel(HighsLp& lp, std::vector<double>& row_magnitude,
                   std::vector<double>& cost_error);
 
+  /// the errors of the lower or upper bounds of the merged columns, from those
+  /// of the columns before. the bounds of integer columns have none
+  std::vector<double> mergeBoundErrors(const std::vector<double>& error) const;
+
   /// register the classes for postsolve, once the model is merged
   void addReduction(HighsPostsolveStack& postsolve_stack) const;
 

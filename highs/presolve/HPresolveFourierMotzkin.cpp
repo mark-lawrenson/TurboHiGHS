@@ -453,6 +453,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
     // extend model vectors
     model->col_cost_.push_back(1.0);
     costError.push_back(static_cast<double>(kCoefficientError));
+    colLowerError.push_back(0.0);
+    colUpperError.push_back(0.0);
     model->col_lower_.push_back(-kHighsInf);
     model->col_upper_.push_back(kHighsInf);
     model->integrality_.push_back(HighsVarType::kContinuous);
@@ -761,6 +763,13 @@ HPresolve::Result HPresolve::fourierMotzkin(
           magnitude = std::max(magnitude, pScale * rowMagnitude[pRow]);
         if (mRow >= 0)
           magnitude = std::max(magnitude, mScale * rowMagnitude[mRow]);
+        // a bound of the column counts as a row, with its own error
+        if (pRow == kUpperBoundRow)
+          magnitude =
+              std::max(magnitude, pScale * colUpperError[col] / kHighsTiny);
+        if (mRow == kLowerBoundRow)
+          magnitude =
+              std::max(magnitude, mScale * colLowerError[col] / kHighsTiny);
         newRows.push_back({newRowEntries, new_upper, magnitude, pRow, mRow,
                            pDirection * pScale, mDirection * mScale});
 

@@ -603,6 +603,19 @@ bool HighsColumnMerging::findClasses(double min_reduction,
   return false;
 }
 
+std::vector<double> HighsColumnMerging::mergeBoundErrors(
+    const std::vector<double>& error) const {
+  // the columns of a class have the same bounds, but maybe not the same errors
+  std::vector<double> max_error(numCells(), 0.0);
+  for (HighsInt col = 0; col != num_col_; ++col)
+    max_error[cell_[col]] = std::max(max_error[cell_[col]], error[col]);
+  std::vector<double> merged(lp_.num_col_, 0.0);
+  for (HighsInt col = 0; col != num_col_; ++col)
+    if (new_col_index_[col] != -1)
+      merged[new_col_index_[col]] = max_error[cell_[col]];
+  return merged;
+}
+
 void HighsColumnMerging::mergeModel(HighsLp& lp,
                                     std::vector<double>& row_magnitude,
                                     std::vector<double>& cost_error) {

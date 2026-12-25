@@ -220,6 +220,8 @@ HPresolve::Result HPresolve::prepareProbing(
 
   // prepare for domain propagation
   passOnRowErrors();
+  for (size_t pos = 0; pos != Avalue.size(); ++pos)
+    if (Avalue[pos] != 0.0) passOnBoundError(Arow[pos], Acol[pos], Avalue[pos]);
   mipsolver->mipdata_->setupDomainPropagation();
 
   domain.propagate();

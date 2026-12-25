@@ -68,6 +68,11 @@ class HPresolve {
   std::vector<double> rowShrinkage;
   // bound on the absolute error of the cost of each column, as in Aerror
   std::vector<double> costError;
+  // bounds on the absolute errors of the bounds of each column. such an error
+  // counts in a row only where the bound is used there, see termErrors. a row
+  // takes it for good if the column is fixed at the bound
+  std::vector<double> colLowerError;
+  std::vector<double> colUpperError;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -241,9 +246,28 @@ class HPresolve {
   bool checkUpdateColImpliedBounds(HighsInt row, double* rowLower = nullptr,
                                    double* rowUpper = nullptr) const;
 
-  // rowTermError is termError(row), or negative if it is not known yet
+  // bounds on the errors of the terms of a row
+  struct TermErrors {
+    // from the coefficients, or negative if they are not known yet
+    double coefficients = -1.0;
+    // from the bounds of the columns: the largest, that of its column, and the
+    // largest of the other columns
+    double bounds = 0.0;
+    double otherBounds = 0.0;
+    HighsInt col = -1;
+
+    // from the bounds of all columns but this one
+    double boundsWithout(HighsInt skipCol) const {
+      return col == skipCol ? otherBounds : bounds;
+    }
+    double without(HighsInt skipCol) const {
+      return std::max(coefficients, boundsWithout(skipCol));
+    }
+  };
+
+  // errors are those of the row, or not known yet
   Result updateColImpliedBounds(HighsInt row, HighsInt col, double val,
-                                double& rowTermError);
+                                TermErrors& errors);
 
   Result updateColImpliedBounds(HighsInt row);
 
@@ -433,11 +457,13 @@ class HPresolve {
   void substitute(HighsInt row, HighsInt col, double rhs,
                   bool rowDualBoundRelaxed);
 
-  Result changeColUpper(HighsInt col, double newUpper);
+  // the errors are those of the new bounds
+  Result changeColUpper(HighsInt col, double newUpper, double error = 0.0);
 
-  Result changeColLower(HighsInt col, double newLower);
+  Result changeColLower(HighsInt col, double newLower, double error = 0.0);
 
-  Result changeColBounds(HighsInt col, double newLower, double newUpper);
+  Result changeColBounds(HighsInt col, double newLower, double newUpper,
+                         double lowerError = 0.0, double upperError = 0.0);
 
   Result checkColBounds(HighsInt col, bool* isFixed = nullptr);
 
@@ -649,15 +675,28 @@ class HPresolve {
   // no bound, a row that holds it can only give this column one
   double largestValue(HighsInt col) const;
 
-  // bound on the rounding error of the terms of a row: the error of a
-  // coefficient counts over the bounds of its column. if large terms cancel,
-  // then neither the sides nor the activity of the row show it
-  double termError(HighsInt row) const;
+  // error of the bounds of a column that the activities of its rows use. an
+  // implied bound that is tighter has room for its error already
+  double usedBoundError(HighsInt col) const;
 
-  // the error that a row has, for the domain propagation and the cuts. they
-  // know the values of the matrix, but not the errors of its coefficients
+  // bounds on the rounding errors of the terms of a row: the error of a
+  // coefficient counts over the bounds of its column, and that of a bound times
+  // the coefficient. if large terms cancel, then neither the sides nor the
+  // activity of the row show it
+  TermErrors termErrors(HighsInt row) const;
+
+  // the largest of them. a new bound of skipCol doesn't depend on the old one
+  double termError(HighsInt row, HighsInt skipCol = -1) const {
+    return termErrors(row).without(skipCol);
+  }
+
+  // the error that a row has, with that of its coefficients
   std::vector<double> rowMagnitudeWithTerms() const;
   void passOnRowErrors();
+
+  // a value of the search in this row can be off by the error of the bounds of
+  // the column. the search knows the bounds, but not their errors
+  void passOnBoundError(HighsInt row, HighsInt col, double val);
 
   // how far a row may miss its sides: the feasibility tolerance, or the
   // rounding error of the sides if that is larger
@@ -716,18 +755,20 @@ class HPresolve {
     return true;
   }
 
-  // a row that gives a column its value or a bound passes its rounding error on
-  // to the other rows of the column. val is the coefficient of the column in
-  // the row
+  // a row that gives a column its value passes its rounding error on to the
+  // other rows of the column. val is the coefficient of the column in the row
   void passOnSideError(HighsInt row, HighsInt col, double val) {
-    passOnMagnitude(col, sideMagnitude(row) / val);
+    for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+      increaseRowMagnitude(nonzero.index(),
+                           nonzero.value() * (sideMagnitude(row) / val));
   }
 
-  // the value of column col can be off by the rounding error of a number of
-  // this magnitude. the rows of the column get as much room
-  void passOnMagnitude(HighsInt col, double magnitude) {
+  // the value of column col can be off by this error. its rows get as much room
+  void passOnError(HighsInt col, double error) {
+    if (error == 0.0) return;
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
-      increaseRowMagnitude(nonzero.index(), nonzero.value() * magnitude);
+      increaseRowMagnitude(nonzero.index(),
+                           nonzero.value() * (error / kHighsTiny));
   }
 
   double relativeError(HighsInt pos) const {
@@ -909,7 +950,8 @@ class HPresolve {
 
   Result removeFixedCol(HighsInt col);
 
-  Result removeFixedCol(HighsInt col, double fixval);
+  // error is that of the value
+  Result removeFixedCol(HighsInt col, double fixval, double error = 0.0);
 
   void unlinkRow(HighsInt row);
 
