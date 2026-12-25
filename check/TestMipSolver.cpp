@@ -7517,6 +7517,28 @@ TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {0.09, 2e-12};
   checkOptimumOfPresolve(lp, 1);
+
+  // min x + y,  4e-8 x + 2e-4 w + 5e-8 v = 0.00040008
+  //             1e-7 y - 10 v = 84.080774,  z - v = 6
+  // |x| <= 1e8, |y| <= 1e9, w <= 3 and z <= 3 integer,  v >= -4
+  // Presolve substitutes v = 1e-8 y - 8.4080774. The first row then has the
+  // term 5e-16 y, which is worth 12 units of x. The row was scaled up by no
+  // more than 2^10, so the coefficient was dropped when the LP was loaded. The
+  // LP then gave x >= -4987.5, and HiGHS ended at 440817747. The optimum has x
+  // = -4993
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 1, 0, 0, 0};
+  lp.col_lower_ = {-1e8, -1e9, 0, 0, -4};
+  lp.col_upper_ = {1e8, 1e9, 3, 3, kHighsInf};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0.00040008, 84.080774, 6};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 5, 7};
+  lp.a_matrix_.index_ = {0, 2, 4, 1, 4, 3, 4};
+  lp.a_matrix_.value_ = {4e-8, 2e-4, 5e-8, 1e-7, -10, 1, -1};
+  checkOptimumOfPresolve(lp, 440802747);
 }
 
 TEST_CASE("mip-repair-lp-violated-after-unscaling", "[highs_test_mip_solver]") {

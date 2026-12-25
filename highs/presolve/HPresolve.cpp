@@ -2179,9 +2179,10 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
 
     // the other reductions can leave a coefficient of small_matrix_value or
     // less that still counts over the range of its column. scale the row up, so
-    // that it is not dropped when the LP is loaded
+    // that it is not dropped when the LP is loaded. losing the term is worse
+    // than a rounding error of the row that 2^10 magnifies
     while (minAbsValKept * scale <= options->small_matrix_value &&
-           scale < 1024.0)
+           scale < std::max(1024.0, maxScale))
       scale *= 2.0;
     if (scale == 1.0) continue;
 
