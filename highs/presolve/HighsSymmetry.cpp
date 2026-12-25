@@ -1376,8 +1376,8 @@ void HighsSymmetryDetection::loadModelAsGraph(const HighsLp& model,
   }
 
   // set the column partition link of the last started cell to point past the
-  // end
-  currentPartitionLinks[cellStart] = numVertices;
+  // end. an empty model has no cell
+  if (numVertices > 0) currentPartitionLinks[cellStart] = numVertices;
 
   partitionPosition.resize(numVertices);
   for (HighsInt i = 0; i < numVertices; ++i)

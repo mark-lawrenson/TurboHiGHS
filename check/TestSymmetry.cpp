@@ -454,3 +454,20 @@ TEST_CASE("symmetry-orbitope-keeps-every-solution", "[highs_test_symmetry]") {
   }
   HighsTaskExecutor::shutdown();
 }
+
+TEST_CASE("symmetry-empty-model", "[highs_test_symmetry]") {
+  // No column is left, with and without a row. There is no symmetry, and
+  // loading the model without a row must not write to an empty array
+  for (const HighsInt num_row : {0, 2}) {
+    HighsLp lp;
+    lp.num_col_ = 0;
+    lp.num_row_ = num_row;
+    lp.row_lower_.assign(num_row, 0.0);
+    lp.row_upper_.assign(num_row, 1.0);
+    lp.a_matrix_.start_ = {0};
+    HighsSymmetryDetection detection;
+    detection.loadModelAsGraph(lp, 1e-9);
+    REQUIRE(!detection.initializeDetection());
+    REQUIRE(!detection.hasBinaryCandidates());
+  }
+}

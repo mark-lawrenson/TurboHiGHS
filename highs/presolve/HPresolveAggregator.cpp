@@ -221,7 +221,8 @@ HPresolve::Result HPresolve::aggregatorCheckingSymmetry(
 
   if (postsolve_stack.numReductions() != numReductions) {
     const HighsLp modelAfter = getCurrentModel();
-    // nothing is left to search if no columns are
+    // without a column, the model has no symmetry, but is solved. That is no
+    // reason to presolve it again without the aggregator
     if (modelAfter.num_col_ == 0) return Result::kOk;
     HighsSymmetryDetection detectionAfter;
     if (!refine(detectionAfter, modelAfter)) {
