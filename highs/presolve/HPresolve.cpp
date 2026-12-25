@@ -5448,6 +5448,18 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
 
     if (mipsolver->mipdata_->numRestarts != 0) moveCutsToPool(postsolve_stack);
     mipsolver->mipdata_->rowMagnitude = rowMagnitude;
+    // The rounding error of a side can be larger than the feasibility
+    // tolerance. The side gets room for all of it then, or the search can cut
+    // off a point that fits in the rows of the original model. The tolerance
+    // can't cover a part: a proof that an LP is infeasible multiplies the miss
+    // by the weight of the row. More room than about a unit in the last place
+    // lets in points that don't fit in the original rows
+    for (HighsInt row = 0; row != model->num_row_; ++row) {
+      const double room = 2.5e-16 * rowMagnitude[row];
+      if (room <= primal_feastol) continue;
+      model->row_lower_[row] -= room;
+      model->row_upper_[row] += room;
+    }
   }
 
   // Possibly populate the model matrix from the presolve matrix data

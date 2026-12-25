@@ -3599,26 +3599,30 @@ TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
 }
 
 namespace {
-// solves the MIP with presolve on and off and checks its optimum. A second
-// solve without presolve would hide an error of presolve, so none is allowed
-// unless solved_again is true
+// solves the MIP and checks its optimum. A second solve without presolve would
+// hide an error of presolve, so none is allowed unless solved_again is true
+void checkOptimum(const HighsLp& lp, const std::string& presolve,
+                  const double optimum, const bool solved_again = false,
+                  const double tolerance = 1e-6) {
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+          tolerance);
+  REQUIRE((h.getInfo().mip_solved_again == 1) == solved_again);
+  h.resetThreadScheduler(true);
+}
+
+// the same with presolve on and off
 void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
                             const bool solved_again = false,
                             const double tolerance = 1e-6) {
-  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
-    Highs h;
-    h.setOptionValue("output_flag", dev_run);
-    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
-    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
-    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-    REQUIRE(h.run() == HighsStatus::kOk);
-    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
-            tolerance);
-    const bool again = h.getInfo().mip_solved_again == 1;
-    REQUIRE(again == (solved_again && presolve == kHighsOnString));
-    h.resetThreadScheduler(true);
-  }
+  checkOptimum(lp, kHighsOnString, optimum, solved_again, tolerance);
+  checkOptimum(lp, kHighsOffString, optimum, false, tolerance);
 }
 }  // namespace
 
@@ -4592,6 +4596,78 @@ TEST_CASE("side-error-of-substitution-in-objective",
                          75,
                          -2};
   checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("side-of-presolved-row-needs-room", "[highs_test_mip_solver]") {
+  // min 16 w,  -650 a + 0.001 x = -629199.1952,  4 x - y = 3125.2
+  // -10 b - 2 y + 3.184 w = -3743.9904,  8 w + 9 c >= 52.67
+  // -3 x + 0.007 w - 0.776 c >= -2415.9212
+  // The optimum is 70.4, with a = 968, x = 804.8, y = 94, b = 357, w = 4.4 and
+  // c = 2. The last row holds with equality there. Each equation gives another
+  // column its value, so the rounding error of the first side grows on the way
+  // to that row, and is more than the tolerance there. The search took the side
+  // for exact and cut the optimum off, which became 120.65
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  // a, b, x, y, w, c
+  lp.col_cost_ = {0, 0, 0, 0, 16, 0};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1000, 1000, 1000, 100, 10, 10};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 5})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-629199.1952, 3125.2, -3743.9904, 52.67, -2415.9212};
+  lp.row_upper_ = {-629199.1952, 3125.2, -3743.9904, kHighsInf, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 9, 12};
+  lp.a_matrix_.index_ = {0, 2, 2, 3, 1, 3, 4, 4, 5, 2, 4, 5};
+  lp.a_matrix_.value_ = {-650,  0.001, 4, -1, -10,   -2,
+                         3.184, 8,     9, -3, 0.007, -0.776};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    checkOptimum(lp, presolve, 70.4, false, 1e-4);
+
+  // min 6 w,  -10 a - 0.001 x = -4030.1595,  -60 x - 3 y = -10817.4
+  // 7 c - 830 y + 1.706 z = -344588.323,  7 b - 570 z - 8 w = -2634.6
+  // -0.52 d - 11 w + 2 e = -100.9
+  // The optimum is 52.2, with a = 403, x = 159.5, y = 415.8, c = 74, z = 4.5,
+  // b = 0, w = 8.7, d = 10 and e = 0. It became 55.04
+  lp.num_col_ = 9;
+  lp.num_row_ = 5;
+  // a, b, c, d, x, y, z, w, e
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 6, 0};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {1000, 1, 100, 10, 1000, 1000, 10, 10, 5};
+  lp.integrality_.assign(9, HighsVarType::kInteger);
+  for (const HighsInt col : {4, 5, 6, 7})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-4030.1595, -10817.4, -344588.323, -2634.6, -100.9};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 10, 13};
+  lp.a_matrix_.index_ = {0, 4, 4, 5, 2, 5, 6, 1, 6, 7, 3, 7, 8};
+  lp.a_matrix_.value_ = {-10, -0.001, -60, -3,    7,   -830, 1.706,
+                         7,   -570,   -8,  -0.52, -11, 2};
+  checkOptimum(lp, kHighsOnString, 52.2, false, 1e-4);
+
+  // min a + b - x - y,  -5e-7 x + 0.000600002 y = 0.019796066
+  // 3e-8 a + 240 b - 3e-8 x >= 11564337600.00000027
+  // The optimum is -15951815282, with a = -15999999983, b = 48184742, x = 8 and
+  // y = 33. The side of the last row is 1.2e10, and 1e-15 of it is a room of
+  // 1e-5. The search used it, the original model refused the solution, and the
+  // MIP was solved a second time
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1, -1, -1};
+  lp.col_lower_ = {-kHighsInf, 48184738, 0, 0};
+  lp.col_upper_ = {kHighsInf, 48184742, 70, 33};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {0.019796066, 11564337600.00000027};
+  lp.row_upper_ = {0.019796066, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {2, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {-5e-7, 0.000600002, 3e-8, 240, -3e-8};
+  checkOptimum(lp, kHighsOnString, -15951815282.0, false, 1e4);
 }
 
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
