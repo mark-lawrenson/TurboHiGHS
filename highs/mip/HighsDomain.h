@@ -132,11 +132,11 @@ class HighsDomain {
 
     bool explainInfeasibilityLeq(const HighsInt* inds, const double* vals,
                                  HighsInt len, double rhs, double minActivity,
-                                 double sideMagnitude = 0.0);
+                                 double sideError = 0.0);
 
     bool explainInfeasibilityGeq(const HighsInt* inds, const double* vals,
                                  HighsInt len, double rhs, double maxActivity,
-                                 double sideMagnitude = 0.0);
+                                 double sideError = 0.0);
 
     bool explainBoundChange(const std::set<LocalDomChg>& currentFrontier,
                             LocalDomChg domchg);
@@ -154,12 +154,12 @@ class HighsDomain {
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
                                double minActivity, bool isConflictCut = false,
-                               double sideMagnitude = 0.0);
+                               double sideError = 0.0);
 
     bool explainBoundChangeGeq(const std::set<LocalDomChg>& currentFrontier,
                                const LocalDomChg& domChg, const HighsInt* inds,
                                const double* vals, HighsInt len, double rhs,
-                               double maxActivity, double sideMagnitude = 0.0);
+                               double maxActivity, double sideError = 0.0);
 
     bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals);
 
@@ -665,11 +665,46 @@ class HighsDomain {
   // or greatest activity
   double rowRoundingError(HighsInt row, bool minActivity) const;
 
-  // How far to widen the bound of a column that is derived from a row, because
-  // of the rounding errors of the side and the activity. side is the
-  // largest that the row has had, if that is known. Zero if they do not matter
-  double boundError(HighsInt col, double side, const HighsCDouble& activity,
-                    double val, bool isConflictCut = false) const;
+  // The size of a term of a row if its coefficient or the bound of its column
+  // has a rounding error, else zero. Integers have none
+  static double inexactTerm(double val, double bound);
+
+  // The sum of such terms. The largest one, which can be infinite, is kept
+  // apart, so that the sum is known without the column that the row bounds
+  struct InexactTerms {
+    HighsInt pos = -1;
+    double largest = 0.0;
+    double others = 0.0;
+
+    void add(HighsInt i, double term) {
+      if (pos == -1 || term > largest) {
+        others += largest;
+        largest = term;
+        pos = i;
+      } else {
+        others += term;
+      }
+    }
+    double without(HighsInt i, double term) const {
+      return i == pos ? others : largest + (others - term);
+    }
+  };
+
+  // The terms that give the least or the greatest activity of a row
+  InexactTerms inexactTerms(const HighsInt* inds, const double* vals,
+                            HighsInt len, bool minActivity) const;
+  double activityTerm(HighsInt col, double val, bool minActivity) const;
+
+  // The rounding error that presolve can have left in the sides of a model row
+  double rowSideError(HighsInt row) const;
+
+  // How far to widen the bound of a column that a row gives, because of
+  // rounding errors. Zero if they do not matter. The side of the row, the terms
+  // of the other columns and the bound itself count if they have such an error.
+  // sideError is what the side has on top of that from presolve. The side of a
+  // cut has room for its error already
+  double boundError(HighsInt col, double side, double sideError, double terms,
+                    double val, double bound, bool isConflictCut) const;
 
   // How much more than its right-hand side a conflict cut must allow for a
   // column with this coefficient. The cut is scaled up when it is built, by up
@@ -683,24 +718,28 @@ class HighsDomain {
 
   // What the propagation of a row allowed beyond its side for this column, in
   // the units of the row. Conflict analysis must allow the same.
-  double explanationSlack(HighsInt col, double side, double activity,
-                          double val, bool isConflictCut) const;
+  double explanationSlack(HighsInt col, double side, double sideError,
+                          double terms, double val, double bound,
+                          bool isConflictCut) const;
 
   // whether no value of an integer column changes the activity of a row by more
   // than feastol
   bool withinRowTolerance(HighsInt col, double val) const;
 
+  // Rindex and Rvalue must hold the whole row, also if only some of its columns
+  // can get a new bound: the rounding error of a bound comes from the terms of
+  // all other columns
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
                              const HighsCDouble& minactivity, HighsInt ninfmin,
                              HighsDomainChange* boundchgs, bool isConflictCut,
-                             double sideMagnitude = 0.0) const;
+                             double sideError = 0.0) const;
 
   HighsInt propagateRowLower(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rlower,
                              const HighsCDouble& maxactivity, HighsInt ninfmax,
                              HighsDomainChange* boundchgs,
-                             double sideMagnitude = 0.0) const;
+                             double sideError = 0.0) const;
 
   const std::vector<HighsInt>& getChangedCols() const { return changedcols_; }
 

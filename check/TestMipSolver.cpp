@@ -6616,11 +6616,59 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
     lp.a_matrix_.value_ = {10, 0.001, 1000, -1, 200, -1};
     optimum = 15;
   }
-  // HiGHS used to end as infeasible
+  SECTION("multiplied along six rows") {
+    // min w,  730 a - 0.003 x1 = 30659.724,  6 xk - x(k+1) = 460 for k = 1 to 5
+    // 6 x6 - w <= 549  with a and w integer. The only solution with w = 3 is
+    // a = 42 and xk = 92. The first row gives x1 an error of 5.5e-10, the other
+    // rows multiply it by 6^6, and the lower bound of w became 4
+    lp.num_col_ = 8;
+    lp.num_row_ = 7;
+    lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 1};
+    lp.col_lower_.assign(8, 0);
+    lp.col_upper_ = {100, 100, 100, 100, 100, 100, 100, 10};
+    lp.integrality_.assign(8, HighsVarType::kContinuous);
+    lp.integrality_[0] = HighsVarType::kInteger;
+    lp.integrality_[7] = HighsVarType::kInteger;
+    lp.row_lower_ = {30659.724, 460, 460, 460, 460, 460, -kHighsInf};
+    lp.row_upper_ = {30659.724, 460, 460, 460, 460, 460, 549};
+    lp.a_matrix_.start_ = {0};
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {i, i + 1});
+      lp.a_matrix_.start_.push_back(2 * i + 2);
+    }
+    lp.a_matrix_.value_ = {730, -0.003};
+    for (HighsInt i = 0; i != 6; ++i)
+      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {6, -1});
+    optimum = 3;
+  }
+  SECTION("of terms that cancel") {
+    // min w,  988671.9 a - 894925.1 b + 0.001 u = 421.15,  6 u - w <= 297
+    // 6 u + w >= 303  with a, b and w integer and b fixed at 9017. The only
+    // solution with w = 3 is a = 8162 and u = 50. The first two terms are 8e9.
+    // The rounding errors of their coefficients add up to 4e-7, although the
+    // sum of the terms is only 421. That moves u by 4e-4, and the lower bound
+    // of w became 4
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {0, 0, 0, 1};
+    lp.col_lower_ = {0, 9017, 0, 0};
+    lp.col_upper_ = {10000, 9017, 100, 10};
+    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                       HighsVarType::kContinuous, HighsVarType::kInteger};
+    lp.row_lower_ = {421.15, -kHighsInf, 303};
+    lp.row_upper_ = {421.15, 297, kHighsInf};
+    lp.a_matrix_.start_ = {0, 3, 5, 7};
+    lp.a_matrix_.index_ = {0, 1, 2, 2, 3, 2, 3};
+    lp.a_matrix_.value_ = {988671.9, -894925.1, 0.001, 6, -1, 6, 1};
+    optimum = 3;
+  }
+  // HiGHS used to end as infeasible, or at a worse solution. Feasibility jump
+  // could find the optimum before a wrong bound cut it off
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
