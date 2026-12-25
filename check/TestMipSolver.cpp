@@ -13295,7 +13295,18 @@ TEST_CASE("node-lp-fixed-start-same-bits", "[highs_test_mip_solver]") {
       REQUIRE(kernel.restore(snapshot, true));
       nodelp::HighsNodeLp::Start shared;
       kernel.freeze(shared);
-      if (other.loaded != kernel.loaded) other.copyLp(kernel);
+      if (other.loaded != kernel.loaded) {
+        // Another thread can copy the LP while the kernel gives one a second
+        // try, which has a smaller dual tolerance
+        kernel.outOfTime = [&]() {
+          other.copyLp(kernel);
+          return false;
+        };
+        kernel.sharpenDual(1e-11, 60);
+        kernel.outOfTime = nullptr;
+      }
+      REQUIRE(other.loaded == kernel.loaded);
+      REQUIRE(other.dtol == kernel.dtol);
       other.adopt(shared);
       other.cutoff = kernel.cutoff;
       int num_different = 0;
@@ -13395,6 +13406,78 @@ TEST_CASE("node-lp-kernel-hand-back", "[highs_test_mip_solver]") {
   }
   REQUIRE(from_slack > 500);
   REQUIRE(from_last < from_slack / 10);
+}
+
+TEST_CASE("node-lp-kernel-second-try", "[highs_test_mip_solver]") {
+  // A reduced cost that is wrong by less than the tolerance costs the bound a
+  // lot if its column has a wide range. The certificate then refuses the
+  // optimum or the cutoff, and the kernel has to go on until it holds
+  std::mt19937_64 random(1);
+  HighsInt num_optimal = 0;
+  HighsInt num_cutoff = 0;
+  for (int trial = 0; trial < 20; trial++) {
+    const CoveringLp lp(random);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    // as the MIP solver sets it
+    h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+    HighsBasis basis = lp.pass(h);
+    const std::vector<double> upper(lp.num_col, 1e5);
+    REQUIRE(h.changeColsBounds(0, lp.num_col - 1, lp.lower.data(),
+                               upper.data()) == HighsStatus::kOk);
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    REQUIRE(NodeLpHook().solve(h, 1, false));
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    basis = h.getBasis();
+
+    // Each column gets a twin that is cheaper by less than the tolerance
+    std::vector<double> cost = lp.cost;
+    for (double& c : cost) c -= 5e-8;
+    const std::vector<HighsInt> start(lp.start.begin(), lp.start.end());
+    const std::vector<HighsInt> index(lp.index.begin(), lp.index.end());
+    REQUIRE(h.addCols(lp.num_col, cost.data(), lp.lower.data(), upper.data(),
+                      start.back(), start.data(), index.data(),
+                      lp.value.data()) == HighsStatus::kOk);
+    basis.col_status.resize(2 * lp.num_col, HighsBasisStatus::kLower);
+    h.setOptionValue("dual_feasibility_tolerance", 1e-10);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const double optimum = h.getInfo().objective_function_value;
+    h.setOptionValue("dual_feasibility_tolerance", 1e-7);
+
+    // From the optimal basis without the twins, and from the slack basis up to
+    // a cutoff just below the optimum
+    for (const double cutoff : {kHighsInf, optimum - 1e-3}) {
+      if (cutoff < kHighsInf) {
+        std::fill(basis.col_status.begin(), basis.col_status.end(),
+                  HighsBasisStatus::kLower);
+        std::fill(basis.row_status.begin(), basis.row_status.end(),
+                  HighsBasisStatus::kBasic);
+      }
+      h.setOptionValue("objective_bound", cutoff);
+      REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+      NodeLpHook once;
+      once.second_try = false;
+      if (once.solve(h, 1, false)) continue;
+
+      REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+      NodeLpHook twice;
+      REQUIRE(twice.solve(h, 1, false));
+      REQUIRE(twice.bound <= optimum + 1e-9 * optimum);
+      if (h.getModelStatus() == HighsModelStatus::kObjectiveBound) {
+        num_cutoff++;
+        REQUIRE(twice.bound > cutoff);
+      } else {
+        num_optimal++;
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        REQUIRE(twice.bound > optimum - 1e-6);
+        REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+                1e-6);
+      }
+    }
+  }
+  REQUIRE(num_optimal > 0);
+  REQUIRE(num_cutoff > 0);
 }
 
 TEST_CASE("node-lp-updates-same-bits", "[highs_test_mip_solver]") {
@@ -15288,7 +15371,8 @@ TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
     h.addCol(10 + below(21), 0, 1, 6, rows.data(), value.data());
     h.changeColIntegrality(j, HighsVarType::kInteger);
   }
-  for (const HighsInt threads : {4, 8}) {
+  HighsInt iterations = 0;
+  auto samePath = [&](const HighsInt threads) {
     h.resetThreadScheduler(true);
     h.setOptionValue("threads", threads);
     HighsInfo info[2];
@@ -15305,6 +15389,27 @@ TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
     REQUIRE(info[0].simplex_iteration_count == info[1].simplex_iteration_count);
     REQUIRE(info[0].mip_dual_bound == info[1].mip_dual_bound);
     REQUIRE(value[0] == value[1]);
+    iterations = info[0].simplex_iteration_count;
+  };
+  for (const HighsInt threads : {4, 8}) samePath(threads);
+
+  // Two columns of a wide range whose costs differ by less than the tolerance:
+  // some LPs get a second try in the kernel while others solve trials ahead
+  h.setOptionValue("presolve", kHighsOffString);  // it would drop one of them
+  h.setOptionValue("mip_max_nodes", 8);
+  for (HighsInt i = 0; i < num_row; i++) {
+    const HighsInt index[] = {i, (i + 1) % num_row};
+    const double value[] = {1, 1};
+    const double cost = 2 + 0.25 * below(9);
+    for (const double less : {0.0, 5e-8})
+      h.addCol(cost - less, 0, 1e5, 2, index, value);
   }
+  samePath(8);
+  const HighsInt twice = iterations;
+  samePath(8);
+  REQUIRE(iterations == twice);
+  h.setOptionValue("mip_node_lp_second_try", false);
+  samePath(8);
+  REQUIRE(iterations != twice);
   h.resetThreadScheduler(true);
 }

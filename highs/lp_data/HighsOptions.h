@@ -543,6 +543,7 @@ struct HighsOptionsStruct {
   bool mip_search_simulate_concurrency;
   bool mip_warm_install;
   bool mip_node_lp_kernel;
+  bool mip_node_lp_second_try;
   bool mip_best_first_strong_branching;
   bool mip_opportunistic_search;
   HighsInt mip_search_prepared_nodes;
@@ -746,6 +747,7 @@ struct HighsOptionsStruct {
         mip_search_simulate_concurrency(false),
         mip_warm_install(true),
         mip_node_lp_kernel(false),
+        mip_node_lp_second_try(true),
         mip_best_first_strong_branching(true),
         mip_opportunistic_search(false),
         mip_search_prepared_nodes(8),
@@ -1564,6 +1566,13 @@ class HighsOptions : public HighsOptionsStruct {
         "Whether warm LPs of the MIP search are solved by the node LP kernel, "
         "with every result certified and HiGHS as the fallback",
         advanced, &mip_node_lp_kernel, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_node_lp_second_try",
+        "Whether the node LP kernel goes on from its last basis if its optimum "
+        "or cutoff can't be certified, before HiGHS solves the LP",
+        advanced, &mip_node_lp_second_try, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

@@ -38,8 +38,8 @@
 #include <memory>
 #include <vector>
 
-#include "mip/HighsWorkClock.h"
 #include "mip/HighsNodeLu.h"
+#include "mip/HighsWorkClock.h"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -522,7 +522,6 @@ class HighsNodeLp {
     Z = from.Z;
     maxup = from.maxup;
     offset = from.offset;
-    dtol = from.dtol;
     plainSums = from.plainSums;
     cs = from.cs;
     ci = from.ci;
@@ -2014,7 +2013,37 @@ class HighsNodeLp {
     z = offset;
     for (size_t t = 0; t < num; t++) z += term[t];
   }
-  void computeDuals() {
+  // Solves once more for what the rows are off by, which is the rounding error
+  // of computePrimal
+  void refinePrimal() {
+    double* a = aq.a.data();
+    for (int j = 0; j < n; j++) {
+      const double v = pos[j] == Z ? x[j] : xb[pos[j]];
+      if (v == 0) continue;
+      for (int k = cs[j]; k < cs[j + 1]; k++) a[rowpos[ci[k]]] -= cv[k] * v;
+    }
+    aq.nz = 0;
+    for (int i = 0; i < m; i++) {
+      const int p = pos[n + i], at = rowpos[i];
+      a[at] -= p == Z ? x[n + i] : xb[p];
+      aq.ix[aq.nz] = at;
+      aq.nz += a[at] != 0;
+    }
+    double dn = 1;
+    ftran(aq, dn);
+    slackRows(aq);
+    for (int p = 0; p < na; p++) xb[p] += a[p];
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) xb[CAP + i] += a[CAP + i];
+    std::fill_n(a + CAP, m, 0.0);
+    aq.clear();
+    for (int p = 0; p < na; p++) setInf(p);
+    for (int i = 0; i < m; i++)
+      if (rowpos[i] >= CAP) setInf(CAP + i);
+  }
+  // refine: solve once more for what the basic variables have left, which is
+  // the rounding error of the first solve
+  void computeDuals(bool refine = false) {
     // The dual value of a row whose slack is basic in place is the cost of that
     // slack. That is zero until a shift or a perturbation changes it
     for (int j = 0; j < n; j++) d[j] = c[j];
@@ -2025,6 +2054,12 @@ class HighsNodeLp {
       if (!inPlace || cost == 0) continue;
       for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * cost;
     }
+    for (int k = 0; k <= (int)refine; k++) addDuals();
+    for (int p = 0; p < na; p++) d[bv[p]] = 0;
+  }
+  // Solves for the row multipliers that take d to zero on the basis, and takes
+  // their rows from d
+  void addDuals() {
     double* y = tau.a.data();
     for (int p = 0; p < na; p++) y[p] = d[bv[p]];
     for (int e = (int)er.size() - 1; e >= 0; e--) {
@@ -2053,10 +2088,9 @@ class HighsNodeLp {
       y[p] = 0;
       if (v == 0) continue;
       const int i = rowOf[p];
-      d[n + i] = c[n + i] - v;
+      d[n + i] -= v;
       for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * v;
     }
-    for (int p = 0; p < na; p++) d[bv[p]] = 0;
   }
   // ------------------------------------------------- weights from scratch
   // The weight of a basic variable is the squared norm of its row of B^{-1},
@@ -2937,22 +2971,47 @@ class HighsNodeLp {
 
   // remove cost shifts from an optimal basis: 0 optimal for the true costs, 1
   // go on with the dual, -1 failure
-  int primal() {
+  //
+  // With room, a dual value of the wrong sign counts by what it costs the
+  // bound, itself times the range of its variable. The simplex goes on until
+  // all of them together cost no more than room and each is at most 5 tol in
+  // the units of the LP, or tol / 2 if its variable has no bound on that side
+  int primal(double room = 0, double tol = 0, int itlim = 5000) {
     keep();
     c = c0;
     perturbed = false;
     shifted = 0;
-    computeDuals();
+    computeDuals(room > 0);
+    auto cost = [&](int j) {
+      const double v = mv[j] == 2 ? std::fabs(d[j]) : -d[j] * mv[j];
+      if (room == 0) return v > dtol ? v : 0.0;
+      if (!(v > 0)) return 0.0;
+      const double range = up[j] - lo[j];
+      double over = v / ((range < INF ? 5 : 0.5) * tol * std::fabs(scol[j]));
+      if (range < INF)
+        return std::max(over > 1 ? 2 * room * over : 0, v * range);
+      // No bound to pay with. The certificate takes such a value for zero, and
+      // for a row that moves the dual values of all columns in it
+      double size = std::max(1.0, std::fabs(x[j]));
+      if (j >= n)
+        for (int e = rs[j - n]; e < rs[j - n + 1]; e++) {
+          const double width = up[ri[e]] - lo[ri[e]], a = std::fabs(rv[e]);
+          size += a * (width < INF ? width : 1.0);
+          over = std::max(over, v * a / (5 * tol * scol[ri[e]]));
+        }
+      return std::max(over > 1 ? 2 * room * over : 0, v * size);
+    };
 
-    for (int it = 0; it < 5000; it++) {
+    for (int it = 0; it < itlim; it++) {
       // solve() ends then
       if (stop && stop->load(std::memory_order_relaxed)) return 1;
       int q = -1;
-      double best = 0;
+      double best = 0, all = 0;
       for (int k = 0; k < nnb; k++) {
         const int j = nbl[k];
-        const double v = mv[j] == 2 ? std::fabs(d[j]) : -d[j] * mv[j];
-        if (v > dtol && v > best) {
+        const double v = cost(j);
+        all += v;
+        if (v > best) {
           best = v;
           q = j;
         }
@@ -2960,13 +3019,14 @@ class HighsNodeLp {
       for (int i = 0; i < m; i++) {
         const int j = n + i;
         if (pos[j] != Z || mv[j] == 0) continue;
-        const double v = mv[j] == 2 ? std::fabs(d[j]) : -d[j] * mv[j];
-        if (v > dtol && v > best) {
+        const double v = cost(j);
+        all += v;
+        if (v > best) {
           best = v;
           q = j;
         }
       }
-      if (q < 0) {
+      if (q < 0 || (room > 0 && all <= room)) {
         z = trueBound();
         return 0;
       }
@@ -3047,6 +3107,47 @@ class HighsNodeLp {
       }
     }
     return -1;
+  }
+  // Goes on from an optimal basis until the dual values of the wrong sign cost
+  // the bound no more than room. Within the tolerance a small one can still
+  // cost much, if its variable has a wide range. Returns kFail if the basis has
+  // no factor, and kIter if most iterations lead to no answer
+  int sharpen(double room, double tol, int most) {
+    const int64_t end = its + most;
+    if (!refactorNow2()) return kFail;
+    refinePrimal();
+    for (int k = 0; k < 4; k++) {
+      const int64_t before = its;
+      const int left = (int)(end - its);
+      if (left <= 0) return kIter;
+      int next = nil > 0 && chooseRow() >= 0 ? 1 : primal(room, tol, left);
+      if (next < 0) return kIter;
+      if (next == 0) {
+        if (its == before) break;  // the values are fresh
+        computePrimal();
+        refinePrimal();
+        if (nil > 0 && chooseRow() >= 0) next = 1;
+      }
+      if (next == 1) {
+        const int status = solve(std::max(1, (int)(end - its)));
+        if (status != kOpt) return status == kFail ? (int)kIter : status;
+        computePrimal();
+        refinePrimal();
+      }
+    }
+    output(false, 0);
+    return kOpt;
+  }
+  // The same for a claim that is not optimal: on with the dual simplex, with a
+  // small tolerance. Another kernel may be in copyLp() by then, which therefore
+  // doesn't read the tolerance
+  int sharpenDual(double tol, int most) {
+    const double usual = dtol;
+    dtol = tol;
+    const bool ok = refactorNow();
+    const int status = ok ? solve(most) : (int)kFail;
+    dtol = usual;
+    return ok && status == kFail ? (int)kIter : status;
   }
   bool refactorNow2() {  // keeps the sides, whatever the signs of the duals
     if (!refactorBasis()) return false;

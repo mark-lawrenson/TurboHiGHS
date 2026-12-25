@@ -49,6 +49,8 @@ struct NodeLpHook {
   int64_t version = -1;
   // the kernel stands at the basis that the Highs instance holds
   bool live = false;
+  // the kernel goes on from an optimum or a cutoff that certify refuses
+  bool second_try = true;
   // of the last certified result: a lower bound on the LP's optimum
   double bound = -kHighsInf;
 
@@ -64,6 +66,12 @@ struct NodeLpHook {
   // What rounding may add to a row activity, of the sum of the sizes of its
   // terms: 8 units
   static constexpr double kRowRounding = 8 * 1.11e-16;
+  // For the second try after a refusal: what the dual values of the wrong sign
+  // may cost the bound, half of what certify allows, the dual tolerance for a
+  // cutoff, and the iterations it may take, or a quarter of the first try's
+  static constexpr double kSecondGap = 2.5e-7;
+  static constexpr double kSecondDual = 1e-11;
+  static constexpr HighsInt kSecondIteration = 500;
 
   NodeLpHook() {
     K.maxup = kMaxUpdate;
@@ -739,8 +747,29 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   const HighsTrialsAhead::Opening opening(ahead, lp);
   Certificate certificate = Certificate::kOk;
   bool singular = false;
+  bool second = false;
   for (int pass = 0; ok && !taken; pass++) {
-    status = K.solve(pass == 0 ? first_limit : HighsInt{kMaxIteration});
+    if (second) {
+      const int most = std::max(HighsInt{kSecondIteration},
+                                static_cast<HighsInt>(K.its - iteration0) / 4);
+      NODE_LP_STAT(const int64_t before = K.its);
+      const int next =
+          status == nodelp::kOpt
+              ? K.sharpen(kSecondGap * std::max(1.0, 1e-3 * std::fabs(K.z)),
+                          highs.options_.dual_feasibility_tolerance, most)
+              : K.sharpenDual(kSecondDual, most);
+      NODE_LP_STAT(gNodeLpStats.second_iterations += K.its - before);
+      // Without an answer, the refusal and the basis of the first try stand
+      if (next == nodelp::kFail || next == nodelp::kIter) {
+        singular = next == nodelp::kFail;
+        NODE_LP_STAT(gNodeLpStats.refused[(int)certificate]++);
+        ok = false;
+        break;
+      }
+      status = next;
+    } else {
+      status = K.solve(pass == 0 ? first_limit : HighsInt{kMaxIteration});
+    }
     if (status == nodelp::kIter && (pass > 0 || limit > kMaxIteration)) {
       NODE_LP_STAT(gNodeLpStats.capped++);
       ok = false;
@@ -763,8 +792,19 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
       if (gNodeLpStats.fault == 'x') certificate = Certificate::kGap;
     });
     if (certificate == Certificate::kOk &&
-        !(status == nodelp::kOpt && drifted()))
+        !(status == nodelp::kOpt && drifted())) {
+      NODE_LP_STAT(gNodeLpStats.second_certified += second);
       break;
+    }
+    // Most refusals of an optimum or a cutoff are for dual values that the
+    // tolerance of the kernel allows and the bound can't afford
+    if (second_try && !second && certificate != Certificate::kOk &&
+        (status == nodelp::kOpt || status == nodelp::kCut)
+            NODE_LP_STAT(&&!gNodeLpStats.injectedNow())) {
+      NODE_LP_STAT(gNodeLpStats.second++);
+      second = true;
+      continue;
+    }
     // Fresh factor and values, then on from there; the second time it must do
     if (pass == 0 && K.nup > 0 NODE_LP_STAT(&&!gNodeLpStats.injectedNow())) {
       NODE_LP_STAT(gNodeLpStats.retry++);

@@ -288,6 +288,7 @@ bool HighsLpRelaxation::solveNodeLp() {
   // back only after a solve that ends
   std::shared_ptr<NodeLpHook> kernel = std::move(nodeLp);
   if (!kernel) kernel = std::make_shared<NodeLpHook>();
+  kernel->second_try = mipsolver.options_mip_->mip_node_lp_second_try;
   try {
     nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
                                  fixedNodeLpStart, trialsAhead);

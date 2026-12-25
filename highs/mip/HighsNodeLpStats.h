@@ -29,7 +29,8 @@ struct NodeLpStats {
   Timer total;
   Count load{0}, hot{0}, restored{0}, cold{0}, capped{0}, numerical{0},
       retry{0}, handed_back{0}, iterations{0}, lost_iterations{0}, ticks{0},
-      certify_ticks{0}, highs{0}, highs_iterations{0}, highs_ticks{0};
+      certify_ticks{0}, highs{0}, highs_iterations{0}, highs_ticks{0},
+      second{0}, second_certified{0}, second_iterations{0};
   Count solved[5] = {}, refused[8] = {};
   Count injected{0}, injected_refused{0}, eligible{0};
   Count injected_accepted[5] = {};  // by claimed status
@@ -94,6 +95,8 @@ struct NodeLpStats {
             refused[4].load(), refused[5].load(), refused[6].load(),
             highs.load(), highs_iterations.load(), ticks / t, certify_ticks / t,
             highs_ticks / t);
+    fprintf(stderr, "NODELP second tries %ld certified %ld iterations %ld\n",
+            second.load(), second_certified.load(), second_iterations.load());
     if (fault)
       fprintf(stderr,
               "NODELP fault %c injected %ld refused %ld accepted opt %ld inf "
