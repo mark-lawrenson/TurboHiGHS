@@ -1217,8 +1217,8 @@ double HighsLpRelaxation::rowRoundingError(
   double largest = 0.0;
   auto add = [&](const double value, const double factor) {
     const double term = std::fabs(value * factor);
-    if (value != std::round(value) && term < kHighsInf)
-      largest = std::max(largest, term);
+    if (term > largest && term < kHighsInf && value != std::round(value))
+      largest = term;
   };
   // a side of the model has the rounding error of the largest side before it
   const double magnitude =
