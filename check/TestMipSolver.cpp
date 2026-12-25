@@ -11938,6 +11938,29 @@ TEST_CASE("integer-bound-with-side-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -14);
 }
 
+TEST_CASE("side-scaled-beyond-its-error", "[highs_test_mip_solver]") {
+  // The optimum is a = 1, b = 0, x = 713200000, and the second row then holds
+  // with no slack. Presolve cuts the coefficients of b and x there to 2e-6,
+  // which is the rounding error of a side of 3e10. Scaled to integers, the side
+  // is off by a whole unit, and it was rounded so that x could not reach its
+  // upper bound. HiGHS 1.16.1 finds the optimum
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-6, 3, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 713200000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-66327608810, -32094000000.272};
+  lp.row_upper_ = {-66327608810, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {-8810, -8.47, -93, -0.272, 700, -45};
+  checkOptimumOfPresolve(lp, -6);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

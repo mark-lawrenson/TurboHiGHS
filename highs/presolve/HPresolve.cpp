@@ -3918,6 +3918,12 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             model->row_upper_[row] == kHighsInf ? primal_feastol
                                                 : options->small_matrix_value);
 
+        // a scale magnifies the rounding error of the sides. if that can be more
+        // than half a unit, the integer that a side stands for is unknown
+        auto canRoundSides = [&](double scale) {
+          return sideError(row) * std::abs(scale) <= 0.5;
+        };
+
         auto roundRhs = [&](HighsCDouble rhs, HighsCDouble& roundedRhs,
                             HighsCDouble& fractionRhs,
                             HighsCDouble minRhsTightening, bool& rhsTightened,
@@ -3976,6 +3982,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           // row that is a multiple of the integral one, since the products
           // of two doubles below are exact
           scale = static_cast<HighsCDouble>(intCoefs[ref]) / rowCoefs[ref];
+          if (!canRoundSides(static_cast<double>(scale))) return false;
           for (size_t i = 0; i < rowCoefs.size(); ++i) {
             HighsCDouble coefDelta =
                 static_cast<HighsCDouble>(intCoefs[i]) * rowCoefs[ref] -
@@ -4194,6 +4201,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           // round row using given scalar
           auto roundRow = [&](double s, const HighsCDouble& rhs,
                               HighsCDouble& roundedRhs) {
+            if (!canRoundSides(s)) return false;
             bool accept = false;
             // round rhs (using feasibility tolerance)
             HighsCDouble scalar = static_cast<HighsCDouble>(s);

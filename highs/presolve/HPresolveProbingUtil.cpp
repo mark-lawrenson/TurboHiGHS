@@ -85,6 +85,10 @@ HPresolve::Result HPresolve::normaliseCliqueRows(
         rowCoefsInt, options->small_matrix_value, options->small_matrix_value);
     if (intScale == 0 || intScale > 1e3) continue;
 
+    // skip row if the scaled rounding error of its sides can be more than half
+    // a unit, since the integers that they stand for are unknown then
+    if (sideError(row) * intScale > 0.5) continue;
+
     // check if lhs / rhs are redundant
     double lhs = -kHighsInf;
     double rhs = kHighsInf;
