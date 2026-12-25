@@ -2434,8 +2434,9 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
 
     bool lpWasSolved = false;
     HighsLpRelaxation::Status status;
-    if (lpBoundsChanged ||
-        getLp().getLpSolver().getModelStatus() == HighsModelStatus::kNotset) {
+    const HighsModelStatus lp_status = getLp().getLpSolver().getModelStatus();
+    if (lpBoundsChanged || lp_status == HighsModelStatus::kNotset ||
+        lp_status == HighsModelStatus::kSolveError) {
       int64_t lpIters = -getLp().getNumLpIterations();
       status = getLp().resolveLp(&getDomain());
       if (getLp().objectiveUnproven(upper_limit))

@@ -1276,3 +1276,28 @@ TEST_CASE("resolve-reordered-matrix", "[highs_lp_solver]") {
   }
   REQUIRE(num_reordered == 200);
 }
+
+TEST_CASE("status-after-simplex-error", "[highs_lp_solver]") {
+  // A bound times a coefficient is 1e32, and the dual simplex solver stops with
+  // an error. The model status was still kNotset
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, -1};
+  lp.col_lower_ = {-1e18, 0};
+  lp.col_upper_ = {1e18, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, 1};
+  lp.row_upper_ = {5, 1};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-1e14, 1, 1, -1e14};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  const HighsStatus status = highs.run();
+  REQUIRE(highs.getModelStatus() != HighsModelStatus::kNotset);
+  REQUIRE((highs.getModelStatus() == HighsModelStatus::kSolveError) ==
+          (status == HighsStatus::kError));
+}

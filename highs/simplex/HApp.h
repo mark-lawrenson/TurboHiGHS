@@ -66,6 +66,9 @@ inline HighsStatus returnFromSolveLpSimplex(HighsLpSolverObject& solver_object,
   // HEkk than try to retain any data
   if (return_status == HighsStatus::kError) {
     ekk_instance.clear();
+    // The caller must see that the solve failed
+    if (solver_object.model_status_ == HighsModelStatus::kNotset)
+      solver_object.model_status_ = HighsModelStatus::kSolveError;
     return return_status;
   }
   //
