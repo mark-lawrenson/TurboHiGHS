@@ -1608,17 +1608,47 @@ try_again:
     // rounding errors of the matrix values and sides can leave no point at all,
     // though the model has one. So give each row room for its rounding error.
     // With this freedom, simplex can also find points that use the tolerance
-    // and are much better than the optimum. So make the tolerance strict
+    // and are much better than the optimum. So make the tolerance strict.
+    //
+    // Simplex can't tell a small violation from a rounding error if the terms
+    // of the row are large. So the columns of this LP are the moves from the
+    // values in start, and its sides are what these values leave of the sides,
+    // computed in extended precision.
+    //
+    // HiGHS refuses the first LP, and has no columns then, if a column is fixed
+    // at a value that counts as infinite
+    const HighsLp& lp = *mipsolver.orig_model_;
+    std::vector<double> start;
     if (tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
-        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit) {
-      const HighsLp& lp = *mipsolver.orig_model_;
-      const std::vector<double> room =
-          rowRoundingErrors(lp, original_space_solution.col_value);
-      std::vector<double> lower = lp.row_lower_;
-      std::vector<double> upper = lp.row_upper_;
+        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit &&
+        tmpSolver.getNumCol() == lp.num_col_) {
+      start = original_space_solution.col_value;
+      std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+      for (HighsInt i = 0; i != lp.num_col_; ++i) {
+        if (lp.integrality_[i] == HighsVarType::kInteger)
+          start[i] = std::round(start[i]);
+        for (HighsInt el = lp.a_matrix_.start_[i];
+             el != lp.a_matrix_.start_[i + 1]; ++el)
+          activity[lp.a_matrix_.index_[el]] +=
+              HighsCDouble(lp.a_matrix_.value_[el]) * start[i];
+      }
+      auto subtract = [](double& bound, const HighsCDouble& value) {
+        if (std::fabs(bound) != kHighsInf) bound = double(bound - value);
+      };
+      std::vector<double> lower = tmpSolver.getLp().col_lower_;
+      std::vector<double> upper = tmpSolver.getLp().col_upper_;
+      for (HighsInt i = 0; i != lp.num_col_; ++i) {
+        subtract(lower[i], start[i]);
+        subtract(upper[i], start[i]);
+      }
+      tmpSolver.changeColsBounds(0, lp.num_col_ - 1, lower.data(),
+                                 upper.data());
+      const std::vector<double> room = rowRoundingErrors(lp, start);
+      lower = lp.row_lower_;
+      upper = lp.row_upper_;
       for (HighsInt i = 0; i != lp.num_row_; ++i) {
-        lower[i] -= room[i];
-        upper[i] += room[i];
+        subtract(lower[i], activity[i] + room[i]);
+        subtract(upper[i], activity[i] - room[i]);
       }
       tmpSolver.changeRowsBounds(0, lp.num_row_ - 1, lower.data(),
                                  upper.data());
@@ -1636,6 +1666,11 @@ try_again:
       this->total_repair_lp_feasible++;
       auto getRepairedSolution = [&]() {
         original_space_solution = tmpSolver.getSolution();
+        for (size_t i = 0; i != start.size(); ++i)
+          original_space_solution.col_value[i] = std::min(
+              std::max(original_space_solution.col_value[i] + start[i],
+                       lp.col_lower_[i]),
+              lp.col_upper_[i]);
         calculateRowValuesQuad(*mipsolver.orig_model_,
                                original_space_solution.col_value,
                                original_space_solution.row_value);

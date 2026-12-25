@@ -7707,6 +7707,60 @@ TEST_CASE("mip-solve-again-after-many-nodes", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-solve-again-infeasible-large-sides", "[highs_test_mip_solver]") {
+  // min x + 8 y,  28 x - 84 y = 1889703228,  25 x + 2388.1 y = 1687461630.19991
+  // The first row gives y = 92 for x = 67489677, and the second row misses its
+  // side by 9e-5 there. No other x comes as close, so this is infeasible. HiGHS
+  // drops this solution. Simplex could not tell the miss from a rounding error
+  // of the sides, so HiGHS returned an error
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 8};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, 92};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {1889703228, 1687461630.19991};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {28, -84, 25, 2388.1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-repair-infinite-value", "[highs_test_mip_solver]") {
+  // min x,  1e-8 x >= -3e12,  x free and integer
+  // The optimum is -3e20. HiGHS takes a value of 1e20 as infinite, so it refuses
+  // the LP with x fixed there, which it solves to repair the solution
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1};
+  lp.col_lower_ = {-kHighsInf};
+  lp.col_upper_ = {kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger};
+  lp.row_lower_ = {-3e12};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1e-8};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 3e20) < 1e12);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
   // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
