@@ -2548,9 +2548,11 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
 
       // An integral LP solution that violates the model is repaired, which can
       // make it worse. Then the LP does not prove that the incumbent is
-      // optimal, and the root node stays open
+      // optimal, and the root node stays open. So it does if the duals do not
+      // prove the objective of the LP
       if (status == HighsLpRelaxation::Status::kOptimal &&
           getLp().getFractionalIntegers().empty() &&
+          getLp().objectiveProven() &&
           addIncumbent(getLp().getLpSolver().getSolution().col_value,
                        getLp().getObjective(), kSolutionSourceEvaluateNode) &&
           !clearlyBetter(getLp().getObjective(), upper_bound)) {

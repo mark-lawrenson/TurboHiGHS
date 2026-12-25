@@ -549,6 +549,7 @@ set(highs_headers
     mip/HighsMipWorker.h
     mip/HighsModkSeparator.h
     mip/HighsNetworkCutSeparator.h
+    mip/HighsLpProof.h
     mip/HighsNodeLp.h
     mip/HighsNodeLpHook.h
     mip/HighsNodeLpRows.h

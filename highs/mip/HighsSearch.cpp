@@ -1137,13 +1137,12 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
           currnode.lower_bound =
               std::max(lp->getObjectiveBound(), currnode.lower_bound);
 
-          // There is nothing to branch on at an integral solution, so the
-          // objective closes the node there, even if the duals can't prove it.
-          // The certified bound is below it by a charge for rounding errors,
-          // and the objective itself may be a rounding error below that of the
-          // incumbent
+          // The objective at an integral solution may be a rounding error below
+          // that of the incumbent. It closes the node as well if the duals
+          // prove it: there is nothing to branch on
           if (currnode.lower_bound > getCutoffBound() ||
               (lp->getFractionalIntegers().empty() &&
+               (inheuristic || lp->objectiveProven()) &&
                currnode.lp_objective +
                        kHighsTiny * std::fabs(currnode.lp_objective) >
                    getCutoffBound())) {

@@ -16,6 +16,7 @@
 
 #include "Highs.h"
 #include "mip/HighsConflictPool.h"
+#include "mip/HighsLpProof.h"
 #include "mip/HighsMipSolver.h"
 
 class HighsDomain;
@@ -91,8 +92,11 @@ class HighsLpRelaxation {
   HighsSparseVectorSum row_ap;
   double dualproofrhs;
   bool hasdualproof;
+  bool hasdualray = false;
   double objective;
   double objective_bound;
+  // The limit without the room that the LP solver gets
+  double objective_limit = kHighsInf;
   // A basis stored by storeBasis with the ids of the rows it was taken
   // on. Search keeps checkpoints as HighsBasis, so recoverBasis knows its
   // own by their deleter
@@ -148,12 +152,45 @@ class HighsLpRelaxation {
   // rounded to doubles, integers excepted. The multiplier of the row in a proof
   // magnifies it
   double rowRoundingError(HighsInt row, const HighsDomain& globaldomain) const;
+  // The same for a bound of a column of the global domain, or of the LP. It is
+  // zero for an integer column
+  double boundRoundingError(HighsInt col, double bound,
+                            double model_bound) const;
+  double lowerRoundingError(HighsInt col, double bound) const;
+  double upperRoundingError(HighsInt col, double bound) const;
   // Tightens the coefficients of a proof and returns its new side. That has
   // room for the rounding of the coefficients and the side to doubles, here and
   // by the caller
   double tightenProof(const HighsDomain& globaldomain,
                       std::vector<HighsInt>& inds, std::vector<double>& vals,
                       const HighsCDouble& exactRhs) const;
+
+  // What these multipliers of the rows prove: a bound of the objective, or, as
+  // a ray, that the LP has no point. A solution of the MIP can miss a side of a
+  // row, or a bound of a continuous column, by a rounding error
+  template <typename Real>
+  HighsLpProof prove(const std::vector<double>& multipliers, bool ray,
+                     std::vector<double> rest = {}) const;
+  // The same in extended precision and with repaired multipliers, after a proof
+  // in doubles that is not enough
+  HighsLpProof proveAgain(std::vector<double> multipliers, bool ray);
+  mutable std::vector<double> proof_row_moves;  // for the current rows
+  mutable int64_t proof_rows_version = -1;
+  mutable std::vector<double> proof_col_lower;
+  mutable std::vector<double> proof_col_upper;
+  mutable std::vector<double> proof_lower_moves;
+  mutable std::vector<double> proof_upper_moves;
+  mutable std::vector<double> proof_sizes;
+
+  // The part of an objective of this size that doesn't matter, for errors and
+  // for the charge of a proof
+  double objectiveTolerance(double obj) const;
+  double negligibleCharge(double obj) const;
+
+  // Whether the duals of the last LP prove that its objective exceeds the limit
+  // of setObjectiveLimit, and whether its ray proves that it has no point
+  bool limitProven();
+  bool infeasibilityProven();
 
   void storeDualInfProof();
 
@@ -374,9 +411,39 @@ class HighsLpRelaxation {
 
   int64_t getNumLpIterations() const { return numlpiters; }
 
-  // The bound that the duals of an optimal LP prove, or its objective if they
-  // prove it within the tolerance that the search allows for
-  double computeObjectiveBound(double lp_objective) const;
+  // The bound that the row duals of the last LP prove, or its objective if they
+  // prove that within the tolerance that the search allows for
+  double computeObjectiveBound(double lp_objective);
+
+  // Repairs the multipliers of the last basis of a solver, or a row of its
+  // inverse as a ray, if they prove nothing or too little. Any multipliers are
+  // valid, so this needs no care about its own errors.
+  //
+  // First come steps of iterative refinement. A free column that depends on
+  // the basic ones can still have a reduced cost of 1e-14, because the
+  // coefficients of the model are rounded to doubles, and a column without a
+  // bound has no finite price for it. So an exchange with a basic variable
+  // moves the reduced cost to that one, where its bound is the price. An
+  // exchange also makes up for a pivot that simplex found too small. It is made
+  // for each variable that costs the proof more than max_loss.
+  //
+  // If no basic variable has a bound that stops the column, then it moves along
+  // a ray of the LP. This is checked for the ray itself. If its slope is not
+  // more than the rounding errors of the costs, then the slope of the model is
+  // not negative, or the model would be unbounded. So the column needs no value
+  // beyond that in the LP, and this becomes its bound.
+  //
+  // Returns what a double doesn't hold of each multiplier, or nothing if there
+  // is no basis
+  static std::vector<double> repairMultipliers(
+      Highs& solver, std::vector<double>& col_lower,
+      std::vector<double>& col_upper, double max_loss, bool ray,
+      std::vector<double>& multipliers);
+
+  // Whether the duals prove the objective of the last LP, up to that tolerance
+  bool objectiveProven() const {
+    return getObjectiveBound() >= objective - objectiveTolerance(objective);
+  }
 
   // Whether the objective of the last LP exceeds a limit that the bound which
   // its duals prove does not exceed

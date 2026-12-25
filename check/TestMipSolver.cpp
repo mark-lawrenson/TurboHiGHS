@@ -11,6 +11,7 @@
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsImplications.h"
+#include "mip/HighsLpProof.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsNodeLp.h"
@@ -8909,13 +8910,29 @@ TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 3};
   lp.a_matrix_.value_ = {-0.00005, -7, -1, -0.03, 0.008, -0.001, -1};
   checkOptimumOfPresolve(lp, -40, true);
+}
 
+TEST_CASE("mip-infeasible-lp-with-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
   // -1.34991 a + 3.00005 b - 29.99996 c - 3.375 d = -15298698.04805
   // a = 326, b = 1, c = 509939, d = 33 is feasible, and b, c and d are integer.
   // Simplex finds the root LP infeasible after presolve, because one column has
   // to miss its bound by more than the tolerance, and HiGHS returned that
+}
+
+  // Simplex found the root LP infeasible after presolve, because one column had
+  // to miss its bound by more than the tolerance, and HiGHS returned that. Now
+  // presolve keeps the rows, and the first solve finds the solution
+}
+
+  // Presolve leaves a row whose side has the rounding error of the old ones,
+  // and whose coefficients are small. Simplex found the root LP infeasible,
+  // because one column had to miss its bound by more than the tolerance, and
+  // HiGHS returned that. Its ray proves nothing if a side can have that error,
+  // so there is no need for a second solve
+  HighsLp lp;
+  lp.num_col_ = 4;
   lp.num_row_ = 3;
   lp.col_cost_.assign(4, 0);
   lp.col_lower_.assign(4, 0);
@@ -10677,6 +10694,222 @@ TEST_CASE("degenerate-dual-proof-rounding-error", "[highs_test_mip_solver]") {
       cols.insert(pool.getConflictEntryVector()[i].column);
     REQUIRE(cols == std::set<HighsInt>{0, 1, 2});
     highs.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("mip-lp-proof", "[highs_test_mip_solver]") {
+  // What multipliers of the rows prove about an LP, worked out by hand
+  //   min 10 + x + 2 y + z, x + y >= 3, x - z <= 4
+  //   x >= 0, 1 <= y <= 5, -2 <= z <= 8
+  // y is an integer column, so nothing misses its bounds
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.offset_ = 10;
+  lp.col_cost_ = {1, 2, 1};
+  lp.col_lower_ = {0, 1, -2};
+  lp.col_upper_ = {kHighsInf, 5, 8};
+  lp.row_lower_ = {3, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 4};
+  lp.a_matrix_.start_ = {0, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 1, 1, -1};
+  const std::vector<double> row_move = {1e-9, 4e-9};
+  std::vector<double> lower_move = {1e-9, 0, 1e-9};
+  std::vector<double> upper_move = {0, 0, 0};
+  std::vector<double> size = {0, 0, 0};
+  auto prove = [&](const std::vector<double>& multipliers, const bool ray) {
+    const double* cost = ray ? nullptr : lp.col_cost_.data();
+    const HighsLpProofColumns columns{lp.col_lower_.data(),
+                                      lp.col_upper_.data(), lower_move.data(),
+                                      upper_move.data(), size.data()};
+    const HighsLpProof proof =
+        proveLp<double>(lp, multipliers, cost, row_move.data(), columns);
+    const HighsLpProof exact =
+        proveLp<HighsCDouble>(lp, multipliers, cost, row_move.data(), columns);
+    // Doubles prove the same or less. Rounding can leave the sign of a reduced
+    // cost open there
+    REQUIRE(proof.bound <= exact.bound);
+    if (proof.bound == -kHighsInf) return exact;
+    REQUIRE(proof.bound > exact.bound - 1e-9);
+    REQUIRE(std::fabs(proof.charge - exact.charge) < 1e-20);
+    return proof;
+  };
+
+  // The reduced costs are 0.5, 1 and 0.5, and the terms 3 - 2 + 0 + 1 - 1
+  HighsLpProof proof = prove({1, -0.5}, false);
+  REQUIRE(proof.bound <= 11);
+  REQUIRE(proof.bound > 11 - 1e-13);
+  // The rows cost 1 and 0.5 times their moves, x and z 0.5 times theirs
+  REQUIRE(std::fabs(proof.charge - 4e-9) < 1e-20);
+  // A small charge is left out, and a larger one counts in full
+  REQUIRE(proof.lowerBound(5e-9) == proof.bound);
+  REQUIRE(proof.lowerBound(3e-9) == proof.bound - proof.charge);
+
+  // The first row has no upper side, so its multiplier does not count. The
+  // reduced costs are 1.5, 2 and 0.5, and the terms -2 + 0 + 2 - 1
+  proof = prove({-1, -0.5}, false);
+  REQUIRE(proof.bound <= 9);
+  REQUIRE(proof.bound > 9 - 1e-13);
+
+  // The reduced cost of x is -1e-9, and x has no upper bound: no proof, though
+  // that is far below the dual tolerance
+  REQUIRE(prove({1 + 1e-9, 0}, false).bound == -kHighsInf);
+  // With an upper bound it costs what x can gain
+  lp.col_upper_[0] = 1000;
+  proof = prove({1 + 1e-9, 0}, false);
+  REQUIRE(proof.bound < 12 - 0.99e-6);
+  REQUIRE(proof.bound > 12 - 1.01e-6);
+  // The first row costs its move and z the one of its lower bound
+  REQUIRE(std::fabs(proof.charge - 2e-9) < 1e-17);
+  // x is at its upper bound, so the move of that one counts
+  upper_move[0] = 1;
+  REQUIRE(std::fabs(prove({1 + 1e-9, 0}, false).charge - 3e-9) < 1e-15);
+  REQUIRE(prove({1, std::nan("")}, false).bound == -kHighsInf);
+  lp.col_upper_[0] = kHighsInf;
+  // The coefficients of x count at its value in the LP: 1 for its cost, 1 and
+  // 0.5 for the rows
+  size[0] = 1e6;
+  REQUIRE(std::fabs(prove({1, -0.5}, false).charge - 4.3e-9) < 1e-15);
+  size[0] = 0;
+
+  // x + y >= 3 and x + y <= 3 - gap exclude each other. The charge decides
+  // whether that is more than the errors of the sides
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.start_ = {0, 2, 4, 4};
+  lp.a_matrix_.value_ = {1, 1, 1, 1};
+  lp.row_upper_[1] = 3 - std::ldexp(1.0, -30);
+  const double gap = std::ldexp(1.0, -30);  // 9.3e-10
+  proof = prove({1e4, -1e4}, true);
+  REQUIRE(std::fabs(proof.bound - 1e4 * gap) < 1e-9);
+  REQUIRE(proof.bound > 1e-6);
+  REQUIRE(std::fabs(proof.charge - 5e-5) < 1e-15);
+  REQUIRE(!provesInfeasible(proof, 1e-6));
+  lp.row_upper_[1] = 2.9;
+  REQUIRE(provesInfeasible(prove({1, -1}, true), 1e-6));
+
+  // min 0.7 x, 0.1 x >= 1, 0.6 x >= 1 with multipliers of one. The reduced cost
+  // of x is zero in doubles, and -2.8e-17 for the coefficients that these are.
+  // That is a gain, however far x can move, so it needs an upper bound
+  lp = HighsLp();
+  lp.num_col_ = 1;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0.7};
+  lp.col_lower_ = {0};
+  lp.col_upper_ = {kHighsInf};
+  lp.row_lower_ = {1, 1};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {0.1, 0.6};
+  REQUIRE(0.7 - 0.1 - 0.6 == 0.0);
+  const double zeros[2] = {0, 0};
+  auto proveColumn = [&](const std::vector<double>& multipliers,
+                         const std::vector<double>& rest) {
+    const HighsLpProofColumns columns{
+        lp.col_lower_.data(), lp.col_upper_.data(), zeros, zeros, zeros};
+    const double* cost = lp.col_cost_.data();
+    const double bound =
+        proveLp<double>(lp, multipliers, cost, zeros, columns).bound;
+    const double exact =
+        proveLp<HighsCDouble>(lp, multipliers, cost, zeros, columns, rest)
+            .bound;
+    REQUIRE(bound <= exact);
+    return exact;
+  };
+  REQUIRE(proveColumn({1, 1}, {}) == -kHighsInf);
+  // What a double doesn't hold of a multiplier makes up for it
+  REQUIRE(std::fabs(proveColumn({1, 1}, {0, -5e-17}) - 2) < 1e-14);
+  REQUIRE(std::fabs(proveColumn({1, 1 - 1e-13}, {}) - 2) < 1e-12);
+  // With an upper bound it costs what x can gain
+  lp.col_upper_ = {1e16};
+  REQUIRE(std::fabs(proveColumn({1, 1}, {}) - (2 - 0.2776)) < 1e-4);
+
+  // min (1 - delta) x, x >= 5, -x <= 48 with multipliers 1 and delta. The
+  // second has the wrong sign for the side of its row, so it does not count,
+  // and x has the reduced cost -delta
+  const double delta = std::ldexp(1.0, -50);
+  lp.col_cost_ = {1 - delta};
+  lp.col_lower_ = {-kHighsInf};
+  lp.col_upper_ = {kHighsInf};
+  lp.row_lower_ = {5, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 48};
+  lp.a_matrix_.value_ = {1, -1};
+  REQUIRE(proveColumn({1, delta}, {}) == -kHighsInf);
+  REQUIRE(std::fabs(proveColumn({1 - delta, 0}, {}) - 5) < 1e-13);
+}
+
+TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
+  // Free columns v, w1 and w2 with w1 = v and w2 = w1, so that v moves both of
+  // them. The basis has v at zero
+  const double kFree = kHighsInf;
+  const HighsBasisStatus at_lower = HighsBasisStatus::kLower;
+  const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  auto prove = [&](const HighsLp& lp, const double max_loss) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    HighsBasis basis;
+    basis.valid = true;
+    basis.alien = false;
+    basis.useful = true;
+    basis.col_status = {at_lower, HighsBasisStatus::kZero, basic, basic};
+    basis.row_status = {at_lower, at_lower, basic};
+    REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().simplex_iteration_count == 0);
+    std::vector<double> lower = lp.col_lower_;
+    std::vector<double> upper = lp.col_upper_;
+    const std::vector<double> zeros(lp.num_col_);
+    const HighsLpProofColumns columns{lower.data(), upper.data(), zeros.data(),
+                                      zeros.data(), zeros.data()};
+    std::vector<double> multipliers = highs.getSolution().row_dual;
+    REQUIRE(proveLp<HighsCDouble>(highs.getLp(), multipliers,
+                                  lp.col_cost_.data(), zeros.data(), columns)
+                .bound == -kHighsInf);
+    std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
+        highs, lower, upper, max_loss, false, multipliers);
+    return proveLp<HighsCDouble>(highs.getLp(), multipliers,
+                                 lp.col_cost_.data(), zeros.data(), columns,
+                                 std::move(rest))
+        .bound;
+  };
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_lower_ = {1, -kFree, -kFree, -kFree};
+  lp.col_upper_ = {1e9, kFree, kFree, kFree};
+  lp.row_lower_ = {0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 6};
+  lp.a_matrix_.index_ = {2, 0, 2, 0, 1, 1};
+  lp.a_matrix_.value_ = {1, -1, 1, 1, -1, 1};
+  // Nothing stops v, and the costs of v, w1 and w2 add up to zero but for their
+  // rounding to doubles. So the first column alone decides
+  const double max_loss = std::numeric_limits<double>::max();
+  lp.col_cost_ = {1, -0.3, 1000000.1, -999999.8};
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(std::fabs(prove(lp, loss) - 1) < 1e-9);
+  // The same costs with a difference that is no rounding error
+  lp.col_cost_[1] = -0.3 + 5e-8;
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(prove(lp, loss) == -kHighsInf);
+
+  // Now k, the first column, has a cost of -1e-8, which is within the dual
+  // tolerance, and -1 <= k + v <= 1000 stops v. Together they move as far as
+  // k = 1e9 and v = 1000 - 1e9. So v must not get a bound before k has moved
+  lp.col_lower_[0] = 0;
+  lp.row_lower_[2] = -1;
+  lp.row_upper_[2] = 1000;
+  const double slope = std::ldexp(1.0, -40);
+  lp.col_cost_ = {-1e-8, -(1 - slope), 1000, -999};
+  const double objective = -1e-8 * 1e9 + slope * (1000 - 1e9);
+  for (const double loss : {0.0, max_loss}) {
+    const double bound = prove(lp, loss);
+    REQUIRE(bound <= objective + 1e-6);
+    REQUIRE(bound > objective - 1e-3);
   }
 }
 
