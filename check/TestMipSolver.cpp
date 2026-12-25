@@ -11305,6 +11305,41 @@ TEST_CASE("dropped-term-of-large-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("unbounded-without-dropped-bound", "[highs_test_mip_solver]") {
+  // Presolve gives y a bound of at least 1e20, which counts as infinite. The LP
+  // of the reduced model then has a ray, and the solver ended with kUnbounded
+  HighsLp lp;
+  // y = 1000 x passes on the bound of x
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 0, 1, 0, -1, -1};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {5e18, kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.row_lower_ = {0, -18, -kHighsInf, -16, -kHighsInf};
+  lp.row_upper_ = {0, kHighsInf, 10, kHighsInf, 9};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 10, 12};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 5, 1, 3, 5, 1, 4};
+  lp.a_matrix_.value_ = {-1000, 1, -0.5, 1, -1, 1, 2, -0.5, 1, -4, -1, 1};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_.push_back(HighsVarType::kInteger);
+  checkOptimumOfPresolve(lp, -2.5e21, true, 1e13);
+
+  // 0.01 y <= 9e19 becomes a bound of y
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, -1, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -5};
+  lp.row_upper_ = {9e19, 18, 11, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 7};
+  lp.a_matrix_.index_ = {0, 0, 1, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {0.01, -2, 1, -1, 1, -0.5, 1};
+  lp.integrality_.erase(lp.integrality_.begin(), lp.integrality_.begin() + 2);
+  checkOptimumOfPresolve(lp, -1.8e22, true, 1e14);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

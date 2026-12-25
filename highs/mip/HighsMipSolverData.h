@@ -181,6 +181,9 @@ struct HighsMipSolverData {
   // number, and the best objective of one (including the offset)
   HighsInt numDroppedSols;
   double dropped_objective;
+  // Whether the model has a bound that counts as infinite in the reduced model.
+  // Then a ray of the reduced model does not show that the model is unbounded
+  bool droppedBound;
   double lower_bound;
   double upper_bound;
   double upper_limit;

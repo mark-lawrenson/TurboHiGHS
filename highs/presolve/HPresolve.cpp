@@ -2833,13 +2833,13 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     if (stayImplLower <= -options->infinite_bound) {
       if (std::isfinite(sameDirection ? substLower : substUpper) &&
           oldStayLower == -kHighsInf)
-        droppedBound = true;
+        mipsolver->mipdata_->droppedBound = true;
       stayImplLower = -kHighsInf;
     }
     if (stayImplUpper >= options->infinite_bound) {
       if (std::isfinite(sameDirection ? substUpper : substLower) &&
           oldStayUpper == kHighsInf)
-        droppedBound = true;
+        mipsolver->mipdata_->droppedBound = true;
       stayImplUpper = kHighsInf;
     }
   }
@@ -5504,7 +5504,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
       return HighsModelStatus::kInfeasible;
     case Result::kDualInfeasible:
       // a bound that was dropped can be what limits the objective
-      if (droppedBound) {
+      if (mipsolver != nullptr && mipsolver->mipdata_->droppedBound) {
         reportReductions();
         reportProfiling();
         return valuesTooLarge();
@@ -5579,6 +5579,19 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   reportProfiling();
 
   if (!reducedModelIsAccepted()) return valuesTooLarge();
+
+  // the LP solver takes a finite bound or side that counts as infinite as such
+  if (mipsolver != nullptr) {
+    auto dropped = [&](const std::vector<double>& values) {
+      return std::any_of(values.begin(), values.end(), [&](double value) {
+        return std::isfinite(value) &&
+               std::abs(value) >= options->infinite_bound;
+      });
+    };
+    if (dropped(model->col_lower_) || dropped(model->col_upper_) ||
+        dropped(model->row_lower_) || dropped(model->row_upper_))
+      mipsolver->mipdata_->droppedBound = true;
+  }
 
   if (model->num_col_ == 0) {
     // Reduced to empty

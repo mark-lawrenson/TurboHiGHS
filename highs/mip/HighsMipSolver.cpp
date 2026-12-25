@@ -301,6 +301,9 @@ bool HighsMipSolver::haveFeasibleSolution() const {
 }
 
 HighsModelStatus HighsMipSolver::statusWithRay() const {
+  // Presolve may have dropped the bound that limits the objective. The MIP is
+  // solved again without presolve then
+  if (mipdata_->droppedBound) return HighsModelStatus::kPresolveError;
   // A solution that misses a row by more than the tolerance, and only has the
   // room for the rounding errors of its large terms, does not show that the
   // model has a feasible point

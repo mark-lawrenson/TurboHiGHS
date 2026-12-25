@@ -870,6 +870,7 @@ void HighsMipSolverData::init() {
   numImprovingSols = 0;
   numDroppedSols = 0;
   dropped_objective = kHighsInf;
+  droppedBound = false;
   pruned_treeweight = 0;
   avgrootlpiters = 0;
   num_nodes = 0;
