@@ -1653,6 +1653,41 @@ double HighsLpRelaxation::computeObjectiveBound(
     }
     add(dual, solution.row_value[iRow], bound);
   }
+  if (lpsolver.getModelStatus() == HighsModelStatus::kUnknown) {
+    // Simplex doesn't trust its own result, for instance at a basis that is
+    // nearly singular. The values can then miss the activity of a row, and the
+    // duals the cost of a column, by far more than any tolerance. The objective
+    // is off by what that costs, so add it up
+    std::vector<HighsCDouble> residual(lp.num_col_);
+    for (HighsInt iCol = 0; iCol != lp.num_col_; ++iCol)
+      residual[iCol] = static_cast<HighsCDouble>(lp.col_cost_[iCol]) -
+                       solution.col_dual[iCol];
+    HighsCDouble excess = 0.0;
+    for (HighsInt iRow = 0; iRow != lp.num_row_; ++iRow) {
+      const HighsCDouble dual = solution.row_dual[iRow];
+      if (dual == 0) continue;
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      getRow(iRow, len, inds, vals);
+      HighsCDouble activity = 0.0;
+      for (HighsInt i = 0; i != len; ++i) {
+        activity +=
+            static_cast<HighsCDouble>(vals[i]) * solution.col_value[inds[i]];
+        residual[inds[i]] -= dual * vals[i];
+      }
+      excess += dual * (activity - solution.row_value[iRow]);
+    }
+    for (HighsInt iCol = 0; iCol != lp.num_col_; ++iCol) {
+      const double dual = static_cast<double>(residual[iCol]);
+      if (std::fabs(dual) <= kMinimumKktTolerance) continue;
+      const double bound = dual > 0 ? lp.col_lower_[iCol] : lp.col_upper_[iCol];
+      // No tolerance limits a residual, so this holds for any
+      if (std::fabs(bound) == kHighsInf) return -kHighsInf;
+      excess += residual[iCol] * (solution.col_value[iCol] - bound);
+    }
+    error += std::max(0.0, static_cast<double>(excess));
+  }
   // Large duals also magnify the rounding errors of the model. The next
   // multiple of an integral objective must not be lost to them
   if (integral) error += 1e-15 * size;

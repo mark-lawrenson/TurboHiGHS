@@ -7397,6 +7397,43 @@ TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
   }
 }
 
+TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
+  // min -6 b + 9 c + 6 e + 20 f - g
+  // -4.375 a - 10 b - 2.5 c - 8.5 d + 10 e - 4.375 f - 0.875 g = -7535706.125
+  // -13.1256 a - 30.0007 b - 7.5 c + 30 e - 13.1242 f - 2.625 g
+  //                                                    = -22607646.8373
+  // and two rows that are nearly multiples of the first one as well
+  // The optimum is -4518824 with a = 1007, b = 754083, e = 961 and g = 92. At a
+  // basis that is nearly singular, simplex ends with status Unknown and a
+  // point that misses the rows. HiGHS took its objective as the bound of the
+  // node, which cut off the optimum, and ended at -4518301
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, -6, 9, 0, 6, 20, -1};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {10000, 1e6, 1, 1, 1000, 1000, 100};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-7535706.125, -22607646.8373, -kHighsInf,
+                   -75357061.29526179};
+  lp.row_upper_ = {-7535706.125, -22607646.8373, -52749935.609, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7, 13, 19, 25};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 4, 5, 6,
+                         0, 1, 2, 4, 5, 6, 0, 1, 2, 4, 5, 6};
+  lp.a_matrix_.value_ = {-4.375,       -10,          -2.5,
+                         -8.5,         10,           -4.375,
+                         -0.875,       -13.1256,     -30.0007,
+                         -7.5,         30,           -13.1242,
+                         -2.625,       -30.625,      -70,
+                         -17.5,        70.008,       -30.626,
+                         -6.13,        -43.75000002, -100.00000006,
+                         -25.00000007, 100.00000003, -43.75,
+                         -8.74999991};
+  checkOptimumOfPresolve(lp, -4518824);
+}
+
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   // min x + s,  a + 1000 x >= 1000,  y + x + 2e-4 z = 301
   // y + x - 2e-4 z = 301.0000000005
