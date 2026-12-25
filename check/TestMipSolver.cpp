@@ -4598,6 +4598,35 @@ TEST_CASE("side-error-of-substitution-in-objective",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("implied-bound-with-side-error-before-probing",
+          "[highs_test_mip_solver]") {
+  // min 8 w,  -9 a + 60 w + 10 y = 23110,  -0.008 w + 9 y <= 86.848
+  // 6 x + 6.519 d + 0.2 y = 494,  90 b - 0.009 x + 3 c = 10367.262
+  // with b, c, d and w integer. The last row only allows x = 82, so y = 10 and
+  // d = 0, and the second row asks for w >= 394. The optimum is 3152. Presolve
+  // solves for y, and the rounding error of the side makes that 1e-9 too large.
+  // This became a bound of y before probing, the second row multiplied its
+  // error by 1125, and w >= 394.000002 was rounded up to 395. HiGHS ended at
+  // 3160
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  // a, b, x, c, w, d, y
+  lp.col_cost_ = {0, 0, 0, 0, 8, 0, 0};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {733, 741, 893, 7, 470, 1, 40};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  for (const HighsInt col : {0, 2, 6})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {23110, -kHighsInf, 494, 10367.262};
+  lp.row_upper_ = {23110, 86.848, 494, 10367.262};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 8, 11};
+  lp.a_matrix_.index_ = {0, 4, 6, 4, 6, 2, 5, 6, 1, 2, 3};
+  lp.a_matrix_.value_ = {-9, 60, 10, -0.008, 9, 6, 6.519, 0.2, 90, -0.009, 3};
+  checkOptimumOfPresolve(lp, 3152);
+}
+
 TEST_CASE("side-of-presolved-row-needs-room", "[highs_test_mip_solver]") {
   // min 16 w,  -650 a + 0.001 x = -629199.1952,  4 x - y = 3125.2
   // -10 b - 2 y + 3.184 w = -3743.9904,  8 w + 9 c >= 52.67
