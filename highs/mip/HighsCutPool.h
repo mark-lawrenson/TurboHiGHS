@@ -56,6 +56,7 @@ struct HighsCutCopy {
   std::vector<HighsInt> index;
   std::vector<double> value;
   double rhs;
+  double rhsError;
   bool integral;
   bool conflict;
 };
@@ -64,6 +65,9 @@ class HighsCutPool {
  private:
   HighsDynamicRowMatrix matrix_;
   std::vector<double> rhs_;
+  // How far rounding can have moved the right hand side of a cut that has no
+  // room for it. An LP proof can multiply the cut by a large number
+  std::vector<double> rhsError_;
   std::vector<int16_t> ages_;
   std::deque<std::atomic<int16_t>> numLps_;
   std::deque<std::atomic<uint8_t>>
@@ -119,6 +123,10 @@ class HighsCutPool {
   const HighsDynamicRowMatrix& getMatrix() const { return matrix_; }
 
   const std::vector<double>& getRhs() const { return rhs_; }
+
+  double getRhsError(HighsInt cut) const { return rhsError_[cut]; }
+
+  void setRhsError(HighsInt cut, double error) { rhsError_[cut] = error; }
 
   uint64_t getCutId(HighsInt cut) const { return ids_[cut]; }
 

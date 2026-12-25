@@ -7143,6 +7143,37 @@ TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("lp-proof-magnifies-error-of-cuts", "[highs_test_mip_solver]") {
+  // min x - 9 e
+  // 0.0008502 x + 5 a + 5 b + 2 c + 60039.399 f + 22356.216 g = 83013.7333554
+  // -0.0507035112 x - 297.78 a - 297.78 b - 119.112 c - 0.641 d
+  //     <= -36862.8216372024
+  // -13061 b + 1378 d <= 0,  12 b - 6 c + 9 e <= 29
+  // f and g are fixed at 1. The optimum is 727018, with x = 727027 and e = 1.
+  // Two cuts are multiples of the first row, one for each direction, and their
+  // sides are off by about 2e-8. That is less than the tolerance, but the proof
+  // that an LP is infeasible multiplied them by large numbers and missed the
+  // optimum by 0.005. HiGHS ended at 727027
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 4;
+  // x, a, b, c, d, f, g, e
+  lp.col_cost_ = {1, 0, 0, 0, 0, 0, 0, -9};
+  lp.col_lower_ = {711085, 0, 0, 0, 0, 1, 1, 0};
+  lp.col_upper_ = {742969, 3, 3, 1, 1, 1, 1, 1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {83013.7333554, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {83013.7333554, -36862.8216372024, 0, 29};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 11, 13, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 5, 6, 0, 1, 2, 3, 4, 2, 4, 2, 3, 7};
+  lp.a_matrix_.value_ = {
+      0.0008502,     5,       5,       2,        60039.399, 22356.216,
+      -0.0507035112, -297.78, -297.78, -119.112, -0.641,    -13061,
+      1378,          12,      -6,      9};
+  checkOptimumOfPresolve(lp, 727018);
+}
+
 TEST_CASE("root-lp-infeasible-after-presolve", "[highs_test_mip_solver]") {
   // min 0, x integer but for x1. x = (63, 355, 1, 3, 4288) satisfies each row
   // exactly. Presolve of the root LP leaves an LP with x4 <= 4287.9999969,

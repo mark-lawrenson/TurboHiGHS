@@ -1188,7 +1188,41 @@ double HighsLpRelaxation::rowRoundingError(
     add(vals[i], globaldomain.col_lower_[inds[i]]);
     add(vals[i], globaldomain.col_upper_[inds[i]]);
   }
-  return 1e-15 * largest;
+  return 1e-15 * largest + cutRoom(row);
+}
+
+double HighsLpRelaxation::cutRoom(HighsInt row) const {
+  const LpRow& lprow = lprows[row];
+  if (lprow.origin != LpRow::kCutPool) return 0.0;
+  const HighsCutPool& cutpool =
+      mipsolver.mipdata_->cutpools[lprow.cutpoolindex];
+  const double error = cutpool.getRhsError(lprow.index);
+  if (error == 0.0) return 0.0;
+  return std::max(0.0, cutpool.getRhs()[lprow.index] + error -
+                           lpsolver.getLp().row_upper_[row]);
+}
+
+bool HighsLpRelaxation::giveCutsRoom() {
+  if (!hasdualproof || checkDualProof()) return false;
+  // The proof has room for the errors of the cuts. By how much is that?
+  double room = 0.0;
+  for (HighsInt i = 0; i != row_ep.count; ++i) {
+    const HighsInt row = row_ep.index[i];
+    if (row_ep.array[row] < 0) room -= row_ep.array[row] * cutRoom(row);
+  }
+  if (room == 0.0 || !checkDualProof(room)) return false;
+  // Without it the proof holds. So the LP can be infeasible only because of
+  // these errors, and a point of the MIP can violate a cut by them
+  for (HighsInt i = 0; i != row_ep.count; ++i) {
+    const HighsInt row = row_ep.index[i];
+    const double error = row_ep.array[row] < 0 ? cutRoom(row) : 0.0;
+    if (error == 0.0) continue;
+    const double upper = lpsolver.getLp().row_upper_[row] + error;
+    lpsolver.changeRowBounds(row, -kHighsInf, upper);
+  }
+  nodeLpVersion++;
+  hasdualproof = false;
+  return true;
 }
 
 double HighsLpRelaxation::tightenProof(const HighsDomain& globaldomain,
@@ -1360,13 +1394,13 @@ void HighsLpRelaxation::storeDualUBProof() {
   if (!hasdualproof) dualproofrhs = kHighsInf;
 }
 
-bool HighsLpRelaxation::checkDualProof() const {
+bool HighsLpRelaxation::checkDualProof(double tighten) const {
   if (!hasdualproof) return true;
   if (dualproofrhs == kHighsInf) return false;
 
   HighsInt len = dualproofinds.size();
 
-  HighsCDouble viol = -dualproofrhs;
+  HighsCDouble viol = tighten - static_cast<HighsCDouble>(dualproofrhs);
 
   const HighsLp& lp = lpsolver.getLp();
 
@@ -1529,10 +1563,12 @@ HighsLpRelaxation::WarmStart HighsLpRelaxation::warmInstall(
                            &duplicate);
       from = own;
       // the copy of a conflict cut needs its slack in propagation again
-      if (cut != -1)
+      if (cut != -1) {
         ownPool.setCutIsConflict(cut, copy.conflict);
-      else
+        ownPool.setRhsError(cut, copy.rhsError);
+      } else {
         std::tie(from, cut) = duplicate;
+      }
       if (cut != -1) ids[k] = pools[from].getCutId(cut);
       else from = -1;
     }
@@ -2151,6 +2187,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
             (itercount - avgSolveIters) / static_cast<double>(numSolved);
 
       storeDualInfProof();
+      if (giveCutsRoom()) return run(resolve_on_error);
       if (true || checkDualProof()) return Status::kInfeasible;
       // /printf("infeasibility proof not valid\n");
       hasdualproof = false;

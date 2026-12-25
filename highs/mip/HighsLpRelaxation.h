@@ -148,6 +148,12 @@ class HighsLpRelaxation {
   // rounded to doubles, integers excepted. The multiplier of the row in a proof
   // magnifies it
   double rowRoundingError(HighsInt row, const HighsDomain& globaldomain) const;
+  // By how much rounding can have moved the side of a cut, beyond the room that
+  // the side has in the LP
+  double cutRoom(HighsInt row) const;
+  // Gives the cuts of an infeasible LP room for their errors, if the proof that
+  // is stored only holds without. Returns whether it has changed the LP
+  bool giveCutsRoom();
   // Tightens the coefficients of a proof and returns its new side. That has
   // room for the rounding of the coefficients and the side to doubles, here and
   // by the caller
@@ -159,7 +165,9 @@ class HighsLpRelaxation {
 
   void storeDualUBProof();
 
-  bool checkDualProof() const;
+  // Whether the stored proof shows that the LP is infeasible, or would with a
+  // side that is tighter by this much
+  bool checkDualProof(double tighten = 0.0) const;
 
  public:
   // The basis inverse, if the node LP kernel solved the last LP
