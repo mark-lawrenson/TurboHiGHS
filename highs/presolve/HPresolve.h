@@ -291,6 +291,8 @@ class HPresolve {
 
   bool isEquation(HighsInt row) const;
 
+  bool reducedModelIsAccepted() const;
+
   // Is the row a cut? After a root restart the cuts of the LP are rows of the
   // model until presolve is done, when they move back to the cut pool. A cut
   // can be valid only because of a row of the model, so no such row may be

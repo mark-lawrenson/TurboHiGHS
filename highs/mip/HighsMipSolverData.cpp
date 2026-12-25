@@ -405,7 +405,7 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
   return HighsModelStatus::kNotset;
 }
 
-void HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
+bool HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
   // Keep any small matrix values that the MIP keeps. Presolve of the LP depends
   // on the option, so leave it as it is for an LP without such values
   double min_value;
@@ -414,7 +414,12 @@ void HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
                                     min_value, max_value))
     solver.setOptionValue("small_matrix_value",
                           smallMatrixValue(*mipsolver.options_mip_, true));
-  solver.passModel(std::move(lp));
+  // The user can allow larger values than the default options
+  solver.setOptionValue("large_matrix_value",
+                        mipsolver.options_mip_->large_matrix_value);
+  solver.setOptionValue("infinite_bound",
+                        mipsolver.options_mip_->infinite_bound);
+  return solver.passModel(std::move(lp)) != HighsStatus::kError;
 }
 
 int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
@@ -444,7 +449,8 @@ int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
   const std::string presolve =
       use_presolve ? kHighsChooseString : kHighsOffString;
   solver.setOptionValue("presolve", presolve);
-  passLp(std::move(lp), solver);
+  // Without a model the solver has no solution, and claims nothing
+  if (!passLp(std::move(lp), solver)) return 0;
   // Until a good decision can be made on whether to use simplex,
   // HiPO or IPX to solve an LP without a basis, use simplex
   solver.setOptionValue("solver", kSimplexString);
@@ -503,7 +509,9 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     HighsLp lpmodel(*mipsolver.model_);
     lpmodel.col_cost_.assign(lpmodel.num_col_, 0.0);
     lpmodel.integrality_.clear();
-    passLp(std::move(lpmodel), ipm);
+    const bool accepted = passLp(std::move(lpmodel), ipm);
+    assert(accepted);
+    (void)accepted;
     const bool dump_ipm_lp = false;
     if (dump_ipm_lp && !mipsolver.submip) {
       const std::string file_name = mipsolver.model_->model_name_ + "_ac.mps";
@@ -1953,7 +1961,9 @@ void HighsMipSolverData::performRestart() {
     // that housekeeping in updatePrimalDualIntegral is correct
     lower_bound -= mipsolver.model_->offset_;
 
-    if (mipsolver.modelstatus_ == HighsModelStatus::kSolveError) return;
+    if (mipsolver.modelstatus_ == HighsModelStatus::kSolveError ||
+        mipsolver.modelstatus_ == HighsModelStatus::kPresolveError)
+      return;
 
     // There must be a gap change, since it's now zero, so always call
     // updatePrimalDualIntegral (unless solving a sub-MIP)

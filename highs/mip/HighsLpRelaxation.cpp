@@ -392,7 +392,10 @@ void HighsLpRelaxation::loadModel() {
   HighsInt num_col = lpmodel.num_col_;
   lpsolver.clearSolver();
   lpsolver.clearModel();
-  mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver);
+  const bool accepted =
+      mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver);
+  assert(accepted);
+  (void)accepted;
   colLbBuffer.resize(num_col);
   colUbBuffer.resize(num_col);
 }
@@ -1817,7 +1820,9 @@ bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
   const std::string ipm_solver = use_hipo ? kHipoString : kIpxString;
   ipm.setOptionValue("solver", ipm_solver);
   ipm.setOptionValue("ipm_iteration_limit", kMipIpmIterationLimit);
-  mipsolver.mipdata_->passLp(lpsolver.getLp(), ipm);
+  const bool accepted = mipsolver.mipdata_->passLp(lpsolver.getLp(), ipm);
+  assert(accepted);
+  (void)accepted;
   // todo @ Julian : If you remove this you can see the looping on
   // istanbul-no-cutoff
   if (!root_handoff)

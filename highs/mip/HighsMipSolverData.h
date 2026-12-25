@@ -199,8 +199,8 @@ struct HighsMipSolverData {
   HighsModelStatus feasibilityJump();
   HighsModelStatus trivialHeuristics();
 
-  // Passes an LP that is made from the MIP to a solver
-  void passLp(HighsLp lp, Highs& solver) const;
+  // Passes an LP that is made from the MIP to a solver. False if it refuses it
+  bool passLp(HighsLp lp, Highs& solver) const;
   // Solves an LP that is made from the model itself, not from the reduced one.
   // If there is no feasible point, and presolve or scaling can be the reason,
   // solves it again without them. Returns the number of simplex iterations

@@ -5384,6 +5384,33 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
   mipsolver->mipdata_->implications.reindexRows(model->num_row_, newRowIndex);
 }
 
+bool HPresolve::reducedModelIsAccepted() const {
+  // whether HiGHS would accept the reduced model from a user. the values can
+  // grow along a chain of substitutions, until they are too large or, beyond
+  // the largest double, undefined. no comparison with an undefined value holds.
+  // the MIP solver passes the model to an LP solver, which refuses large
+  // values. an LP is solved with any that are finite
+  const bool is_mip = mipsolver != nullptr;
+  const double cost_limit = is_mip ? options->infinite_cost : kHighsInf;
+  const double bound_limit = is_mip ? options->infinite_bound : kHighsInf;
+  const double matrix_limit = is_mip ? options->large_matrix_value : kHighsInf;
+  auto boundsAccepted = [&](const std::vector<double>& lower,
+                            const std::vector<double>& upper) {
+    for (size_t i = 0; i != lower.size(); ++i)
+      if (!(lower[i] < bound_limit && upper[i] > -bound_limit)) return false;
+    return true;
+  };
+  auto valuesAccepted = [](const std::vector<double>& values, double limit) {
+    return std::all_of(values.begin(), values.end(),
+                       [&](double value) { return std::abs(value) < limit; });
+  };
+  return std::isfinite(model->offset_) &&
+         valuesAccepted(model->col_cost_, cost_limit) &&
+         boundsAccepted(model->col_lower_, model->col_upper_) &&
+         boundsAccepted(model->row_lower_, model->row_upper_) &&
+         valuesAccepted(model->a_matrix_.value_, matrix_limit);
+}
+
 HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   presolve_status_ = HighsPresolveStatus::kNotSet;
   shrinkProblemEnabled = true;
@@ -5504,6 +5531,13 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
 
   reportProfiling();
 
+  if (!reducedModelIsAccepted()) {
+    highsLogUser(options->log_options, HighsLogType::kWarning,
+                 "Presolve leads to values that are too large\n");
+    presolve_status_ = HighsPresolveStatus::kMatrixValueError;
+    return HighsModelStatus::kPresolveError;
+  }
+
   if (model->num_col_ == 0) {
     // Reduced to empty
     if (mipsolver) {
@@ -5531,31 +5565,6 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   } else if (postsolve_stack.numReductions() > 0) {
     // Reductions performed
     presolve_status_ = HighsPresolveStatus::kReduced;
-    const bool kCheckReducedMatrix = false;
-    if (kCheckReducedMatrix) {
-      // Although presolve can yield small nonzero values in the matrix,
-      // they may play a meaningful role in postsolve so they are
-      // retained. However, they offer some risk to the simplex solver,
-      // so HighsSparseMatrix::assessExtremeValues logs a warning and
-      // returns HighsStatus::kWarning.
-      //
-      // Presolve should never generate explicit zeros or large values
-      // in the matrix, and these cannot be permitted in the simplex
-      // solver, so HighsSparseMatrix::assessExtremeValues logs an error
-      // in either case, and returns HighsStatus::kError, triggering a
-      // presolve error
-      if (model->a_matrix_.assessExtremeValues(
-              "of presolved problem ", *(options)) == HighsStatus::kError) {
-        presolve_status_ = HighsPresolveStatus::kMatrixValueError;
-      } else {
-        // The reduced LP constraint matrix is set up in presolve, so
-        // should be valid structurally, so assert this now - AFTER
-        // assessing extreme values, since explicit zeros are removed
-        // silently in HighsSparseMatrix::assessStructure
-        assert(model->a_matrix_.assessStructure(*(options)) ==
-               HighsStatus::kOk);
-      }
-    }
   } else {
     // No reductions performed
     presolve_status_ = HighsPresolveStatus::kNotReduced;

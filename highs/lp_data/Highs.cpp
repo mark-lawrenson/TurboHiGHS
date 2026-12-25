@@ -1971,8 +1971,13 @@ bool Highs::lpPresolve(OptimizeModelContext& context,
   lp_state.presolve_time = -from_presolve_time;
   timer_.start(timer_.presolve_clock);
   const bool force_lp_presolve = true;
-  const HighsPresolveStatus presolve_status =
+  HighsPresolveStatus presolve_status =
       runPresolve(presolve, *lp, force_lp_presolve);
+  if (presolve_status == HighsPresolveStatus::kMatrixValueError) {
+    // The reduced LP has undefined values, so solve the original LP
+    presolve.clear();
+    presolve_status = HighsPresolveStatus::kNotPresolved;
+  }
   // The Highs presolve status is that of presolve_
   if (&presolve == &presolve_) model_presolve_status_ = presolve_status;
   timer_.stop(timer_.presolve_clock);

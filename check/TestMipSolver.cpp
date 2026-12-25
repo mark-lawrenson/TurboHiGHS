@@ -8217,6 +8217,46 @@ TEST_CASE("mip-propagated-bound-undefined", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-presolved-value-too-large", "[highs_test_mip_solver]") {
+  // Substitutions lead to coefficients of 1e19 or more in the presolved model.
+  // The LP solver refuses them. HiGHS went on with an LP that has no rows and
+  // no solution, and crashed. The model is feasible: x_7 = -1.6e-5, x_8 = 1e10
+  // x_7 and so on along the chain to x_11 = -1.1e35, and all other columns are
+  // zero
+  HighsLp lp;
+  lp.num_col_ = 12;
+  lp.num_row_ = 12;
+  lp.col_cost_.assign(12, 0);
+  lp.col_lower_.assign(12, -kHighsInf);
+  lp.col_lower_[0] = 0;
+  lp.col_lower_[1] = lp.col_lower_[2] = lp.col_lower_[8] = -1e19;
+  lp.col_upper_.assign(12, kHighsInf);
+  lp.col_upper_[0] = 1;
+  lp.row_lower_ = {
+      -5882352941180000, 0,         -kHighsInf, 0, 0, 0, 0, 0, 0, 0,
+      0.030517578125,    -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.030517578125, 0};
+  lp.integrality_.assign(12, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 10, 12, 14, 15, 17, 20, 22, 24, 25};
+  lp.a_matrix_.index_ = {10, 11, 0, 1,  11, 1, 2,  2, 3, 11, 3, 4, 4,
+                         5,  5,  6, 10, 6,  7, 11, 7, 8, 8,  9, 9};
+  lp.a_matrix_.value_ = {1000,  1,       1.7,     -1e10, 2.5,     1, -1e10,
+                         1,     -1.1e10, -1e10,   1,     -1.1e10, 1, -1e10,
+                         1,     -1e10,   -1875,   1,     -1e10,   1, 1.7,
+                         -1e10, 1,       -1.1e10, 1};
+  for (const HighsInt threads : {1, 2}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.resetThreadScheduler(true);
+    h.setOptionValue("threads", threads);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25

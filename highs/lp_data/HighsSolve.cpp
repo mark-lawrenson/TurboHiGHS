@@ -1225,7 +1225,9 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                        "MIP solver ended with \"%s\" after %s. Solving the MIP "
                        "again without presolve\n",
                        utilModelStatusToString(status).c_str(),
-                       infeasible_in_doubt
+                       status == HighsModelStatus::kPresolveError
+                           ? "an error in presolve"
+                       : infeasible_in_doubt
                            ? "presolve, which is in doubt"
                            : "it dropped a solution that violates the MIP");
           options_undo.set(options.presolve, kHighsOffString);
@@ -1238,7 +1240,8 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
           // not stand
           if (solver.modelstatus_ == HighsModelStatus::kMemoryLimit)
             return HighsStatus::kError;
-          if (status == HighsModelStatus::kSolveError) {
+          if (status == HighsModelStatus::kSolveError ||
+              status == HighsModelStatus::kPresolveError) {
             // The error stands if this solve gives up without a feasible
             // solution
             if (solver.modelstatus_ == HighsModelStatus::kUnknown &&

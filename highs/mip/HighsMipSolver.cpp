@@ -327,8 +327,10 @@ bool HighsMipSolver::droppedBetterSolution() const {
 }
 
 bool HighsMipSolver::resultInDoubt() const {
-  if (options_mip_->presolve == kHighsOffString || !mipdata_->numDroppedSols)
-    return false;
+  if (options_mip_->presolve == kHighsOffString) return false;
+  // Presolve has no valid result
+  if (modelstatus_ == HighsModelStatus::kPresolveError) return true;
+  if (!mipdata_->numDroppedSols) return false;
   return modelstatus_ == HighsModelStatus::kSolveError ||
          modelstatus_ == HighsModelStatus::kInfeasible ||
          (modelstatus_ == HighsModelStatus::kOptimal &&
@@ -559,7 +561,8 @@ void HighsMipSolver::cleanupSolve() {
   // After an error in the presolve of a restart, the objective function is that
   // of the model before it, and the lower bound has the offset after it
   if (mipdata_->objectiveFunction.isIntegral() &&
-      modelstatus_ != HighsModelStatus::kSolveError) {
+      modelstatus_ != HighsModelStatus::kSolveError &&
+      modelstatus_ != HighsModelStatus::kPresolveError) {
     double rounded_lower_bound =
         std::ceil(
             (mipdata_->lower_bound - mipdata_->integralObjectiveTolerance()) *
