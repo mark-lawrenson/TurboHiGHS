@@ -1038,12 +1038,22 @@ double HPresolve::impliedBoundError(HighsInt row, HighsInt col) const {
 }
 
 HPresolve::TermErrors HPresolve::termErrors(HighsInt row) const {
+  // the cast is cheaper than std::floor
+  auto isInteger = [](double x) {
+    return std::abs(x) >= 9007199254740992.0 ||
+           x == static_cast<double>(static_cast<int64_t>(x));
+  };
   TermErrors errors;
   errors.coefficients = 0.0;
   const auto rowVector = getRowVector(row);
   for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
     const HighsInt pos = it.position();
     const HighsInt col = Acol[pos];
+    // the product of two integers is exact, and an integer column has no error
+    // in its bounds. most rows need no more than this
+    if (model->integrality_[col] != HighsVarType::kContinuous &&
+        !isInexact(pos) && isInteger(Avalue[pos]))
+      continue;
     const double boundError = std::abs(Avalue[pos]) * usedBoundError(col);
     if (boundError > errors.bounds) {
       errors.otherBounds = errors.bounds;
@@ -1053,13 +1063,15 @@ HPresolve::TermErrors HPresolve::termErrors(HighsInt row) const {
       errors.otherBounds = std::max(errors.otherBounds, boundError);
     }
     const double value = largestValue(col);
-    // the product of two integers is exact, and so is that with a power of two
+    const double error = Aerror[pos] * value;
+    if (!(error > errors.coefficients)) continue;
+    // so is the product with a power of two
     int exponent;
-    if (!isInexact(pos) && ((Avalue[pos] == std::floor(Avalue[pos]) &&
-                             value == std::floor(value)) ||
-                            std::abs(std::frexp(Avalue[pos], &exponent)) == 0.5))
+    if (!isInexact(pos) &&
+        ((isInteger(Avalue[pos]) && isInteger(value)) ||
+         std::abs(std::frexp(Avalue[pos], &exponent)) == 0.5))
       continue;
-    errors.coefficients = std::max(errors.coefficients, Aerror[pos] * value);
+    errors.coefficients = error;
   }
   return errors;
 }
