@@ -472,8 +472,23 @@ int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
   if (solver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
       (solver.getModelStatus() == HighsModelStatus::kUnknown ||
        solver.getModelStatus() == HighsModelStatus::kSolveError)) {
+    const HighsBasis basis = solver.getBasis();
+    const HighsInt scale_strategy = solver.getOptions().simplex_scale_strategy;
+    const double violation = solver.getInfo().max_primal_infeasibility;
     solver.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
     solveAgain();
+    // That can also end at a basis that is much worse. The caller can prove
+    // more from the other one then
+    if (basis.valid &&
+        solver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+        solver.getInfo().max_primal_infeasibility > violation) {
+      num_iterations += solver.getInfo().simplex_iteration_count;
+      solver.clearSolver();
+      solver.setOptionValue("simplex_scale_strategy", scale_strategy);
+      solver.setOptionValue("simplex_iteration_limit", 0);
+      solver.setBasis(basis);
+      solver.optimizeLp();
+    }
   }
   return num_iterations + solver.getInfo().simplex_iteration_count;
 }

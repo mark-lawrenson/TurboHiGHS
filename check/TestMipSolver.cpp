@@ -11710,6 +11710,36 @@ TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
   solve(lp, kHighsOffString, 0, 4367.0 / 1024);
 }
 
+TEST_CASE("mip-leaf-lp-fails-without-scaling", "[highs_test_mip_solver]") {
+  // The first three rows give v, x and w the value 0 if a = 0, and there is no
+  // solution with a = 1. The last row minus 24 times the fourth one is then
+  // 0.0000584 d >= 0.0000584 with rounding errors far below that, so d = 1. The
+  // LP with a = d = 0 misses the last row by 0.0000584. Simplex can't tell that
+  // from an error. It solved this LP again without scaling, and ended with a
+  // violation of 1.8e13 that proves nothing
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {6, 0, 0, 0, 2, -6, -6, 1};
+  lp.col_lower_ = {0, -897185678027, -235511240482, -30542864001, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 897185678027, 235511240482, 30542864001, 1, 1,
+                   1, 1075941800};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  for (const HighsInt col : {1, 2, 3, 7})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, 0, 0, -182656568, -4383757631.9999416};
+  lp.row_upper_ = {0, 0, 0, -182656568, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 8, 10, 12, 14, 16};
+  lp.a_matrix_.index_ = {0, 0, 1, 1, 2, 2, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {-35046315547.9078125,
+                         // v, x and w
+                         0.078125, -2.1, -8, -16.6, 128, 24.8, 595.2,
+                         // b, c, d and y
+                         1500695200, 36016684800, 4303767200, 103290412800,
+                         -624625040, -14991000959.9999416, -8, -192};
+  checkOptimum(lp, kHighsOffString, 132340837);
+}
+
 TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   // min 7 z + b, a = b, 0.3 a + 0.001 z = 0.299999999998 b with z binary and
   // free a and b. With z = 1 the last two are -0.001 / 2e-12, and nothing else
