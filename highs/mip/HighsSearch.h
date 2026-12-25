@@ -270,7 +270,8 @@ class HighsSearch {
   // Without presolve: the proven bound of the LP relaxation of the model
   // itself, with the integer columns in the bounds of this node, in the units
   // of the lower bound. It is infinite if that LP has no point. This LP has no
-  // cuts, and it is solved from scratch
+  // cuts, and it is solved from scratch. If the solution that attains the bound
+  // is integral, then it is offered as an incumbent
   double boundOfOwnModel();
 
   void evalUnreliableBranchCands();

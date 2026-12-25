@@ -1008,7 +1008,9 @@ class HighsPostsolveStack {
                      const std::vector<HighsInt>& newColIndex);
 
   std::vector<double> getReducedPrimalSolution(
-      const std::vector<double>& origPrimalSolution) {
+      const std::vector<double>& origPrimalSolution) const {
+    // Reading changes the position in the data, and several threads can be here
+    HighsDataStack reductionValues = this->reductionValues;
     std::vector<double> reducedSolution = origPrimalSolution;
     reducedSolution.resize(nextColIndex, 0.0);
 

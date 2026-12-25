@@ -11740,6 +11740,113 @@ TEST_CASE("mip-leaf-lp-fails-without-scaling", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOffString, 132340837);
 }
 
+TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
+  // -4 z = -26376 - 9 x gives z = 6594 for x = 0. The last row has the side
+  // -9432076.10004146 + 9432076.1, whose rounding error is 1e-9. So 0.00000009
+  // y
+  // >= 0.000000005 z + 0.00004146 leaves an error of 0.01 in y, and no solution
+  // of an LP with that row was proven to be optimal
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 1, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 8000, 8000};
+  lp.integrality_.assign(3, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {-26376, -35258.2646, -9432076.10004146};
+  lp.row_upper_ = {-26376, -25571, -9432076.10004146 + 9432076.1};
+  lp.a_matrix_.start_ = {0, 2, 4, 7};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {9, -5000, -7, -0.00000009, -4, -3, 0.000000005};
+  checkOptimum(lp, kHighsOffString, 827, false, 0.03);
+
+  // -7 a + 1e-11 b = -20.9999999999 and b <= 10, so the optimum is b = 10 with
+  // a = 3. An error of 4e-15 in the side changes b by 0.0004
+  lp = HighsLp();
+  lp.num_col_ = 6;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0, 0, 0, -1};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1, 3, 1, 1, 1, 10};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, -20.9999999999};
+  lp.row_upper_ = {0.00001, -20.9999999999};
+  lp.a_matrix_.start_ = {0, 0, 1, 1, 1, 1, 3};
+  lp.a_matrix_.index_ = {1, 0, 1};
+  lp.a_matrix_.value_ = {-7, 0.000001, 1e-11};
+  checkOptimum(lp, kHighsOffString, -10);
+
+  // The terms of the first row are 2e8, and their rounding errors are more than
+  // the tolerance in the column with the coefficient -0.05. No solution of the
+  // LP was good enough, and the search ended with one that is worse by 8
+  lp = HighsLp();
+  lp.num_col_ = 11;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {-9, 8, 0, 0, 0, 0, 0, 0, 0, 0, -8};
+  lp.col_lower_.assign(11, 0);
+  lp.col_lower_[2] = 8974;
+  lp.col_upper_ = {2, 10000, 8974, 100, 100, 10, 100, 10, 1000, 100, 50};
+  lp.integrality_.assign(11, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 2, 10})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-270.55, 369.88, -567.4,     26,        -258.9,
+                   236.67,  2030,   -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-270.55, 369.88, -567.4, 26,    -258.9,
+                   236.67,  2030,   235,    -26892};
+  lp.a_matrix_.start_ = {0, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24};
+  lp.a_matrix_.index_ = {0, 2, 5, 6, 8, 0, 0, 8, 0, 1, 1, 2,
+                         2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8};
+  lp.a_matrix_.value_ = {8,     -10.8, 3,   3.7, -9, 42188.9, -24592.2, -3,
+                         -0.05, 4,     1.1, -8,  -1, -7,      1,        -8,
+                         1,     -0.3,  0.6, 5,   1,  5,       1,        3};
+  checkOptimum(lp, kHighsOffString, 41768);
+
+  // The only integral solution of the LP misses the first row by 1e-14. That is
+  // no proof, and the search went on through the values of the first column,
+  // which has no lower bound
+  lp = HighsLp();
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_.assign(3, 0);
+  lp.col_lower_ = {-kHighsInf, -1, -1200000000};
+  lp.col_upper_ = {50000, 5, 1200000000};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-2.0594, 60000004.000000005};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 1, 2, 4};
+  lp.a_matrix_.index_ = {1, 0, 0, 1};
+  lp.a_matrix_.value_ = {-0.00003, 2, 4.95e-11, -0.05};
+  checkOptimum(lp, kHighsOffString, 0);
+
+  // Here simplex ends at an LP solution with an objective of 17763, which
+  // misses the first row by 2e-8 only
+  lp = HighsLp();
+  lp.num_col_ = 9;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {12, -6, -5, 15, 5, -2, 16, 7, 13};
+  lp.col_lower_.assign(9, 0);
+  lp.col_upper_ = {1, 100, 1000, 1000, 10, 100, 1000, 1000, 10};
+  lp.integrality_.assign(9, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 2, 8})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {10.936,     -3439.1375, -2196.5, 412.573,  4709.94,
+                   -kHighsInf, -kHighsInf, -3.386,  -31700.22};
+  lp.row_upper_ = {10.936,   -3439.1375, -2196.5,   412.573,  4709.94,
+                   2620.612, 1791.33,    kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 9, 11, 13, 15, 18, 21, 23, 25};
+  lp.a_matrix_.index_ = {0, 1, 3, 1, 3, 4, 5, 6, 8, 2, 8, 0, 1,
+                         1, 2, 2, 3, 7, 3, 4, 6, 4, 5, 5, 7};
+  lp.a_matrix_.value_ = {12,    -9.087, -0.47, -10,  4,      2,      5,
+                         7,     -690,   -3,    -10,  -0.002, -5.859, 4.925,
+                         7,     4,      70,    -1,   -0.009, 6,      2,
+                         0.005, 4.499,  350,   0.547};
+  checkOptimum(lp, kHighsOffString, 19146.5, false, 0.01);
+}
+
 TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   // min 7 z + b, a = b, 0.3 a + 0.001 z = 0.299999999998 b with z binary and
   // free a and b. With z = 1 the last two are -0.001 / 2e-12, and nothing else
@@ -12046,8 +12153,14 @@ TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
     highs.setOptionValue("mip_restart_tree_growth", 1000.0);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     REQUIRE(highs.run() != HighsStatus::kError);
-    REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnknown);
+    // The rounding errors of f, g, h and the coefficient of x change t by up to
+    // 1.6, and the LP of the model itself can have a solution that proves the
+    // optimum up to that
+    REQUIRE((highs.getModelStatus() == HighsModelStatus::kOptimal ||
+             highs.getModelStatus() == HighsModelStatus::kUnknown));
     REQUIRE(highs.getInfo().mip_dual_bound <= 4999 + 0.05);
+    if (highs.getModelStatus() == HighsModelStatus::kOptimal)
+      REQUIRE(highs.getInfo().objective_function_value >= 4997.3);
   }
 }
 

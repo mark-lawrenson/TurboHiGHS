@@ -1355,113 +1355,225 @@ double HighsSearch::boundOfOwnModel() {
     if (node_lp.col_lower_[i] != -kHighsInf) lower[i] = node_lp.col_lower_[i];
     if (node_lp.col_upper_[i] != kHighsInf) upper[i] = node_lp.col_upper_[i];
   }
-  const std::vector<double> zeros(node_lp.num_col_);
   Highs solver;
   lpiterations += mipdata.solveLpOfModel(std::move(node_lp), solver);
 
   const HighsLp& lp = solver.getLp();
-  const HighsInfo& info = solver.getInfo();
-  const HighsSolution& solution = solver.getSolution();
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
-  if (!solution.value_valid) return -kHighsInf;
-  const HighsLpProofColumns columns{lower.data(), upper.data(), zeros.data(),
-                                    zeros.data(), zeros.data()};
+  if (!solver.getSolution().value_valid) return -kHighsInf;
 
   // The rows are what the user gave, up to the rounding of a number like 0.1 to
   // a double. An integer can also be the double nearest to a number that was
-  // none. Near the point of the LP that moves the side of a row, or the
-  // objective, by the sum of the errors of its terms
+  // none. Near a point that moves the side of a row, or the objective, by the
+  // sum of the errors of its terms. miss is how far the point misses a row
+  // beyond that and beyond the rounding of its largest term
+  std::vector<double> point = solver.getSolution().col_value;
+  std::vector<double> row_moves(lp.num_row_);
+  std::vector<HighsCDouble> activity(lp.num_row_);
+  HighsCDouble objective;
+  double cost_error;
+  double miss;
   auto rounded = [](const double value) {
     const double size = std::fabs(value);
     return size == 0.0 || size >= kHighsInf
                ? 0.0
                : 0.5 * (std::nextafter(size, kHighsInf) - size);
   };
-  std::vector<double> row_moves(lp.num_row_);
-  double cost_error = rounded(lp.offset_);
-  for (HighsInt i = 0; i != lp.num_row_; ++i) {
-    const double row_lower = lp.row_lower_[i];
-    const double row_upper = lp.row_upper_[i];
-    row_moves[i] = std::max(rounded(row_lower), rounded(row_upper));
-    // One of two sides can be the other one minus or plus a range. Then it has
-    // the errors of both of these numbers, and that of their difference
-    if (row_lower != row_upper && row_lower != -kHighsInf &&
-        row_upper != kHighsInf)
-      row_moves[i] = rounded(row_lower) + rounded(row_upper) +
-                     rounded(row_upper - row_lower);
-  }
-  for (HighsInt i = 0; i != lp.num_col_; ++i) {
-    const double size = std::fabs(
-        std::min(std::max(solution.col_value[i], lower[i]), upper[i]));
-    cost_error += rounded(lp.col_cost_[i]) * size;
-    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
-         ++el)
-      row_moves[lp.a_matrix_.index_[el]] +=
-          rounded(lp.a_matrix_.value_[el]) * size;
-  }
+  auto evaluatePoint = [&]() {
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const double row_lower = lp.row_lower_[i];
+      const double row_upper = lp.row_upper_[i];
+      row_moves[i] = std::max(rounded(row_lower), rounded(row_upper));
+      // One of two sides can be the other one minus or plus a range. Then it
+      // has the errors of both of these numbers, and that of their difference
+      if (row_lower != row_upper && row_lower != -kHighsInf &&
+          row_upper != kHighsInf)
+        row_moves[i] = rounded(row_lower) + rounded(row_upper) +
+                       rounded(row_upper - row_lower);
+    }
+    std::vector<double> largest(lp.num_row_, 1.0);
+    activity.assign(lp.num_row_, 0.0);
+    objective = lp.offset_;
+    cost_error = rounded(lp.offset_);
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      point[i] =
+          std::min(std::max(point[i], lp.col_lower_[i]), lp.col_upper_[i]);
+      const double size = std::fabs(point[i]);
+      objective += HighsCDouble(lp.col_cost_[i]) * point[i];
+      cost_error += rounded(lp.col_cost_[i]) * size;
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = lp.a_matrix_.index_[el];
+        const double value = lp.a_matrix_.value_[el];
+        activity[row] += HighsCDouble(value) * point[i];
+        row_moves[row] += rounded(value) * size;
+        largest[row] = std::max(largest[row], std::fabs(value) * size);
+      }
+    }
+    miss = 0.0;
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const double room = row_moves[i] + 1e-13 * largest[i];
+      if (lp.row_lower_[i] != -kHighsInf)
+        miss = std::max(miss, double(lp.row_lower_[i] - activity[i]) - room);
+      if (lp.row_upper_[i] != kHighsInf)
+        miss = std::max(miss, double(activity[i] - lp.row_upper_[i]) - room);
+    }
+  };
 
-  // What the multipliers prove as they are is sometimes better
-  auto prove = [&](std::vector<double> multipliers, const double* cost) {
+  // What the multipliers of an LP prove as they are is sometimes better. The
+  // columns of that LP have the bounds col_lower and col_upper
+  const std::vector<double> zeros(lp.num_col_);
+  const HighsLpProofColumns columns{lower.data(), upper.data(), zeros.data(),
+                                    zeros.data(), zeros.data()};
+  auto prove = [&](Highs& solver, std::vector<double>& col_lower,
+                   std::vector<double>& col_upper,
+                   std::vector<double> multipliers, const double* cost) {
     const HighsLpProof proof =
         proveLp<HighsCDouble>(lp, multipliers, cost, row_moves.data(), columns);
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        solver, lower, upper, 0.0, cost == nullptr, multipliers);
+        solver, col_lower, col_upper, 0.0, cost == nullptr, multipliers);
     const HighsLpProof repaired = proveLp<HighsCDouble>(
         lp, multipliers, cost, row_moves.data(), columns, std::move(rest));
     return repaired.bound - repaired.charge > proof.bound - proof.charge
                ? repaired
                : proof;
   };
-  HVector ray;
-  ray.setup(lp.num_row_);
-  auto provesInfeasibility = [&](const double sign) {
-    std::vector<double> multipliers = ray.array;
-    for (double& multiplier : multipliers) multiplier *= sign;
-    // These are the rows of the model itself, and a solution can miss each of
-    // them by the tolerance. If every integer column is fixed, then the search
-    // has already looked for one here. So the node has no point then even if the
-    // ray proves that by less, and one within the tolerance can be much too good
-    double room = 0.0;
-    if (!is_leaf)
-      for (const double multiplier : multipliers)
-        room += tolerance * std::fabs(multiplier);
-    const HighsLpProof proof = prove(multipliers, nullptr);
-    return provesInfeasible(proof, proof.charge + room);
-  };
-  bool has_ray = false;
-  if (solver.getModelStatus() == HighsModelStatus::kInfeasible)
-    solver.getDualRaySparse(has_ray, ray);
-  if (has_ray && provesInfeasibility(1.0)) return kHighsInf;
-  std::vector<HighsInt> basic_variables(lp.num_row_);
-  if (solver.getBasicVariables(basic_variables.data()) == HighsStatus::kOk) {
+
+  // Whether the node has a point at all, as far as the rays tell
+  bool has_point = true;
+  auto provesNoPoint = [&](Highs& solver, std::vector<double>& col_lower,
+                           std::vector<double>& col_upper) {
+    HVector ray;
+    ray.setup(lp.num_row_);
+    auto rayProvesIt = [&](const double sign) {
+      std::vector<double> multipliers = ray.array;
+      for (double& multiplier : multipliers) multiplier *= sign;
+      // These are the rows of the model itself, and a solution can miss each of
+      // them by the tolerance. If every integer column is fixed, then the
+      // search has already looked for one here. So the node has no point then
+      // even if the ray proves that by less, and one within the tolerance can
+      // be much too good
+      double room = 0.0;
+      if (!is_leaf)
+        for (const double multiplier : multipliers)
+          room += tolerance * std::fabs(multiplier);
+      const HighsLpProof proof =
+          prove(solver, col_lower, col_upper, multipliers, nullptr);
+      has_point = has_point && !provesInfeasible(proof, 0.0);
+      return provesInfeasible(proof, proof.charge + room);
+    };
+    bool has_ray = false;
+    if (solver.getModelStatus() == HighsModelStatus::kInfeasible)
+      solver.getDualRaySparse(has_ray, ray);
+    if (has_ray && rayProvesIt(1.0)) return true;
+    const HighsSolution& solution = solver.getSolution();
+    std::vector<HighsInt> basic_variables(lp.num_row_);
+    if (!solution.value_valid ||
+        solver.getBasicVariables(basic_variables.data()) != HighsStatus::kOk)
+      return false;
     // Simplex gives up on an LP that is infeasible by little more than the
     // tolerance, and accepts a point within it. The row of a basic variable
     // that violates its bounds can still prove that the LP has no point
+    const HighsLp& solved = solver.getLp();
     for (HighsInt i = 0; i != lp.num_row_; ++i) {
       const HighsInt col = basic_variables[i];
       const HighsInt row = -col - 1;
       const double value =
           col < 0 ? solution.row_value[row] : solution.col_value[col];
-      if (value >= (col < 0 ? lp.row_lower_[row] : lp.col_lower_[col]) &&
-          value <= (col < 0 ? lp.row_upper_[row] : lp.col_upper_[col]))
+      if (value >=
+              (col < 0 ? solved.row_lower_[row] : solved.col_lower_[col]) &&
+          value <= (col < 0 ? solved.row_upper_[row] : solved.col_upper_[col]))
         continue;
       solver.getBasisInverseRowSparse(i, ray);
-      if (provesInfeasibility(1.0) || provesInfeasibility(-1.0))
-        return kHighsInf;
+      if (rayProvesIt(1.0) || rayProvesIt(-1.0)) return true;
     }
-  }
-  if (!solution.dual_valid) return -kHighsInf;
+    return false;
+  };
 
-  const HighsLpProof proof = prove(solution.row_dual, lp.col_cost_.data());
-  // Up to ten times the tolerance the objective stands
-  const double objective = info.objective_function_value;
-  const double bound = proof.bound - proof.charge - cost_error;
-  return (bound >= objective -
-                       10 * tolerance * std::max(1.0, std::fabs(objective))
-              ? objective
-              : bound) -
-         mipsolver.model_->offset_;
+  double bound = -kHighsInf;
+  // Takes the bound that the duals of an LP prove, and returns whether the
+  // point attains it and misses the rows by no more than max_miss. Then it
+  // settles the node, and can be the next incumbent. The search can miss it,
+  // because its own LP has scaled rows
+  auto settledBy = [&](Highs& solver, std::vector<double>& col_lower,
+                       std::vector<double>& col_upper, const double max_miss) {
+    if (!solver.getSolution().dual_valid) return false;
+    const HighsLpProof proof =
+        prove(solver, col_lower, col_upper, solver.getSolution().row_dual,
+              lp.col_cost_.data());
+    const double value = static_cast<double>(objective);
+    const double proven = proof.bound - proof.charge - cost_error;
+    // Up to ten times the tolerance the objective stands. A point that misses
+    // its rows by the tolerance can be far below what the duals prove
+    const bool attained = std::fabs(proven - value) <=
+                          10 * tolerance * std::max(1.0, std::fabs(value));
+    bound = std::max(bound, attained ? value : proven);
+    if (!attained || miss > max_miss) return false;
+    // If the node has no point, then one that is only within the tolerance is
+    // left to the search. But one that misses its rows by no more than rounding
+    // errors counts, or the search could go on without end
+    if ((!has_point && miss > 0.0) ||
+        solver.getModelStatus() != HighsModelStatus::kOptimal)
+      return true;
+    std::vector<double> solution = point;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (!mipsolver.isColIntegral(i)) continue;
+      if (fractionality(solution[i]) > tolerance) return true;
+      solution[i] = std::round(solution[i]);
+    }
+    addIncumbent(mipdata.postSolveStack.getReducedPrimalSolution(solution),
+                 value - mipsolver.model_->offset_,
+                 kSolutionSourceEvaluateNode);
+    return true;
+  };
+
+  evaluatePoint();
+  if (provesNoPoint(solver, lower, upper)) return kHighsInf;
+  if (settledBy(solver, lower, upper, 0.0))
+    return bound - mipsolver.model_->offset_;
+
+  // Simplex stops at a point that misses its rows by less than the tolerance.
+  // At a basis that is nearly singular that point can be much too good, and the
+  // multipliers are so large that the moves of the rows leave the objective
+  // open. If each row is widened by its move, then the LP has a solution that
+  // attains what its duals prove, and that misses the rows of the model by no
+  // more than rounding errors. The moves are far below the tolerance. So the
+  // columns of the next LP are the steps from this point, and all its sides are
+  // scaled up as far as the misses allow
+  const double scale =
+      std::ldexp(1.0, miss <= tolerance ? 40 : 20 - std::ilogb(miss));
+  HighsLp step_lp = lp;
+  step_lp.offset_ = 0.0;
+  std::vector<double> step_lower(lp.num_col_);
+  std::vector<double> step_upper(lp.num_col_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    step_lp.col_lower_[i] = (lp.col_lower_[i] - point[i]) * scale;
+    step_lp.col_upper_[i] = (lp.col_upper_[i] - point[i]) * scale;
+    step_lower[i] = (lower[i] - point[i]) * scale;
+    step_upper[i] = (upper[i] - point[i]) * scale;
+  }
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    if (lp.row_lower_[i] != -kHighsInf)
+      step_lp.row_lower_[i] =
+          static_cast<double>(lp.row_lower_[i] - activity[i] - row_moves[i]) *
+          scale;
+    if (lp.row_upper_[i] != kHighsInf)
+      step_lp.row_upper_[i] =
+          static_cast<double>(lp.row_upper_[i] - activity[i] + row_moves[i]) *
+          scale;
+  }
+  Highs step_solver;
+  lpiterations += mipdata.solveLpOfModel(std::move(step_lp), step_solver);
+  const HighsSolution& step = step_solver.getSolution();
+  if (step.value_valid) {
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      point[i] += step.col_value[i] / scale;
+    evaluatePoint();
+    if (provesNoPoint(step_solver, step_lower, step_upper)) return kHighsInf;
+    settledBy(step_solver, step_lower, step_upper, tolerance);
+  }
+  return bound - mipsolver.model_->offset_;
 }
 
 void HighsSearch::evaluateDiveNode() {
