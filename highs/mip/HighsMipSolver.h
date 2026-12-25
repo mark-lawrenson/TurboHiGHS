@@ -161,14 +161,12 @@ class HighsMipSolver {
   HighsProfiling* profiling_ = nullptr;
   // Objective of the last improving solution that was reported
   double reported_objective_ = kHighsInf;
+  // Whether this is the second solve, without presolve
+  bool solves_again_ = false;
   // Objective of the feasible solution of the last run, and the number of nodes
   // at which this run gives up without a better one
   double last_objective_ = kHighsInf;
   int64_t max_nodes_without_better_ = std::numeric_limits<int64_t>::max();
-  // Whether this is that second solve, without presolve
-  bool solvesAgain() const {
-    return max_nodes_without_better_ != std::numeric_limits<int64_t>::max();
-  }
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model

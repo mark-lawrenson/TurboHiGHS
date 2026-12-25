@@ -1601,7 +1601,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
   // violate the model. Otherwise the search can enumerate the values of a
   // column that has no part in it, and never end if that column has no bound.
   // The LP can miss the tolerances once its scaling is taken back
-  if (currnode.branchingdecision.column == -1 && mipsolver.solvesAgain() &&
+  if (currnode.branchingdecision.column == -1 && mipsolver.solves_again_ &&
       lp->scaledOptimal(lp->getStatus())) {
     // Such a solution was not even tried, but the limit of the dropped solutions
     // has to count it
