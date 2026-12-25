@@ -11265,6 +11265,25 @@ TEST_CASE("doubleton-chain-with-large-bounds", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -9);
 }
 
+TEST_CASE("small-coefficient-of-unbounded-column", "[highs_test_mip_solver]") {
+  // x0 has no lower bound, so its term of 3.6e-13 x0 can take any value. It
+  // used to be dropped, and no integer x1 satisfies the equation without it
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {-kHighsInf, 0};
+  lp.col_upper_ = {44000000, 4400};
+  lp.row_lower_ = {6059.999841599982};
+  lp.row_upper_ = {6059.999841599982};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {3.6e-13, 2};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

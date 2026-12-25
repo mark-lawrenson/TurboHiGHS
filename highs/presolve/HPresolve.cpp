@@ -4829,14 +4829,15 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral. also remove the smallest values, and count what the rows then
-  // miss
+  // integral. also remove the smallest values if their terms stay within the
+  // feasibility tolerance, and count what the rows then miss
   if (mipsolver != nullptr)
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
       const HighsInt row = Arow[pos];
       const HighsInt col = Acol[pos];
-      if (std::abs(Avalue[pos]) > kDefaultMipSmallMatrixValue &&
-          !isCancelled(Avalue[pos], row, col, 0.0))
+      if (!isCancelled(Avalue[pos], row, col, 0.0) &&
+          (std::abs(Avalue[pos]) > kDefaultMipSmallMatrixValue ||
+           !isCancelled(Avalue[pos], col, 0.0, primal_feastol)))
         continue;
       relaxRowForTerm(row, col, Avalue[pos], 0.0);
       unlink(pos);
