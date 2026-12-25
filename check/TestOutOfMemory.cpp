@@ -17,6 +17,7 @@
 #include "catch.hpp"
 #include "mip/HighsMipSolverData.h"
 #include "parallel/HighsParallel.h"
+#include "util/HighsHash.h"
 
 const bool dev_run = false;
 
@@ -80,6 +81,36 @@ static HighsLp knapsackMip() {
     lp.col_cost_.push_back(sum / 5 + (71 * col) % 97);
   }
   return lp;
+}
+
+TEST_CASE("hash-table-erase-out-of-memory", "[util]") {
+  // erase() makes a table smaller when few entries are left. That takes two
+  // allocations. If either fails, the entry must go and all others must stay
+  const int num_key = 1000;
+  failure_lasts = true;
+  for (HighsInt num_allocation = 0; num_allocation < 2; ++num_allocation) {
+    HighsHashTable<int, int> table;
+    for (int key = 0; key < num_key; ++key) table.insert(key, 2 * key);
+    HighsInt num_failure = 0;
+    HighsInt num_wrong = 0;
+    for (int erased = 0; erased < num_key; ++erased) {
+      allocation_failed = false;
+      num_allocation_before_failure = num_allocation;
+      const bool found = table.erase(erased);
+      num_allocation_before_failure = -1;
+      num_failure += allocation_failed;
+      num_wrong += !found;
+      num_wrong += table.size() != num_key - 1 - erased;
+      for (int key = 0; key < num_key; ++key) {
+        const int* value = table.find(key);
+        num_wrong += key <= erased ? value != nullptr
+                                   : value == nullptr || *value != 2 * key;
+      }
+    }
+    REQUIRE(num_failure > 0);
+    REQUIRE(num_wrong == 0);
+  }
+  failure_lasts = false;
 }
 
 TEST_CASE("mip-parallel-search-out-of-memory", "[highs_test_mip_solver]") {

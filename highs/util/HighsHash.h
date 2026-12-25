@@ -1101,27 +1101,30 @@ class HighsHashTable {
     return ((pos - metadata[pos])) & 0x7f;
   }
 
-  // Changes nothing if there is no memory for the new table
-  void resizeTable(u64 capacity) {
+  // Returns false, and changes nothing, if there is no memory for the new table
+  bool resizeTable(u64 capacity) {
     decltype(entries) oldEntries = std::move(entries);
     decltype(metadata) oldMetadata = std::move(metadata);
     u64 oldCapacity = tableSizeMask + 1;
 
     try {
       makeEmptyTable(capacity);
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
       entries = std::move(oldEntries);
       metadata = std::move(oldMetadata);
-      throw;
+      return false;
     }
 
     for (u64 i = 0; i != oldCapacity; ++i)
       if (occupied(oldMetadata[i])) insert(std::move(oldEntries.get()[i]));
+    return true;
   }
 
-  void growTable() { resizeTable(2 * (tableSizeMask + 1)); }
+  void growTable() {
+    if (!resizeTable(2 * (tableSizeMask + 1))) throw std::bad_alloc();
+  }
 
-  void shrinkTable() { resizeTable((tableSizeMask + 1) / 2); }
+  bool shrinkTable() { return resizeTable((tableSizeMask + 1) / 2); }
 
   bool findPosition(const KeyType& key, u8& meta, u64& startPos, u64& maxPos,
                     u64& pos) const {
@@ -1280,13 +1283,12 @@ class HighsHashTable {
     metadata[pos] = 0;
 
     // retain at least a quarter of slots occupied, otherwise shrink the table
-    // if its not at its minimum size already
+    // if its not at its minimum size already. Without memory for a smaller
+    // table this one stays, and the gap in it is closed below
     --numElements;
     u64 capacity = tableSizeMask + 1;
-    if (capacity != 128 && numElements < capacity / 4) {
-      shrinkTable();
+    if (capacity != 128 && numElements < capacity / 4 && shrinkTable())
       return true;
-    }
 
     // shift elements after pos backwards
     while (true) {
