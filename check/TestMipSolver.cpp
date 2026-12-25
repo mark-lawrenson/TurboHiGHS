@@ -7928,6 +7928,100 @@ TEST_CASE("repair-lp-rounding-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 915);
 }
 
+TEST_CASE("repair-lp-equation-chain", "[highs_test_mip_solver]") {
+  // The only cost is 2.4e-10 of x4, and the integer column is in no row. The
+  // three equations are 2e5 x0 - 3 x1 = 1.5e6, 4e6 x4 + 5e5 x3 - 0.04 x6 =
+  // 4.4e6 and 1e4 x5 - 4000 x0 = 38000. They and the other rows are satisfied
+  // by x4 = 0, x6 = 3.70000102, x3 = (4.4e6 + 0.04 x6) / 5e5, x1 = 42.6667137
+  // and the x0 and x5 that follow. The LP that repairs a solution ended without
+  // an answer though, and without presolve HiGHS ended as infeasible
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 6;
+  lp.col_cost_.assign(7, 0);
+  lp.col_cost_[4] = 2.4e-10;
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_.assign(7, kHighsInf);
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.col_upper_[2] = 1;
+  lp.row_lower_ = {4.4e6, 3.2e6 - 4, 7.4e6, 1.5e6, 38000, -4100};
+  lp.row_upper_ = {4.4e6, 3.2e6, kHighsInf, 1.5e6, 38000, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 9, 11, 12};
+  lp.a_matrix_.index_ = {3, 4, 6, 1, 3, 5, 6, 0, 1, 0, 5, 4};
+  lp.a_matrix_.value_ = {5e5, 4e6, -0.04, -9e4,  8e5, -0.3,
+                         2e6, 2e5, -3,    -4000, 1e4, -9000};
+  checkOptimumOfPresolve(lp, 0);
+}
+
+TEST_CASE("repair-lp-large-costs", "[highs_test_mip_solver]") {
+  // min -1e11 x2 + x7 with x3 + x6 = 27, x3 - x7 = 6.7, x3 + x5 = 36,
+  // x1 - 1e5 x2 + x7 >= 6.1, x0 - 1e7 x1 + x7 >= 20 and 1e13 x0 + x5 <= 1e6. At
+  // the optimum x3 = 27, so x7 = 20.3 and x5 = 9, and x0, x1 and x2 are as
+  // large as the last three rows allow. Dual simplex stops without an answer on
+  // the LP that repairs a solution, because the values get too large. Without
+  // presolve HiGHS used to end at a point with x2 = 0 and call it optimal.
+  // Primal simplex solves that LP. The tolerance can lower the objective by 4
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, 0, -1e11, 0, 0, 0, 0, 1};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_.assign(8, kHighsInf);
+  lp.col_upper_[2] = 1e14;
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.col_upper_[4] = 1;
+  lp.row_lower_ = {6.1, 27, 20, 6.7, 36, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 27, kHighsInf, 6.7, 36, 1e6};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 8, 10, 12, 14};
+  lp.a_matrix_.index_ = {1, 2, 7, 3, 6, 0, 1, 7, 3, 7, 3, 5, 0, 5};
+  lp.a_matrix_.value_ = {1, -1e5, 1, 1, 1, 1, -1e7, 1, 1, -1, 1, 1, 1e13, 1};
+  const double x0 = (1e6 - 9) / 1e13;
+  const double x1 = (x0 + 0.3) / 1e7;
+  checkOptimumOfPresolve(lp, -1e6 * (x1 + 14.2) + 20.3, false, 4.5);
+}
+
+TEST_CASE("repair-lp-far-point", "[highs_test_mip_solver]") {
+  // min -9 x0 + 0.93 x5 with 1e-7 x0 - 1.1e8 x2 + 1.2e-7 x6 = -11 and
+  // 7 x2 + 3 x6 <= 18. The other two rows can be satisfied for any x0 and x2.
+  // The optimum has x2 = 18 / 7, so x0 = 1e7 (1.1e8 x2 - 11). On the LP that
+  // repairs a solution, simplex without scaling ends at x0 = 1e17, far from any
+  // feasible point. The next LP has to use scaling and to start from the
+  // solution. HiGHS used to end as infeasible without presolve
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-9, 0, 0, 0, 0, 0.93, 0};
+  lp.col_lower_.assign(7, 0);
+  lp.col_upper_ = {1e17, kHighsInf, kHighsInf, 10000, 1, kHighsInf, kHighsInf};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, -64, 3, -11};
+  lp.row_upper_ = {18, -59, 100000000007, -11};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 10};
+  lp.a_matrix_.index_ = {2, 6, 2, 3, 5, 1, 4, 0, 2, 6};
+  lp.a_matrix_.value_ = {7, 3, 6, -9e12, -3, 1, 8.4e-15, 1e-7, -1.1e8, 1.2e-7};
+  const double optimum = -9e7 * (1.1e8 * 18 / 7 - 11);
+  checkOptimumOfPresolve(lp, optimum, false, 1e-6 * std::fabs(optimum));
+}
+
+namespace {
+// Probing and enumeration derive from the rows 13.0000006 x + 13 y = 13.0000006
+// and 26.0000012 x + 26 y = 26.0000012 that x = 1. Without them, the MIP solver
+// also finds x = 0 and y = 1, which misses the first row by 6e-7 only, and the
+// second one, which presolve removes, by more than the tolerance
+void keepViolatingSolution(Highs& h) {
+  REQUIRE(h.setOptionValue(
+              "presolve_rule_off",
+              (1 << kPresolveRuleProbing) + (1 << kPresolveRuleEnumeration)) ==
+          HighsStatus::kOk);
+}
+}  // namespace
+
 TEST_CASE("mip-solve-again-without-presolve", "[highs_test_mip_solver]") {
   // min x,  13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
   // x binary,  y <= 2
@@ -8431,7 +8525,8 @@ TEST_CASE("mip-many-dropped-solutions", "[highs_test_mip_solver]") {
 TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
   // The first solve drops solutions that violate the MIP and ends with an error.
   // The second solve, without presolve, needs more than 1000 nodes. It gave up
-  // there, so the model ended as unknown, although HiGHS had the optimum
+  // there, so the model ended as unknown, although HiGHS had the optimum. That
+  // is 307.061. If each row misses by the tolerance of 1e-6 then it is 224.727
   HighsLp lp;
   lp.num_col_ = 7;
   lp.num_row_ = 3;
@@ -8458,8 +8553,8 @@ TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(std::fabs(h.getInfo().objective_function_value - 307.0606060606) <
-          1e-5);
+  REQUIRE(h.getInfo().objective_function_value > 224.727);
+  REQUIRE(h.getInfo().objective_function_value < 307.0607);
 
   // Here the second solve finds its first solution only after 1000 nodes, and
   // goes on to drop more than 1000. The model ended with an error. The optimum

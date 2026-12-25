@@ -1528,6 +1528,192 @@ void HighsMipSolverData::runSetup() {
                  "\n");
 }
 
+bool HighsMipSolverData::repairSolution(HighsSolution& solution,
+                                        const bool use_tolerance) {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  std::vector<double> col_value = solution.col_value;
+  HighsLp fixed_lp = lp;
+  fixed_lp.integrality_.clear();
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (lp.integrality_[i] != HighsVarType::kInteger) continue;
+    col_value[i] = std::round(col_value[i]);
+    fixed_lp.col_lower_[i] = std::max(lp.col_lower_[i], col_value[i]);
+    fixed_lp.col_upper_[i] = std::min(lp.col_upper_[i], col_value[i]);
+  }
+  const std::vector<double> col_lower = fixed_lp.col_lower_;
+  const std::vector<double> col_upper = fixed_lp.col_upper_;
+
+  bool repaired = false;
+  auto acceptIfFeasible = [&](const std::vector<double>& value) {
+    HighsSolution candidate;
+    candidate.col_value = value;
+    candidate.value_valid = true;
+    calculateRowValuesQuad(lp, candidate);
+    MipViolation violation;
+    HighsCDouble objective;
+    if (!mipsolver.solutionFeasible(&lp, candidate.col_value,
+                                    &candidate.row_value, violation, objective))
+      return;
+    solution = std::move(candidate);
+    repaired = true;
+  };
+
+  Highs solver;
+  ++total_repair_lp;
+  total_repair_lp_iterations += solveLpOfModel(std::move(fixed_lp), solver);
+  if (solver.getInfo().primal_solution_status == kSolutionStatusFeasible)
+    acceptIfFeasible(solver.getSolution().col_value);
+  // HiGHS refuses the LP, and has no columns then, if a column is fixed at a
+  // value that counts as infinite
+  if ((repaired && solver.getModelStatus() == HighsModelStatus::kOptimal) ||
+      solver.getModelStatus() == HighsModelStatus::kTimeLimit ||
+      solver.getNumCol() != lp.num_col_) {
+    total_repair_lp_feasible += repaired;
+    return repaired;
+  }
+
+  // Simplex can stop short of the optimum, or of a feasible point, for two
+  // reasons. If the terms of a row are large, it can't tell a small violation
+  // from a rounding error. And it refuses a pivot that is small compared with
+  // the largest entry of its row, where it counts the columns that are fixed.
+  // So the columns of the second LP are the moves of the other columns from
+  // col_value, and its sides are what col_value leaves of the sides, computed
+  // in extended precision
+  std::vector<HighsInt> free_cols;
+  HighsLp moves_lp;
+  HighsBasis basis = solver.getBasis();
+  moves_lp.sense_ = lp.sense_;
+  moves_lp.num_row_ = lp.num_row_;
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (col_lower[i] >= col_upper[i]) {
+      col_value[i] = col_lower[i];
+      continue;
+    }
+    if (basis.valid) basis.col_status[free_cols.size()] = basis.col_status[i];
+    free_cols.push_back(i);
+    moves_lp.col_cost_.push_back(lp.col_cost_[i]);
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      moves_lp.a_matrix_.index_.push_back(lp.a_matrix_.index_[el]);
+      moves_lp.a_matrix_.value_.push_back(lp.a_matrix_.value_[el]);
+    }
+    moves_lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(moves_lp.a_matrix_.index_.size()));
+  }
+  moves_lp.num_col_ = static_cast<HighsInt>(free_cols.size());
+  moves_lp.setMatrixDimensions();
+
+  // Sets the bounds and the sides, with the rows widened by slack
+  auto setBounds = [&](const double slack) {
+    auto subtract = [](const double bound, const HighsCDouble& value) {
+      return std::fabs(bound) == kHighsInf ? bound : double(bound - value);
+    };
+    moves_lp.col_lower_.clear();
+    moves_lp.col_upper_.clear();
+    for (const HighsInt i : free_cols) {
+      moves_lp.col_lower_.push_back(subtract(col_lower[i], col_value[i]));
+      moves_lp.col_upper_.push_back(subtract(col_upper[i], col_value[i]));
+    }
+    std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el)
+        activity[lp.a_matrix_.index_[el]] +=
+            HighsCDouble(lp.a_matrix_.value_[el]) * col_value[i];
+    // If the rows leave no freedom, as in a chain of equations, then the
+    // rounding errors of the matrix values and sides can leave no point at all,
+    // though the model has one. So give each row the room that it has for its
+    // rounding error, but for the part that rounding the new values can take
+    const std::vector<double> room = rowRoundingErrors(lp, col_value);
+    std::vector<double> free_value(lp.num_col_, 0.0);
+    for (const HighsInt i : free_cols) free_value[i] = col_value[i];
+    const std::vector<double> free_room = rowRoundingErrors(lp, free_value);
+    moves_lp.row_lower_.clear();
+    moves_lp.row_upper_.clear();
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const double width = slack + room[i] - 0.5 * free_room[i];
+      moves_lp.row_lower_.push_back(
+          subtract(lp.row_lower_[i], activity[i] + width));
+      moves_lp.row_upper_.push_back(
+          subtract(lp.row_upper_[i], activity[i] - width));
+    }
+  };
+  auto solveMoves = [&]() {
+    solver.optimizeLp();
+    total_repair_lp_iterations +=
+        std::max(HighsInt{0}, solver.getInfo().simplex_iteration_count);
+    if (solver.getModelStatus() == HighsModelStatus::kInfeasible ||
+        !solver.getSolution().value_valid)
+      return;
+    const std::vector<double>& move = solver.getSolution().col_value;
+    std::vector<double> value = col_value;
+    for (size_t k = 0; k != free_cols.size(); ++k) {
+      const HighsInt i = free_cols[k];
+      value[i] =
+          std::min(std::max(value[i] + move[k], col_lower[i]), col_upper[i]);
+    }
+    acceptIfFeasible(value);
+    // The next LP starts from a feasible point. Another one can be far away
+    if (solver.getInfo().primal_solution_status == kSolutionStatusFeasible)
+      col_value = std::move(value);
+  };
+
+  // Simplex can use the tolerance to reach points that are much better than the
+  // optimum, for example if rows are nearly parallel. So first look for a point
+  // with a strict tolerance. Only if there is none, make the tolerance a part
+  // of the sides
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  solver.setOptionValue("presolve", kHighsOffString);
+  solver.setOptionValue("primal_feasibility_tolerance",
+                        std::max(1e-3 * tolerance, kMinimumKktTolerance));
+  solver.setOptionValue("dual_feasibility_tolerance", kMinimumKktTolerance);
+  solver.setOptionValue("dual_simplex_pivot_growth_tolerance", 1e-12);
+  // The first LP can have turned scaling off
+  solver.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyChoose);
+  setBounds(0);
+  if (free_cols.empty()) {
+    acceptIfFeasible(col_value);
+  } else if (passLp(moves_lp, solver)) {
+    if (basis.valid) {
+      // The columns that are left out can be basic
+      basis.col_status.resize(free_cols.size());
+      basis.alien = true;
+      solver.setBasis(basis);
+    }
+    solveMoves();
+    HighsInt num_unsolved = 0;
+    const HighsInt num_try = use_tolerance ? 3 : 0;
+    for (HighsInt i = 0; i != num_try && !repaired; ++i) {
+      if (solver.getModelStatus() == HighsModelStatus::kInfeasible) {
+        if (i > 0) break;
+      } else if (solver.getInfo().primal_solution_status !=
+                 kSolutionStatusFeasible) {
+        // Dual simplex gives up if the costs or bounds lead to very large
+        // values, where primal simplex can still succeed. Whether scaling helps
+        // differs from LP to LP
+        if (++num_unsolved > 2) break;
+        solver.clearSolver();
+        solver.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+        solver.setOptionValue("simplex_scale_strategy",
+                              num_unsolved == 1 ? kSimplexScaleStrategyOff
+                                                : kSimplexScaleStrategyChoose);
+      }
+      // Otherwise the point was refused because of the rounding errors of large
+      // moves. Solving again from there corrects them
+      setBounds(0.99 * tolerance);
+      solver.changeColsBounds(0, moves_lp.num_col_ - 1,
+                              moves_lp.col_lower_.data(),
+                              moves_lp.col_upper_.data());
+      solver.changeRowsBounds(0, moves_lp.num_row_ - 1,
+                              moves_lp.row_lower_.data(),
+                              moves_lp.row_upper_.data());
+      solveMoves();
+    }
+  }
+  total_repair_lp_feasible += repaired;
+  return repaired;
+}
+
 bool HighsMipSolverData::feasibleInOriginalSpace(
     const std::vector<double>& reduced_col_value,
     double& mipsolver_reduced_objective_value,
@@ -1596,119 +1782,10 @@ try_again:
     point_with_room = original_space_solution;
     objective_with_room = original_space_quad_objective_value;
   }
-  if ((!feasible || with_room) && allow_try_again) {
-    // printf(
-    //     "trying to repair sol that is violated by %.12g bounds, %.12g rows,
-    //     %.12g "integrality\n", bound_violation_, row_violation_,
-    //     integrality_violation_);
-    HighsLp fixedModel = *mipsolver.orig_model_;
-    fixedModel.integrality_.clear();
-    for (HighsInt i = 0; i != mipsolver.orig_model_->num_col_; ++i) {
-      if (mipsolver.orig_model_->integrality_[i] == HighsVarType::kInteger) {
-        double solval = std::round(original_space_solution.col_value[i]);
-        fixedModel.col_lower_[i] = std::max(fixedModel.col_lower_[i], solval);
-        fixedModel.col_upper_[i] = std::min(fixedModel.col_upper_[i], solval);
-      }
-    }
-    this->total_repair_lp++;
-    // Highs instantiation
-    Highs tmpSolver;
-    this->total_repair_lp_iterations +=
-        solveLpOfModel(std::move(fixedModel), tmpSolver);
-    // If the rows leave no freedom, as in a chain of equations, then the
-    // rounding errors of the matrix values and sides can leave no point at all,
-    // though the model has one. So give each row room for its rounding error.
-    // With this freedom, simplex can also find points that use the tolerance
-    // and are much better than the optimum. So make the tolerance strict.
-    //
-    // Simplex can't tell a small violation from a rounding error if the terms
-    // of the row are large. So the columns of this LP are the moves from the
-    // values in start, and its sides are what these values leave of the sides,
-    // computed in extended precision.
-    //
-    // HiGHS refuses the first LP, and has no columns then, if a column is fixed
-    // at a value that counts as infinite
-    const HighsLp& lp = *mipsolver.orig_model_;
-    std::vector<double> start;
-    if (tmpSolver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
-        tmpSolver.getModelStatus() != HighsModelStatus::kTimeLimit &&
-        tmpSolver.getNumCol() == lp.num_col_) {
-      start = original_space_solution.col_value;
-      std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
-      for (HighsInt i = 0; i != lp.num_col_; ++i) {
-        if (lp.integrality_[i] == HighsVarType::kInteger)
-          start[i] = std::round(start[i]);
-        for (HighsInt el = lp.a_matrix_.start_[i];
-             el != lp.a_matrix_.start_[i + 1]; ++el)
-          activity[lp.a_matrix_.index_[el]] +=
-              HighsCDouble(lp.a_matrix_.value_[el]) * start[i];
-      }
-      auto subtract = [](double& bound, const HighsCDouble& value) {
-        if (std::fabs(bound) != kHighsInf) bound = double(bound - value);
-      };
-      std::vector<double> lower = tmpSolver.getLp().col_lower_;
-      std::vector<double> upper = tmpSolver.getLp().col_upper_;
-      for (HighsInt i = 0; i != lp.num_col_; ++i) {
-        subtract(lower[i], start[i]);
-        subtract(upper[i], start[i]);
-      }
-      tmpSolver.changeColsBounds(0, lp.num_col_ - 1, lower.data(),
-                                 upper.data());
-      const std::vector<double> room = rowRoundingErrors(lp, start);
-      lower = lp.row_lower_;
-      upper = lp.row_upper_;
-      for (HighsInt i = 0; i != lp.num_row_; ++i) {
-        subtract(lower[i], activity[i] + room[i]);
-        subtract(upper[i], activity[i] - room[i]);
-      }
-      tmpSolver.changeRowsBounds(0, lp.num_row_ - 1, lower.data(),
-                                 upper.data());
-      tmpSolver.setOptionValue(
-          "primal_feasibility_tolerance",
-          std::max(1e-3 * mipsolver.options_mip_->mip_feasibility_tolerance,
-                   1e-10));
-      tmpSolver.clearSolver();
-      tmpSolver.setOptionValue("presolve", kHighsOffString);
-      tmpSolver.optimizeLp();
-      this->total_repair_lp_iterations +=
-          tmpSolver.getInfo().simplex_iteration_count;
-    }
-    if (tmpSolver.getInfo().primal_solution_status == kSolutionStatusFeasible) {
-      this->total_repair_lp_feasible++;
-      auto getRepairedSolution = [&]() {
-        original_space_solution = tmpSolver.getSolution();
-        for (size_t i = 0; i != start.size(); ++i)
-          original_space_solution.col_value[i] = std::min(
-              std::max(original_space_solution.col_value[i] + start[i],
-                       lp.col_lower_[i]),
-              lp.col_upper_[i]);
-        calculateRowValuesQuad(*mipsolver.orig_model_,
-                               original_space_solution.col_value,
-                               original_space_solution.row_value);
-      };
-      getRepairedSolution();
-      // Simplex can finish on an updated factorization. A small error in a
-      // column value can then be multiplied by a large coefficient, so that the
-      // point violates a row when it is evaluated from the column values. If
-      // so, solve again from the optimal basis with a fresh factorization
-      HighsCDouble repaired_objective_value = 0;
-      if (!mipsolver.solutionFeasible(
-              mipsolver.orig_model_, original_space_solution.col_value,
-              &original_space_solution.row_value, original_space_violation,
-              repaired_objective_value)) {
-        const HighsBasis basis = tmpSolver.getBasis();
-        tmpSolver.clearSolver();
-        tmpSolver.setBasis(basis);
-        tmpSolver.optimizeLp();
-        this->total_repair_lp_iterations +=
-            tmpSolver.getInfo().simplex_iteration_count;
-        if (tmpSolver.getInfo().primal_solution_status ==
-            kSolutionStatusFeasible)
-          getRepairedSolution();
-      }
-      allow_try_again = false;
-      goto try_again;
-    }
+  if ((!feasible || with_room) && allow_try_again &&
+      repairSolution(original_space_solution, !feasible)) {
+    allow_try_again = false;
+    goto try_again;
   }
   // Determine the objective used by the MIP solver in the reduced
   // space - being the objective for the reduced problem scaled by the

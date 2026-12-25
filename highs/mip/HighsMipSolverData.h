@@ -249,6 +249,10 @@ struct HighsMipSolverData {
   void saveReportMipSolution(const double new_upper_limit);
   void checkAddSolution(const bool from_cleanup_solve = false);
   void runSetup();
+  // Looks for a feasible solution of the original model with the same values in
+  // the integer columns. The rows may miss their sides by the tolerance only if
+  // use_tolerance is true. False if there is none, and then nothing changes
+  bool repairSolution(HighsSolution& solution, const bool use_tolerance);
   bool feasibleInOriginalSpace(const std::vector<double>& reduced_col_value,
                                double& transformed_solobj,
                                HighsSolution& original_space_solution,
