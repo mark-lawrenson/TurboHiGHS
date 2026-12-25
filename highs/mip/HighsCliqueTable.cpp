@@ -1936,11 +1936,11 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
     auto checkRow = [&](double rhs, HighsInt direction) {
       if (direction * rhs == kHighsInf) return;
       rhs = direction * (rhs - offset);
-      // the largest side tells how large the rounding error of the sides is
-      const double error =
-          kHighsTiny *
-          std::max({1.0, std::fabs(rhs), mipsolver.mipdata_->rowMagnitude[i]});
-      double smallest = kHighsInf;
+      // the largest side or term tells how large the rounding error of the
+      // right-hand side is
+      double largest = std::max(
+          {1.0, std::fabs(rhs), mipsolver.mipdata_->rowMagnitude[i]});
+      double smallest = 1.0;
       inds.clear();
       vals.clear();
       complementation.clear();
@@ -1959,6 +1959,7 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
         if (freevar) break;
 
         rhs -= val * bound;
+        largest = std::max(largest, std::fabs(val * bound));
 
         // a small coefficient is dropped only after the right-hand side was
         // relaxed by the least value of its term, which can be large
@@ -1975,8 +1976,10 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
       }
 
       if (!freevar && nbin != 0) {
-        // a small coefficient magnifies that error, and the variable bound of
-        // an integer column must not lose an integer to it
+        // an error above the tolerance would make cliques that the row does not
+        // imply. A small coefficient magnifies it, and the variable bound of an
+        // integer column must not lose an integer to it
+        const double error = kHighsTiny * largest;
         if (error > mipsolver.mipdata_->feastol * smallest) rhs += error;
         extractCliques(mipsolver, inds, vals, complementation, rhs, nbin, perm,
                        clique, mipsolver.mipdata_->feastol);

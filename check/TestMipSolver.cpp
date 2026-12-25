@@ -11810,6 +11810,29 @@ TEST_CASE("large-bound-after-division", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("clique-of-row-with-large-term", "[highs_test_mip_solver]") {
+  // 548e5 a - 734 b + 17 x + 0.3 c - 9e5 d = 10981999100000.3 holds for a = 0,
+  // b = 0, c = 1, d = 1 and x at its upper bound of 646e9. The term of x has a
+  // rounding error of 1e-3, and presolve used to conclude that d = 1 needs a =
+  // 1
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0, -3, 0, -4.1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 1, 646e9, 1, 1};
+  lp.row_lower_ = {10981999100000.3};
+  lp.row_upper_ = {10981999100000.3};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {548e5, -734, 17, 0.3, -9e5};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  // the solver used to end 158698 above the optimum
+  checkOptimumOfPresolve(lp, -1938000000004.1, false, 1e3);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;
