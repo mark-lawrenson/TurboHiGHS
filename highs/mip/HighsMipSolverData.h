@@ -151,6 +151,7 @@ struct HighsMipSolverData {
   double heuristic_effort;
   int64_t dispfreq;
   std::vector<double> analyticCenter;
+  std::vector<double> analyticCenterRowDual;
   std::vector<double> firstlpsol;
   std::vector<double> rootlpsol;
   double firstlpsolobj;

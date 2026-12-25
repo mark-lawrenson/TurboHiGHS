@@ -586,6 +586,7 @@ void HighsMipSolverData::startAnalyticCenterComputation(
     if (ipm.getInfo().centring_status != kCentringStatusSuccess)
       analyticCenterStatus = HighsModelStatus::kUnknown;
     analyticCenter = sol;
+    analyticCenterRowDual = ipm.getSolution().row_dual;
   });
 }
 
@@ -613,67 +614,61 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
     HighsInt nfixed = 0;
     HighsInt nintfixed = 0;
 
-    // by how much the centre misses the rows
-    const HighsSparseMatrix& matrix = mipsolver.model_->a_matrix_;
-    std::vector<HighsCDouble> activity(mipsolver.numRow(), 0.0);
-    for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
-      for (HighsInt j = matrix.start_[i]; j != matrix.start_[i + 1]; ++j)
-        activity[matrix.index_[j]] +=
-            static_cast<HighsCDouble>(matrix.value_[j]) * analyticCenter[i];
-    std::vector<double> miss(mipsolver.numRow());
-    for (HighsInt i = 0; i != mipsolver.numRow(); ++i)
-      miss[i] = std::max(
-          static_cast<double>(mipsolver.model_->row_lower_[i] - activity[i]),
-          static_cast<double>(activity[i] - mipsolver.model_->row_upper_[i]));
-
-    // The interior point solver measures the miss of a row against the largest
-    // side and bound of the LP. With a small coefficient, a column can have to
-    // move far to make up for it. The centre then doesn't say where the column
-    // is
-    auto isResolved = [&](HighsInt col, double range) {
-      for (HighsInt j = matrix.start_[col]; j != matrix.start_[col + 1]; ++j)
-        if (miss[matrix.index_[j]] > 1e-3 * range * std::fabs(matrix.value_[j]))
-          return false;
-      return true;
+    // A column whose range the rows shrink to one of its bounds has a large
+    // reduced cost at the centre, and all others have almost none. But the
+    // centre can also lie next to a bound because the interior point solver
+    // stopped too early, so only the duals decide. For any duals, the rows give
+    //   sum of weight * column + sum of dual * row = 0,
+    // with weight = -(dual * matrix). Each term has a least value, and what
+    // these leave to zero is the room that a single column has to leave its
+    // bound. A point may miss each row by the tolerance, which adds to the room
+    const HighsLp& model = *mipsolver.model_;
+    const HighsSparseMatrix& matrix = model.a_matrix_;
+    HighsCDouble least = 0.0;
+    double error = 0.0;
+    auto addLeast = [&](double weight, double lower, double upper) {
+      if (weight == 0.0) return;
+      const double term = weight * (weight > 0.0 ? lower : upper);
+      least += term;
+      error += kRowRoundingError * std::fabs(term);
     };
+    std::vector<double> weight(mipsolver.numCol());
+    for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
+      HighsCDouble sum = 0.0;
+      for (HighsInt j = matrix.start_[i]; j != matrix.start_[i + 1]; ++j)
+        sum -= static_cast<HighsCDouble>(matrix.value_[j]) *
+               analyticCenterRowDual[matrix.index_[j]];
+      weight[i] = static_cast<double>(sum);
+      addLeast(weight[i], model.col_lower_[i], model.col_upper_[i]);
+    }
+    for (HighsInt i = 0; i != mipsolver.numRow(); ++i) {
+      addLeast(analyticCenterRowDual[i], model.row_lower_[i],
+               model.row_upper_[i]);
+      error += feastol * std::fabs(analyticCenterRowDual[i]);
+    }
+    // infinite if a term has no least value, and then nothing is proven
+    const double room =
+        error == kHighsInf ? kHighsInf : error - static_cast<double>(least);
 
     for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
-      double boundRange = mipsolver.mipdata_->getDomain().col_upper_[i] -
-                          mipsolver.mipdata_->getDomain().col_lower_[i];
-      if (boundRange == 0.0) continue;
-
-      const double tolerance =
-          (mipsolver.mipdata_->feastol / 10) * std::min(boundRange, 1.0);
-
-      // The centre has to lie within the tolerance on either side of the bound.
-      // The interior point solver may miss a bound by its feasibility tolerance
-      // times the size of the largest bound. A centre further outside than the
-      // tolerance here shows an error of at least that distance, so it doesn't
-      // say where in a small range the column is
-      const bool atLower =
-          std::fabs(analyticCenter[i] - mipsolver.model_->col_lower_[i]) <=
-          tolerance;
-      const bool atUpper =
-          std::fabs(analyticCenter[i] - mipsolver.model_->col_upper_[i]) <=
-          tolerance;
-      if ((atLower || atUpper) && !isResolved(i, std::min(boundRange, 1.0)))
+      // an integer column has to be at its bound if it is less than half a unit
+      // away
+      if (!mipsolver.isColIntegral(i) ||
+          mipsolver.mipdata_->getDomain().isFixed(i) ||
+          room >= 0.5 * std::fabs(weight[i]))
         continue;
 
-      if (atLower) {
+      if (weight[i] > 0.0)
         mipsolver.mipdata_->getDomain().changeBound(
-            HighsBoundType::kUpper, i, mipsolver.model_->col_lower_[i],
+            HighsBoundType::kUpper, i, model.col_lower_[i],
             HighsDomain::Reason::unspecified());
-        if (mipsolver.mipdata_->getDomain().infeasible()) return;
-        ++nfixed;
-        if (mipsolver.isColInteger(i)) ++nintfixed;
-      } else if (atUpper) {
+      else
         mipsolver.mipdata_->getDomain().changeBound(
-            HighsBoundType::kLower, i, mipsolver.model_->col_upper_[i],
+            HighsBoundType::kLower, i, model.col_upper_[i],
             HighsDomain::Reason::unspecified());
-        if (mipsolver.mipdata_->getDomain().infeasible()) return;
-        ++nfixed;
-        if (mipsolver.isColInteger(i)) ++nintfixed;
-      }
+      if (mipsolver.mipdata_->getDomain().infeasible()) return;
+      ++nfixed;
+      if (mipsolver.isColInteger(i)) ++nintfixed;
     }
     if (nfixed > 0)
       highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,

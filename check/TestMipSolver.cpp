@@ -14400,6 +14400,39 @@ TEST_CASE("parallel-rows-with-large-sides", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, 102041839);
 }
 
+TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
+  // x0 = 2 gives x1 = -4, and x0 = 3 gives x1 = 4e13 - 4. The optimum has
+  // x0 = 3, x2 = 0 and x3 = 5. The interior point solver stops at x1 = 5000,
+  // where x0 is next to 2, the least value that the rows allow. That was taken
+  // for the analytic centre, x0 was fixed at 2, and 0 was returned as optimal.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {3, 0, 3, -3};
+  lp.col_lower_ = {0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {4, kHighsInf, 1, 5};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-1440000000.000072, -kHighsInf};
+  lp.row_upper_ = {-1440000000.000072, -4.94};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 3};
+  lp.a_matrix_.value_ = {-720000000, 1.8e-5, -10, -45, 0.02};
+  checkOptimum(lp, kHighsOnString, -6);
+
+  // every column of this one can move, and all duals of the centre are zero
+  lp.col_cost_ = {6, 4, 8, 1};
+  lp.num_row_ = 1;
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 951447800};
+  lp.row_lower_ = {-651510883.0000001};
+  lp.row_upper_ = {-651510882.9999999};
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-156518.49120768, -475723900, 4666417, -1};
+  checkOptimum(lp, kHighsOnString, 175786987);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long
