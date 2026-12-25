@@ -11928,7 +11928,7 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   highs.setOptionValue("presolve", kHighsOffString);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   REQUIRE(highs.run() != HighsStatus::kError);
-  const HighsModelStatus status = highs.getModelStatus();
+  HighsModelStatus status = highs.getModelStatus();
   REQUIRE(status != HighsModelStatus::kUnbounded);
   REQUIRE(status != HighsModelStatus::kUnboundedOrInfeasible);
   REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
@@ -11970,6 +11970,50 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   REQUIRE(highs.run() != HighsStatus::kError);
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  // Entries that are zero in the exact ray were left as rounding errors. The
+  // correction of the rows balanced them with the large entries, and then they
+  // were dropped. HiGHS returned "Unknown"
+  lp.num_col_ = 6;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-0.000442, 4.61, -9410, -2540, -3.06, -0.0209};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_.assign(6, kHighsInf);
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[2] = lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {20.3, 291, -kHighsInf, -0.535, 0.000209, 0.00182};
+  lp.row_upper_ = {kHighsInf, 291, -2910, -0.535, kHighsInf, 0.00182};
+  lp.a_matrix_.start_ = {0, 3, 6, 10, 14, 19, 23};
+  lp.a_matrix_.index_ = {0, 1, 3, 0, 3, 5, 1, 3, 4, 5, 0, 1,
+                         3, 4, 0, 2, 3, 4, 5, 1, 2, 4, 5};
+  lp.a_matrix_.value_ = {1.23,
+                         0.00616,
+                         -17.6,
+                         0.246,
+                         1360,
+                         -729,
+                         0.167,
+                         35.3,
+                         164,
+                         0.329,
+                         4.63,
+                         -0.591,
+                         -0.921441260745,
+                         0.00422,
+                         -1.29,
+                         -3.7,
+                         -1.53,
+                         0.00842,
+                         -549,
+                         2.3186594564,
+                         -0.107,
+                         0.425,
+                         -0.0339432616082};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() != HighsStatus::kError);
+  status = highs.getModelStatus();
+  REQUIRE((status == HighsModelStatus::kUnbounded ||
+           status == HighsModelStatus::kUnboundedOrInfeasible));
 
   // Rows without nonzeros. HiGHS solves such an LP without simplex
   for (const double side : {5.0, -5.0}) {

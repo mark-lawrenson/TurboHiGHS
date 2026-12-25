@@ -1791,57 +1791,72 @@ bool HighsLpRelaxation::rayProven() {
            (upper == kHighsInf || change <= error);
   };
 
-  // The ray has the rounding errors of simplex. A nonbasic row does not change
-  // along the exact ray, or changes to the side that is open. So a change to
-  // the other side is an error, and the basic columns can take it back
+  // Each entry is rounded to a double
+  const double rounding = std::numeric_limits<double>::epsilon();
+  auto isRay = [&]() {
+    HighsCDouble objective = 0.0;
+    double objective_size = 0.0;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], 0.0)) return false;
+      objective += HighsCDouble(ray[i]) * lp.col_cost_[i];
+      objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
+    }
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
+                 static_cast<double>(activity[i]), rounding * activity_size[i]))
+        return false;
+    return static_cast<double>(objective) < -rounding * objective_size;
+  };
+
+  // The ray has the rounding errors of simplex. What is left of an entry that
+  // is zero in the exact ray is an error. One nonbasic variable changes along
+  // the exact ray, and if it is a column then its entry is exact. So a change
+  // of any other nonbasic row is an error too, and the basic columns can take
+  // it back. This has to be without the first errors, or it would only balance
+  // them
   std::vector<bool> nonbasic(lp.num_row_, true);
+  std::vector<bool> nonbasic_col(lp.num_col_, true);
   for (const HighsInt var : basic_variables)
-    if (var < 0) nonbasic[-var - 1] = false;
+    if (var < 0)
+      nonbasic[-var - 1] = false;
+    else
+      nonbasic_col[var] = false;
+  bool col_enters = false;
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (nonbasic_col[i] && ray[i] != 0) col_enters = true;
   std::vector<double> rhs(lp.num_row_);
   std::vector<double> change(lp.num_row_);
-  for (int step = 0; step != 2; ++step) {
-    computeActivity();
+  for (int step = 0;; ++step) {
     double largest = 0.0;
+    for (const double entry : ray)
+      largest = std::max(largest, std::fabs(entry));
+    for (const HighsInt var : basic_variables)
+      if (var >= 0 && std::fabs(ray[var]) <= kHighsTiny * largest)
+        ray[var] = 0.0;
+    computeActivity();
+    if (isRay()) return true;
+    if (step == 3) return false;
+    HighsInt entering_row = -1;
     for (HighsInt i = 0; i != lp.num_row_; ++i) {
-      const double value = static_cast<double>(activity[i]);
-      rhs[i] =
-          nonbasic[i] && !keeps(lp.row_lower_[i], lp.row_upper_[i], value, 0.0)
-              ? -value
-              : 0.0;
-      largest = std::max(largest, std::fabs(rhs[i]));
+      rhs[i] = nonbasic[i] ? -static_cast<double>(activity[i]) : 0.0;
+      if (!col_enters && rhs[i] != 0 &&
+          (entering_row == -1 ||
+           std::fabs(rhs[i]) > std::fabs(rhs[entering_row])))
+        entering_row = i;
     }
-    if (largest == 0.0) break;
+    if (entering_row != -1) rhs[entering_row] = 0.0;
+    double largest_miss = 0.0;
+    for (const double miss : rhs)
+      largest_miss = std::max(largest_miss, std::fabs(miss));
+    if (largest_miss == 0.0) return false;
     // The solve takes values below kHighsTiny as zero, so scale them up
-    const double scale = std::exp2(-std::ilogb(largest));
-    for (double& entry : rhs) entry *= scale;
+    const double scale = std::exp2(-std::ilogb(largest_miss));
+    for (double& miss : rhs) miss *= scale;
     if (lpsolver.getBasisSolve(rhs.data(), change.data()) != HighsStatus::kOk)
       return false;
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       if (basic_variables[i] >= 0) ray[basic_variables[i]] += change[i] / scale;
   }
-
-  // What is left of an entry that is zero in the exact ray is an error. The
-  // rows decide whether the vector without it is a ray
-  double largest = 0.0;
-  for (const double entry : ray) largest = std::max(largest, std::fabs(entry));
-  for (double& entry : ray)
-    if (std::fabs(entry) <= kHighsTiny * largest) entry = 0.0;
-  computeActivity();
-
-  // Each entry is rounded to a double
-  const double rounding = std::numeric_limits<double>::epsilon();
-  HighsCDouble objective = 0.0;
-  double objective_size = 0.0;
-  for (HighsInt i = 0; i != lp.num_col_; ++i) {
-    if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], 0.0)) return false;
-    objective += HighsCDouble(ray[i]) * lp.col_cost_[i];
-    objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
-  }
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
-               static_cast<double>(activity[i]), rounding * activity_size[i]))
-      return false;
-  return static_cast<double>(objective) < -rounding * objective_size;
 }
 
 double HighsLpRelaxation::objectiveTolerance(const double obj) const {
