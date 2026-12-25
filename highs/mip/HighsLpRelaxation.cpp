@@ -289,6 +289,11 @@ bool HighsLpRelaxation::solveNodeLp() {
   std::shared_ptr<NodeLpHook> kernel = std::move(nodeLp);
   if (!kernel) kernel = std::make_shared<NodeLpHook>();
   kernel->second_try = mipsolver.options_mip_->mip_node_lp_second_try;
+  kernel->mip_tolerance = mipsolver.mipdata_->feastol;
+  kernel->mip_offset = mipsolver.model_->offset_;
+  kernel->integral_objective =
+      mipsolver.mipdata_->objectiveFunction.isIntegral();
+  if (kernel->version != nodeLpVersion) kernel->moves = proofMoves();
   try {
     nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
                                  fixedNodeLpStart, trialsAhead);
@@ -299,6 +304,25 @@ bool HighsLpRelaxation::solveNodeLp() {
   }
   nodeLp = std::move(kernel);
   return nodeLpSolved;
+}
+
+std::vector<double> HighsLpRelaxation::proofMoves() const {
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const HighsDomain& globaldomain = worker_ && mipdata.parallelLockActive()
+                                        ? worker_->getGlobalDomain()
+                                        : mipsolver.mipdata_->getDomain();
+  const HighsInt num_col = lpsolver.getNumCol();
+  const HighsInt num_row = lpsolver.getNumRow();
+  const double least = kInfeasibilityProofMargin * mipdata.feastol;
+  std::vector<double> moves(static_cast<size_t>(num_col) + num_row, least);
+  // Integers are exact, and so is a row that has nothing else
+  for (HighsInt i = 0; i != num_col; ++i)
+    if (mipsolver.isColIntegral(i)) moves[i] = 0.0;
+  for (HighsInt i = 0; i != num_row; ++i) {
+    const double error = rowRoundingError(i, globaldomain);
+    moves[num_col + i] = lprows[i].integral ? error : std::max(least, error);
+  }
+  return moves;
 }
 
 double HighsLpRelaxation::certifiedBound(double lpobjective) const {

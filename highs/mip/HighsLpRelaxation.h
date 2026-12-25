@@ -168,6 +168,9 @@ class HighsLpRelaxation {
                             double model_bound) const;
   double lowerRoundingError(HighsInt col, double bound) const;
   double upperRoundingError(HighsInt col, double bound) const;
+  // For HighsLpProof: how far a solution of the MIP can miss the bounds of the
+  // columns and then the sides of the rows of the LP
+  std::vector<double> proofMoves() const;
   // Tightens the coefficients of a proof and returns its new side. That has
   // room for the rounding of the coefficients and the side to doubles, here and
   // by the caller

@@ -2975,8 +2975,9 @@ class HighsNodeLp {
   // With room, a dual value of the wrong sign counts by what it costs the
   // bound, itself times the range of its variable. The simplex goes on until
   // all of them together cost no more than room and each is at most 5 tol in
-  // the units of the LP, or tol / 2 if its variable has no bound on that side
-  int primal(double room = 0, double tol = 0, int itlim = 5000) {
+  // the units of the LP, or endless if its variable has no bound on that side
+  int primal(double room = 0, double tol = 0, double endless = 0,
+             int itlim = 5000) {
     keep();
     c = c0;
     perturbed = false;
@@ -2987,17 +2988,20 @@ class HighsNodeLp {
       if (room == 0) return v > dtol ? v : 0.0;
       if (!(v > 0)) return 0.0;
       const double range = up[j] - lo[j];
-      double over = v / ((range < INF ? 5 : 0.5) * tol * std::fabs(scol[j]));
-      if (range < INF)
+      if (range < INF) {
+        const double over = v / (5 * tol * std::fabs(scol[j]));
         return std::max(over > 1 ? 2 * room * over : 0, v * range);
-      // No bound to pay with. The certificate takes such a value for zero, and
-      // for a row that moves the dual values of all columns in it
+      }
+      // No bound to pay with. The certificate takes the multiplier of such a
+      // row for zero, and that moves the dual values of all columns in it
+      double over = v / ((j < n ? endless : 0.5 * tol) * std::fabs(scol[j]));
       double size = std::max(1.0, std::fabs(x[j]));
       if (j >= n)
         for (int e = rs[j - n]; e < rs[j - n + 1]; e++) {
           const double width = up[ri[e]] - lo[ri[e]], a = std::fabs(rv[e]);
+          const double most = width < INF ? 5 * tol : endless;
           size += a * (width < INF ? width : 1.0);
-          over = std::max(over, v * a / (5 * tol * scol[ri[e]]));
+          over = std::max(over, v * a / (most * scol[ri[e]]));
         }
       return std::max(over > 1 ? 2 * room * over : 0, v * size);
     };
@@ -3112,7 +3116,7 @@ class HighsNodeLp {
   // the bound no more than room. Within the tolerance a small one can still
   // cost much, if its variable has a wide range. Returns kFail if the basis has
   // no factor, and kIter if most iterations lead to no answer
-  int sharpen(double room, double tol, int most) {
+  int sharpen(double room, double tol, double endless, int most) {
     const int64_t end = its + most;
     if (!refactorNow2()) return kFail;
     refinePrimal();
@@ -3120,7 +3124,8 @@ class HighsNodeLp {
       const int64_t before = its;
       const int left = (int)(end - its);
       if (left <= 0) return kIter;
-      int next = nil > 0 && chooseRow() >= 0 ? 1 : primal(room, tol, left);
+      int next =
+          nil > 0 && chooseRow() >= 0 ? 1 : primal(room, tol, endless, left);
       if (next < 0) return kIter;
       if (next == 0) {
         if (its == before) break;  // the values are fresh
@@ -3138,15 +3143,19 @@ class HighsNodeLp {
     output(false, 0);
     return finite() ? kOpt : kIter;
   }
-  // The same for a claim that is not optimal: on with the dual simplex, with a
-  // small tolerance. Another kernel may be in copyLp() by then, which therefore
+  // The same for a cutoff: on with the dual simplex, with a small tolerance and
+  // to the end of the LP, since duals that reach the cutoff didn't prove it.
+  // Another kernel may be in copyLp() by then, which therefore
   // doesn't read the tolerance
   int sharpenDual(double tol, int most) {
     const double usual = dtol;
+    const double limit = cutoff;
     dtol = tol;
+    cutoff = INF;
     const bool ok = refactorNow();
     const int status = ok ? solve(most) : (int)kFail;
     dtol = usual;
+    cutoff = limit;
     return ok && status == kFail ? (int)kIter : status;
   }
   bool refactorNow2() {  // keeps the sides, whatever the signs of the duals

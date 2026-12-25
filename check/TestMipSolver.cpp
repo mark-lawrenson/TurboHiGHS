@@ -10844,6 +10844,91 @@ TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-near-singular", "[highs_test_mip_solver]") {
+  // min z,  x + y >= 1,  x + (1 + 1e-8) y - 1e-8 z <= 1,  x free,  y >= 0,
+  // z >= -5. So z >= y, and the optimum is 0. But the multipliers of the rows
+  // are 1e8, and z = -0.1 misses the two by 5e-10 each. No solution of a MIP is
+  // that exact, so the LP proves only a bound of -0.2
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.addVar(-kHighsInf, kHighsInf);
+  h.addVar(0, kHighsInf);
+  h.addVar(-5, kHighsInf);
+  h.changeColCost(2, 1);
+  const std::vector<HighsInt> index = {0, 1, 2};
+  const std::vector<double> first = {1, 1};
+  const std::vector<double> second = {1, 1 + 1e-8, -1e-8};
+  h.addRow(1, kHighsInf, 2, index.data(), first.data());
+  h.addRow(-kHighsInf, 1, 3, index.data(), second.data());
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {HighsBasisStatus::kBasic, HighsBasisStatus::kLower,
+                      HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kLower, HighsBasisStatus::kBasic};
+  REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+  NodeLpHook kernel;
+
+  SECTION("the bound pays for the multipliers") {
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+    REQUIRE(kernel.bound < -0.1);
+    REQUIRE(kernel.bound > -0.3);
+  }
+
+  SECTION("a limit that the bound does not reach after that is not reached") {
+    REQUIRE(h.setOptionValue("objective_bound", -0.1) == HighsStatus::kOk);
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(kernel.bound < -0.1);
+  }
+
+  SECTION("one that it reaches is") {
+    REQUIRE(h.setOptionValue("objective_bound", -1) == HighsStatus::kOk);
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kObjectiveBound);
+  }
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
+  // min 1e-4 x + 9.5e-7 y + 97 b,  100 x + y + z >= 1e8,  x + 100 y <= 2e10,
+  // z <= 2e8 b,  x, y and z >= 0,  b binary
+  // The optimum is 95 at y = 1e8. The node LP kernel took x = 1e6 or b = 1 for
+  // optimal: the reduced cost of y is negative there, but within the dual
+  // tolerance. It is worth 2 or more, since y has no upper bound
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1e-4, 9.5e-7, 0, 97};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {1e8, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 2e10, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 7};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {100, 1, 1, 1, 100, 1, -2e8};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_node_lp_kernel", true) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_heuristic_effort", 0.0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_heuristic_run_feasibility_jump", false) ==
+          HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 95) < 1e-3);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-integral-solution", "[highs_test_mip_solver]") {
   // min 2e8 x0 + 1e9 x1 + 1e8 x2 + 1e8 z,  6 x0 + x1 + z >= 14.5,  x2 >= 0.5
   // x0 + 8 x1 >= 17.5,  y >= x0,  0 <= z <= 1.5,  x and y >= 0 integer
@@ -13465,7 +13550,8 @@ TEST_CASE("node-lp-kernel-second-try", "[highs_test_mip_solver]") {
       NodeLpHook twice;
       REQUIRE(twice.solve(h, 1, false));
       REQUIRE(twice.bound <= optimum + 1e-9 * optimum);
-      if (h.getModelStatus() == HighsModelStatus::kObjectiveBound) {
+      if (cutoff < kHighsInf) {
+        // It goes on to the end of the LP, which is above the cutoff
         num_cutoff++;
         REQUIRE(twice.bound > cutoff);
       } else {
