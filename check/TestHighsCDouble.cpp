@@ -132,6 +132,22 @@ TEST_CASE("HighsCDouble-exact-arithmetic", "[util]") {
   REQUIRE(bound == -80);
 }
 
+TEST_CASE("HighsCDouble-product-of-large-factor", "[util]") {
+  // read through volatile to prevent constant folding at compile time
+  volatile double data[] = {1e301, 1.7e308, 1e-5, 0};
+  const double small = data[2];
+  const double zero = data[3];
+  for (const double large : {data[0], data[1]}) {
+    REQUIRE(static_cast<double>(static_cast<HighsCDouble>(large) * zero) == 0);
+    REQUIRE(static_cast<double>(static_cast<HighsCDouble>(zero) * large) == 0);
+
+    const double hi = large * small;
+    const HighsCDouble product = static_cast<HighsCDouble>(large) * small;
+    REQUIRE(static_cast<double>(product) == hi);
+    REQUIRE(static_cast<double>(product - hi) == std::fma(large, small, -hi));
+  }
+}
+
 TEST_CASE("HighsCDouble-floor", "[util]") {
   HighsCDouble x;
 

@@ -15,11 +15,10 @@
 // the error term of the product with +1 or -1 and the low part times the
 // direction cancel to +0. Starting from that value saves one double-double
 // product and gives the same bits. A zero bound keeps the full expression, so
-// that no sign of zero changes, and so does a bound of 2^995 or more, whose
-// split in the product overflows.
+// that no sign of zero changes.
 static HighsCDouble directedTerm(HighsInt direction, double bound,
                                  double coefficient) {
-  if (bound == 0.0 || !(std::abs(bound) < 0x1p995))
+  if (bound == 0.0)
     return direction * static_cast<HighsCDouble>(bound) * coefficient;
   return static_cast<HighsCDouble>(direction * bound) * coefficient;
 }

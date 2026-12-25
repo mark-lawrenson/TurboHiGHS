@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 /// A compensated double number achieving roughly quad precision on the
 /// supported operations
@@ -37,11 +38,14 @@ class HighsCDouble {
   }
 
   /// splits a 53 bit double precision number into two 26 bit parts
-  /// such that x + y = a holds exactly
+  /// such that x + y = a holds exactly. x is a rounded to 26 bits, which is
+  /// done on its bits: a product with 2^27 + 1 gives the same x, but overflows
+  /// if a is above 2^996
   static void split(double& x, double& y, double a) {
-    constexpr double factor = double((1 << 27) + 1);
-    double c = factor * a;
-    x = c - (c - a);
+    uint64_t bits;
+    std::memcpy(&bits, &a, sizeof(double));
+    bits = (bits + (uint64_t{1} << 26)) & ~((uint64_t{1} << 27) - 1);
+    std::memcpy(&x, &bits, sizeof(double));
     y = a - x;
   }
 
