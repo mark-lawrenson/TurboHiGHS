@@ -11917,6 +11917,27 @@ TEST_CASE("clique-row-with-side-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -7);
 }
 
+TEST_CASE("integer-bound-with-side-error", "[highs_test_mip_solver]") {
+  // The optimum is a = b = 1, x = 385299999640. Presolve substitutes x, and the
+  // sides of 1.7e11 cancel to a number of the size of the coefficients of a and
+  // b. Its rounding error, divided by 0.03, took the bound of b past one
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-5, -9, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 385300000000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {165293699845.467, 385299999640.39};
+  lp.row_upper_ = {kHighsInf, 385299999640.39};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {-0.063, -0.03, 0.429, 0.39, 1};
+  checkOptimumOfPresolve(lp, -14);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

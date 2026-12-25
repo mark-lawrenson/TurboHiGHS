@@ -5546,14 +5546,16 @@ void HPresolve::computeColBounds(HighsInt col, HighsInt boundCol,
     // solution, so they are rounded with the primal feasibility tolerance. a
     // small coefficient magnifies the rounding error of the row, so an integer
     // that misses the row by at most 1e-9 must not be cut off either, as in
-    // computeSingletonRowBounds. worst-case bounds are values at which the row
-    // is satisfied for any values of the other columns, and solutions beyond
-    // them are given up for one at the bound. if that one misses the row, even
+    // computeSingletonRowBounds, nor one that misses it by the rounding error
+    // of a large side. worst-case bounds are values at which the row is
+    // satisfied for any values of the other columns, and solutions beyond them
+    // are given up for one at the bound. if that one misses the row, even
     // within the tolerance, a later reduction can cut it off, and then both are
     // lost. so allow for rounding errors only.
     if (model->integrality_[col] != HighsVarType::kContinuous) {
       const double absVal = std::abs(triplet.jval);
-      double tol = std::max(primal_feastol, std::min(1e-9 / absVal, 1e-2));
+      double tol = std::max({primal_feastol, std::min(1e-9 / absVal, 1e-2),
+                             sideError(triplet.row) / absVal});
       if (isWorstCaseBound) {
         const double magnitude =
             std::max({1.0, std::abs(rhs), static_cast<double>(abs(residual))});
