@@ -469,6 +469,14 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
     startNodeLpInverseRows(vars);
   }
 
+  // Many rows of the inverse have entries in the same rows
+  std::vector<double> rowErrors;
+  auto rowError = [&](HighsInt row) {
+    if (rowErrors.empty()) rowErrors.assign(num_row, -1.0);
+    if (rowErrors[row] < 0.0) rowErrors[row] = rowRoundingError(row, globaldom);
+    return rowErrors[row];
+  };
+
   for (HighsInt row = 0; k > 0; row++) {
     HighsInt var = basicIndex[row];
     if (!isMarked(var)) continue;
@@ -655,7 +663,7 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       const double value = solution.row_value[iRow];
       error += val * (std::min(std::fabs(value - lp.row_lower_[iRow]),
                                std::fabs(lp.row_upper_[iRow] - value)) +
-                      rowRoundingError(iRow, globaldom));
+                      rowError(iRow));
     }
     // All of it is in units of var. If var, which is integral, leaves its bound
     // by d >= 1, then the bound rises by the dual times d - error, and so by at
