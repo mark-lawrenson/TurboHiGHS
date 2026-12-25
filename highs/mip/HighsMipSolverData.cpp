@@ -1569,9 +1569,28 @@ void HighsMipSolverData::runSetup() {
                  "\n");
 }
 
+// By how much a point misses the rows. If the terms of a row are large, a point
+// that misses it by more than the tolerance can still count as feasible, and the
+// activity is no longer exact enough once it is rounded to a double
+static double largestRowMiss(const HighsLp& lp,
+                             const std::vector<double>& col_value) {
+  std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el)
+      activity[lp.a_matrix_.index_[el]] +=
+          HighsCDouble(lp.a_matrix_.value_[el]) * col_value[i];
+  double miss = 0.0;
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    miss = std::max({miss, static_cast<double>(lp.row_lower_[i] - activity[i]),
+                     static_cast<double>(activity[i] - lp.row_upper_[i])});
+  return miss;
+}
+
 bool HighsMipSolverData::repairSolution(HighsSolution& solution,
-                                        const bool use_tolerance) {
+                                        const bool feasible) {
   const HighsLp& lp = *mipsolver.orig_model_;
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   std::vector<double> col_value = solution.col_value;
   HighsLp fixed_lp = lp;
   fixed_lp.integrality_.clear();
@@ -1584,7 +1603,19 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   const std::vector<double> col_lower = fixed_lp.col_lower_;
   const std::vector<double> col_upper = fixed_lp.col_upper_;
 
+  // A feasible point is only replaced by one that is not worse, and that meets
+  // the rows within the tolerance or misses them by less
   bool repaired = false;
+  bool have_point = feasible;
+  double point_miss = 0;
+  HighsCDouble point_objective = 0;
+  if (feasible) {
+    point_miss = largestRowMiss(lp, solution.col_value);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      point_objective += HighsCDouble(lp.col_cost_[i]) * solution.col_value[i];
+    point_objective += lp.offset_;
+  }
+  // Returns whether value meets the rows within the tolerance
   auto acceptIfFeasible = [&](const std::vector<double>& value) {
     HighsSolution candidate;
     candidate.col_value = value;
@@ -1594,19 +1625,32 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
     HighsCDouble objective;
     if (!mipsolver.solutionFeasible(&lp, candidate.col_value,
                                     &candidate.row_value, violation, objective))
-      return;
-    solution = std::move(candidate);
-    repaired = true;
+      return false;
+    const double miss = largestRowMiss(lp, value);
+    const double loss = static_cast<HighsInt>(lp.sense_) *
+                        static_cast<double>(objective - point_objective);
+    const double size = std::fabs(static_cast<double>(point_objective));
+    if (!have_point ||
+        ((miss <= tolerance || miss < point_miss) &&
+         loss <= feastol * std::max(1.0, size))) {
+      solution = std::move(candidate);
+      point_miss = miss;
+      point_objective = objective;
+      have_point = true;
+      repaired = true;
+    }
+    return miss <= tolerance;
   };
 
   Highs solver;
   ++total_repair_lp;
   total_repair_lp_iterations += solveLpOfModel(std::move(fixed_lp), solver);
-  if (solver.getInfo().primal_solution_status == kSolutionStatusFeasible)
-    acceptIfFeasible(solver.getSolution().col_value);
+  const bool meets_rows =
+      solver.getInfo().primal_solution_status == kSolutionStatusFeasible &&
+      acceptIfFeasible(solver.getSolution().col_value);
   // HiGHS refuses the LP, and has no columns then, if a column is fixed at a
   // value that counts as infinite
-  if ((repaired && solver.getModelStatus() == HighsModelStatus::kOptimal) ||
+  if ((meets_rows && solver.getModelStatus() == HighsModelStatus::kOptimal) ||
       solver.getModelStatus() == HighsModelStatus::kTimeLimit ||
       solver.getNumCol() != lp.num_col_) {
     total_repair_lp_feasible += repaired;
@@ -1615,12 +1659,14 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
 
   // Simplex can stop short of the optimum, or of a feasible point, for two
   // reasons. If the terms of a row are large, it can't tell a small violation
-  // from a rounding error. And it refuses a pivot that is small compared with
-  // the largest entry of its row, where it counts the columns that are fixed.
+  // from a rounding error, and may call the point optimal that is to be
+  // repaired. And it refuses a pivot that is small compared with the largest
+  // entry of its row, where it counts the columns that are fixed.
   // So the columns of the second LP are the moves of the other columns from
   // col_value, and its sides are what col_value leaves of the sides, computed
   // in extended precision
   std::vector<HighsInt> free_cols;
+  std::vector<bool> can_move(lp.num_row_);
   HighsLp moves_lp;
   HighsBasis basis = solver.getBasis();
   moves_lp.sense_ = lp.sense_;
@@ -1635,6 +1681,7 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
     moves_lp.col_cost_.push_back(lp.col_cost_[i]);
     for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
          ++el) {
+      can_move[lp.a_matrix_.index_[el]] = true;
       moves_lp.a_matrix_.index_.push_back(lp.a_matrix_.index_[el]);
       moves_lp.a_matrix_.value_.push_back(lp.a_matrix_.value_[el]);
     }
@@ -1644,8 +1691,10 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   moves_lp.num_col_ = static_cast<HighsInt>(free_cols.size());
   moves_lp.setMatrixDimensions();
 
-  // Sets the bounds and the sides, with the rows widened by slack
-  auto setBounds = [&](const double slack) {
+  // Sets the bounds and the sides, with the rows widened by slack and by the
+  // room for their rounding errors. Unless use_room is set, only rows that no
+  // move can change have that room
+  auto setBounds = [&](const double slack, const bool use_room) {
     auto subtract = [](const double bound, const HighsCDouble& value) {
       return std::fabs(bound) == kHighsInf ? bound : double(bound - value);
     };
@@ -1672,7 +1721,9 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
     moves_lp.row_lower_.clear();
     moves_lp.row_upper_.clear();
     for (HighsInt i = 0; i != lp.num_row_; ++i) {
-      const double width = slack + room[i] - 0.5 * free_room[i];
+      const double width = use_room || !can_move[i]
+                               ? slack + room[i] - 0.5 * free_room[i]
+                               : slack;
       moves_lp.row_lower_.push_back(
           subtract(lp.row_lower_[i], activity[i] + width));
       moves_lp.row_upper_.push_back(
@@ -1703,7 +1754,6 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   // optimum, for example if rows are nearly parallel. So first look for a point
   // with a strict tolerance. Only if there is none, make the tolerance a part
   // of the sides
-  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   solver.setOptionValue("presolve", kHighsOffString);
   solver.setOptionValue("primal_feasibility_tolerance",
                         std::max(1e-3 * tolerance, kMinimumKktTolerance));
@@ -1711,7 +1761,8 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   solver.setOptionValue("dual_simplex_pivot_growth_tolerance", 1e-12);
   // The first LP can have turned scaling off
   solver.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyChoose);
-  setBounds(0);
+  // A point that needs the room of the rows is repaired without it
+  setBounds(0, point_miss <= tolerance);
   if (free_cols.empty()) {
     acceptIfFeasible(col_value);
   } else if (passLp(moves_lp, solver)) {
@@ -1723,7 +1774,7 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
     }
     solveMoves();
     HighsInt num_unsolved = 0;
-    const HighsInt num_try = use_tolerance ? 3 : 0;
+    const HighsInt num_try = feasible ? 0 : 3;
     for (HighsInt i = 0; i != num_try && !repaired; ++i) {
       if (solver.getModelStatus() == HighsModelStatus::kInfeasible) {
         if (i > 0) break;
@@ -1741,7 +1792,7 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
       }
       // Otherwise the point was refused because of the rounding errors of large
       // moves. Solving again from there corrects them
-      setBounds(0.99 * tolerance);
+      setBounds(0.99 * tolerance, true);
       solver.changeColsBounds(0, moves_lp.num_col_ - 1,
                               moves_lp.col_lower_.data(),
                               moves_lp.col_upper_.data());
@@ -1775,19 +1826,7 @@ bool HighsMipSolverData::feasibleInOriginalSpace(
   if (kAllowDeveloperAssert) assert(return_status == HighsStatus::kOk);
   bool allow_try_again = true;
   // A row may miss its side by the tolerance and a rounding error. Such a point
-  // is repaired like one that is not feasible, but kept if the repair fails or
-  // makes the objective worse
-  auto needsRoom = [&]() {
-    const HighsLp& lp = *mipsolver.orig_model_;
-    const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
-    for (HighsInt i = 0; i != lp.num_row_; ++i)
-      if (original_space_solution.row_value[i] < lp.row_lower_[i] - tolerance ||
-          original_space_solution.row_value[i] > lp.row_upper_[i] + tolerance)
-        return true;
-    return false;
-  };
-  HighsSolution point_with_room;
-  HighsCDouble objective_with_room = 0;
+  // is repaired like one that is not feasible
 try_again:
 
   // compute the objective value in the original space
@@ -1796,35 +1835,18 @@ try_again:
       mipsolver.orig_model_, original_space_solution.col_value,
       &original_space_solution.row_value, original_space_violation,
       original_space_quad_objective_value);
-  if (point_with_room.value_valid) {
-    const double sense = static_cast<HighsInt>(mipsolver.orig_model_->sense_);
-    const double loss =
-        sense * static_cast<double>(original_space_quad_objective_value -
-                                    objective_with_room);
-    if (!feasible ||
-        loss > feastol * std::max(1.0, std::fabs(static_cast<double>(
-                                           objective_with_room)))) {
-      original_space_solution = std::move(point_with_room);
-      feasible = mipsolver.solutionFeasible(
-          mipsolver.orig_model_, original_space_solution.col_value,
-          &original_space_solution.row_value, original_space_violation,
-          original_space_quad_objective_value);
-    }
-    point_with_room.value_valid = false;
-  }
   double bound_violation_ = 0;
   double row_violation_ = 0;
   double integrality_violation_ = 0;
   original_space_violation.copy(bound_violation_, row_violation_,
                                 integrality_violation_);
   original_space_objective_value = double(original_space_quad_objective_value);
-  const bool with_room = feasible && allow_try_again && needsRoom();
-  if (with_room) {
-    point_with_room = original_space_solution;
-    objective_with_room = original_space_quad_objective_value;
-  }
-  if ((!feasible || with_room) && allow_try_again &&
-      repairSolution(original_space_solution, !feasible)) {
+  if (allow_try_again &&
+      (!feasible ||
+       largestRowMiss(*mipsolver.orig_model_,
+                      original_space_solution.col_value) >
+           mipsolver.options_mip_->mip_feasibility_tolerance) &&
+      repairSolution(original_space_solution, feasible)) {
     allow_try_again = false;
     goto try_again;
   }

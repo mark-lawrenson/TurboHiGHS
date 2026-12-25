@@ -7356,6 +7356,67 @@ TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("repair-of-point-with-large-terms", "[highs_test_mip_solver]") {
+  // min 2e-5 n + x,  x - 33250 n = -5845227407248.5,  0 <= x <= 87,  n integer
+  // The terms of the row are 6e12, where neighbouring doubles are 0.001 apart,
+  // so an LP that holds n fixed can miss the row by that. Only n = 175796313
+  // and x = 1.5 meet the row, and HiGHS returned a smaller x
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0.00002, 1};
+  lp.col_lower_ = {-1000, 0};
+  lp.col_upper_ = {1700000000, 87};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {-5845227407248.5};
+  lp.row_upper_ = {-5845227407248.5};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {-33250, 1};
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_abs_gap", 0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getSolution().col_value[0] == 175796313);
+    REQUIRE(std::fabs(h.getSolution().col_value[1] - 1.5) < 1e-6);
+  }
+
+  // The point that is repaired here meets the rows within the tolerance, but
+  // isn't optimal. A repair that doesn't leave the rows their rounding error
+  // makes the objective 0.2 larger, and no point reaches the bound then
+  lp = HighsLp();
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 1, 1, 0, 0};
+  lp.col_lower_ = {-2, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 36, 7, 10000, 30, kHighsInf};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-244080.1783396157, 394491.125573913575, -88019999.80787057,
+                   -kHighsInf};
+  lp.row_upper_ = {-244080.1783396157, 394491.125573913575, -88019999.80787057,
+                   197.7780683250215};
+  lp.a_matrix_.start_ = {0, 3, 4, 5, 6, 9, 11};
+  lp.a_matrix_.index_ = {1, 2, 3, 2, 0, 1, 0, 1, 2, 2, 3};
+  lp.a_matrix_.value_ = {100,    20000, 0.06,  -8000000, 3, 2000000,
+                         -30000, 1,     0.002, 0.08,     90};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_abs_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  // The optimum is 6.98418
+  REQUIRE(h.getInfo().objective_function_value < 6.98419);
+}
+
 TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
   // max w,  960.0006 x = 55891782132.342,  200 x + 7.4 y <= b
   // 0 <= w,  58220570 <= x <= 58220573,  -7 <= y <= 3,  w and x integer
