@@ -3902,3 +3902,34 @@ TEST_CASE("initial-sweep-side-error", "[highs_test_presolve]") {
   lp.a_matrix_.value_ = {7.8, 5.6};
   checkPresolve(lp);
 }
+
+TEST_CASE("equations-beyond-largest-double", "[highs_test_presolve]") {
+  // x_1 = 1,  x_k = -1e10 x_(k-1)  for k = 2, ..., 32
+  // Presolve fixes one column after the other. The side of the last row is then
+  // 1e310, so it becomes undefined. Presolve removed the row, but kept it among
+  // the doubleton equations, and came back to it without end
+  const HighsInt num_col = 32;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_col;
+  lp.col_cost_.assign(num_col, 0);
+  lp.col_lower_.assign(num_col, -kHighsInf);
+  lp.col_upper_.assign(num_col, kHighsInf);
+  lp.row_lower_.assign(num_col, 0);
+  lp.row_lower_[0] = 1;
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1};
+  lp.a_matrix_.start_ = {0, 1};
+  for (HighsInt k = 1; k != num_col; ++k) {
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {k - 1, k});
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {1e10, 1});
+    lp.a_matrix_.start_.push_back(2 * k + 1);
+  }
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() != HighsStatus::kError);
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
+}

@@ -1760,8 +1760,9 @@ void HPresolve::markRowDeleted(HighsInt row) {
   assert(!analysis_.logging_on_);
   assert(!rowDeleted[row]);
 
-  // remove equations from set of equations
-  if (isEquation(row) && eqiters[row] != equations.end()) {
+  // remove the row from the set of equations. its sides may be undefined, as a
+  // term beyond the largest double leaves them, and then they aren't equal
+  if (eqiters[row] != equations.end()) {
     equations.erase(eqiters[row]);
     eqiters[row] = equations.end();
   }
@@ -2411,8 +2412,7 @@ bool HPresolve::okFromCSR(const std::vector<double>& ARval,
 
 void HPresolve::reinsertEquation(HighsInt row) {
   // check if this is an equation row and it now has a different size
-  if (isEquation(row) && eqiters[row] != equations.end() &&
-      eqiters[row]->first != rowsize[row]) {
+  if (eqiters[row] != equations.end() && eqiters[row]->first != rowsize[row]) {
     // if that is the case reinsert it into the equation set that is ordered
     // by sparsity
     equations.erase(eqiters[row]);
@@ -5803,7 +5803,7 @@ HPresolve::Result HPresolve::removeDoubletonEquations(
     HighsInt eqrow = eq->second;
     assert(!rowDeleted[eqrow]);
     assert(eq->first == rowsize[eqrow]);
-    assert(isEquation(eqrow));
+    assert(isEquation(eqrow) || std::isnan(model->row_lower_[eqrow]));
     if (rowsize[eqrow] > 2) return Result::kOk;
     // rowPresolve may erase or re-key the entry of eqrow (e.g. removeFixedCol
     // calls reinsertEquation), so continue from a copy of its key
