@@ -2062,6 +2062,18 @@ class HighsNodeLp {
   void addDuals() {
     double* y = tau.a.data();
     for (int p = 0; p < na; p++) y[p] = d[bv[p]];
+    solveDuals(y);
+    for (int p = 0; p < na; p++) {
+      const double v = y[p];
+      y[p] = 0;
+      if (v == 0) continue;
+      const int i = rowOf[p];
+      d[n + i] -= v;
+      for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * v;
+    }
+  }
+  // B' y = c for a cost of each active position, which y holds at first
+  void solveDuals(double* y) const {
     for (int e = (int)er.size() - 1; e >= 0; e--) {
       double s = y[er[e]];
       for (int q = es[e]; q < es[e + 1]; q++) s -= ev[q] * y[ei[q]];
@@ -2082,14 +2094,6 @@ class HighsNodeLp {
       const double v = y[t];
       if (v != 0)
         for (int e = lrs[t]; e < lrs[t + 1]; e++) y[lri[e]] -= lrv[e] * v;
-    }
-    for (int p = 0; p < na; p++) {
-      const double v = y[p];
-      y[p] = 0;
-      if (v == 0) continue;
-      const int i = rowOf[p];
-      d[n + i] -= v;
-      for (int q = rs[i]; q < rs[i + 1]; q++) d[ri[q]] -= rv[q] * v;
     }
   }
   // ------------------------------------------------- weights from scratch
@@ -2850,6 +2854,7 @@ class HighsNodeLp {
         }
         if (slope > ptb[r] + room) {
           its++;
+          cutRow = r;
           ray.assign(m, 0.0);
           const int leaving = bv[r];
           rayUnit = leaving < n ? scol[leaving] : 1.0 / srow[leaving - n];
@@ -2915,6 +2920,7 @@ class HighsNodeLp {
           its++;
           cutRow = r;
           output(true, off ? 0.0 : thd);
+          if (off || thd == 0) cutRow = -1;
           rho.clear();
           return kCut;
         }
@@ -3165,7 +3171,8 @@ class HighsNodeLp {
     return true;
   }
 
-  int cutRow = 0;
+  int cutRow = 0;  // of a cutoff or a ray: the basic variable whose reduced
+                   // cost isn't zero, or -1
   double rayUnit = 1;       // times ray: the multiplier of the infeasible basic
                             // variable is one, without scaling
   std::vector<double> ray;  // weights w of the rows with w'Ax <= max w'r
@@ -3182,6 +3189,21 @@ class HighsNodeLp {
           rho.a[rho.ix[k]] * srow[i] * (v < n ? scol[v] : 1.0 / srow[v - n]));
     }
     rho.clear();
+  }
+  // The change of the row multipliers that lowers the reduced cost of each
+  // basic variable v by reduction(v, place), where place is its position. All
+  // values are without scaling. The reduced cost of a slack is minus the
+  // multiplier of its row. out(row, value) gets the change
+  template <class R, class F>
+  void correctDuals(R&& reduction, F&& out) {
+    double* y = tau.a.data();
+    for (int p = 0; p < na; p++) y[p] = reduction(bv[p], p) * scol[bv[p]];
+    solveDuals(y);
+    for (int p = 0; p < na; p++) {
+      const int i = rowOf[p];
+      out(i, y[p] * srow[i]);
+      y[p] = 0;
+    }
   }
   // Whether a double holds all values and reduced costs. If each of some free
   // columns is a large multiple of another one, then they can grow beyond that,

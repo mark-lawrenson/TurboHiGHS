@@ -82,6 +82,8 @@ struct NodeLpHook {
   static constexpr double kSecondEndless = 1e-12;
   static constexpr double kSecondDual = 1e-11;
   static constexpr HighsInt kSecondIteration = 500;
+  // The part of the last dual step that a refined cutoff does without
+  static constexpr double kShorterStep = 1e-7;
 
   NodeLpHook() {
     K.maxup = kMaxUpdate;
@@ -124,7 +126,10 @@ struct NodeLpHook {
   bool drifted() const;
   static void setFlags(const HighsBasis& basis, std::vector<uint8_t>& flags);
   void setClaimedBasis(HighsBasis& basis) const;
-  Certificate certify(const Highs& highs, int status, bool branching);
+  // If taken is true, K does not stand at the basis of the result
+  Certificate certify(const Highs& highs, int status, bool branching,
+                      bool taken);
+  HighsLpProof refinedProof(const HighsLp& lp, int status);
 
   // certify takes columns and rows in blocks of this many. In a block, terms
   // and tests are worked out side by side, in loops without branches that the
@@ -307,6 +312,83 @@ inline bool NodeLpHook::testRoundedRows(const HighsLp& lp,
                   upper.data(), at_bound);
 }
 
+// The proof of certify again, after steps of iterative refinement. A column
+// that lacks a bound needs a reduced cost whose sign is sure, and that of a
+// basic one is zero for the exact multipliers. So these are worked out in
+// extended precision until the basic columns miss zero by no more than an error
+// of the second order.
+//
+// The multipliers of a cutoff are those of the step that takes the reduced cost
+// of the entering column to zero. A slightly shorter step leaves it the right
+// sign, and so it does for the columns that tie with it
+inline HighsLpProof NodeLpHook::refinedProof(const HighsLp& lp,
+                                             const int status) {
+  const HighsInt n = lp.num_col_;
+  const HighsInt m = lp.num_row_;
+  const HighsSparseMatrix& a = lp.a_matrix_;
+  const bool infeasible = status == nodelp::kInfeas;
+  // Only this basic variable has a reduced cost
+  const int leaving = status == nodelp::kOpt ? -1 : K.cutRow;
+  double shortened = status == nodelp::kCut ? kShorterStep : 0;
+  std::vector<double> y = y_;
+  std::vector<double> rest(m, 0.0);
+  if (leaving >= K.CAP) {
+    y[leaving - K.CAP] *= 1 - shortened;
+    shortened = 0;
+  }
+  bool done = false;
+  auto reducedCost = [&](const HighsInt j) {
+    if (j >= n) {
+      if (y[j - n] != 0) done = false;
+      return -y[j - n] - rest[j - n];
+    }
+    HighsCDouble dj = infeasible ? 0.0 : lp.col_cost_[j];
+    double spread = std::fabs(static_cast<double>(dj));
+    for (HighsInt el = a.start_[j]; el < a.start_[j + 1]; el++) {
+      const HighsCDouble aij = a.value_[el];
+      const HighsInt i = a.index_[el];
+      dj -= aij * y[i];
+      dj -= aij * rest[i];
+      spread += std::fabs(a.value_[el] * y[i]);
+    }
+    const double value = static_cast<double>(dj);
+    if ((lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf) &&
+        !(std::fabs(value) <= HighsLpProofSum::kSecondOrder *
+                                  HighsLpProofSum::reducedCostError(
+                                      a.start_[j + 1] - a.start_[j], spread)))
+      done = false;
+    return value;
+  };
+  for (int step = 0; step < 4; step++) {
+    done = true;
+    std::vector<double> change(m, 0.0);
+    K.correctDuals(
+        [&](const HighsInt j, const int place) {
+          if (place != leaving) return reducedCost(j);
+          return shortened == 0 ? 0 : shortened * reducedCost(j);
+        },
+        [&](const HighsInt i, const double value) { change[i] = value; });
+    if (done && shortened == 0) break;
+    shortened = 0;
+    for (HighsInt i = 0; i < m; i++) {
+      const HighsCDouble sum = HighsCDouble(y[i]) + rest[i] + change[i];
+      y[i] = static_cast<double>(sum);
+      rest[i] = static_cast<double>(sum - y[i]);
+    }
+  }
+  std::vector<double> size(n, 0.0);
+  if (!infeasible)
+    for (HighsInt j = 0; j < n; j++)
+      if (lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf)
+        size[j] = std::fabs(K.ox[j]);
+  return proveLp<HighsCDouble>(lp, std::move(y),
+                               infeasible ? nullptr : lp.col_cost_.data(),
+                               moves.data() + n,
+                               {lp.col_lower_.data(), lp.col_upper_.data(),
+                                moves.data(), moves.data(), size.data()},
+                               std::move(rest));
+}
+
 // Checks the claim of the kernel against the LP of the Highs instance. Uses of
 // the kernel: its column values and row duals, or its ray. Everything else,
 // reduced costs, activities, objective and bound, is recomputed here.
@@ -321,7 +403,8 @@ inline bool NodeLpHook::testRoundedRows(const HighsLp& lp,
 // Written so that a NaN fails: each test is of the form !(value <= limit).
 inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
                                                    const int status,
-                                                   const bool branching) {
+                                                   const bool branching,
+                                                   const bool taken) {
   const HighsLp& lp = highs.model_.lp_;
   const HighsOptions& options = highs.options_;
   const HighsInt n = lp.num_col_;
@@ -457,7 +540,12 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
     dual = row_dual;
   }
   if (!at_sides) return Certificate::kBasis;
-  const HighsLpProof proof = terms.proof();
+  HighsLpProof proof = terms.proof();
+  if (proof.bound == -kHighsInf && !taken) {
+    NODE_LP_STAT(gNodeLpStats.refined++);
+    proof = refinedProof(lp, status);
+    NODE_LP_STAT(gNodeLpStats.refined_ok += proof.bound != -kHighsInf);
+  }
   if (infeasible)
     return provesInfeasible(proof, mip_tolerance) ? Certificate::kOk
                                                   : Certificate::kRay;
@@ -521,7 +609,7 @@ inline bool NodeLpHook::takeAhead(const Highs& highs, HighsTrialsAhead& ahead,
   const int64_t iterations = trial->iterations;
   const int64_t work = trial->work;
   HighsTrialsAhead::give(*trial);
-  if (certify(highs, status, branching) != Certificate::kOk ||
+  if (certify(highs, status, branching, true) != Certificate::kOk ||
       (status == nodelp::kOpt && drifted()))
     return false;
   K.its += iterations;
@@ -655,7 +743,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
     if (status == nodelp::kIter) break;
     NODE_LP_STAT(gNodeLpStats.corrupt(K, status, claim_));
     NODE_LP_STAT(NodeLpStats::Timer certify_timer);
-    certificate = certify(highs, status, branching);
+    certificate = certify(highs, status, branching, false);
     NODE_LP_STAT(gNodeLpStats.certify_ticks += certify_timer.read());
     NODE_LP_STAT(if (gNodeLpStats.injectedNow()) {
       gNodeLpStats.injected_refused += certificate != Certificate::kOk;
