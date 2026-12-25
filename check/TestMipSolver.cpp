@@ -5365,6 +5365,112 @@ TEST_CASE("clique-through-continuous-column", "[highs_test_mip_solver]") {
   check(lp, -2, -1);
 }
 
+TEST_CASE("clique-outlives-scaled-row", "[highs_test_mip_solver]") {
+  // The first row has coefficients of about one for the binary columns and of
+  // 9e7 for a continuous column. Probing found cliques in it, and presolve then
+  // scaled it down by 2^26. After a restart it was removed as redundant, since
+  // no point missed it by more than 1e-6 any more, which is 67 in the row of
+  // the model. The cliques stayed and cut off the optimum
+  auto check = [&](const HighsLp& lp, const HighsInt random_seed,
+                   const double optimum) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("random_seed", random_seed) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-4);
+  };
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+
+  // The optima were computed in rational arithmetic
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {3, 0, -1, -5, 0, -1, -1};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 1.25, 859.25};
+  lp.col_upper_ = {1, 1, 1, 1, 1, 1.250000001, 1720.25};
+  lp.integrality_ = {HighsVarType::kInteger,   HighsVarType::kInteger,
+                     HighsVarType::kInteger,   HighsVarType::kInteger,
+                     HighsVarType::kInteger,   HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-112769926.2613540012, -kHighsInf, 11720265.75,
+                   97611211.5554228956};
+  lp.row_upper_ = {kHighsInf, 46574607.1397576984, kHighsInf,
+                   97611211.5554228956};
+  lp.a_matrix_.start_ = {0, 3, 5, 8, 10, 12, 14, 16};
+  lp.a_matrix_.index_ = {0, 1, 3, 1, 3, 0, 1, 3, 0, 1, 0, 2, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-1.5,      -7000,     -1,   -8370, 93768500, -1,
+                         8000,      0.0000228, -1,   5000,  -0.5,     0.5,
+                         -90215939, 37265000,  9089, 2980};
+  for (HighsInt seed = 0; seed < 3; seed++) check(lp, seed, -1292.7508575);
+
+  // Here it is the second row, and only few seeds lead to the restart
+  lp.num_col_ = 15;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {3.91, 3, 6,     0, -7, -2,    -5, 8.01,
+                  -5,   0, -5.98, 0, -8, -2.12, 6};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -2, -1, 1.25, -2.75, 1};
+  lp.col_upper_ = {1, 1, 1,  1, 1,           1,       1, 1,
+                   1, 1, -1, 0, 1.250000001, 1720.25, 1};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, -112769925.6184968584, -kHighsInf,
+                   11720266.8055555555, 97611212.5554228956};
+  lp.row_upper_ = {-80104328528.4076665333, kHighsInf, 46574411.1397576984,
+                   kHighsInf, 97611212.5554228956};
+  lp.a_matrix_.start_ = {0,  3,  7,  11, 15, 16, 20, 21,
+                         23, 26, 28, 29, 32, 34, 37, 37};
+  lp.a_matrix_.index_ = {0, 2, 4, 1, 2, 3, 4, 0, 1, 2, 4, 1, 2,
+                         3, 4, 0, 0, 1, 2, 4, 3, 2, 3, 0, 1, 2,
+                         2, 3, 4, 0, 1, 3, 1, 2, 0, 3, 4};
+  lp.a_matrix_.value_ = {-0.3333333333,
+                         -8975,
+                         1,
+                         -1.5,
+                         -7419,
+                         1.25,
+                         -1,
+                         0.6666666666,
+                         0.1428571428,
+                         5288,
+                         -1,
+                         0.1111111111,
+                         -8372,
+                         0.5555555555,
+                         93768501.5554,
+                         0.4,
+                         -0.3333333333,
+                         -1,
+                         8456,
+                         0.0000228,
+                         1,
+                         -5484,
+                         0.5555555555,
+                         -2,
+                         -1,
+                         4826,
+                         6622,
+                         -0.6,
+                         -2,
+                         -1,
+                         -0.5,
+                         0.5,
+                         -90215938.9476,
+                         37265396.8969,
+                         -62161238.4158,
+                         9089,
+                         2980};
+  for (HighsInt seed : {0, 191, 196}) check(lp, seed, -2745.76);
+}
+
 TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
   // Presolve merged two columns or two rows whose coefficients differ by less
   // than 1e-9. The merged row missed by that much, a later step divided the

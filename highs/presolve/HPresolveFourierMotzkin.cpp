@@ -345,7 +345,13 @@ HPresolve::Result HPresolve::fourierMotzkin(
       return Result::kPrimalInfeasible;
 
     // check for redundancy
-    isRedundant = upper <= nr.upper + primal_feastol;
+    double tolerance = primal_feastol;
+    for (const auto& parent : {std::make_pair(nr.plusIndex, nr.plusScale),
+                               std::make_pair(nr.minusIndex, nr.minusScale)})
+      if (parent.first >= 0 && rowShrinkage[parent.first] != 1.0)
+        tolerance = std::min(tolerance, redundancyTolerance(parent.first) *
+                                            std::abs(parent.second));
+    isRedundant = upper <= nr.upper + tolerance;
 
     return Result::kOk;
   };
@@ -821,6 +827,10 @@ HPresolve::Result HPresolve::fourierMotzkin(
       HighsInt newModelRow = firstNewRow + k;
       const auto& origin = newRowOrigins[k];
       increaseRowMagnitude(newModelRow, origin.magnitude);
+      if (origin.plusRow >= 0)
+        inheritShrinkage(newModelRow, origin.plusRow, origin.plusScale);
+      if (origin.minusRow >= 0)
+        inheritShrinkage(newModelRow, origin.minusRow, origin.minusScale);
       HighsInt pIdx = findRowIndex(origin.plusRow, plusRows);
       HighsInt mIdx = findRowIndex(origin.minusRow, minusRows);
       inheritAncestry(rowAncestry, newModelRow, origin.plusRow, pIdx, stepIdx,

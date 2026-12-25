@@ -119,6 +119,8 @@ struct HighsMipSolverData {
   // The largest side that each row of the model has had in presolve. Sides can
   // almost cancel, and then only this tells how large their rounding error is
   std::vector<double> rowMagnitude;
+  // How far presolve has scaled each row of the model down, see HPresolve
+  std::vector<double> rowShrinkage;
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;

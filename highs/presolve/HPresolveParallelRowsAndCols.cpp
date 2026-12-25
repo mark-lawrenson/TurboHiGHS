@@ -694,6 +694,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
         if (rowUpperTightened || rowLowerTightened)
           increaseRowMagnitude(parallelRowCand, rowScale * rowMagnitude[i]);
+        inheritShrinkage(parallelRowCand, i, rowScale);
 
         postsolve_stack.duplicateRow(parallelRowCand, rowUpperTightened,
                                      rowLowerTightened, i, rowScale);

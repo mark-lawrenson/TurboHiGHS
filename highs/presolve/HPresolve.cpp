@@ -144,13 +144,17 @@ bool HPresolve::okSetupPresolveDataStructures() {
     // the initial sweep has set the values of the rows that it leaves
     if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
     if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
+    if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
     // after a restart, the rows of the model come first and the cuts follow. the
     // model has fewer rows than before if the LP was refused
     if (mipsolver != nullptr) {
-      const std::vector<double>& previous = mipsolver->mipdata_->rowMagnitude;
-      std::copy_n(previous.begin(),
-                  std::min(previous.size(), rowMagnitude.size()),
-                  rowMagnitude.begin());
+      auto copyPrevious = [](const std::vector<double>& previous,
+                             std::vector<double>& values) {
+        std::copy_n(previous.begin(), std::min(previous.size(), values.size()),
+                    values.begin());
+      };
+      copyPrevious(mipsolver->mipdata_->rowMagnitude, rowMagnitude);
+      copyPrevious(mipsolver->mipdata_->rowShrinkage, rowShrinkage);
     }
     if (!okResize(rowDualLower, model->num_row_, -kHighsInf)) return false;
     if (!okResize(rowDualUpper, model->num_row_, kHighsInf)) return false;
@@ -385,7 +389,7 @@ bool HPresolve::isRedundant(HighsInt row, double sumLower,
   // an empty row has no column left that could satisfy it. it either makes the
   // model infeasible or goes, so allow as much as the test for infeasibility
   const double tolerance =
-      rowsize[row] == 0 ? rowTolerance(row) : primal_feastol;
+      rowsize[row] == 0 ? rowTolerance(row) : redundancyTolerance(row);
   return sumLower >= model->row_lower_[row] - tolerance &&
          sumUpper <= model->row_upper_[row] + tolerance;
 }
@@ -1445,6 +1449,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         assert(!std::isnan(model->row_upper_[newRowIndex[i]]));
         rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
         rowUnit[newRowIndex[i]] = rowUnit[i];
+        rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
         rowDualUpper[newRowIndex[i]] = rowDualUpper[i];
         implRowDualLower[newRowIndex[i]] = implRowDualLower[i];
@@ -1502,6 +1507,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
+  rowShrinkage.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
   rowDualUpper.resize(model->num_row_);
   implRowDualLower.resize(model->num_row_);
@@ -1618,6 +1624,10 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   HighsColumnMerging merging(*model);
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
   merging.mergeModel(*model, rowMagnitude);
+  for (HighsInt row = 0; row != num_row; ++row)
+    if (merging.newRowIndex()[row] != -1)
+      rowShrinkage[merging.newRowIndex()[row]] = rowShrinkage[row];
+  rowShrinkage.resize(model->num_row_);
   merging.addReduction(postsolve_stack);
   rebuildMipData(postsolve_stack, merging.newColIndex(), merging.newRowIndex());
   mipsolver->mipdata_->debugSolution.shrink(merging.newColIndex());
@@ -1826,6 +1836,7 @@ bool HPresolve::addToMatrix(
   // initialise row sizes
   if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
   if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
+  if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
   if (!okResize(rowsize, model->num_row_, HighsInt{0})) return false;
   if (!okResize(rowsizeInteger, model->num_row_, HighsInt{0})) return false;
@@ -2385,6 +2396,7 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
     if (model->row_upper_[i] == kHighsInf) scale = -scale;
 
     scaleStoredRow(i, scale);
+    rowShrinkage[i] = std::min(1.0, rowShrinkage[i] * std::abs(scale));
   }
 
   for (HighsInt i = 0; i < model->num_col_; ++i) {
@@ -5710,11 +5722,13 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     model->row_upper_[newRowIndex[i]] = model->row_upper_[i];
     rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
     if (!rowUnit.empty()) rowUnit[newRowIndex[i]] = rowUnit[i];
+    if (!rowShrinkage.empty()) rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
   }
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
   rowUnit.resize(model->num_row_, 1.0);
+  rowShrinkage.resize(model->num_row_, 1.0);
   model->row_names_.resize(model->num_row_);
 
   for (size_t i = 0; i < Avalue.size(); ++i) {
@@ -5868,6 +5882,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
 
     if (mipsolver->mipdata_->numRestarts != 0) moveCutsToPool(postsolve_stack);
     mipsolver->mipdata_->rowMagnitude = rowMagnitude;
+    mipsolver->mipdata_->rowShrinkage = rowShrinkage;
     // The rounding error of a side can be larger than the feasibility
     // tolerance. The side gets room for all of it then, or the search can cut
     // off a point that fits in the rows of the original model. The tolerance

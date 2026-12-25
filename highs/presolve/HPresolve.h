@@ -61,6 +61,10 @@ class HPresolve {
   // what a value of one in the row was before the row was scaled down to
   // integers, or one. as long as the row is integral, such a scale hides nothing
   std::vector<double> rowUnit;
+  // one, or what is left of a value of one in a row that scaleMIP has scaled
+  // down since the start of the MIP solve, also before a restart. a clique can
+  // follow from a row before that and outlive it, see redundancyTolerance
+  std::vector<double> rowShrinkage;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 
@@ -628,6 +632,23 @@ class HPresolve {
   // rounding error of the sides if that is larger
   double rowTolerance(HighsInt row) const {
     return std::max(primal_feastol, sideError(row));
+  }
+
+  // how far points may miss a row that goes as redundant: the feasibility
+  // tolerance, but not in the scale of a row that was scaled down. 1e-6 there
+  // can be a violation of 100 in the original row. a clique that follows from
+  // the original row would then cut off points that the row no longer does
+  double redundancyTolerance(HighsInt row) const {
+    if (rowShrinkage[row] == 1.0) return primal_feastol;
+    return std::min(primal_feastol, std::max(primal_feastol * rowShrinkage[row],
+                                             sideError(row)));
+  }
+
+  // a row that holds scale times row from takes its place
+  void inheritShrinkage(HighsInt row, HighsInt from, double scale) {
+    if (rowShrinkage[from] != 1.0)
+      rowShrinkage[row] =
+          std::min(rowShrinkage[row], rowShrinkage[from] * std::abs(scale));
   }
 
   // how far the implied bound of a row dual may have the wrong sign if the row
