@@ -10,11 +10,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <new>
 #include <vector>
 
 #include "lp_data/HStruct.h"
 #include "lp_data/HighsLp.h"
 #include "mip/HighsWorkClock.h"
+#include "parallel/HighsCacheAlign.h"
 #include "util/HighsUtils.h"
 
 // What the boxes are taken from: the presolved model, which may carry cuts as
@@ -25,6 +27,9 @@ struct HighsBoxModel {
   HighsBasis basis;
   std::vector<HighsInt> ARstart, ARindex;
   std::vector<double> ARvalue;
+  // The columns with a cost, which are the entries of the objective row
+  std::vector<HighsInt> costIndex;
+  std::vector<double> costValue;
   double feastol;
 
   HighsBoxModel(HighsLp lp_, HighsBasis basis_, double feastol)
@@ -38,6 +43,13 @@ struct HighsBoxModel {
     highsSparseTranspose(lp.num_row_, lp.num_col_, lp.a_matrix_.start_,
                          lp.a_matrix_.index_, lp.a_matrix_.value_, ARstart,
                          ARindex, ARvalue);
+    costIndex.clear();
+    costValue.clear();
+    for (HighsInt c = 0; c != lp.num_col_; ++c) {
+      if (lp.col_cost_[c] == 0.0) continue;
+      costIndex.push_back(c);
+      costValue.push_back(lp.col_cost_[c]);
+    }
   }
 };
 
@@ -60,15 +72,12 @@ class HighsBox {
              double objLimit) {
     numRow_ = model_.num_row_;
     rowmap_.assign(numRow_ + 1, -1);
-    queued_.assign(numRow_ + 1, 0);
     queue_.clear();
-    touchedRow_.assign(numRow_ + 1, 0);
     touched_.clear();
     baseLower_ = lower;
     baseUpper_ = upper;
     lower_ = lower;
     upper_ = upper;
-    objLimit_ = objLimit;
     base_.assign(numRow_ + 1, Activity());
     for (HighsInt c = 0; c != model_.num_col_; ++c) {
       for (HighsInt p = model_.a_matrix_.start_[c];
@@ -80,12 +89,25 @@ class HighsBox {
     }
     HighsWorkClock::add(HighsWorkClock::kBoxEntry,
                         model_.a_matrix_.numNz() + model_.num_col_);
-    act_ = base_;
+    if (numRow_ >= rowCapacity_) {
+      row_ = highs::cache_aligned::make_unique_array<Row>(numRow_ + 1);
+      rowCapacity_ = numRow_ + 1;
+    }
+    for (HighsInt r = 0; r != numRow_; ++r)
+      new (&row_[r])
+          Row(base_[r], model_.row_lower_[r], model_.row_upper_[r],
+              data_.ARstart[r], data_.ARstart[r + 1] - data_.ARstart[r]);
+    new (&row_[numRow_]) Row(base_[numRow_], -kHighsInf, objLimit, 0,
+                             static_cast<HighsInt>(data_.costIndex.size()));
     trail_.clear();
     infeasible_ = false;
     numFree_ = 0;
-    for (HighsInt c = 0; c != model_.num_col_; ++c)
+    fixed_.resize(model_.num_col_);
+    for (HighsInt c = 0; c != model_.num_col_; ++c) {
+      fixed_[c] = lower_[c] == upper_[c];
       numFree_ += isInteger(c) && !isFixed(c);
+    }
+    baseFixed_ = fixed_;
     for (HighsInt r = 0; r <= numRow_; ++r) queueRow(r);
     return settleBase();
   }
@@ -100,13 +122,19 @@ class HighsBox {
 
   // Takes back all fixings
   void clear() {
-    for (const Change& change : trail_) {
-      lower_[change.col] = baseLower_[change.col];
-      upper_[change.col] = baseUpper_[change.col];
+    if (isLong(trail_.size(), lower_.size())) {
+      lower_ = baseLower_;
+      upper_ = baseUpper_;
+      fixed_ = baseFixed_;
+    } else {
+      for (const Change& change : trail_) {
+        lower_[change.col] = baseLower_[change.col];
+        upper_[change.col] = baseUpper_[change.col];
+        fixed_[change.col] = baseFixed_[change.col];
+      }
     }
     trail_.clear();
-    for (HighsInt r : touched_) act_[r] = base_[r];
-    clearTouched();
+    forTouched([&](HighsInt r) { row_[r].act = base_[r]; });
     numFree_ = baseFree_;
     infeasible_ = false;
   }
@@ -130,7 +158,7 @@ class HighsBox {
     while (trail_.size() > mark) {
       const Change change = trail_.back();
       trail_.pop_back();
-      setBounds(change.col, change.lower, change.upper);
+      setBounds<false>(change.col, change.lower, change.upper);
     }
     infeasible_ = false;
   }
@@ -155,7 +183,7 @@ class HighsBox {
 
   // Points of interest cost at most this from now on
   void setObjLimit(double objLimit) {
-    objLimit_ = objLimit;
+    row_[numRow_].upper = objLimit;
     queueRow(numRow_);
   }
 
@@ -165,7 +193,7 @@ class HighsBox {
   // objective is the row after the last one
   HighsInt conflictRow() const { return conflictRow_; }
 
-  bool isFixed(HighsInt col) const { return lower_[col] == upper_[col]; }
+  bool isFixed(HighsInt col) const { return fixed_[col]; }
   bool isInteger(HighsInt col) const {
     return model_.integrality_[col] == HighsVarType::kInteger;
   }
@@ -206,13 +234,13 @@ class HighsBox {
     int64_t work = 0;
     HighsInt numKept = 0;
     for (HighsInt r : rows_) {
-      const Activity& act = act_[r];
+      const Activity& act = row_[r].act;
       const bool lowerBinds =
           model_.row_lower_[r] != -kHighsInf &&
-          (act.minInf > 0 || act.min < model_.row_lower_[r] - 1e-9);
+          (act.inf[0] > 0 || act.sum[0] < model_.row_lower_[r] - 1e-9);
       const bool upperBinds =
           model_.row_upper_[r] != kHighsInf &&
-          (act.maxInf > 0 || act.max > model_.row_upper_[r] + 1e-9);
+          (act.inf[1] > 0 || act.sum[1] > model_.row_upper_[r] + 1e-9);
       if (!lowerBinds && !upperBinds) continue;
       double fixed = 0.0;
       for (HighsInt e = data_.ARstart[r]; e != data_.ARstart[r + 1]; ++e)
@@ -264,30 +292,65 @@ class HighsBox {
   }
 
  private:
-  // The least and the largest activity of a row, each as a finite part and
-  // the number of infinite terms, and the largest |a| (upper - lower) of a
+  // The least (0) and the largest (1) activity of a row, each as a finite part
+  // and the number of infinite terms, and the largest |a| (upper - lower) of a
   // column in it, or more: a row with more room than that tightens nothing.
   struct Activity {
-    double min = 0.0, max = 0.0, capacity = 0.0;
-    HighsInt minInf = 0, maxInf = 0;
+    double sum[2] = {0.0, 0.0};
+    double capacity = 0.0;
+    HighsInt inf[2] = {0, 0};
     void add(double a, double lower, double upper) {
-      const double atMin = a > 0 ? lower : upper;
-      const double atMax = a > 0 ? upper : lower;
-      if (std::fabs(atMin) == kHighsInf)
-        ++minInf;
-      else
-        min += a * atMin;
-      if (std::fabs(atMax) == kHighsInf)
-        ++maxInf;
-      else
-        max += a * atMax;
+      const double at[2] = {a > 0 ? lower : upper, a > 0 ? upper : lower};
+      for (int side = 0; side != 2; ++side) {
+        if (std::fabs(at[side]) == kHighsInf)
+          ++inf[side];
+        else
+          sum[side] += a * at[side];
+      }
       capacity = std::max(capacity, std::fabs(a) * (upper - lower));
     }
   };
+  // All that a change of a bound reads and writes in a row. A box of a large
+  // model touches its rows in random order, and nearly each of them is a cache
+  // miss, so this has a cache line to itself.
+  struct alignas(64) Row {
+    Activity act;
+    double lower, upper;
+    HighsInt start, len;  // of the entries
+    bool queued = false;
+    bool touched = false;
+    Row(const Activity& act, double lower, double upper, HighsInt start,
+        HighsInt len)
+        : act(act), lower(lower), upper(upper), start(start), len(len) {}
+  };
+  static_assert(sizeof(Row) == 64 || sizeof(HighsInt) != 4,
+                "a row fills one cache line");
   struct Change {
     HighsInt col;
     double lower, upper;
   };
+
+  // Whether a list of changed columns or rows, which is in random order, is so
+  // long that it takes less time to go through all of them in order
+  static bool isLong(size_t list, size_t all) { return list > all / 8; }
+
+  // Calls f(row) for each touched row, and then no row is touched
+  template <class F>
+  void forTouched(F&& f) {
+    if (isLong(touched_.size(), numRow_)) {
+      for (HighsInt r = 0; r <= numRow_; ++r) {
+        if (!row_[r].touched) continue;
+        f(r);
+        row_[r].touched = false;
+      }
+    } else {
+      for (HighsInt r : touched_) {
+        f(r);
+        row_[r].touched = false;
+      }
+    }
+    touched_.clear();
+  }
 
   // What holds for the bounds alone holds for every box in them
   bool settleBase() {
@@ -295,99 +358,86 @@ class HighsBox {
     if (infeasible_) return false;
     baseLower_ = lower_;
     baseUpper_ = upper_;
-    base_ = act_;
-    baseFree_ = numFree_;
+    baseFixed_ = fixed_;
     trail_.clear();
-    clearTouched();
+    forTouched([&](HighsInt r) { base_[r] = row_[r].act; });
+    baseFree_ = numFree_;
     return true;
   }
 
-  double rowLower(HighsInt r) const {
-    return r == numRow_ ? -kHighsInf : model_.row_lower_[r];
+  const HighsInt* rowIndex(HighsInt r) const {
+    return r == numRow_ ? data_.costIndex.data() : data_.ARindex.data();
   }
-  double rowUpper(HighsInt r) const {
-    return r == numRow_ ? objLimit_ : model_.row_upper_[r];
+  const double* rowValue(HighsInt r) const {
+    return r == numRow_ ? data_.costValue.data() : data_.ARvalue.data();
   }
 
   void queueRow(HighsInt r) {
-    if (queued_[r]) return;
-    const Activity& act = act_[r];
+    Row& row = row_[r];
+    if (row.queued) return;
+    const Activity& act = row.act;
     const bool up =
-        rowUpper(r) != kHighsInf && act.minInf <= 1 &&
-        (act.minInf == 1 || rowUpper(r) - act.min < act.capacity - feastol_);
+        row.upper != kHighsInf && act.inf[0] <= 1 &&
+        (act.inf[0] == 1 || row.upper - act.sum[0] < act.capacity - feastol_);
     const bool low =
-        rowLower(r) != -kHighsInf && act.maxInf <= 1 &&
-        (act.maxInf == 1 || act.max - rowLower(r) < act.capacity - feastol_);
+        row.lower != -kHighsInf && act.inf[1] <= 1 &&
+        (act.inf[1] == 1 || act.sum[1] - row.lower < act.capacity - feastol_);
     if (!up && !low) return;
-    queued_[r] = 1;
+    row.queued = true;
     queue_.push_back(r);
   }
 
   void touch(HighsInt r) {
-    if (touchedRow_[r]) return;
-    touchedRow_[r] = 1;
+    if (row_[r].touched) return;
+    row_[r].touched = true;
     touched_.push_back(r);
   }
 
-  void clearTouched() {
-    for (HighsInt r : touched_) touchedRow_[r] = 0;
-    touched_.clear();
-  }
-
-  static void shift(double& sum, HighsInt& inf, double a, double from,
-                    double to) {
+  static void shift(Activity& act, int side, double a, double from, double to) {
     if (std::fabs(from) == kHighsInf)
-      --inf;
+      --act.inf[side];
     else
-      sum -= a * from;
+      act.sum[side] -= a * from;
     if (std::fabs(to) == kHighsInf)
-      ++inf;
+      ++act.inf[side];
     else
-      sum += a * to;
+      act.sum[side] += a * to;
   }
 
-  void moveRow(HighsInt r, double a, HighsInt col, double lower, double upper) {
-    touch(r);
-    Activity& act = act_[r];
-    if (lower < lower_[col] || upper > upper_[col])
-      act.capacity = std::max(act.capacity, std::fabs(a) * (upper - lower));
-    if (lower != lower_[col]) {
-      if (a > 0)
-        shift(act.min, act.minInf, a, lower_[col], lower);
-      else
-        shift(act.max, act.maxInf, a, lower_[col], lower);
-    }
-    if (upper != upper_[col]) {
-      if (a > 0)
-        shift(act.max, act.maxInf, a, upper_[col], upper);
-      else
-        shift(act.min, act.minInf, a, upper_[col], upper);
-    }
-  }
-
+  // Sets the bounds of the column, and queues its rows if Queue is true
+  template <bool Queue>
   void setBounds(HighsInt col, double lower, double upper) {
+    const double oldLower = lower_[col], oldUpper = upper_[col];
+    const bool wider = lower < oldLower || upper > oldUpper;
+    const auto moveRow = [&](HighsInt r, double a) {
+      touch(r);
+      Activity& act = row_[r].act;
+      if (wider)
+        act.capacity = std::max(act.capacity, std::fabs(a) * (upper - lower));
+      const int negative = !(a > 0);
+      if (lower != oldLower) shift(act, negative, a, oldLower, lower);
+      if (upper != oldUpper) shift(act, 1 - negative, a, oldUpper, upper);
+      if (Queue) queueRow(r);
+    };
     const HighsInt start = model_.a_matrix_.start_[col];
     const HighsInt end = model_.a_matrix_.start_[col + 1];
-    for (HighsInt p = start; p != end; ++p)
-      moveRow(model_.a_matrix_.index_[p], model_.a_matrix_.value_[p], col,
-              lower, upper);
-    if (model_.col_cost_[col] != 0.0)
-      moveRow(numRow_, model_.col_cost_[col], col, lower, upper);
+    const HighsInt* index = model_.a_matrix_.index_.data();
+    const double* value = model_.a_matrix_.value_.data();
+    for (HighsInt p = start; p != end; ++p) moveRow(index[p], value[p]);
+    if (model_.col_cost_[col] != 0.0) moveRow(numRow_, model_.col_cost_[col]);
+    const bool fixed = lower == upper;
     if (isInteger(col))
-      numFree_ += static_cast<HighsInt>(isFixed(col)) -
-                  static_cast<HighsInt>(lower == upper);
+      numFree_ +=
+          static_cast<HighsInt>(isFixed(col)) - static_cast<HighsInt>(fixed);
     lower_[col] = lower;
     upper_[col] = upper;
+    fixed_[col] = fixed;
     HighsWorkClock::add(HighsWorkClock::kBoxEntry, (end - start + 4) / 2);
   }
 
   void tighten(HighsInt col, double lower, double upper) {
     trail_.push_back({col, lower_[col], upper_[col]});
-    setBounds(col, lower, upper);
-    for (HighsInt p = model_.a_matrix_.start_[col];
-         p != model_.a_matrix_.start_[col + 1]; ++p)
-      queueRow(model_.a_matrix_.index_[p]);
-    if (model_.col_cost_[col] != 0.0) queueRow(numRow_);
+    setBounds<true>(col, lower, upper);
   }
 
   // Takes a bound that a row implies, if it is worth taking
@@ -428,63 +478,58 @@ class HighsBox {
   }
 
   void propagateRow(HighsInt r) {
-    const HighsInt* index;
-    const double* value;
-    HighsInt len;
-    if (r == numRow_) {
-      index = nullptr;
-      value = model_.col_cost_.data();
-      len = model_.num_col_;
-    } else {
-      index = data_.ARindex.data() + data_.ARstart[r];
-      value = data_.ARvalue.data() + data_.ARstart[r];
-      len = data_.ARstart[r + 1] - data_.ARstart[r];
-    }
-    const Activity act = act_[r];
-    const double tol = feastol_ * std::max(1.0, std::fabs(act.min));
-    const bool up = rowUpper(r) != kHighsInf && act.minInf <= 1;
-    const bool low = rowLower(r) != -kHighsInf && act.maxInf <= 1;
-    if ((up && act.minInf == 0 && act.min > rowUpper(r) + tol) ||
-        (low && act.maxInf == 0 && act.max < rowLower(r) - tol)) {
+    const HighsInt* index = rowIndex(r) + row_[r].start;
+    const double* value = rowValue(r) + row_[r].start;
+    const HighsInt len = row_[r].len;
+    // implied() moves the row, but what the row says now holds for all of it
+    const Activity act = row_[r].act;
+    const double rowLower = row_[r].lower, rowUpper = row_[r].upper;
+    const double tol = feastol_ * std::max(1.0, std::fabs(act.sum[0]));
+    const bool up = rowUpper != kHighsInf && act.inf[0] <= 1;
+    const bool low = rowLower != -kHighsInf && act.inf[1] <= 1;
+    if ((up && act.inf[0] == 0 && act.sum[0] > rowUpper + tol) ||
+        (low && act.inf[1] == 0 && act.sum[1] < rowLower - tol)) {
       infeasible_ = true;
       return;
     }
     double capacity = 0.0;
     for (HighsInt e = 0; e != len; ++e) {
+      const HighsInt c = index[e];
+      if (isFixed(c)) continue;
       const double a = value[e];
       if (a == 0.0) continue;
-      const HighsInt c = index ? index[e] : e;
-      if (lower_[c] == upper_[c]) continue;
       if (up) {
         // the least that the others can add
         const double at = a > 0 ? lower_[c] : upper_[c];
         const bool alone = std::fabs(at) == kHighsInf;
-        if (act.minInf == (alone ? 1 : 0)) {
-          const double rest = alone ? act.min : act.min - a * at;
-          implied(c, (rowUpper(r) - rest) / a, a > 0);
+        if (act.inf[0] == (alone ? 1 : 0)) {
+          const double rest = alone ? act.sum[0] : act.sum[0] - a * at;
+          implied(c, (rowUpper - rest) / a, a > 0);
           if (infeasible_) return;
         }
       }
-      if (low && lower_[c] != upper_[c]) {
+      if (low && !isFixed(c)) {
         const double at = a > 0 ? upper_[c] : lower_[c];
         const bool alone = std::fabs(at) == kHighsInf;
-        if (act.maxInf == (alone ? 1 : 0)) {
-          const double rest = alone ? act.max : act.max - a * at;
-          implied(c, (rowLower(r) - rest) / a, a < 0);
+        if (act.inf[1] == (alone ? 1 : 0)) {
+          const double rest = alone ? act.sum[1] : act.sum[1] - a * at;
+          implied(c, (rowLower - rest) / a, a < 0);
           if (infeasible_) return;
         }
       }
       capacity = std::max(capacity, std::fabs(a) * (upper_[c] - lower_[c]));
     }
     touch(r);
-    act_[r].capacity = capacity;
-    HighsWorkClock::add(HighsWorkClock::kBoxEntry, len + 4);
+    row_[r].act.capacity = capacity;
+    // The objective counts as if it had an entry for every column
+    HighsWorkClock::add(HighsWorkClock::kBoxEntry,
+                        (r == numRow_ ? model_.num_col_ : len) + 4);
   }
 
   void propagate() {
     for (size_t q = 0; q != queue_.size(); ++q) {
       const HighsInt r = queue_[q];
-      queued_[r] = 0;
+      row_[r].queued = false;
       if (infeasible_) continue;
       propagateRow(r);
       if (infeasible_) conflictRow_ = r;
@@ -497,16 +542,18 @@ class HighsBox {
   const HighsLp& model_;
   const double feastol_;
   HighsInt numRow_ = 0;  // the objective is row numRow_
-  double objLimit_ = kHighsInf;
   bool infeasible_ = false;
   HighsInt conflictRow_ = 0;
   const std::atomic<bool>* stop_ = nullptr;
   HighsInt numFree_ = 0, baseFree_ = 0;
   std::vector<double> baseLower_, baseUpper_, lower_, upper_;
-  std::vector<Activity> base_, act_;
+  // Whether the bounds of a column are equal
+  std::vector<uint8_t> baseFixed_, fixed_;
+  std::vector<Activity> base_;
+  HighsInt rowCapacity_ = 0;
+  highs::cache_aligned::unique_ptr<Row[]> row_;
   std::vector<Change> trail_;
   std::vector<HighsInt> rows_, rowmap_, queue_, touched_;
-  std::vector<uint8_t> queued_, touchedRow_;
 };
 
 #endif
