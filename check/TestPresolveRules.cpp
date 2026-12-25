@@ -2018,6 +2018,60 @@ TEST_CASE("test-transform-column-inherited-clique-table",
   HighsTaskExecutor::shutdown(true);
 }
 
+TEST_CASE("test-transform-column-underflow", "[highs_test_presolve_rules]") {
+  // x0 is replaced by x0 = 1e-30 z. In the first row its coefficient of 1e-300
+  // becomes zero as a double, so the row must lose it. Presolve counted it
+  // among the nonzeros, and did not store it
+  //   1e-300 x0 + x1 <= 4
+  //          x0 + x1 >= 1
+  //   x1 binary
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1.0, 1.0};
+  lp.col_lower_ = {-kHighsInf, 0.0};
+  lp.col_upper_ = {kHighsInf, 1.0};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, 1.0};
+  lp.row_upper_ = {4.0, kHighsInf};
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 2;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1e-300, 1.0, 1.0, 1.0};
+
+  highs::parallel::initialize_scheduler(1);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsProfiling profiling;
+
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.timer_.start();
+  profiling.initialize(mipsolver.timer_, true, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->init();
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  presolve::HighsPostsolveStack& postsolve_stack =
+      mipsolver.mipdata_->postSolveStack;
+
+  presolve::HPresolve presolve;
+  presolve.setInput(mipsolver, -1);
+  REQUIRE(presolve.okSetupPresolveDataStructures());
+  REQUIRE(presolve.numNonzeros() == 4);
+  presolve.presolveTestTransformColumn(postsolve_stack, 0, 1e-30, 0.0);
+  REQUIRE(presolve.numNonzeros() == 3);
+
+  HighsTaskExecutor::shutdown(true);
+}
+
 TEST_CASE("test-probing-inherited-clique-table",
           "[highs_test_presolve_rules]") {
   // see issue #3707: a sub-MIP starts with the clique table of its parent.

@@ -3933,3 +3933,61 @@ TEST_CASE("equations-beyond-largest-double", "[highs_test_presolve]") {
   REQUIRE(h.run() != HighsStatus::kError);
   REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
 }
+
+TEST_CASE("coefficient-underflow", "[highs_test_presolve]") {
+  // min -y,  x_0 = z_0 + z_1,  x_k = 1e14 x_(k-1)  for k = 1, ..., 24,
+  // 6 y + 6 z_0 - x_24 <= -16,  y + 2 z_0 <= 0.25,  y in [0, 1]
+  // Substituting one x after the other leads to a coefficient of 1e-336 for
+  // x_24, which is zero as a double. Presolve counted it among the nonzeros of
+  // its row and column, but did not store it, and HiGHS aborted. The optimum is
+  // -0.25, with x_24 = 17.5 and z of 2e-335. If y is integer, it is 0
+  const HighsInt num_x = 25;
+  const HighsInt num_col = 3 + num_x;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_x + 2;
+  lp.col_cost_.assign(num_col, 0);
+  lp.col_cost_[0] = -1;
+  lp.col_lower_.assign(num_col, -kHighsInf);
+  lp.col_upper_.assign(num_col, kHighsInf);
+  for (HighsInt col = 0; col != 3; ++col) {
+    lp.col_lower_[col] = 0;
+    lp.col_upper_[col] = col == 1 ? 10 : 1;
+  }
+  lp.row_lower_.assign(lp.num_row_, 0);
+  lp.row_upper_.assign(lp.num_row_, 0);
+  lp.row_lower_[num_x] = lp.row_lower_[num_x + 1] = -kHighsInf;
+  lp.row_upper_[num_x] = -16;
+  lp.row_upper_[num_x + 1] = 0.25;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {1, 2, 3};
+  lp.a_matrix_.value_ = {-1, -1, 1};
+  auto addRow = [&](const std::vector<HighsInt>& index,
+                    const std::vector<double>& value) {
+    HighsSparseMatrix& a = lp.a_matrix_;
+    a.index_.insert(a.index_.end(), index.begin(), index.end());
+    a.value_.insert(a.value_.end(), value.begin(), value.end());
+    a.start_.push_back(a.index_.size());
+  };
+  for (HighsInt k = 1; k != num_x; ++k) addRow({2 + k, 3 + k}, {-1e14, 1});
+  addRow({0, 1, 2 + num_x}, {6, 6, -1});
+  addRow({0, 1}, {1, 2});
+  for (const bool mip : {false, true}) {
+    if (mip) {
+      lp.integrality_.assign(num_col, HighsVarType::kContinuous);
+      lp.integrality_[0] = HighsVarType::kInteger;
+    }
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                        (mip ? 0 : -0.25)) < 1e-6);
+      h.resetThreadScheduler(true);
+    }
+  }
+}

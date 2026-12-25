@@ -1536,8 +1536,11 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
 
   if (pos == -1) {
     // the product of two small coefficients can be negligible as well. an LP
-    // keeps it as before
-    if (mipsolver != nullptr && isCancelled(val, row, col, error)) {
+    // keeps it as before, unless it is zero. a stored coefficient is never
+    // zero: zero marks a free position, and the sizes of rows and columns count
+    // the others
+    if (val == 0.0 ||
+        (mipsolver != nullptr && isCancelled(val, row, col, error))) {
       relaxRowForTerm(row, col, val, error);
       return;
     }
@@ -2490,12 +2493,11 @@ HPresolve::Result HPresolve::transformColumn(
   model->offset_ += model->col_cost_[col] * constant;
   model->col_cost_[col] *= scale;
 
-  for (HighsInt coliter = colhead[col]; coliter != -1;
-       coliter = Anext[coliter]) {
-    double val = Avalue[coliter];
-    Avalue[coliter] *= scale;
-    Aerror[coliter] *= std::abs(scale);
-    HighsInt row = Arow[coliter];
+  for (HighsInt coliter = colhead[col]; coliter != -1;) {
+    const HighsInt pos = coliter;
+    coliter = Anext[pos];
+    double val = Avalue[pos];
+    HighsInt row = Arow[pos];
     double rowConstant = val * constant;
     increaseRowMagnitude(row, model->row_lower_[row]);
     increaseRowMagnitude(row, model->row_upper_[row]);
@@ -2504,6 +2506,13 @@ HPresolve::Result HPresolve::transformColumn(
       model->row_lower_[row] -= rowConstant;
     if (model->row_upper_[row] != kHighsInf)
       model->row_upper_[row] -= rowConstant;
+    // the product can underflow, and a stored coefficient is never zero
+    if (val * scale == 0.0) {
+      unlink(pos);
+      continue;
+    }
+    Avalue[pos] *= scale;
+    Aerror[pos] *= std::abs(scale);
   }
 
   // finally, use utility methods for rounding scaled bounds of
