@@ -3133,7 +3133,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   // move the bound of a continuous column of a MIP past a feasible value. the
   // row is removed, so a solution may miss it by a small part of the
   // feasibility tolerance only
-  const double error = rowError / std::abs(val);
+  const double error = sideError(row) / std::abs(val);
   if (mipsolver != nullptr && error > primal_feastol &&
       model->integrality_[col] == HighsVarType::kContinuous) {
     const double room = std::min(error, 0.1 * primal_feastol / std::abs(val));
