@@ -1761,9 +1761,6 @@ bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
   auto errorOf = [&](const NonzeroChange& change) {
     return error + kCoefficientError * std::abs(change.val);
   };
-  for (const NonzeroChange& change : changes)
-    if (!isAccurate(Acol[change.pos], change.val, errorOf(change)))
-      return false;
 
   // shift the side by the coefficients as they will be stored, and round it so
   // that the row does not become tighter
@@ -4335,8 +4332,22 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             std::max(rowMagnitude[row] == 0.0 ? 0.0 : sideError(row),
                      rowTermError);
         if (maxAbsCoefValue <= error) return;
-        if (error > primal_feastol * min(maxAbsCoefValue, 1.0))
-          maxAbsCoefValue += error;
+        // a coefficient that is larger by the error is valid, so with that room
+        // it is as good as an exact one
+        const bool addError =
+            error > primal_feastol * min(maxAbsCoefValue, 1.0);
+        const bool addRowError =
+            !addError &&
+            std::any_of(rowpositions.begin(), rowpositions.end(),
+                        [&](HighsInt pos) {
+                          return std::abs(Avalue[pos]) > maxAbsCoefValue &&
+                                 !isAccurate(
+                                     Acol[pos],
+                                     static_cast<double>(maxAbsCoefValue),
+                                     rowError);
+                        });
+        if (addError || addRowError)
+          maxAbsCoefValue += addError ? error : rowError;
 
         const double newAbsCoef = roundUp(maxAbsCoefValue);
         if (std::fabs(static_cast<double>(maxAbsCoefValue - newAbsCoef)) >
@@ -4364,7 +4375,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             changes.push_back({rowiter, -direction * newAbsCoef, col_lower});
           }
         }
-        replaceNonzeros(row, direction > 0, changes, rowError);
+        replaceNonzeros(row, direction > 0, changes,
+                        addError || addRowError ? 0.0 : rowError);
       };
 
       if (model->row_lower_[row] == -kHighsInf) {

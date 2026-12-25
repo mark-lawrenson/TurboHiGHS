@@ -157,8 +157,9 @@ HPresolve::Result HPresolve::strengthenInequalities(
 
     // bound on the rounding error of maxviolation. a small difference of large
     // values has the error of the large ones
+    const double rowTermError = termError(row);
     const double error =
-        std::max(kHighsTiny * std::max(1.0, magnitude), termError(row));
+        std::max(kHighsTiny * std::max(1.0, magnitude), rowTermError);
     const double smallVal =
         std::max({100 * primal_feastol,
                   primal_feastol * static_cast<double>(maxviolation), error});
@@ -262,6 +263,21 @@ HPresolve::Result HPresolve::strengthenInequalities(
       }
     }
 
+    // coefficients that are larger by the error of the row are valid, so with
+    // that room they are as good as exact ones
+    double rowError =
+        std::max(rowMagnitude[row] == 0.0
+                     ? 0.0
+                     : kHighsTiny * std::max(1.0, magnitude),
+                 rowTermError);
+    if (std::any_of(positions.begin(), positions.end(), [&](HighsInt pos) {
+          return !isAccurate(Acol[pos], static_cast<double>(maxviolation),
+                             rowError);
+        })) {
+      maxviolation += rowError;
+      rowError = 0.0;
+    }
+
     double threshold = static_cast<double>(maxviolation + primal_feastol);
 
     indices.erase(std::remove_if(indices.begin(), indices.end(),
@@ -289,12 +305,7 @@ HPresolve::Result HPresolve::strengthenInequalities(
                                     : model->col_upper_[col]});
     }
 
-    if (replaceNonzeros(
-            row, scale > 0, changes,
-            std::max(rowMagnitude[row] == 0.0
-                         ? 0.0
-                         : kHighsTiny * std::max(1.0, magnitude),
-                     termError(row))))
+    if (replaceNonzeros(row, scale > 0, changes, rowError))
       num_strengthened += indices.size();
   }
 
