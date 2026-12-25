@@ -4627,6 +4627,48 @@ TEST_CASE("implied-bound-with-side-error-before-probing",
   checkOptimumOfPresolve(lp, 3152);
 }
 
+TEST_CASE("strengthened-coefficient-with-side-error",
+          "[highs_test_mip_solver]") {
+  // min 16 b + 10 n + 4 o,  8.528 j <= 3420.228
+  // 12 a + 6 g + 10 h + 10 j <= 9799.5,  6 d - 5 l <= -371,  -9 c = -4680
+  // -9 d + 0.07 f = -322.16,  -0.003 k - 2 m = -312.384
+  // 10 a + 2 d - 8.701 i + 0.713 m = 4981.826,  a - 6 j - 1.448 n <= -1920.604
+  // 0.008 a - 0.04 f + 5 h = -7.632,  12 e + 7 k = 7880,  g + 9 o >= 9.5
+  // 5.185 b + 11 f >= 6548.965,  0.02 b - 10 e >= -5812.72
+  // 4 c + 0.09 l = 2090.89
+  // The optimum is 6198, with g = 1 and o = 1. Presolve strengthens the
+  // coefficients of the second row with the bounds that other rows imply for a
+  // and j. Those have the rounding errors of their rows, and so had the new
+  // coefficients. Later reductions magnified the error until g = 1 was cut off,
+  // and HiGHS ended at 6202 with o = 2
+  HighsLp lp;
+  lp.num_col_ = 15;
+  lp.num_row_ = 14;
+  // a, b, c, d, e, f, g, h, i, j, k, l, m, n, o
+  lp.col_cost_ = {0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 4};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, -3, 0, -3, 0};
+  lp.col_upper_ = {996, 434, 646, 669, 701, 560, 1, 1,
+                   2,   713, 839, 194, 350, -2,  7};
+  lp.integrality_.assign(15, HighsVarType::kContinuous);
+  for (const HighsInt col : {6, 7, 8, 10, 13, 14})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -4680,  -322.16,
+                   -312.384,   4981.826,   -kHighsInf, -7.632, 7880,
+                   9.5,        6548.965,   -5812.72,   2090.89};
+  lp.row_upper_ = {3420.228,  9799.5,    -371,      -4680,  -322.16,
+                   -312.384,  4981.826,  -1920.604, -7.632, 7880,
+                   kHighsInf, kHighsInf, kHighsInf, 2090.89};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 5, 7, 8, 10, 12, 16, 19, 22, 24, 26, 28, 30, 32};
+  lp.a_matrix_.index_ = {9, 0, 6,  7, 9, 3, 11, 2,  3, 5,  10, 12, 0, 3, 8, 12,
+                         0, 9, 13, 0, 5, 7, 4,  10, 6, 14, 1,  5,  1, 4, 2, 11};
+  lp.a_matrix_.value_ = {8.528, 12,   6,      10,    10,    6,   -5,     -9,
+                         -9,    0.07, -0.003, -2,    10,    2,   -8.701, 0.713,
+                         1,     -6,   -1.448, 0.008, -0.04, 5,   12,     7,
+                         1,     9,    5.185,  11,    0.02,  -10, 4,      0.09};
+  checkOptimumOfPresolve(lp, 6198);
+}
+
 TEST_CASE("side-of-presolved-row-needs-room", "[highs_test_mip_solver]") {
   // min 16 w,  -650 a + 0.001 x = -629199.1952,  4 x - y = 3125.2
   // -10 b - 2 y + 3.184 w = -3743.9904,  8 w + 9 c >= 52.67
