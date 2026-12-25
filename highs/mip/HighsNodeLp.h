@@ -2465,7 +2465,7 @@ class HighsNodeLp {
           if (s < 0) return kFail;
         }
         output(false, 0);
-        return kOpt;
+        return finite() ? kOpt : kFail;
       }
       const bool below = xb[r] < lb[r];
       const double bound = below ? lb[r] : ub[r], delta = xb[r] - bound,
@@ -2803,6 +2803,15 @@ class HighsNodeLp {
           rho.a[rho.ix[k]] * srow[i] * (v < n ? scol[v] : 1.0 / srow[v - n]));
     }
     rho.clear();
+  }
+  // Whether a double holds all values and reduced costs. If each of some free
+  // columns is a large multiple of another one, then they can grow beyond that,
+  // and no comparison with a bound shows it
+  bool finite() const {
+    int beyond = 0;
+    for (int j = 0; j < N; j++)
+      beyond |= !(std::fabs(ox[j]) < INF) | !(std::fabs(d[j]) < INF);
+    return beyond == 0;
   }
   // what a MIP reads after a node LP: column values, row activities and row
   // duals (unscaled). NodeLpHook gets the reduced costs from the row duals

@@ -193,6 +193,8 @@ class HighsBoxSearch {
     objective_ = 0.0;
     for (HighsInt c = 0; c != model_.lp.num_col_; ++c)
       objective_ += model_.lp.col_cost_[c] * kernel_->ox[c];
+    // Finite values can have products with the costs that are not
+    if (!std::isfinite(objective_)) return Step::kFailed;
     learn(objective_);
     if (objective_ > limit_ || !tightenByReducedCost()) {
       num_rounds_ = 0;

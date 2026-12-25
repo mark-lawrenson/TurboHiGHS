@@ -10956,6 +10956,94 @@ TEST_CASE("node-lp-kernel-wrong-signs", "[highs_test_mip_solver]") {
   REQUIRE(num_wrong > 40);
 }
 
+TEST_CASE("node-lp-kernel-infinite-values", "[highs_test_mip_solver]") {
+  // A chain of free columns: the first one is start, and each of the others is
+  // 1e10 times the one before, so the last one can be beyond the largest
+  // double. If only that one has a cost, then the dual values grow like that
+  // from the other end. The kernel used to call this optimal. The box search
+  // took such points, or tightened bounds with a gap that is not a number, and
+  // could go on without end
+  const auto chain = [](const HighsInt length, const double start,
+                        const double cost) {
+    HighsLp lp;
+    lp.num_col_ = length;
+    lp.num_row_ = length;
+    lp.col_cost_.assign(length, 0);
+    lp.col_cost_.back() = cost;
+    lp.col_lower_.assign(length, -kHighsInf);
+    lp.col_upper_.assign(length, kHighsInf);
+    lp.row_lower_.assign(length, 0);
+    lp.row_lower_[0] = start;
+    lp.row_upper_ = lp.row_lower_;
+    for (HighsInt i = 0; i < length; i++) {
+      lp.a_matrix_.index_.push_back(i);
+      lp.a_matrix_.value_.push_back(1);
+      if (i + 1 < length) {
+        lp.a_matrix_.index_.push_back(i + 1);
+        lp.a_matrix_.value_.push_back(-1e10);
+      }
+      lp.a_matrix_.start_.push_back(
+          static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+    }
+    return lp;
+  };
+  const auto solve = [](const HighsLp& lp) {
+    const int num_col = static_cast<int>(lp.num_col_);
+    const int num_row = static_cast<int>(lp.num_row_);
+    const HighsSparseMatrix& a = lp.a_matrix_;
+    nodelp::HighsNodeLp kernel;
+    kernel.load(num_col, num_row,
+                std::vector<int>(a.start_.begin(), a.start_.end()),
+                std::vector<int>(a.index_.begin(), a.index_.end()), a.value_,
+                lp.col_cost_, lp.col_lower_, lp.col_upper_, lp.row_lower_,
+                lp.row_upper_, 0.0);
+    std::vector<uint8_t> basis(num_col + num_row, 0);
+    std::fill_n(basis.begin(), num_col, 1);
+    REQUIRE(
+        kernel.cold(basis.data(), lp.col_lower_.data(), lp.col_upper_.data()));
+    return kernel.solve();
+  };
+  REQUIRE(solve(chain(31, 1, 0)) == nodelp::kOpt);
+  REQUIRE(solve(chain(33, 1, 0)) == nodelp::kFail);
+  REQUIRE(solve(chain(31, 0, 1)) == nodelp::kOpt);
+  REQUIRE(solve(chain(33, 0, 1)) == nodelp::kFail);
+
+  // A box with such a chain and a binary column that costs 1
+  HighsBoxSearch search(1e-6);
+  HighsLp& lp = search.model().lp;
+  lp = chain(33, 1, 0);
+  const HighsInt num_col = ++lp.num_col_;
+  lp.col_cost_.push_back(1);
+  lp.col_lower_.push_back(0);
+  lp.col_upper_.push_back(1);
+  lp.integrality_.assign(num_col, HighsVarType::kContinuous);
+  lp.integrality_.back() = HighsVarType::kInteger;
+  lp.a_matrix_.start_.push_back(lp.a_matrix_.start_.back());
+  lp.setMatrixDimensions();
+  HighsBasis& basis = search.model().basis;
+  basis.valid = true;
+  basis.col_status.assign(num_col, HighsBasisStatus::kBasic);
+  basis.col_status.back() = HighsBasisStatus::kLower;
+  basis.row_status.assign(lp.num_row_, HighsBasisStatus::kLower);
+  std::vector<HighsInt> cols(num_col);
+  std::iota(cols.begin(), cols.end(), 0);
+  HighsBranchingCosts costs;
+  costs.up.assign(num_col, 1);
+  costs.down.assign(num_col, 1);
+  costs.numUp.assign(num_col, 0);
+  costs.numDown.assign(num_col, 0);
+  search.start(cols, costs, 0.5);
+  HighsInt num_found = 0;
+  const HighsBoxSearch::Status status =
+      search.advance([]() { return false; },
+                     [&](const std::vector<double>&, double objective) {
+                       ++num_found;
+                       return objective - 0.5;
+                     });
+  REQUIRE(status == HighsBoxSearch::Status::kFailed);
+  REQUIRE(num_found == 0);
+}
+
 TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
   // A solve by the node LP kernel can take thousands of iterations. Once the
   // time is up it has to hand the LP back at the next INVERT
