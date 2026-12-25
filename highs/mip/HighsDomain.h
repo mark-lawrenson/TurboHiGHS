@@ -548,6 +548,23 @@ class HighsDomain {
   std::vector<HighsInt> activitymininf_;
   std::vector<HighsInt> activitymaxinf_;
   std::vector<double> capacityThreshold_;
+
+  // The activities of the model rows at the last time that no local bound
+  // change was left. A probe that fixes many binary columns is undone by
+  // copying them back, see isLargeProbe(). A copy of a domain doesn't get them
+  struct GlobalActivities {
+    std::vector<HighsCDouble> min;
+    std::vector<HighsCDouble> max;
+    // Rows whose capacity threshold was worked out while they were valid
+    std::vector<HighsInt> thresholdRows;
+    // Whether adding and subtracting coefficients is exact for integers
+    bool exact = false;
+    bool valid = false;
+    // Whether they have just been copied back, so that no row is left to undo
+    bool restored = false;
+  };
+  GlobalActivities globalActivities_;
+
   std::vector<HighsBool> propagateflags_;
   std::vector<HighsInt> propagateinds_;
   ObjectivePropagation objProp_;
@@ -593,6 +610,10 @@ class HighsDomain {
   void recomputeCapacityThreshold(HighsInt row);
 
   void updateRedundantRows(HighsInt row);
+
+  bool isLargeProbe() const;
+  void storeGlobalActivities();
+  void restoreGlobalActivities();
 
   double doChangeBound(const HighsDomainChange& boundchg);
 
@@ -659,6 +680,7 @@ class HighsDomain {
     activitymininf_ = other.activitymininf_;
     activitymaxinf_ = other.activitymaxinf_;
     capacityThreshold_ = other.capacityThreshold_;
+    globalActivities_ = GlobalActivities();
     propagateflags_ = other.propagateflags_;
     propagateinds_ = other.propagateinds_;
     objProp_ = other.objProp_;

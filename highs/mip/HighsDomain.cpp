@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <numeric>
 #include <queue>
 
@@ -2197,12 +2198,16 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
 template <bool kLower>
 HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
                                           double newbound) {
+  if (globalActivities_.restored)
+    return mipsolver->model_->a_matrix_.start_[col + 1];
+
   const bool trackRedundancy =
       (kLower ? newbound > oldbound : newbound < oldbound) &&
       getDualFixProbingActive();
   // The change of a binary column to one of its bounds, or back
   const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
                       (oldbound == 1.0 && newbound == 0.0);
+  if (!isFlip || branchPos_.empty()) globalActivities_.valid = false;
   if (trackRedundancy)
     return isFlip ? updateRowActivities<kLower, true, true>(col, oldbound,
                                                             newbound)
@@ -2471,6 +2476,13 @@ void HighsDomain::computeRowActivities() {
   capacityThreshold_.resize(mipsolver->numRow());
   propagateflags_.resize(mipsolver->numRow());
   propagateinds_.reserve(mipsolver->numRow());
+
+  globalActivities_ = GlobalActivities();
+  const std::vector<double>& Avalue = mipsolver->model_->a_matrix_.value_;
+  globalActivities_.exact =
+      std::all_of(Avalue.begin(), Avalue.end(), [](double val) {
+        return std::fabs(val) <= 1 << 20 && val == std::floor(val);
+      });
 
   for (HighsInt i = 0; i != mipsolver->numRow(); ++i) {
     HighsInt start = mipsolver->mipdata_->ARstart_[i];
@@ -2754,6 +2766,7 @@ void HighsDomain::setDomainChangeStack(
 }
 
 void HighsDomain::backtrackToGlobal() {
+  globalActivities_.valid = false;
   HighsInt k = static_cast<HighsInt>(domchgstack_.size()) - 1;
   bool old_infeasible = infeasible_;
   Reason old_reason = infeasible_reason;
@@ -2814,6 +2827,68 @@ void HighsDomain::backtrackToGlobal() {
   branchPos_.clear();
 }
 
+// Whether the last branching is the only one, all changes since then fix binary
+// columns, and undoing them row by row takes longer than copying the activities
+bool HighsDomain::isLargeProbe() const {
+  if (!globalActivities_.exact || branchPos_.size() != 1 || infeasible_ ||
+      recordRedundantRows_)
+    return false;
+  const std::vector<HighsInt>& Astart = mipsolver->model_->a_matrix_.start_;
+  int64_t numEntries = 0;
+  for (size_t i = branchPos_[0]; i != domchgstack_.size(); ++i) {
+    const double oldbound = prevboundval_[i].first;
+    const double newbound = domchgstack_[i].boundval;
+    const HighsInt col = domchgstack_[i].column;
+    if (!((oldbound == 0.0 && newbound == 1.0) ||
+          (oldbound == 1.0 && newbound == 0.0)) ||
+        !isFixed(col))
+      return false;
+    numEntries += Astart[col + 1] - Astart[col];
+  }
+  return 2 * numEntries > mipsolver->numRow();
+}
+
+// All activities have to be integers that a double holds with room for the
+// coefficients. Then fixing binary columns and undoing it gives the same bits
+void HighsDomain::storeGlobalActivities() {
+  GlobalActivities& global = globalActivities_;
+  global.min = activitymin_;
+  global.max = activitymax_;
+  auto isExact = [](const HighsCDouble& activity) {
+    const double val = static_cast<double>(activity);
+    const HighsCDouble rounded = val;
+    return std::fabs(val) <= 1e15 && val == std::floor(val) &&
+           std::memcmp(&activity, &rounded, sizeof(HighsCDouble)) == 0;
+  };
+  global.valid = std::all_of(global.min.begin(), global.min.end(), isExact) &&
+                 std::all_of(global.max.begin(), global.max.end(), isExact);
+}
+
+// Before the bounds are undone. A capacity threshold is at least what each
+// column that isn't fixed adds to it. Only in a row where it was worked out
+// during the probe do the columns that the probe fixed have to be added again
+void HighsDomain::restoreGlobalActivities() {
+  const HighsMipSolverData& mipdata = *mipsolver->mipdata_;
+  const HighsInt first = branchPos_[0];
+  const double tol = feastol();
+  for (HighsInt row : globalActivities_.thresholdRows) {
+    double& threshold = capacityThreshold_[row];
+    for (HighsInt i = mipdata.ARstart_[row]; i != mipdata.ARstart_[row + 1];
+         ++i) {
+      const HighsInt col = mipdata.ARindex_[i];
+      if (colLowerPos_[col] < first && colUpperPos_[col] < first) continue;
+      threshold = std::max({threshold,
+                            std::fabs(mipdata.ARvalue_[i]) *
+                                boundRange(1.0, 0.0, tol, variableType(col)),
+                            tol});
+    }
+  }
+  std::copy(globalActivities_.min.begin(), globalActivities_.min.end(),
+            activitymin_.begin());
+  std::copy(globalActivities_.max.begin(), globalActivities_.max.end(),
+            activitymax_.begin());
+}
+
 HighsDomainChange HighsDomain::backtrack() {
   HighsInt k = static_cast<HighsInt>(domchgstack_.size()) - 1;
   bool old_infeasible = infeasible_;
@@ -2826,6 +2901,11 @@ HighsDomainChange HighsDomain::backtrack() {
     infeasible_ = false;
     infeasible_reason = Reason::unspecified();
   }
+
+  const bool largeProbe = isLargeProbe();
+  globalActivities_.restored = largeProbe && globalActivities_.valid;
+  if (globalActivities_.restored) restoreGlobalActivities();
+
   while (k >= 0) {
     double prevbound = prevboundval_[k].first;
     HighsInt prevpos = prevboundval_[k].second;
@@ -2860,6 +2940,10 @@ HighsDomainChange HighsDomain::backtrack() {
 
     --k;
   }
+
+  globalActivities_.restored = false;
+  if (branchPos_.empty()) globalActivities_.thresholdRows.clear();
+  if (largeProbe && !globalActivities_.valid) storeGlobalActivities();
 
   if (old_infeasible) {
     markPropagateCut(old_reason);
@@ -3006,6 +3090,8 @@ bool HighsDomain::propagate() {
             room = std::min(
                 room, roomInRow(activitymax_[i] - mipsolver->rowLower(i)));
           capacityThreshold_[i] = scanRow(Rindex, Rvalue, Rlen, room);
+          if (globalActivities_.valid)
+            globalActivities_.thresholdRows.push_back(i);
           if (largeEntries_.empty()) return;
 
           if (propagateUpper) {
