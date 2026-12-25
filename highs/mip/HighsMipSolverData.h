@@ -116,8 +116,9 @@ struct HighsMipSolverData {
   std::vector<HighsInt> ARindex_;
   std::vector<double> ARvalue_;
   std::vector<double> maxAbsRowCoef;
-  // The largest side that each row of the model has had in presolve. Sides can
-  // almost cancel, and then only this tells how large their rounding error is
+  // The largest side that each row of the model has had in presolve, or before
+  // it if the row has a range that is not integral. Sides can almost cancel, and
+  // then only this tells how large their rounding error is
   std::vector<double> rowMagnitude;
   // How far presolve has scaled each row of the model down, see HPresolve
   std::vector<double> rowShrinkage;

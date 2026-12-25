@@ -12995,6 +12995,48 @@ TEST_CASE("small-terms-of-equations", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOffString, 1);
 }
 
+TEST_CASE("side-made-from-a-range", "[highs_test_mip_solver]") {
+  // Both sides of a row are finite, and one was read as the other one less or
+  // plus a range. It is close to zero and has the rounding error of the larger
+  // side. A small coefficient magnifies that, and both models ended as
+  // infeasible
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // 1.1e-11 x >= 5.5e-10,  1e-6 x = 5e-5,  and an integer column in no row
+  // Only x = 50 is feasible, and the stored side asked for 50.000004
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {100, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {0.50000000055 - 0.5, 5e-5};
+  lp.row_upper_ = {0.50000000055, 5e-5};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1.1e-11, 1e-6};
+  checkOptimumOfPresolve(lp, 0);
+
+  // 1e-11 x - 9e-10 y <= 5e-9,  4e-10 x + 6e-7 y <= 2e-7,  x = 500
+  // Only y = 0 is feasible, and the first stored side asked for y >= 0.06.
+  // This one ended as infeasible with presolve
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {5, 1000, 8000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-420381.219999995, -1539.3052998, -500};
+  lp.row_upper_ = {-420381.219999995 + 420381.22, -1539.3052998 + 1539.3053,
+                   -500};
+  lp.a_matrix_.start_ = {0, 2, 4, 5};
+  lp.a_matrix_.index_ = {1, 2, 1, 2, 1};
+  lp.a_matrix_.value_ = {1e-11, -9e-10, 4e-10, 6e-7, -1};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 namespace {
 // appends binary columns that are only in equations of their own
 void addBinaryEquations(HighsLp& lp, const std::vector<double>& costs,

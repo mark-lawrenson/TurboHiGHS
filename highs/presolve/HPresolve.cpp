@@ -148,6 +148,16 @@ bool HPresolve::okSetupPresolveDataStructures() {
     for (HighsInt col = static_cast<HighsInt>(costError.size());
          col < model->num_col_; ++col)
       costError.push_back(kCoefficientError * std::abs(model->col_cost_[col]));
+    // one side of a row can be the other one minus or plus a range. it has the
+    // rounding error of the larger side then, and a small coefficient magnifies
+    // that in its column. integers have no such error, and a sub-MIP can only
+    // lose a solution
+    if (mipsolver != nullptr && !mipsolver->submip)
+      for (HighsInt row = 0; row != model->num_row_; ++row)
+        if (isRanged(row) && !isEquation(row) &&
+            (fractionality(model->row_lower_[row]) != 0.0 ||
+             fractionality(model->row_upper_[row]) != 0.0))
+          rowMagnitude[row] = sideMagnitude(row);
     // after a restart, the rows of the model come first and the cuts follow. the
     // model has fewer rows than before if the LP was refused
     if (mipsolver != nullptr) {
