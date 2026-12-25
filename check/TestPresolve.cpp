@@ -2639,6 +2639,42 @@ TEST_CASE("column-stuffing-slack", "[highs_test_presolve]") {
   lp.a_matrix_.value_ = {smallScale, smallScale * 1e7, 1, 1};
   check(lp, -0.9);
 
+  // min 9 y + x, y + 3 x >= 4.5, y in [0, 1], x in [0, 1e17]. The optimum is
+  // 1.5 at x = 1.5. With x at its upper bound the row has room for a move of x
+  // to 0 but for 4.5, which rounding to a double loses.
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {9, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1e17};
+  lp.integrality_.clear();
+  lp.row_lower_ = {4.5};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {1, 3};
+  check(lp, 1.5);
+
+  // min x, (1 + s) y + 2^-26 x >= 1 / s + 2, y + z <= 1 / s + 51, x and z in
+  // [0, 100], y in [0, 1 / s + 1], y and z integer, s = 2^-40. The optimum is 0
+  // with y at its upper bound, where the first row has a slack of s. With x at
+  // its upper bound its activity exceeds the side by less than the spacing of
+  // doubles
+  const double s = std::ldexp(1.0, -40);
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {100, 1 / s + 1, 100};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {1 / s + 2, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 1 / s + 51};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {std::ldexp(1.0, -26), 1 + s, 1, 1};
+  check(lp, 0);
+
   h.resetThreadScheduler(true);
 }
 

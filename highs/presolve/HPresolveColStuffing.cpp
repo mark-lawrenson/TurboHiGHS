@@ -195,7 +195,9 @@ HPresolve::Result HPresolve::singletonColStuffing(
 
     // check candidates. the tests have no tolerance: a slack below the
     // feasibility tolerance still lets a column with a small coefficient move
-    // far
+    // far. a comparison rounds both numbers to double, which can lose the side
+    // next to a large step or a small step next to the side. so compare the
+    // difference with zero
     for (const auto& t : candidates) {
       // both bounds have to be finite
       if (model->col_lower_[t.col] == -kHighsInf ||
@@ -207,10 +209,10 @@ HPresolve::Result HPresolve::singletonColStuffing(
           (static_cast<HighsCDouble>(model->col_upper_[t.col]) -
            static_cast<HighsCDouble>(model->col_lower_[t.col]));
       // check if variable can be fixed
-      if (sumUpperFinite && delta <= direction * rhs - sumUpper) {
+      if (sumUpperFinite && sumUpper + delta - direction * rhs <= 0) {
         numFixedCols++;
         HPRESOLVE_CHECKED_CALL(fixCol(t.col, t.multiplier));
-      } else if (sumLowerFinite && delta <= sumLower - direction * rhs) {
+      } else if (sumLowerFinite && sumLower - delta - direction * rhs >= 0) {
         // Previously
         //
         // direction * rhs <= sumLower + primal_feastol
