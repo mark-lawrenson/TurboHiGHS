@@ -81,6 +81,8 @@ class HighsMipWorker {
   int64_t early_termination_clock;  // its work clock at that time
 
   std::vector<std::tuple<std::vector<double>, double, int>> solutions_;
+  // Integral LP solutions that violate the model, for addRepairedIncumbent
+  std::vector<std::vector<double>> solutions_to_repair_;
 
   HighsRandom randgen;
 

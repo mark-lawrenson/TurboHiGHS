@@ -308,6 +308,10 @@ struct HighsMipSolverData {
                     const bool print_display_line = true,
                     const bool is_user_solution = false);
 
+  // For an integral solution that violates the model, if the search does not
+  // rely on its objective: without a repair it does not count as dropped
+  void addRepairedIncumbent(const std::vector<double>& sol);
+
   const std::vector<double>& getSolution() const;
 
   std::string solutionSourceToString(const int solution_source,

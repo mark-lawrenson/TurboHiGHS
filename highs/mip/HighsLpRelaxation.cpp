@@ -2384,6 +2384,7 @@ bool HighsLpRelaxation::solutionViolatesModel() const {
 HighsLpRelaxation::Status HighsLpRelaxation::improvePrimal(
     HighsDomain* domain) {
   const HighsBasis basis = lpsolver.getBasis();
+  const std::vector<double> solution = lpsolver.getSolution().col_value;
   const double primal_tolerance =
       lpsolver.getOptions().primal_feasibility_tolerance;
   lpsolver.setOptionValue("primal_feasibility_tolerance", kMinimumKktTolerance);
@@ -2396,6 +2397,16 @@ HighsLpRelaxation::Status HighsLpRelaxation::improvePrimal(
   if (!scaledOptimal(status) && status != Status::kInfeasible) {
     lpsolver.setBasis(basis, "HighsLpRelaxation::improvePrimal");
     resolveLp(domain);
+  }
+  // The callers only take an integral solution that is feasible in the unscaled
+  // LP, and else the search branches. So the first solution has to become an
+  // incumbent here, if it can be repaired
+  if (scaledOptimal(status) &&
+      (!unscaledPrimalFeasible(status) || !fractionalints.empty())) {
+    if (!mipsolver.mipdata_->parallelLockActive() || !worker_)
+      mipsolver.mipdata_->addRepairedIncumbent(solution);
+    else
+      worker_->solutions_to_repair_.push_back(solution);
   }
   return status;
 }

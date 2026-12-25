@@ -2208,6 +2208,16 @@ const std::vector<double>& HighsMipSolverData::getSolution() const {
   return incumbent;
 }
 
+void HighsMipSolverData::addRepairedIncumbent(const std::vector<double>& sol) {
+  double objective;
+  double original_objective;
+  HighsSolution original_solution;
+  MipViolation violation;
+  if (feasibleInOriginalSpace(sol, objective, original_solution,
+                              original_objective, violation))
+    addIncumbent(sol, objective, kSolutionSourceEvaluateNode);
+}
+
 bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
                                       double solobj, const int solution_source,
                                       const bool print_display_line,

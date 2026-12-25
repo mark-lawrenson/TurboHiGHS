@@ -169,6 +169,9 @@ void HighsTreeSearch::syncSolutions() {
                              std::get<2>(sol));
     }
     worker.solutions_.clear();
+    for (const std::vector<double>& sol : worker.solutions_to_repair_)
+      mipdata_->addRepairedIncumbent(sol);
+    worker.solutions_to_repair_.clear();
   }
 }
 
@@ -943,6 +946,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
         worker.resetHeurStats();
         worker.resetSepaStats();
         worker.solutions_.clear();
+        worker.solutions_to_repair_.clear();
       }
       search_indices.clear();
       search_indices.emplace_back(early_terminated_worker);
