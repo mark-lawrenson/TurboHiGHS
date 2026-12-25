@@ -7639,6 +7639,38 @@ TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
   }
 }
 
+TEST_CASE("restart-with-lp-that-highs-refuses", "[highs_test_mip_solver]") {
+  // min x + y,  7 x - 4e-9 y >= 490000000003,  x - y <= 69999999999.5
+  // x <= 1e12 integer, y <= 1e6. The optimum is 70000000002.5. HiGHS refuses
+  // the LP that a restart takes its model from, so this has no rows, and
+  // presolve wrote the sizes of the old ones past its end. This checks only
+  // that HiGHS returns
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1e12, 1e6};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {490000000003, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 69999999999.5};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {7, -4e-9, 1, -1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
   // min -6 b + 9 c + 6 e + 20 f - g
   // -4.375 a - 10 b - 2.5 c - 8.5 d + 10 e - 4.375 f - 0.875 g = -7535706.125
