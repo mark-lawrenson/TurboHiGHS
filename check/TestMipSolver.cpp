@@ -12025,6 +12025,19 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0};
   lp.a_matrix_.value_ = {8.89};
   solve(lp, HighsModelStatus::kInfeasible);
+
+  // The equations fix the columns at -753109588, 7 and 5. z <= 4 misses the
+  // last one by 4e-4, and its side is 4.7e11
+  lp = HighsLp();
+  lp.col_cost_ = {0, 3, 2};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {-5610666430600, 0.000042, -693, -466927944560.002};
+  lp.row_upper_ = {-5610666430600, kHighsInf, -693, -466927944560.002};
+  lp.a_matrix_.start_ = {0, 2, 4, 5};
+  lp.a_matrix_.index_ = {0, 3, 1, 2, 3};
+  lp.a_matrix_.value_ = {7450, 620, 0.000006, -99, -0.0004};
+  REQUIRE(solve(lp, HighsModelStatus::kOptimal) == 31);
 }
 
 TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {

@@ -1725,7 +1725,9 @@ HighsSearch::NodeResult HighsSearch::branch() {
   if (currnode.opensubtrees != 2 || result == NodeResult::kSubOptimal)
     return result;
 
-  // Whether the LP relaxation of the model itself closes the node
+  // Without presolve the LP relaxation of the model itself can close the node
+  const bool own_model = !inheuristic && !mipsolver.submip &&
+                         mipsolver.options_mip_->presolve == kHighsOffString;
   bool bounded_by_own_model = false;
   auto closedByOwnModel = [&]() {
     if (!bounded_by_own_model)
@@ -1736,6 +1738,16 @@ HighsSearch::NodeResult HighsSearch::branch() {
       return false;
     currnode.opensubtrees = 0;
     return true;
+  };
+
+  // Close the node without a proof. Its bound stays in the dual bound,
+  // because a better solution can be here. That does not matter for a
+  // heuristic or a sub-MIP, which prove nothing about the MIP
+  auto giveUp = [&]() {
+    if (!inheuristic && !mipsolver.submip)
+      unproven_bound = std::min(
+          unproven_bound, currnode.lower_bound + mipsolver.model_->offset_);
+    currnode.opensubtrees = 0;
   };
 
   // In a second solve, branch where it can lead to a solution that does not
@@ -1765,6 +1777,16 @@ HighsSearch::NodeResult HighsSearch::branch() {
     }
   }
 
+  // The LP can be infeasible by less than its errors allow for. Those of the
+  // model itself are smaller. If they don't close the node, then only a column
+  // that the ray needs can make a difference, and any other one could be split
+  // without end
+  const std::vector<HighsInt>* const ray_cols =
+      currnode.branchingdecision.column == -1 ? lp->getUnprovenRayCols()
+                                              : nullptr;
+  if (ray_cols && own_model && closedByOwnModel())
+    return NodeResult::kLpInfeasible;
+
   if (currnode.branchingdecision.column == -1) {
     double bestscore = -1.0;
     // solution branching failed, so choose any integer variable to branch
@@ -1772,7 +1794,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // fail in the LP solution process
     pseudocost.setDegeneracyFactor(1e6);
 
-    for (HighsInt i : getIntegralCols()) {
+    for (HighsInt i : ray_cols ? *ray_cols : getIntegralCols()) {
       if (localdom.col_upper_[i] - localdom.col_lower_[i] < 0.5) continue;
 
       double fracval;
@@ -1840,6 +1862,13 @@ HighsSearch::NodeResult HighsSearch::branch() {
     pseudocost.setDegeneracyFactor(1);
   }
 
+  if (currnode.branchingdecision.column == -1 && ray_cols &&
+      std::any_of(getIntegralCols().begin(), getIntegralCols().end(),
+                  [&](const HighsInt i) { return !localdom.isFixed(i); })) {
+    giveUp();
+    return NodeResult::kLpInfeasible;
+  }
+
   if (currnode.branchingdecision.column == -1) {
     // With all integer columns fixed, an LP that is unbounded at a
     // primal feasible point gives a feasible point of the MIP and a ray
@@ -1857,22 +1886,11 @@ HighsSearch::NodeResult HighsSearch::branch() {
       currnode.opensubtrees = 0;
       return true;
     };
-    // Close the node without a proof. Its bound stays in the dual bound,
-    // because a better solution can be here. That does not matter for a
-    // heuristic or a sub-MIP, which prove nothing about the MIP
-    auto giveUp = [&]() {
-      if (!inheuristic && !mipsolver.submip)
-        unproven_bound = std::min(
-            unproven_bound, currnode.lower_bound + mipsolver.model_->offset_);
-      currnode.opensubtrees = 0;
-    };
     // Whether the node is closed or given up. If the LP was solved to
     // optimality, then its point violates the model or is worse there,
     // otherwise the node would not be open. After presolve such a point is
     // counted as dropped, and solveMip looks for a better one. Without presolve
     // the LP of the model itself decides
-    const bool own_model = !inheuristic && !mipsolver.submip &&
-                           mipsolver.options_mip_->presolve == kHighsOffString;
     auto settled = [&]() {
       if (lpUnbounded()) return true;
       if (own_model && closedByOwnModel()) return true;

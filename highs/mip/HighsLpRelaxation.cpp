@@ -2155,6 +2155,30 @@ bool HighsLpRelaxation::infeasibilityProven() {
   return provesInfeasible(proveAgain(std::move(ray), true), tolerance);
 }
 
+void HighsLpRelaxation::storeUnprovenRayCols() {
+  const HighsLp& lp = lpsolver.getLp();
+  has_unproven_ray = true;
+  unproven_ray_cols.clear();
+  std::vector<double> ray(lp.num_row_);
+  for (HighsInt i = 0; i != row_ep.count; ++i)
+    ray[row_ep.index[i]] = row_ep.array[row_ep.index[i]];
+  for (const HighsInt col : mipsolver.mipdata_->integral_cols) {
+    if (lp.col_lower_[col] == lp.col_upper_[col]) continue;
+    const HighsInt start = lp.a_matrix_.start_[col];
+    const HighsInt end = lp.a_matrix_.start_[col + 1];
+    double sum = 0.0;
+    double size = 0.0;
+    for (HighsInt el = start; el != end; ++el) {
+      const double term =
+          lp.a_matrix_.value_[el] * ray[lp.a_matrix_.index_[el]];
+      sum += term;
+      size += std::fabs(term);
+    }
+    if (std::fabs(sum) > HighsLpProofSum::reducedCostError(end - start, size))
+      unproven_ray_cols.push_back(col);
+  }
+}
+
 bool HighsLpRelaxation::objectiveUnproven(double limit) const {
   // The node LP kernel would only give the same certified bound again
   if (nodeLpSolved || !unscaledDualFeasible(status) ||
@@ -2293,6 +2317,7 @@ void HighsLpRelaxation::optimizeIpm(Highs& ipm, const bool use_hipo,
 
 HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   assert(pendingSolve == PendingSolve::kNone);
+  has_unproven_ray = false;
   const HighsInfo& info = lpsolver.getInfo();
   const double this_time_limit =
       std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -
@@ -2615,6 +2640,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
         return status_from_scratch;
       }
       // Without a proof the LP says nothing
+      if (hasdualray) storeUnprovenRayCols();
       recoverBasis();
       return Status::kError;
     }

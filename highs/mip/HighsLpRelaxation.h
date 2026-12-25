@@ -93,6 +93,10 @@ class HighsLpRelaxation {
   double dualproofrhs;
   bool hasdualproof;
   bool hasdualray = false;
+  // If the last LP is infeasible and its ray doesn't prove that: the integral
+  // columns that the ray needs and that are not fixed
+  std::vector<HighsInt> unproven_ray_cols;
+  bool has_unproven_ray = false;
   double objective;
   double objective_bound;
   // The limit without the room that the LP solver gets
@@ -191,6 +195,7 @@ class HighsLpRelaxation {
   // of setObjectiveLimit, and whether its ray proves that it has no point
   bool limitProven();
   bool infeasibilityProven();
+  void storeUnprovenRayCols();
 
   void storeDualInfProof();
 
@@ -406,6 +411,12 @@ class HighsLpRelaxation {
   }
 
   Status getStatus() const { return status; }
+
+  // Null unless the last LP is infeasible and its ray doesn't prove that. Then
+  // it stays so if any other column is split
+  const std::vector<HighsInt>* getUnprovenRayCols() const {
+    return has_unproven_ray ? &unproven_ray_cols : nullptr;
+  }
 
   const HighsInfo& getSolverInfo() const { return lpsolver.getInfo(); }
 
