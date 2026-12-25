@@ -46,6 +46,8 @@ void HPresolve::extractVarBounds(HighsInt row) {
   // return if there is no binary variable
   if (binCol == -1) return;
 
+  const double rowError = sideError(row) + implBoundsError(row);
+
   for (const auto& nonzero : getRowVector(row)) {
     // skip fixed variables
     if (model->col_lower_[nonzero.index()] ==
@@ -81,6 +83,15 @@ void HPresolve::extractVarBounds(HighsInt row) {
       }
     }
 
+    // a small coefficient magnifies the rounding errors of the row. they must
+    // not move the bound of an integer column past an integer
+    const double error = rowError / std::abs(nonzero.value());
+    const bool relax = error > primal_feastol;
+    if (relax) {
+      vlbConstant -= error;
+      vubConstant += error;
+    }
+
     // switch sign if continuous variable has a negative coefficient
     if (nonzero.value() < 0) {
       vlbConstant *= -1;
@@ -93,9 +104,10 @@ void HPresolve::extractVarBounds(HighsInt row) {
 
     // only record origin for size-2 one-sided rows that can be safely
     // rewritten. a cut row cannot, since the row that replaces rows of the
-    // model must stay
+    // model must stay, and neither can a row that says more than its bound
     HighsInt origin =
-        rowsize[row] == 2 && !isRanged(row) && !isCutRow(row) ? row : -1;
+        rowsize[row] == 2 && !isRanged(row) && !isCutRow(row) && !relax ? row
+                                                                        : -1;
 
     // add VLB
     if (vlbConstant != -kHighsInf)

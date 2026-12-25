@@ -4627,6 +4627,33 @@ TEST_CASE("implied-bound-with-side-error-before-probing",
   checkOptimumOfPresolve(lp, 3152);
 }
 
+TEST_CASE("variable-bound-with-side-error", "[highs_test_mip_solver]") {
+  // max x + 2 a + b,  a + b <= 1,  c = 1,  with a, b and c binary, x integer
+  // 0.000273 x + 0.002588 a + 93690565.456 c <= 93690568.025476
+  // 0.000982 x + 0.020838 b + 75612430.827 c <= 75612440.069584
+  // Both rows allow x = 9412 with a = b = 0, and that is the optimum. When
+  // presolve removes c, the sides that are left have the rounding errors of the
+  // large ones. The small coefficients of x magnify them, and the bounds of x
+  // at a = 0 and at b = 0 were rounded down to 9411. HiGHS ended at 9411
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  // x, a, b, c
+  lp.col_cost_ = {-1, -2, -1, 0};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {200000, 1, 1, 1};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {1, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {1, 1, 93690568.025476, 75612440.069584};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 6, 9};
+  lp.a_matrix_.index_ = {3, 1, 2, 0, 1, 3, 0, 2, 3};
+  lp.a_matrix_.value_ = {1,        1,        1,
+                         0.000273, 0.002588, 93690565.456,
+                         0.000982, 0.020838, 75612430.827};
+  checkOptimumOfPresolve(lp, -9412);
+}
+
 TEST_CASE("strengthened-coefficient-with-side-error",
           "[highs_test_mip_solver]") {
   // min 16 b + 10 n + 4 o,  8.528 j <= 3420.228
