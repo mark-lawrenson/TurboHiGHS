@@ -917,7 +917,9 @@ bool HighsMipSolver::solutionFeasible(const HighsLp* lp,
                                    HighsInt index, HighsInt& num, double& max_v,
                                    HighsInt& max_index) {
     double primal_infeasibility;
-    if (value < lower - mip_feasibility_tolerance) {
+    if (!std::isfinite(value)) {
+      primal_infeasibility = kHighsInf;
+    } else if (value < lower - mip_feasibility_tolerance) {
       primal_infeasibility = lower - value;
     } else if (value > upper + mip_feasibility_tolerance) {
       primal_infeasibility = value - upper;

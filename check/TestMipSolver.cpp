@@ -8139,6 +8139,59 @@ TEST_CASE("mip-solve-again-undecided-repair", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+namespace {
+// min -2 y,  x_1 = y,  x_k = step x_(k-1)  for k = 2, ..., num_x - 1  and
+// x_num_x = last x_(num_x-1)  with y binary
+HighsLp chainOfEquations(const HighsInt num_x, const double step,
+                         const double last) {
+  HighsLp lp;
+  lp.num_col_ = num_x + 1;
+  lp.num_row_ = num_x;
+  lp.col_cost_.assign(lp.num_col_, 0);
+  lp.col_cost_[0] = -2;
+  lp.col_lower_.assign(lp.num_col_, -kHighsInf);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.col_lower_[0] = 0;
+  lp.col_upper_[0] = 1;
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_.assign(num_x, 0);
+  lp.row_upper_.assign(num_x, 0);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt k = 0; k != num_x; ++k) {
+    const double coefficient = k == 0 ? 1 : k + 1 == num_x ? last : step;
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {k, k + 1});
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {-coefficient, 1});
+    lp.a_matrix_.start_.push_back(2 * (k + 1));
+  }
+  return lp;
+}
+}  // namespace
+
+TEST_CASE("mip-values-near-largest-double", "[highs_test_mip_solver]") {
+  // With y = 1 the last column is 1.34e300. That is a solution, but products
+  // with such a value can be undefined in extended precision, and then HiGHS
+  // ended as optimal with an undefined objective. With a last column of 1e310
+  // there is no solution with y = 1
+  for (const double last : {1.34e10, 1e20 / 1e10}) {
+    const HighsInt num_x = last == 1.34e10 ? 31 : 32;
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.passModel(chainOfEquations(num_x, 1e10, last)) ==
+              HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::isfinite(h.getInfo().objective_function_value));
+      for (const double value : h.getSolution().col_value)
+        REQUIRE(std::isfinite(value));
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
