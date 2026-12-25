@@ -43,6 +43,7 @@ class HighsSearch {
   int64_t lpiterations;
   int64_t heurlpiterations;
   int64_t sblpiterations;
+  HighsInt ndroppedsols;
   double upper_limit;
   HighsCDouble treeweight;
   std::vector<HighsInt> inds;

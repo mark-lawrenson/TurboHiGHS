@@ -31,6 +31,7 @@ HighsSearch::HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost)
   lpiterations = 0;
   heurlpiterations = 0;
   sblpiterations = 0;
+  ndroppedsols = 0;
   upper_limit = kHighsInf;
   inheuristic = false;
   inbranching = false;
@@ -940,6 +941,7 @@ void HighsSearch::flushStatistics(HighsMipSolver& mipsolver) {
   mipsolver.mipdata_->total_lp_iterations += lpiterations;
   mipsolver.mipdata_->heuristic_lp_iterations += heurlpiterations;
   mipsolver.mipdata_->sb_lp_iterations += sblpiterations;
+  mipsolver.mipdata_->numDroppedSols += ndroppedsols;
   resetStatistics();
 }
 
@@ -950,6 +952,7 @@ void HighsSearch::resetStatistics() {
   lpiterations = 0;
   heurlpiterations = 0;
   sblpiterations = 0;
+  ndroppedsols = 0;
 }
 
 int64_t HighsSearch::getHeuristicLpIterations() const {
@@ -1588,9 +1591,13 @@ HighsSearch::NodeResult HighsSearch::branch() {
 
   // In a second solve, branch where it can lead to a solution that does not
   // violate the model. Otherwise the search can enumerate the values of a
-  // column that has no part in it, and never end if that column has no bound
+  // column that has no part in it, and never end if that column has no bound.
+  // The LP can miss the tolerances once its scaling is taken back
   if (currnode.branchingdecision.column == -1 && mipsolver.solvesAgain() &&
-      lp->getStatus() == HighsLpRelaxation::Status::kOptimal) {
+      lp->scaledOptimal(lp->getStatus())) {
+    // Such a solution was not even tried, but the limit of the dropped solutions
+    // has to count it
+    if (!lp->unscaledPrimalFeasible(lp->getStatus())) ++ndroppedsols;
     const HighsInt col = selectColOfViolatedRow();
     if (col != -1) {
       // Split next to the value of the column in the LP. Its nearest integer

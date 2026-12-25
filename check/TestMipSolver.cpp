@@ -7953,6 +7953,36 @@ TEST_CASE("mip-solve-again-many-nodes", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-solve-again-scaled-lp", "[highs_test_mip_solver]") {
+  // min 2 x - 2 y + 5 z,  0.001 y + 499.99999995 z = 105126955287.61839445
+  // 63 z = 13245996393,  -1e7 <= x <= 1e7,  210253911 <= z <= 210253913  and
+  // y free, all integer
+  // This is infeasible: z = 210253911 gives y = -201868.91. The LP of the
+  // second solve takes y = -201869, which misses the first row by 9e-5, more
+  // than the tolerance once its scaling is taken back. The search then went
+  // through the values of x, which is in no row, until it gave up
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {2, -2, 5};
+  lp.col_lower_ = {-1e7, -kHighsInf, 210253911};
+  lp.col_upper_ = {1e7, kHighsInf, 210253913};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-105126955287.61839445, 13245996393};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 0, 1, 3};
+  lp.a_matrix_.index_ = {0, 0, 1};
+  lp.a_matrix_.value_ = {-0.001, -499.99999995, 63};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
