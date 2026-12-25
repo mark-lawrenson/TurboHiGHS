@@ -590,6 +590,31 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
       mipsolver.options_mip_->presolve != kHighsOffString) {
     HighsInt nfixed = 0;
     HighsInt nintfixed = 0;
+
+    // by how much the centre misses the rows
+    const HighsSparseMatrix& matrix = mipsolver.model_->a_matrix_;
+    std::vector<HighsCDouble> activity(mipsolver.numRow(), 0.0);
+    for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+      for (HighsInt j = matrix.start_[i]; j != matrix.start_[i + 1]; ++j)
+        activity[matrix.index_[j]] +=
+            static_cast<HighsCDouble>(matrix.value_[j]) * analyticCenter[i];
+    std::vector<double> miss(mipsolver.numRow());
+    for (HighsInt i = 0; i != mipsolver.numRow(); ++i)
+      miss[i] = std::max(
+          static_cast<double>(mipsolver.model_->row_lower_[i] - activity[i]),
+          static_cast<double>(activity[i] - mipsolver.model_->row_upper_[i]));
+
+    // The interior point solver measures the miss of a row against the largest
+    // side and bound of the LP. With a small coefficient, a column can have to
+    // move far to make up for it. The centre then doesn't say where the column
+    // is
+    auto isResolved = [&](HighsInt col, double range) {
+      for (HighsInt j = matrix.start_[col]; j != matrix.start_[col + 1]; ++j)
+        if (miss[matrix.index_[j]] > 1e-3 * range * std::fabs(matrix.value_[j]))
+          return false;
+      return true;
+    };
+
     for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
       double boundRange = mipsolver.mipdata_->getDomain().col_upper_[i] -
                           mipsolver.mipdata_->getDomain().col_lower_[i];
@@ -603,16 +628,23 @@ void HighsMipSolverData::finishAnalyticCenterComputation(
       // times the size of the largest bound. A centre further outside than the
       // tolerance here shows an error of at least that distance, so it doesn't
       // say where in a small range the column is
-      if (std::fabs(analyticCenter[i] - mipsolver.model_->col_lower_[i]) <=
-          tolerance) {
+      const bool atLower =
+          std::fabs(analyticCenter[i] - mipsolver.model_->col_lower_[i]) <=
+          tolerance;
+      const bool atUpper =
+          std::fabs(analyticCenter[i] - mipsolver.model_->col_upper_[i]) <=
+          tolerance;
+      if ((atLower || atUpper) && !isResolved(i, std::min(boundRange, 1.0)))
+        continue;
+
+      if (atLower) {
         mipsolver.mipdata_->getDomain().changeBound(
             HighsBoundType::kUpper, i, mipsolver.model_->col_lower_[i],
             HighsDomain::Reason::unspecified());
         if (mipsolver.mipdata_->getDomain().infeasible()) return;
         ++nfixed;
         if (mipsolver.isColInteger(i)) ++nintfixed;
-      } else if (std::fabs(analyticCenter[i] -
-                           mipsolver.model_->col_upper_[i]) <= tolerance) {
+      } else if (atUpper) {
         mipsolver.mipdata_->getDomain().changeBound(
             HighsBoundType::kLower, i, mipsolver.model_->col_upper_[i],
             HighsDomain::Reason::unspecified());

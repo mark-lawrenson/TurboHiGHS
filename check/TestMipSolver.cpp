@@ -1161,6 +1161,29 @@ TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
       9954,  8143,  2139,   1778,  7368, 1408,    2056,  5640,  7849,
       1,     2,     -2e6,   20,    120,  19.9999, -2e7};
   checkOptimum(lp, -35417.026697);
+
+  // min 9 a + 7 b - 8.7 c + 5 e,  6.2e6 a + 9.575e6 c + 9.046e6 d - e = 0
+  // The second row is -4 times the first, and the third is the first, apart
+  // from terms of 8e-6 and 24e-6. The first and the third row give b >= 1. The
+  // interior point solver doesn't see terms that small next to those of 4e7, so
+  // it puts b at 0. b was fixed there, and the model ended as infeasible
+  lp.clear();
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {9, 7, -8.7, 0, 5};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {1, 1, 1, 1, 49600000};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {0, -8e-6, 8e-6};
+  lp.row_upper_ = {0, -8e-6, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 9, 14};
+  lp.a_matrix_.index_ = {0, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {
+      6.2e6, 9.575e6,          9.046e6,          -1, -24800000.000008,
+      8e-6,  -38300000.000008, -36184000.000024, 4,  6.2e6,
+      8e-6,  9.575e6,          9.046e6,          -1};
+  checkOptimum(lp, 78875007.3);
 }
 
 TEST_CASE("issue-2290", "[highs_test_mip_solver]") {
