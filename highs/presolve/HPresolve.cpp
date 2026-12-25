@@ -5928,6 +5928,11 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
   }
   model->num_row_ = newNumRow;
 
+  // passOnRowErrors() has set these before the cuts left
+  std::vector<double>& sideMagnitudes = mipsolver->mipdata_->rowSideMagnitude;
+  std::vector<double>& coefErrors = mipsolver->mipdata_->rowCoefError;
+  sideMagnitudes.resize(oldNumRow);
+  coefErrors.resize(oldNumRow);
   for (HighsInt i = 0; i < oldNumRow; ++i) {
     if (newRowIndex[i] == -1 || newRowIndex[i] == i) continue;
     model->row_lower_[newRowIndex[i]] = model->row_lower_[i];
@@ -5935,7 +5940,11 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
     if (!rowUnit.empty()) rowUnit[newRowIndex[i]] = rowUnit[i];
     if (!rowShrinkage.empty()) rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
+    sideMagnitudes[newRowIndex[i]] = sideMagnitudes[i];
+    coefErrors[newRowIndex[i]] = coefErrors[i];
   }
+  sideMagnitudes.resize(model->num_row_);
+  coefErrors.resize(model->num_row_);
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
