@@ -8701,10 +8701,9 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   // -19.2 x + 239.99999999998 y - 215.40000000002 z <= 119527.19999998514
   // The second row is -6 times the first one, but for its side, which is 6e-5
   // smaller, so this is infeasible. Presolve finds a solution that violates it,
-  // which ends the first solve with an error. The second solve has to refuse a
-  // solution for each value of x, but gets to the end. It doesn't give up
-  // before, because there is no result to fall back on. With x <= 20000 the
-  // limit of the user stops it
+  // which ends the first solve with an error. The second solve doesn't give up,
+  // because there is no result to fall back on. It used to refuse a solution
+  // for each value of x, and with x <= 20000 the limit of the user stopped it
   lp.num_col_ = 3;
   lp.num_row_ = 2;
   lp.col_cost_.assign(3, 0);
@@ -8725,9 +8724,8 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
 
   lp.col_upper_ = {20000, 20000, kHighsInf};
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
-  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
 
   // min -t,  45 t - 150 z <= 29.99997,  45 t + 2250 z <= 1710,  0.7 <= z <= 4
   // t = x + w - v <= 3  with x <= 3, w >= 0 and v >= 0 integer
@@ -9100,8 +9098,10 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().objective_function_value < -6153016.16);
 
   // The same with b + w - v in place of b, w and v integer from 0 to 1e9. Each
-  // pair of w and v gives the search solutions to drop. They have bounds, but it
-  // would take days to go through them. So it gives up as if they had none
+  // pair of w and v gives the search solutions to drop. They have bounds, but
+  // it would take days to go through them, and it used to give up. The second
+  // row can hold for a = 201 + 89 if both rows miss their sides by the
+  // tolerance, which lowers the objective by up to 1512
   lp.num_col_ = 6;
   lp.col_cost_ = {11, -7, 10, 19, -7, 7};
   lp.col_lower_.assign(6, 0);
@@ -9113,9 +9113,11 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
                          84, -2.5,        -17.5, 2.5,   17.5};
   REQUIRE(h.setOptionValue("mip_max_nodes", 50000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(h.getInfo().objective_function_value < -6153016.16);
+  REQUIRE(h.getInfo().objective_function_value > -6153016.17 - 1512);
   REQUIRE(h.getInfo().mip_node_count < 50000);
 
   // This model is infeasible because of a coefficient of 9.951e-4 in a row
@@ -11995,6 +11997,7 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
     highs.setOptionValue("mip_rel_gap", 0.0);
     highs.setOptionValue("mip_abs_gap", 0.0);
     highs.setOptionValue("mip_max_nodes", 1000);
+    highs.setOptionValue("time_limit", 10.0);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     REQUIRE(highs.run() != HighsStatus::kError);
     REQUIRE(highs.getModelStatus() == status);
@@ -12088,6 +12091,34 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 1, 3};
   lp.a_matrix_.index_ = {0, 0, 1};
   lp.a_matrix_.value_ = {-4, 0.000005, 0.01};
+  solve(lp, HighsModelStatus::kInfeasible);
+
+  // 2400.00000006 x = -0.000002 has no solution with x >= 0, but x = 0 misses
+  // the scaled row by less than the tolerance. The LP is unbounded in the other
+  // column, and that was split without end
+  lp = HighsLp();
+  lp.col_cost_ = {0, -1};
+  lp.col_lower_ = {0, -kHighsInf};
+  lp.col_upper_ = {3, kHighsInf};
+  lp.row_lower_ = {-0.000002};
+  lp.row_upper_ = {-0.000002};
+  lp.a_matrix_.start_ = {0, 1, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {2400.00000006};
+  solve(lp, HighsModelStatus::kInfeasible);
+
+  // 5 y + z = 47000000.00001 x = 47000000. The binary x would have to be one,
+  // which misses the side by 0.00001, but not after scaling. The search went
+  // through the values of y and z
+  lp = HighsLp();
+  lp.col_cost_ = {-7, 0, -2};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 9400000, 9400000};
+  lp.row_lower_ = {0, 47000000};
+  lp.row_upper_ = {0, 47000000};
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {0, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {47000000.00001, -5, 5, -1, 1};
   solve(lp, HighsModelStatus::kInfeasible);
 }
 

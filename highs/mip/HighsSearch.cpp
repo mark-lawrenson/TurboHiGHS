@@ -1342,10 +1342,12 @@ double HighsSearch::boundOfOwnModel() {
   };
   std::vector<double> lower = propagated(localdom.col_lower_, -mipdata.epsilon);
   std::vector<double> upper = propagated(localdom.col_upper_, mipdata.epsilon);
+  bool is_leaf = true;
   for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
     if (mipsolver.isColIntegral(i)) {
       lower[i] = node_lp.col_lower_[i] = localdom.col_lower_[i];
       upper[i] = node_lp.col_upper_[i] = localdom.col_upper_[i];
+      is_leaf = is_leaf && lower[i] == upper[i];
       continue;
     }
     // A scale can be negative
@@ -1416,10 +1418,16 @@ double HighsSearch::boundOfOwnModel() {
   auto provesInfeasibility = [&](const double sign) {
     std::vector<double> multipliers = ray.array;
     for (double& multiplier : multipliers) multiplier *= sign;
-    // These are the rows of the model itself, and every integer column is
-    // fixed. So the leaf has no point even if the ray proves that by less than
-    // the tolerance, and a point that is only within it can be much too good
-    return provesInfeasible(prove(multipliers, nullptr), 0.0);
+    // These are the rows of the model itself, and a solution can miss each of
+    // them by the tolerance. If every integer column is fixed, then the search
+    // has already looked for one here. So the node has no point then even if the
+    // ray proves that by less, and one within the tolerance can be much too good
+    double room = 0.0;
+    if (!is_leaf)
+      for (const double multiplier : multipliers)
+        room += tolerance * std::fabs(multiplier);
+    const HighsLpProof proof = prove(multipliers, nullptr);
+    return provesInfeasible(proof, proof.charge + room);
   };
   bool has_ray = false;
   if (solver.getModelStatus() == HighsModelStatus::kInfeasible)
@@ -1469,6 +1477,30 @@ HighsSearch::NodeResult HighsSearch::branch() {
 
   assert(nodestack.back().opensubtrees == 2);
   nodestack.back().branchingdecision.column = -1;
+  // Without presolve the LP relaxation of the model itself can close the node
+  const bool own_model = !inheuristic && !mipsolver.submip &&
+                         mipsolver.options_mip_->presolve == kHighsOffString;
+  bool bounded_by_own_model = false;
+  auto closedByOwnModel = [&]() {
+    NodeData& currnode = nodestack.back();
+    if (!bounded_by_own_model)
+      currnode.lower_bound = std::max(currnode.lower_bound, boundOfOwnModel());
+    bounded_by_own_model = true;
+    if (currnode.lower_bound != kHighsInf &&
+        currnode.lower_bound <= getCutoffBound())
+      return false;
+    currnode.opensubtrees = 0;
+    return true;
+  };
+
+  // At the root it can settle everything at once. If the LP solution misses the
+  // tolerances once its scaling is taken back, then the search could otherwise
+  // go through all such points and never end
+  if (own_model && mipsolver.mipdata_->num_nodes == 0 &&
+      nodestack.size() == 1 && !lp->unscaledPrimalFeasible(lp->getStatus()) &&
+      closedByOwnModel())
+    return NodeResult::kLpInfeasible;
+
   inbranching = true;
   strip.numClosed = 0;
   strip.inds.clear();
@@ -1722,21 +1754,6 @@ HighsSearch::NodeResult HighsSearch::branch() {
   if (currnode.opensubtrees != 2 || result == NodeResult::kSubOptimal)
     return result;
 
-  // Without presolve the LP relaxation of the model itself can close the node
-  const bool own_model = !inheuristic && !mipsolver.submip &&
-                         mipsolver.options_mip_->presolve == kHighsOffString;
-  bool bounded_by_own_model = false;
-  auto closedByOwnModel = [&]() {
-    if (!bounded_by_own_model)
-      currnode.lower_bound = std::max(currnode.lower_bound, boundOfOwnModel());
-    bounded_by_own_model = true;
-    if (currnode.lower_bound != kHighsInf &&
-        currnode.lower_bound <= getCutoffBound())
-      return false;
-    currnode.opensubtrees = 0;
-    return true;
-  };
-
   // Close the node without a proof. Its bound stays in the dual bound,
   // because a better solution can be here. That does not matter for a
   // heuristic or a sub-MIP, which prove nothing about the MIP
@@ -1747,11 +1764,18 @@ HighsSearch::NodeResult HighsSearch::branch() {
     currnode.opensubtrees = 0;
   };
 
-  // In a second solve, branch where it can lead to a solution that does not
-  // violate the model. Otherwise the search can enumerate the values of a
-  // column that has no part in it, and never end if that column has no bound.
-  // The LP can miss the tolerances once its scaling is taken back
-  if (currnode.branchingdecision.column == -1 && mipsolver.solves_again_ &&
+  // Without a column to split, the search only goes on because the LP solution
+  // violates the model, or because the LP has no result with a proof. The
+  // errors of the model itself are smaller
+  if (currnode.branchingdecision.column == -1 && own_model &&
+      closedByOwnModel())
+    return NodeResult::kLpInfeasible;
+
+  // Branch where it can lead to a solution that does not violate the model.
+  // Otherwise the search can enumerate the values of a column that has no part
+  // in it, and never end if that column has no bound. The LP can miss the
+  // tolerances once its scaling is taken back
+  if (currnode.branchingdecision.column == -1 && own_model &&
       lp->scaledOptimal(lp->getStatus())) {
     // Such a solution was not even tried, but the limit of the dropped solutions
     // has to count it
@@ -1769,21 +1793,15 @@ HighsSearch::NodeResult HighsSearch::branch() {
       currnode.branchingdecision = {
           nearest, col, up ? HighsBoundType::kLower : HighsBoundType::kUpper};
       currnode.branching_point = nearest;
-    } else if (closedByOwnModel()) {
-      return NodeResult::kLpInfeasible;
     }
   }
 
-  // The LP can be infeasible by less than its errors allow for. Those of the
-  // model itself are smaller. If they don't close the node, then only a column
-  // that the ray needs can make a difference, and any other one could be split
-  // without end
+  // The LP can be infeasible by less than its errors allow for. Then only a
+  // column that the ray needs can make a difference, and any other one could be
+  // split without end
   const std::vector<HighsInt>* const ray_cols =
       currnode.branchingdecision.column == -1 ? lp->getUnprovenRayCols()
                                               : nullptr;
-  if (ray_cols && own_model && closedByOwnModel())
-    return NodeResult::kLpInfeasible;
-
   if (currnode.branchingdecision.column == -1) {
     double bestscore = -1.0;
     // solution branching failed, so choose any integer variable to branch
@@ -1899,10 +1917,9 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // optimality, then its point violates the model or is worse there,
     // otherwise the node would not be open. After presolve such a point is
     // counted as dropped, and solveMip looks for a better one. Without presolve
-    // the LP of the model itself decides
+    // the LP of the model itself has not closed the node, so it is given up
     auto settled = [&]() {
       if (lpUnbounded()) return true;
-      if (own_model && closedByOwnModel()) return true;
       if (lp->getStatus() != HighsLpRelaxation::Status::kOptimal ||
           !(inheuristic || lp->objectiveProven()))
         return false;
