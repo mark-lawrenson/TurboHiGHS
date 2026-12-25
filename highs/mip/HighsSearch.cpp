@@ -498,6 +498,20 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
     }
   };
 
+  // With mip_best_first_strong_branching: the score to expect of a candidate
+  // that has a side without one
+  auto expectedScore =
+      [&](const HighsPseudocost::ScoreDenominators& denominators, HighsInt k) {
+        const bool upKnown = upscore[k] != kHighsInf;
+        const bool downKnown = downscore[k] != kHighsInf;
+        const double expected = pseudocost.getScore(
+            denominators, fracints[k].first,
+            upKnown ? upscore[k] : expectedGain(k, true),
+            downKnown ? downscore[k] : expectedGain(k, false));
+        // on a tie, finish the candidate that has one side known
+        return upKnown || downKnown ? expected : expected - 1e-9;
+      };
+
   auto selectBestScore = [&](bool finalSelection) {
     HighsInt best = -1;
     HighsInt bestUntested = -1;
@@ -533,14 +547,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
       }
 
       if (bestFirst && score == kHighsInf) {
-        const bool upKnown = upscore[k] != kHighsInf;
-        const bool downKnown = downscore[k] != kHighsInf;
-        double expected = pseudocost.getScore(
-            denominators, fracints[k].first,
-            upKnown ? upscore[k] : expectedGain(k, true),
-            downKnown ? downscore[k] : expectedGain(k, false));
-        // on a tie, finish the candidate that has one side known
-        if (!upKnown && !downKnown) expected -= 1e-9;
+        const double expected = expectedScore(denominators, k);
         if (bestUntested == -1 || expected > bestUntestedScore) {
           bestUntestedScore = expected;
           bestUntested = k;
@@ -585,15 +592,18 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                     trial.orbital_fixing ? orbits.get() : nullptr);
       });
   // Asks for the trials that this loop comes to if the next one has no effect
-  // on other scores: every side without a score, in the order of
-  // selectBestScore, which takes the first candidate that has one
+  // on other scores: every side without a score, in the order in which
+  // selectBestScore takes the candidates that have one
   auto askAhead = [&](HighsInt candidate, bool upbranch) {
     if (!trialsAhead || !trialsAhead->hasRoom()) return;
-    for (HighsInt k : evalqueue) {
+    auto untested = [&](HighsInt k) {
+      return (upscore[k] == kHighsInf || downscore[k] == kHighsInf) &&
+             upscore[k] > minScore && downscore[k] > minScore;
+    };
+    // False if no thread is free any more
+    auto askFor = [&](HighsInt k) {
       const bool up = upscore[k] == kHighsInf;
       const bool down = downscore[k] == kHighsInf;
-      if (!(up || down) || upscore[k] <= minScore || downscore[k] <= minScore)
-        continue;
       const HighsInt col = fracints[k].first;
       const bool downFirst =
           down && (!up || pseudocost.getAvgInferencesDown(col) >=
@@ -608,8 +618,28 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
                    : HighsDomainChange{std::floor(fracval), col,
                                        HighsBoundType::kUpper};
         if (!trialsAhead->ask(branch, orbits && orbitsValidInChildNode(branch)))
-          return;
+          return false;
       }
+      return true;
+    };
+    if (!bestFirst) {
+      for (HighsInt k : evalqueue)
+        if (untested(k) && !askFor(k)) return;
+      return;
+    }
+    // The best expected score first, and the first candidate of those with
+    // equal ones. A heap, since few of them find a thread
+    const HighsPseudocost::ScoreDenominators denominators =
+        pseudocost.getScoreDenominators();
+    std::vector<std::pair<double, HighsInt>>& queue = sbBuffers.askqueue;
+    queue.clear();
+    for (HighsInt k = 0; k != numfrac; ++k)
+      if (untested(k)) queue.emplace_back(expectedScore(denominators, k), -k);
+    std::make_heap(queue.begin(), queue.end());
+    while (!queue.empty()) {
+      std::pop_heap(queue.begin(), queue.end());
+      if (!askFor(-queue.back().second)) return;
+      queue.pop_back();
     }
   };
 

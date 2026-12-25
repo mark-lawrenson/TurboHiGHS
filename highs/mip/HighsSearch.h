@@ -133,6 +133,7 @@ class HighsSearch {
     std::vector<double> upbound;
     std::vector<double> downbound;
     std::vector<HighsInt> evalqueue;
+    std::vector<std::pair<double, HighsInt>> askqueue;
   } sbBuffers;
   // A node can have a feasible LP and no integral point in a strip
   // lower <= sum vals_i * x_inds_i <= upper that is unbounded along its
