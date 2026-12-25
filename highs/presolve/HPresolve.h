@@ -274,12 +274,10 @@ class HPresolve {
 
   void addToRowUpper(HighsInt row, const HighsCDouble& delta);
 
-  bool rowCoefficientsIntegral(HighsInt row, double scale) const;
+  // whether a scaled coefficient can be taken as an integer
+  bool isIntegral(double val) const;
 
-  // whether the row still holds if val * scale is rounded to an integer. a miss
-  // of the row counts 1 / factor times
-  bool roundingIsAccurate(HighsInt col, double val, double scale,
-                          double factor = 1.0) const;
+  bool rowCoefficientsIntegral(HighsInt row, double scale) const;
 
   bool isBinary(HighsInt col) const;
 

@@ -228,28 +228,23 @@ void HPresolve::setupSubstitutionOpportunities() {
   }
 }
 
-bool HPresolve::rowCoefficientsIntegral(HighsInt row, double scale) const {
+bool HPresolve::isIntegral(double val) const {
   // a coefficient that would be rounded to zero is not integral: its column can
   // have a large value, and that would be left out of the row
-  for (const HighsSliceNonzero& nz : getRowVector(row)) {
-    const double val = nz.value() * scale;
-    if (std::abs(val) < 0.5 ||
-        fractionality(val) > options->small_matrix_value ||
-        !roundingIsAccurate(nz.index(), nz.value(), scale))
-      return false;
-  }
-
-  return true;
+  if (std::abs(val) < 0.5) return false;
+  // in a MIP, a reduction that takes the coefficients as integers moves the
+  // sides or the columns by what rounding changes, and other rows can multiply
+  // that. so only the error of storing them is allowed
+  const double change = fractionality(val);
+  return mipsolver == nullptr ? change <= options->small_matrix_value
+                              : HighsIntegers::isStorageError(change, val);
 }
 
-bool HPresolve::roundingIsAccurate(HighsInt col, double val, double scale,
-                                   double factor) const {
-  // rounding val * scale to an integer moves the row by the change times the
-  // value of the column
-  const double change = fractionality(val * scale);
-  return mipsolver == nullptr ||
-         HighsIntegers::isStorageError(change, val * scale) ||
-         isAccurate(col, 0.0, change / (factor * std::abs(scale)));
+bool HPresolve::rowCoefficientsIntegral(HighsInt row, double scale) const {
+  for (const HighsSliceNonzero& nz : getRowVector(row))
+    if (!isIntegral(nz.value() * scale)) return false;
+
+  return true;
 }
 
 bool HPresolve::isLowerImplied(HighsInt col) const {
@@ -2924,33 +2919,15 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     // integral as well, since any ratio passes a test with a tolerance as large
     // as substcoef
     const double ratio = std::round(staycoef / substcoef);
+    const double change = static_cast<double>(
+        static_cast<HighsCDouble>(substcoef) * ratio - staycoef);
+    if (!HighsIntegers::isStorageError(change, staycoef)) return keepRow();
     const double roundCoef = ratio * substcoef;
-    if (std::fabs(roundCoef - staycoef) >
-        std::min(options->small_matrix_value,
-                 primal_feastol * std::fabs(substcoef)))
-      return keepRow();
 
-    // rounding the ratio moves the row by the change of the coefficient times
-    // the value of the column, so it counts over the bounds of the column. a
-    // change that comes from storing decimals such as 0.3 and 0.1 as doubles is
-    // allowed on any column: it is within the rounding error of the term itself
-    const double change = std::fabs(static_cast<double>(
-        static_cast<HighsCDouble>(substcoef) * ratio - staycoef));
-    const double maxChange =
-        change == 0.0
-            ? 0.0
-            : change * std::max(std::fabs(model->col_lower_[staycol]),
-                                std::fabs(model->col_upper_[staycol]));
-    if (maxChange > 0.1 * primal_feastol &&
-        !HighsIntegers::isStorageError(change, staycoef))
-      return keepRow();
-
-    // the side must be a multiple of substcoef. if it misses one by no more
-    // than what the rounding hides, a point of the row can still exist
+    // the side must be a multiple of substcoef
     const double roundRhs = std::round(rhs / substcoef) * substcoef;
-    const double miss = std::fabs(rhs - roundRhs);
-    if (miss > rowTolerance(row) + maxChange) return Result::kPrimalInfeasible;
-    if (miss > rowTolerance(row)) return keepRow();
+    if (std::fabs(rhs - roundRhs) > rowTolerance(row))
+      return Result::kPrimalInfeasible;
     staycoef = roundCoef;
     rhs = roundRhs;
   }
@@ -3684,22 +3661,12 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           rowCoefsInt.push_back(nonz.value());
         }
 
-        // a coefficient that the scale would round to zero is not integral: its
-        // column can have a large value, and that would be left out of the row.
-        // nor is one whose rounding moves the row by too much over the bounds
-        // of its column. a small coefficient magnifies that in the continuous
-        // column
-        const double factor = continuousCol == -1
-                                  ? 1.0
-                                  : std::min(1.0, std::abs(continuousCoef));
-        auto isIntegral = [&](double intScale) {
-          return std::all_of(
-              rowpositions.begin(), rowpositions.end(), [&](HighsInt pos) {
-                return Acol[pos] == continuousCol ||
-                       (std::abs(Avalue[pos] * intScale) >= 0.5 &&
-                        roundingIsAccurate(Acol[pos], Avalue[pos], intScale,
-                                           factor));
-              });
+        auto isIntegralRow = [&](double intScale) {
+          return std::all_of(rowpositions.begin(), rowpositions.end(),
+                             [&](HighsInt pos) {
+                               return Acol[pos] == continuousCol ||
+                                      isIntegral(Avalue[pos] * intScale);
+                             });
         };
 
         if (continuousCoef != 0.0) {
@@ -3721,7 +3688,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             return miss <= primal_feastol * std::abs(continuousCoef);
           };
 
-          if (intScale != 0 && intScale <= 1e3 && isIntegral(intScale) &&
+          if (intScale != 0 && intScale <= 1e3 && isIntegralRow(intScale) &&
               sideFits()) {
             double scale = 1.0 / std::abs(continuousCoef * intScale);
             if (scale != 1.0) {
@@ -3773,7 +3740,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               rowCoefsInt, options->small_matrix_value,
               options->small_matrix_value);
 
-          if (intScale != 0.0 && intScale <= 1e3 && isIntegral(intScale)) {
+          if (intScale != 0.0 && intScale <= 1e3 && isIntegralRow(intScale)) {
             // the scale magnifies the rounding error of the side as well
             double rhs = rowUpper * intScale;
             const double fraction = fractionality(rhs);
