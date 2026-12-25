@@ -13279,7 +13279,7 @@ TEST_CASE("node-lp-kernel-infinite-values", "[highs_test_mip_solver]") {
     }
     return lp;
   };
-  const auto solve = [](const HighsLp& lp) {
+  const auto solve = [](const HighsLp& lp, const bool second_try) {
     const int num_col = static_cast<int>(lp.num_col_);
     const int num_row = static_cast<int>(lp.num_row_);
     const HighsSparseMatrix& a = lp.a_matrix_;
@@ -13293,12 +13293,16 @@ TEST_CASE("node-lp-kernel-infinite-values", "[highs_test_mip_solver]") {
     std::fill_n(basis.begin(), num_col, 1);
     REQUIRE(
         kernel.cold(basis.data(), lp.col_lower_.data(), lp.col_upper_.data()));
-    return kernel.solve();
+    const int status = kernel.solve();
+    return second_try ? kernel.sharpen(1e-9, 1e-9, 1e30, 1000) : status;
   };
-  REQUIRE(solve(chain(31, 1, 0)) == nodelp::kOpt);
-  REQUIRE(solve(chain(33, 1, 0)) == nodelp::kFail);
-  REQUIRE(solve(chain(31, 0, 1)) == nodelp::kOpt);
-  REQUIRE(solve(chain(33, 0, 1)) == nodelp::kFail);
+  for (const bool second_try : {false, true}) {
+    const int none = second_try ? nodelp::kIter : nodelp::kFail;
+    REQUIRE(solve(chain(31, 1, 0), second_try) == nodelp::kOpt);
+    REQUIRE(solve(chain(33, 1, 0), second_try) == none);
+    REQUIRE(solve(chain(31, 0, 1), second_try) == nodelp::kOpt);
+    REQUIRE(solve(chain(33, 0, 1), second_try) == none);
+  }
 
   // A box with such a chain and a binary column that costs 1
   HighsBoxSearch search(1e-6);
