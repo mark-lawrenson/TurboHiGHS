@@ -755,9 +755,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
       }
     } else {
       HighsCDouble scalaj = scale * vals[j];
-      // no tolerance is needed: just below an integer the coefficient of the cut
-      // is just below its coefficient at the integer
-      HighsCDouble downaj = floor(scalaj);
+      double downaj = floor(double(scalaj + kHighsTiny));
       HighsCDouble fj = scalaj - downaj;
       HighsCDouble aj = downaj;
       if (fj > f0) aj += (fj - f0) * oneoveroneminusf0;
