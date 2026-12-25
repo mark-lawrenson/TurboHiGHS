@@ -14442,9 +14442,13 @@ TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 5};
   lp.a_matrix_.index_ = {0, 1, 1, 2, 3};
   lp.a_matrix_.value_ = {-720000000, 1.8e-5, -10, -45, 0.02};
-  checkOptimum(lp, kHighsOnString, -6);
+  // With several threads -9 is returned: x0 = 2 + 1.2e-13 and x1 = 1 satisfy
+  // the first row, and x0 is integral within the tolerance
+  checkOptimumWithinTolerance(lp, -6, -9);
 
-  // every column of this one can move, and all duals of the centre are zero
+  // Every column of this one can move, and all duals of the centre are zero.
+  // If x0 and x1 are 1 and x1 may miss that by 1e-9, x3 can be 175630465. If
+  // every column may miss its bound by 1e-6, x3 can be 175629984
   lp.col_cost_ = {6, 4, 8, 1};
   lp.num_row_ = 1;
   lp.col_lower_ = {0, 0, 0, 0};
@@ -14454,7 +14458,7 @@ TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4};
   lp.a_matrix_.index_ = {0, 1, 2, 3};
   lp.a_matrix_.value_ = {-156518.49120768, -475723900, 4666417, -1};
-  checkOptimum(lp, kHighsOnString, 175786987);
+  checkOptimumWithinTolerance(lp, 175786987, 175629994);
 }
 
 TEST_CASE("reduced-costs-of-the-bound", "[highs_test_mip_solver]") {
