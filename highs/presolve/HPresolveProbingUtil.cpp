@@ -203,20 +203,13 @@ HPresolve::Result HPresolve::prepareProbing(
   // than their column bound before probing this is not done for continuous
   // columns since it may allow stronger dual presolve and more aggregations
   double hugeBound = primal_feastol / kHighsTiny;
-  // an implied bound has the rounding error of its row's side. if that error
-  // can violate another row of a continuous column, then the bound stays
-  // implied, and propagation derives it again with room for the error
-  auto isExact = [&](HighsInt col, HighsInt row) {
-    return model->integrality_[col] != HighsVarType::kContinuous ||
-           rowErrorFits(row, col, Avalue[findNonzero(row, col)]);
-  };
   for (HighsInt i = 0; i != model->num_col_; ++i) {
     if (std::abs(implColLower[i]) <= hugeBound &&
-        implColLower[i] > model->col_lower_[i] && isExact(i, colLowerSource[i]))
+        implColLower[i] > model->col_lower_[i])
       HPRESOLVE_CHECKED_CALL(changeColLower(i, implColLower[i]));
 
     if (std::abs(implColUpper[i]) <= hugeBound &&
-        implColUpper[i] < model->col_upper_[i] && isExact(i, colUpperSource[i]))
+        implColUpper[i] < model->col_upper_[i])
       HPRESOLVE_CHECKED_CALL(changeColUpper(i, implColUpper[i]));
   }
 

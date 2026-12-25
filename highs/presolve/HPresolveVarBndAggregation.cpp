@@ -46,7 +46,7 @@ void HPresolve::extractVarBounds(HighsInt row) {
   // return if there is no binary variable
   if (binCol == -1) return;
 
-  const double rowError = sideError(row) + implBoundsError(row);
+  const double rowError = sideError(row);
 
   for (const auto& nonzero : getRowVector(row)) {
     // skip fixed variables

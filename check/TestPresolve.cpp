@@ -3057,6 +3057,9 @@ TEST_CASE("repair-lp-fresh-factor", "[highs_test_presolve]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  // This heuristic finds a point that is 3.5e-7 worse than the optimum. Then
+  // the search only looks for one that is better by more than the tolerance
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
   for (const std::string presolve : {"off", "on"}) {
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);

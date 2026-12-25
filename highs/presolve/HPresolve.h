@@ -555,13 +555,6 @@ class HPresolve {
     return true;
   }
 
-  // the error that implied bounds of continuous columns bring into the activity
-  // bounds of a row. each comes with the rounding error of the row that implies
-  // it, unless presolve has not changed the sides of that row. a bound of the
-  // model passed its error on to the rows of its column, and one of an integer
-  // column is rounded
-  double implBoundsError(HighsInt row);
-
   // a row that gives a column its value or a bound passes its rounding error on
   // to the other rows of the column. val is the coefficient of the column in
   // the row

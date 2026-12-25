@@ -8495,29 +8495,29 @@ TEST_CASE("mip-bound-of-repaired-solution", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
-  // min x + s,  a + 1000 x >= 1000,  y + x + 2e-4 z = 301
-  // y + x - 2e-4 z = 301.0000000005
-  // a = 0 and y <= 300 integer,  x <= 2,  z <= 5,  s binary
-  // With x = 1, y = 300 and z = 0 the last row misses by 5e-10, so the optimum
-  // is 1 within the tolerance. Presolve subtracts the two equations, which
-  // gives z = -1.25e-6. That misses the bound by more than the tolerance, and
-  // HiGHS used to end as infeasible
+  // min x + s,  a + 1000 x >= 1000,  y + x + 3e-4 z = 31
+  // y + x - 9e-4 z = 31.000000005
+  // a = 0 and y <= 30 integer,  x <= 2,  z <= 5,  s binary
+  // With x = 1, y = 30 and z = 0 the last row misses by 5e-9, so the optimum is
+  // 1 within the tolerance. Presolve subtracts the two equations, which gives
+  // z = -4.2e-6. That misses the bound by more than the tolerance, and HiGHS
+  // used to end as infeasible
   HighsLp lp;
   lp.num_col_ = 5;
   lp.num_row_ = 3;
   // y, a, z, x, s
   lp.col_cost_ = {0, 0, 0, 1, 1};
   lp.col_lower_.assign(5, 0);
-  lp.col_upper_ = {300, 0, 5, 2, 1};
+  lp.col_upper_ = {30, 0, 5, 2, 1};
   lp.integrality_.assign(5, HighsVarType::kInteger);
   lp.integrality_[2] = HighsVarType::kContinuous;
   lp.integrality_[3] = HighsVarType::kContinuous;
-  lp.row_lower_ = {1000, 301, 301.0000000005};
-  lp.row_upper_ = {kHighsInf, 301, 301.0000000005};
+  lp.row_lower_ = {1000, 31, 31.000000005};
+  lp.row_upper_ = {kHighsInf, 31, 31.000000005};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 2, 5, 8};
   lp.a_matrix_.index_ = {1, 3, 0, 2, 3, 0, 2, 3};
-  lp.a_matrix_.value_ = {1, 1000, 1, 2e-4, 1, 1, -2e-4, 1};
+  lp.a_matrix_.value_ = {1, 1000, 1, 3e-4, 1, 1, -9e-4, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   // Several workers explore more nodes before the solve gives up
@@ -8529,15 +8529,17 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.getOptions().presolve == kHighsChooseString);
 
-  // The same happens with a smaller tolerance
+  // The same happens with a smaller tolerance if the last row misses by 5e-10
   REQUIRE(h.setOptionValue("mip_feasibility_tolerance", 1e-9) ==
           HighsStatus::kOk);
-  REQUIRE(h.clearSolver() == HighsStatus::kOk);
+  REQUIRE(h.changeRowBounds(2, 31.0000000005, 31.0000000005) ==
+          HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.setOptionValue("mip_feasibility_tolerance", 1e-6) ==
           HighsStatus::kOk);
+  REQUIRE(h.changeRowBounds(2, 31.000000005, 31.000000005) == HighsStatus::kOk);
 
   // If a limit stops the second solve before it has a solution, then the MIP is
   // still infeasible
@@ -8551,7 +8553,7 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   // With a feasible start solution the MIP is not infeasible. The second solve
   // starts from it. Without a better one, it is still taken as optimal
   HighsSolution start;
-  start.col_value = {300, 0, 0, 1, 1};
+  start.col_value = {30, 0, 0, 1, 1};
   REQUIRE(h.setSolution(start) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);

@@ -838,26 +838,6 @@ bool HPresolve::checkUpdateColImpliedBounds(HighsInt row, double* rowLower,
           impliedRowBounds.getNumInfSumLowerOrig(row) <= 1);
 }
 
-double HPresolve::implBoundsError(HighsInt row) {
-  double sum = 0.0;
-  for (const HighsSliceNonzero& nonzero : getRowVector(row)) {
-    const HighsInt col = nonzero.index();
-    if (model->integrality_[col] != HighsVarType::kContinuous) continue;
-    double error = 0.0;
-    auto addSource = [&](HighsInt source) {
-      if (source == -1 || source == row || rowMagnitude[source] == 0.0) return;
-      error = std::max(error, sideError(source) /
-                                  std::abs(Avalue[findNonzero(source, col)]));
-    };
-    if (implColLower[col] > model->col_lower_[col])
-      addSource(colLowerSource[col]);
-    if (implColUpper[col] < model->col_upper_[col])
-      addSource(colUpperSource[col]);
-    sum += std::abs(nonzero.value()) * error;
-  }
-  return sum;
-}
-
 HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
                                                     double val) {
   // in a MIP, a row says nothing about an integer column if no value of the
@@ -895,7 +875,11 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
                          std::max({1.0, std::abs(rowBnd), std::abs(residualAct),
                                    rowMagnitude[row]}) /
                          std::abs(val);
-    if (error > primal_feastol)
+    // the implied bound of a continuous column can be used in rows that magnify
+    // an error of any size, unless the sides of this row are exact
+    if (error > primal_feastol ||
+        (rowMagnitude[row] != 0.0 && mipsolver != nullptr &&
+         model->integrality_[col] == HighsVarType::kContinuous))
       impliedBound += direction * val > 0 ? error : -error;
 
     // do not keep a bound of an integer column that misses an integer by less
@@ -4042,11 +4026,6 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           bound += static_cast<HighsCDouble>(val) *
                    (direction * val > 0 ? upper : lower);
         }
-        // the new coefficients take over the errors of the bounds, and later
-        // reductions can magnify them. weaker coefficients cut off nothing, but
-        // an error far below the tolerance would only blur exact ones
-        const double error = implBoundsError(row);
-        if (error > 1e-3 * primal_feastol) bound += direction * error;
         return bound;
       };
 
