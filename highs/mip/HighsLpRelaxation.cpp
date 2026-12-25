@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <numeric>
 #include <tuple>
 
@@ -1761,40 +1762,85 @@ bool HighsLpRelaxation::rayProven() {
   // Then any column without a bound on the side of its cost is a ray
   if (lp.num_row_ == 0) return true;
   std::vector<double> ray(lp.num_col_);
+  std::vector<HighsInt> basic_variables(lp.num_row_);
   bool has_ray = false;
   lpsolver.getPrimalRay(has_ray, ray.data());
-  if (!has_ray) return false;
-  double largest = 0.0;
-  HighsCDouble objective = 0.0;
-  double objective_size = 0.0;
+  if (!has_ray ||
+      lpsolver.getBasicVariables(basic_variables.data()) != HighsStatus::kOk)
+    return false;
   std::vector<HighsCDouble> activity(lp.num_row_);
   std::vector<double> activity_size(lp.num_row_);
-  for (HighsInt i = 0; i != lp.num_col_; ++i) {
-    if (ray[i] == 0) continue;
-    largest = std::max(largest, std::fabs(ray[i]));
-    const HighsCDouble value = ray[i];
-    objective += value * lp.col_cost_[i];
-    objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
-    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
-         ++el) {
-      const HighsInt row = lp.a_matrix_.index_[el];
-      activity[row] += value * lp.a_matrix_.value_[el];
-      activity_size[row] += std::fabs(ray[i] * lp.a_matrix_.value_[el]);
+  auto computeActivity = [&]() {
+    std::fill(activity.begin(), activity.end(), 0.0);
+    std::fill(activity_size.begin(), activity_size.end(), 0.0);
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (ray[i] == 0) continue;
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = lp.a_matrix_.index_[el];
+        const double value = lp.a_matrix_.value_[el];
+        activity[row] += HighsCDouble(value) * ray[i];
+        activity_size[row] += std::fabs(value * ray[i]);
+      }
     }
-  }
-  auto keeps = [](const double lower, const double upper, const double change,
-                  const double size) {
-    return (lower == -kHighsInf || change >= -kHighsTiny * size) &&
-           (upper == kHighsInf || change <= kHighsTiny * size);
   };
-  for (HighsInt i = 0; i != lp.num_col_; ++i)
-    if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], largest))
+  auto keeps = [](const double lower, const double upper, const double change,
+                  const double error) {
+    return (lower == -kHighsInf || change >= -error) &&
+           (upper == kHighsInf || change <= error);
+  };
+
+  // The ray has the rounding errors of simplex. A nonbasic row does not change
+  // along the exact ray, or changes to the side that is open. So a change to
+  // the other side is an error, and the basic columns can take it back
+  std::vector<bool> nonbasic(lp.num_row_, true);
+  for (const HighsInt var : basic_variables)
+    if (var < 0) nonbasic[-var - 1] = false;
+  std::vector<double> rhs(lp.num_row_);
+  std::vector<double> change(lp.num_row_);
+  for (int step = 0; step != 2; ++step) {
+    computeActivity();
+    double largest = 0.0;
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const double value = static_cast<double>(activity[i]);
+      rhs[i] =
+          nonbasic[i] && !keeps(lp.row_lower_[i], lp.row_upper_[i], value, 0.0)
+              ? -value
+              : 0.0;
+      largest = std::max(largest, std::fabs(rhs[i]));
+    }
+    if (largest == 0.0) break;
+    // The solve takes values below kHighsTiny as zero, so scale them up
+    const double scale = std::exp2(-std::ilogb(largest));
+    for (double& entry : rhs) entry *= scale;
+    if (lpsolver.getBasisSolve(rhs.data(), change.data()) != HighsStatus::kOk)
       return false;
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (basic_variables[i] >= 0) ray[basic_variables[i]] += change[i] / scale;
+  }
+
+  // What is left of an entry that is zero in the exact ray is an error. The
+  // rows decide whether the vector without it is a ray
+  double largest = 0.0;
+  for (const double entry : ray) largest = std::max(largest, std::fabs(entry));
+  for (double& entry : ray)
+    if (std::fabs(entry) <= kHighsTiny * largest) entry = 0.0;
+  computeActivity();
+
+  // Each entry is rounded to a double
+  const double rounding = std::numeric_limits<double>::epsilon();
+  HighsCDouble objective = 0.0;
+  double objective_size = 0.0;
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], 0.0)) return false;
+    objective += HighsCDouble(ray[i]) * lp.col_cost_[i];
+    objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
+  }
   for (HighsInt i = 0; i != lp.num_row_; ++i)
     if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
-               static_cast<double>(activity[i]), activity_size[i]))
+               static_cast<double>(activity[i]), rounding * activity_size[i]))
       return false;
-  return static_cast<double>(objective) < -kHighsTiny * objective_size;
+  return static_cast<double>(objective) < -rounding * objective_size;
 }
 
 double HighsLpRelaxation::objectiveTolerance(const double obj) const {

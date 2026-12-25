@@ -11737,6 +11737,44 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(status != HighsModelStatus::kUnbounded);
   REQUIRE(status != HighsModelStatus::kUnboundedOrInfeasible);
   REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
+
+  // Rays that keep to the rows but for the rounding errors of simplex. They
+  // change the last row by 2e-11, where the terms are 68
+  lp.col_cost_ = {9, 1, -5};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {-3, -6, kHighsInf};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.num_row_ = 4;
+  lp.row_lower_ = {8331.383, -kHighsInf, 41307.54, -39036.501};
+  lp.row_upper_ = {kHighsInf, 70.8465, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 4, 7, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-1831.2, 956.82, -8851.4, -51.264, -94.153, -638.78,
+                         9.6595,  63.095, 9.3495,  844.42,  -5596.8};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() != HighsStatus::kError);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  // The first column has two bounds and is basic. Its entry in the ray is 1e-15
+  // instead of zero
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-2, -4, -2, -7, -4, 7, 6};
+  lp.col_lower_ = {-6.494, -2, -3.835, 8.521, -kHighsInf, -kHighsInf, -9};
+  lp.col_upper_ = {-2.494,    kHighsInf, 5.165,    kHighsInf,
+                   kHighsInf, -7.13,     kHighsInf};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[1] = lp.integrality_[6] = HighsVarType::kInteger;
+  lp.row_lower_ = {-1919.057865, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-1913.057865, -663.4832235, -100088.5671484, -4047.527334};
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 10, 11, 12, 13};
+  lp.a_matrix_.index_ = {0, 2, 2, 3, 0, 1, 2, 1, 2, 3, 3, 3, 2};
+  lp.a_matrix_.value_ = {310.65, 1.7586, 350.64,  -71.732, -56.841,
+                         340.82, 9617.8, -4.7035, -9747.8, 28.426,
+                         361.63, 492.46, -148.2};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() != HighsStatus::kError);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
 }
 
 TEST_CASE("side-that-is-no-double-cancels", "[highs_test_mip_solver]") {
