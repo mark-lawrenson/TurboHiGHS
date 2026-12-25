@@ -812,6 +812,8 @@ void HighsImplications::separateImpliedBounds(
           globaldom.col_upper_[col] != 1.0 ||
           (probedBefore(col, 0) && probedBefore(col, 1)))
         continue;
+      // In a large model this loop can take a minute
+      if (mipsolver.timer_.read() >= mipsolver.options_mip_->time_limit) break;
 
       mipsolver.profiling_->start(kMipClockProbingImplications);
       const bool probing_result = runProbing(col, numboundchgs);

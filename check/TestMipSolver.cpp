@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -11,6 +12,7 @@
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsConflictPool.h"
 #include "mip/HighsImplications.h"
+#include "mip/HighsLanes.h"
 #include "mip/HighsLpProof.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
@@ -12771,6 +12773,60 @@ TEST_CASE("binary-moves-column-within-rounding", "[highs_test_mip_solver]") {
                          // third row
                          -11.4, 19, 170, 12.6, -0.075};
   checkOptimumOfPresolve(lp, -8);
+}
+
+TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
+  // The LP of any box leaves room for a better point than the incumbent, but
+  // there is none, so a lane has work for long
+  const HighsInt num_col = 2001;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(num_col, -1);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 1);
+  lp.integrality_.assign(num_col, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {static_cast<double>(num_col)};
+  lp.a_matrix_.start_.resize(num_col + 1);
+  std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+  lp.a_matrix_.index_.assign(num_col, 0);
+  lp.a_matrix_.value_.assign(num_col, 2);
+
+  const double time_limit = 0.1;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("time_limit", time_limit);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.setupDomainPropagation();
+  mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+  mipdata.incumbent.assign(num_col, 0);
+  std::fill_n(mipdata.incumbent.begin(), num_col / 2, 1);
+  mipdata.upper_bound = mipdata.upper_limit = -(num_col / 2);
+
+  // The main thread counts hours of work at once, and then the lanes are due to
+  // do a share of it
+  highs::parallel::initialize_scheduler(4);
+  HighsLanes lanes(mipsolver, 4);
+  const int64_t hours = 10000000000000000;
+  lanes.count(hours);
+  mipsolver.timer_.start();
+  const auto start = std::chrono::steady_clock::now();
+  lanes.beside(3, [&]() {
+    HighsWorkClock::add(HighsWorkClock::kLpEntry, hours / 10000);
+  });
+  const std::chrono::duration<double> time =
+      std::chrono::steady_clock::now() - start;
+  REQUIRE(time.count() >= time_limit);
+  REQUIRE(time.count() < 10 * time_limit);
+  highs.resetThreadScheduler(true);
 }
 
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {

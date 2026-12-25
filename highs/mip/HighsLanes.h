@@ -86,8 +86,8 @@ class HighsLanes {
   }
 
   // Runs a lane on this thread, whose worker, if it had one, has finished. It
-  // returns once the round is over and the lane has reached its due, or when it
-  // has nothing left to do.
+  // returns once the round is over and the lane has reached its due or the time
+  // limit has passed, or when it has nothing left to do.
   void run(HighsInt i, HighsRoundEnd& roundEnd) {
     Lane& lane = lanes_[i];
     lane.start = roundEnd.finishOf(i);
@@ -124,7 +124,8 @@ class HighsLanes {
     lane.search->run(
         [&]() -> bool {
           const int64_t longest = roundEnd.longest();
-          if (longest >= 0) return clock() >= target(longest) || searchEnds();
+          if (longest >= 0)
+            return clock() >= target(longest) || searchEnds() || outOfTime();
           const int64_t now = clock();
           // An idle thread takes tasks that workers have spawned
           HighsWorkClock::Scope apart;
@@ -291,6 +292,12 @@ class HighsLanes {
   bool searchEnds() const {
     return mipdata_.worker_clock_stop.load(std::memory_order_relaxed) !=
            std::numeric_limits<int64_t>::max();
+  }
+
+  // The due is counted work, which can take a lane minutes in a large model
+  bool outOfTime() const {
+    const double limit = mipsolver_.options_mip_->time_limit;
+    return limit < kHighsInf && mipsolver_.timer_.read() >= limit;
   }
 
   // A smaller gain than this can be one within the tolerances
