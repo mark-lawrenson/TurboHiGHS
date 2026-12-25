@@ -3774,6 +3774,44 @@ TEST_CASE("merge-columns-unsound", "[highs_test_presolve]") {
   REQUIRE(findsClasses(lp));
 }
 
+TEST_CASE("strengthen-row-with-large-side", "[highs_test_presolve]") {
+  // The row is 0.72012 (9 - u) + 0.63 (11 - v) <= 10.62072 with u = 9 - x and
+  // v = 11 - y, but x and the side are larger by 2e9 and 1440240000. So
+  // 0.72012 u + 0.63 v >= 2.79036, and (u, v) = (3, 1) meets that exactly. The
+  // side is stored with an error of 1e-7. Strengthening the row divided it by
+  // 0.0299, rounded 1.000003 up to 2, and cut off this point
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.offset_ = 12000000109;
+  lp.col_cost_ = {-6, -5};
+  lp.col_lower_ = {2000000005, -3};
+  lp.col_upper_ = {2000000009, 11};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1440240010.62072};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {0.72012, 0.63};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    // The row is met only within the tolerances, so the values can be off by
+    // them
+    REQUIRE(std::round(h.getSolution().col_value[0]) == 2000000006);
+    REQUIRE(std::round(h.getSolution().col_value[1]) == 10);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("row-duals-imply-each-other", "[highs_test_presolve]") {
   // Row 3 can be used as an equation to substitute column 0, since its dual is
   // not negative as long as that of row 1 is not positive. The dual of row 1 is

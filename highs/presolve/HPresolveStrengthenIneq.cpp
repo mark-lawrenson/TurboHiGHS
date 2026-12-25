@@ -47,6 +47,8 @@ HPresolve::Result HPresolve::strengthenInequalities(
     // maximum contribution of negligible terms not used in covers; a term is
     // negligible if its maximum contribution is at most primal_feastol
     HighsCDouble smallcontribution = 0.0;
+    // largest absolute value that maxviolation is computed from
+    double magnitude = sideMagnitude(row);
     double scale;
 
     if (model->row_lower_[row] != -kHighsInf) {
@@ -113,6 +115,9 @@ HPresolve::Result HPresolve::strengthenInequalities(
             static_cast<HighsCDouble>(model->col_lower_[col]) * weight;
         weight = -weight;
       }
+      magnitude = std::max(
+          magnitude, weight * std::abs(comp == 1 ? model->col_upper_[col]
+                                                 : model->col_lower_[col]));
 
       if (model->integrality_[col] == HighsVarType::kContinuous) {
         continuouscontribution += weight * ub;
@@ -150,9 +155,12 @@ HPresolve::Result HPresolve::strengthenInequalities(
       continue;
     }
 
+    // bound on the rounding error of maxviolation. a small difference of large
+    // values has the error of the large ones
+    const double error = kHighsTiny * std::max(1.0, magnitude);
     const double smallVal =
-        std::max(100 * primal_feastol,
-                 primal_feastol * static_cast<double>(maxviolation));
+        std::max({100 * primal_feastol,
+                  primal_feastol * static_cast<double>(maxviolation), error});
     while (true) {
       if (maxviolation - continuouscontribution - smallcontribution <=
               smallVal ||
@@ -198,7 +206,11 @@ HPresolve::Result HPresolve::strengthenInequalities(
 
       HighsCDouble al = reducedcost[alpos];
       coefs.resize(cover.size());
-      HighsCDouble coverrhs = max(ceil(lambda / al - primal_feastol), 1.0);
+      // the error of lambda grows when it is divided by a small coefficient. if
+      // it takes the ratio past an integer, rounding up cuts off points
+      const double tolerance =
+          std::max(primal_feastol, error / static_cast<double>(al));
+      HighsCDouble coverrhs = max(ceil(lambda / al - tolerance), 1.0);
       HighsCDouble slackupper = -coverrhs;
 
       HighsCDouble step = kHighsInf;
