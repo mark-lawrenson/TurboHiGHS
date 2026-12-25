@@ -522,7 +522,8 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
         if (fixedCols) {
           for (HighsInt j = 0; j < len; ++j)
-            row_ap.add(inds[j], row_ep.array[iRow] * vals[j]);
+            row_ap.add(inds[j],
+                       static_cast<HighsCDouble>(row_ep.array[iRow]) * vals[j]);
         } else {
           for (HighsInt j = 0; j < len; ++j) {
             const HighsInt col = inds[j];
@@ -582,27 +583,26 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         return true;
       });
 
-      if (!validProof) continue;
-
       HighsCDouble rhs = -droppedActivity;
-      for (HighsInt i = 0; i < row_ep.count; ++i) {
+      double roundingError = 0.0;
+      for (HighsInt i = 0; validProof && i < row_ep.count; ++i) {
         HighsInt iRow = row_ep.index[i];
-        const double lb = lp.row_lower_[iRow];
-        const double ub = lp.row_upper_[iRow];
-
-        double val = sign * row_ep.array[iRow];
-        if (ub == lb || val > mipsolver.mipdata_->epsilon) {
-          rhs += val * ub;
-        } else if (val < -mipsolver.mipdata_->epsilon) {
-          rhs += val * lb;
-        } else {
-          rhs += val * solution.row_value[iRow];
-        }
+        const double val = sign * row_ep.array[iRow];
+        if (val == 0) continue;
+        // only this side proves a bound, however small the multiplier is
+        const double side = val > 0 ? lp.row_upper_[iRow] : lp.row_lower_[iRow];
+        if (std::fabs(side) == kHighsInf) validProof = false;
+        rhs += static_cast<HighsCDouble>(val) * side;
+        roundingError += std::fabs(val) * rowRoundingError(iRow, globaldom);
       }
+
+      if (!validProof) continue;
 
       dualproofvals.resize(row_ap.nonzeroinds.size());
       for (HighsInt i = 0; i < (HighsInt)row_ap.nonzeroinds.size(); ++i)
         dualproofvals[i] = sign * row_ap.getValue(row_ap.nonzeroinds[i]);
+      const double proofrhs = tightenProof(globaldom, row_ap.nonzeroinds,
+                                           dualproofvals, rhs + roundingError);
 
       HighsDomainChange domchg;
       domchg.column = var;
@@ -616,8 +616,8 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
 
       localdom.conflictAnalyzeReconvergence(
           domchg, row_ap.nonzeroinds.data(), dualproofvals.data(),
-          static_cast<HighsInt>(row_ap.nonzeroinds.size()),
-          static_cast<double>(rhs), conflictpool, globaldom, pseudocost);
+          static_cast<HighsInt>(row_ap.nonzeroinds.size()), proofrhs,
+          conflictpool, globaldom, pseudocost);
 
       continue;
     }

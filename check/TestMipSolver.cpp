@@ -10596,6 +10596,88 @@ TEST_CASE("degenerate-dual-proof-dropped-terms", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("degenerate-dual-proof-rounding-error", "[highs_test_mip_solver]") {
+  // The rows are x + b + d + z <= Z + 2 and q z = q Z. The row of the tableau
+  // for x is x + b + d <= 2, and its side is the difference of two terms of
+  // 2e12. Products in doubles took 2.4e-4 off the 2 for q = 75. For q = 0.001
+  // the side of the second row is rounded, and its multiplier of 1000 magnifies
+  // that to 7.7e-5. Both are more than the 1e-5 that the analysis of a conflict
+  // leaves for rounding. So the conflict had x and only one of b and d, and
+  // removed the point with these two at 1, the other at 0 and z at Z, which
+  // satisfies the rows exactly
+  struct Row {
+    double q, Z, qZ;
+  };
+  for (const Row& row :
+       {Row{75, 2e12, 1.5e14}, Row{0.001, 2000000000051, 2000000000.051}}) {
+    // Columns x, b, d and z. The root LP has x basic at 2, and so has the LP of
+    // the node at 0
+    HighsLp lp;
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {-1, 1e-3, 1e-3, 0};
+    lp.col_lower_ = {0, 0, 0, 0};
+    lp.col_upper_ = {3, 1, 1, row.Z + 1};
+    lp.integrality_.assign(4, HighsVarType::kInteger);
+    lp.row_lower_ = {-kHighsInf, row.qZ};
+    lp.row_upper_ = {row.Z + 2, row.qZ};
+    lp.a_matrix_.start_ = {0, 1, 2, 3, 5};
+    lp.a_matrix_.index_ = {0, 0, 0, 0, 1};
+    lp.a_matrix_.value_ = {1, 1, 1, 1, row.q};
+
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.passModel(lp);
+
+    HighsCallback callback(&highs);
+    const HighsOptions& options = highs.getOptions();
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, options, lp, solution);
+    HighsProfiling profiling;
+    profiling.multi_threaded = false;
+    profiling.initialize(mipsolver.timer_, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.epsilon = 1e-9;
+    mipdata.rowintegral.assign(lp.num_row_, false);
+    highs::parallel::initialize_scheduler(1);
+    mipdata.setupDomainPropagation();
+    mipdata.uplocks.assign(lp.num_col_, 1);
+    mipdata.downlocks.assign(lp.num_col_, 1);
+    mipdata.integral_cols = {0, 1, 2, 3};
+    mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+    mipdata.nodequeue.setNumCol(lp.num_col_);
+
+    HighsLpRelaxation& lprelaxation = mipdata.getLp();
+    lprelaxation.setProfiling(&profiling);
+    lprelaxation.loadModel();
+    lprelaxation.getLpSolver().setOptionValue("presolve", kHighsOffString);
+    REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+
+    HighsDomain& domain = mipdata.getDomain();
+    HighsDomain localdom = domain;
+    localdom.changeBound({1.0, 1, HighsBoundType::kLower});
+    localdom.changeBound({1.0, 2, HighsBoundType::kLower});
+    REQUIRE(lprelaxation.resolveLp(&localdom) ==
+            HighsLpRelaxation::Status::kOptimal);
+    HighsConflictPool& pool = mipdata.getConflictPool();
+    lprelaxation.computeBasicDegenerateDuals(kHighsInf, localdom, domain, pool,
+                                             mipdata.getPseudoCost(), true);
+
+    // The conflict names x, b and d
+    REQUIRE(pool.getNumConflicts() == 1);
+    const std::pair<HighsInt, HighsInt> range = pool.getConflictRanges()[0];
+    std::set<HighsInt> cols;
+    for (HighsInt i = range.first; i < range.second; ++i)
+      cols.insert(pool.getConflictEntryVector()[i].column);
+    REQUIRE(cols == std::set<HighsInt>{0, 1, 2});
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
   // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The
   // second pivot is delta. HFactor takes a pivot of at least 1e-10, and the
