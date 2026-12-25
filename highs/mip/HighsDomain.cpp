@@ -777,7 +777,8 @@ void HighsDomain::DualFixProbingPropagation::updateRedundantSides(
     const HighsCDouble miss =
         idx.isRhs ? maxAct[row] - side : side - minAct[row];
     // No miss above feastol is negligible, and most are far above it
-    if (miss <= tol && isMissNegligible(miss, side)) addRedundantRow(idx);
+    if (miss <= tol && domain->isMissNegligible(miss, side))
+      addRedundantRow(idx);
   }
 }
 
@@ -1771,17 +1772,14 @@ double HighsDomain::boundError(HighsInt col, double side,
                                                                         : 0.0;
 }
 
-bool HighsDomain::withinRowTolerance(HighsInt col, double colBound,
-                                     double boundVal, double val) const {
+bool HighsDomain::withinRowTolerance(HighsInt col, double val) const {
   if (!mipsolver->isColIntegral(col)) return false;
   // the row says nothing about a column if no value of the column changes its
   // activity by more than the tolerance. take the range of a fixed column as 1:
   // with a larger coefficient, its bounds can show that the row misses its side
   // by the tolerance
-  double change = std::max(1.0, col_upper_[col] - col_lower_[col]);
-  if (keepBoundsWithinTolerance_)
-    change = std::min(change, std::fabs(boundVal - colBound));
-  return std::fabs(val) * change <= feastol();
+  return std::fabs(val) * std::max(1.0, col_upper_[col] - col_lower_[col]) <=
+         feastol();
 }
 
 double HighsDomain::conflictCutSlack(HighsInt col, double val) const {
@@ -1855,9 +1853,7 @@ HighsInt HighsDomain::propagateRowUpper(
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error = boundError(Rindex[i], sideMagnitude, minresact,
                                         Rvalue[i], isConflictCut);
@@ -1871,9 +1867,7 @@ HighsInt HighsDomain::propagateRowUpper(
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error = boundError(Rindex[i], sideMagnitude, minresact,
                                         Rvalue[i], isConflictCut);
@@ -1924,9 +1918,7 @@ HighsInt HighsDomain::propagateRowLower(
       bool accept;
 
       double bound = adjustedUb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_upper_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error =
             boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);
@@ -1939,9 +1931,7 @@ HighsInt HighsDomain::propagateRowLower(
       bool accept;
 
       double bound = adjustedLb(Rindex[i], boundVal, accept);
-      accept = accept &&
-               !withinRowTolerance(Rindex[i], col_lower_[Rindex[i]],
-                                   static_cast<double>(boundVal), Rvalue[i]);
+      accept = accept && !withinRowTolerance(Rindex[i], Rvalue[i]);
       if (accept) {
         const double error =
             boundError(Rindex[i], sideMagnitude, maxresact, Rvalue[i]);
@@ -2333,7 +2323,14 @@ double HighsDomain::getRedundantRowValue(HighsInt row) const {
 }
 
 bool HighsDomain::isRedundantRow(HighsInt row) const {
-  return isRowLowerRedundant(row) && isRowUpperRedundant(row);
+  const double lower = mipsolver->rowLower(row);
+  const double upper = mipsolver->rowUpper(row);
+  return (lower == -kHighsInf ||
+          (activitymininf_[row] == 0 &&
+           isMissNegligible(lower - activitymin_[row], lower))) &&
+         (upper == kHighsInf ||
+          (activitymaxinf_[row] == 0 &&
+           isMissNegligible(activitymax_[row] - upper, upper)));
 }
 
 void HighsDomain::markPropagateCut(Reason reason) {

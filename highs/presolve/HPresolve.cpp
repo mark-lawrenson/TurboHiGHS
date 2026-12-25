@@ -374,8 +374,11 @@ bool HPresolve::isRanged(HighsInt row) const {
 
 bool HPresolve::isRedundant(HighsInt row, double sumLower,
                             double sumUpper) const {
-  return sumLower >= model->row_lower_[row] - primal_feastol &&
-         sumUpper <= model->row_upper_[row] + primal_feastol;
+  // an empty row has no column left that could satisfy it
+  const double tolerance =
+      rowsize[row] == 0 ? primal_feastol : redundancyTolerance(row);
+  return sumLower >= model->row_lower_[row] - tolerance &&
+         sumUpper <= model->row_upper_[row] + tolerance;
 }
 
 bool HPresolve::isRedundant(HighsInt row) const {
@@ -2788,9 +2791,14 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
   // possibly tighten bounds of the column that stays. a bound that is not
   // tightened lets the substituted column miss its own bound by the difference
   // times the ratio of the coefficients, so allow the feasibility tolerance
-  // for both columns
-  const double boundTol =
+  // for both columns. in a MIP, what was derived from the bound outlives it,
+  // see redundancyTolerance, so allow only the rounding error
+  double boundTol =
       primal_feastol * std::min(1.0, std::abs(substcoef / staycoef));
+  if (mipsolver != nullptr)
+    boundTol = std::min(boundTol,
+                        std::max(redundancyTolerance(row) / std::abs(staycoef),
+                                 std::numeric_limits<double>::epsilon()));
   bool lowerTightened = stayImplLower > oldStayLower + boundTol;
   bool upperTightened = stayImplUpper < oldStayUpper - boundTol;
   if ((lowerTightened || upperTightened) &&
@@ -2886,6 +2894,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   SingletonRowResult sr = computeSingletonRowBounds(
       val, model->row_lower_[row], model->row_upper_[row],
       model->col_lower_[col], model->col_upper_[col], primal_feastol,
+      redundancyTolerance(row),
       model->integrality_[col] != HighsVarType::kContinuous, lb, ub,
       lowerTightened, upperTightened, sideError(row));
   if (sr == SingletonRowResult::kRedundant) {
@@ -4031,8 +4040,9 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
 
       auto strengthenCoefs = [&](HighsInt direction,
                                  HighsCDouble maxAbsCoefValue) {
-        // max. absolute coefficient should not be negative
-        assert(maxAbsCoefValue >= 0);
+        // with the rounded bounds, the row can be redundant although it is not
+        // with the implied ones
+        if (maxAbsCoefValue < 0) return;
 
         const double newAbsCoef = roundUp(maxAbsCoefValue);
         if (std::fabs(static_cast<double>(maxAbsCoefValue - newAbsCoef)) >

@@ -530,6 +530,17 @@ class HPresolve {
     return std::max(primal_feastol, sideError(row));
   }
 
+  // how far a redundant row may miss its sides. the cliques, implications and
+  // variable bounds that a MIP derives from its rows outlive them, but dual
+  // reductions look at the rows only. if a row that a point can miss within the
+  // feasibility tolerance were removed, they could move a column to where such
+  // a clique forces another column away from the optimum. so a MIP removes a
+  // row only if it says nothing up to the rounding error of its sides
+  double redundancyTolerance(HighsInt row) const {
+    return mipsolver == nullptr ? primal_feastol
+                                : std::min(primal_feastol, sideError(row));
+  }
+
   // tolerance for rounding a side of a row to an integer after multiplying it
   // by scale, which magnifies the rounding error of the side. it moves a side
   // to the nearest integer at most

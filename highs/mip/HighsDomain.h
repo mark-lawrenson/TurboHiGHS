@@ -400,13 +400,6 @@ class HighsDomain {
 
     void recomputeLocks();
     void cacheGlobalRedundantRows();
-    // Whether a row side that is missed by the given amount is redundant. Allow
-    // only rounding errors: a column fixed because the row is redundant stays
-    // in the row, and propagating the row can then cut off feasible points
-    bool isMissNegligible(const HighsCDouble& miss, double side) const {
-      return miss <=
-             std::min(domain->feastol(), 5e-15 * std::max(1.0, std::abs(side)));
-    }
     // Records the sides that a tighter bound of a column has made redundant,
     // among the rows of its entries from start to end
     void updateRedundantSides(HighsInt start, HighsInt end,
@@ -420,7 +413,7 @@ class HighsDomain {
           mipsolver->model_->row_upper_[row] == kHighsInf)
         return;
       const double side = mipsolver->model_->row_upper_[row];
-      if (isMissNegligible(domain->activitymax_[row] - side, side))
+      if (domain->isMissNegligible(domain->activitymax_[row] - side, side))
         addRedundantRow(idx);
     }
     void updateLhsRedundant(HighsInt row) {
@@ -430,7 +423,7 @@ class HighsDomain {
           mipsolver->model_->row_lower_[row] == -kHighsInf)
         return;
       const double side = mipsolver->model_->row_lower_[row];
-      if (isMissNegligible(side - domain->activitymin_[row], side))
+      if (domain->isMissNegligible(side - domain->activitymin_[row], side))
         addRedundantRow(idx);
     }
     void addRedundantRow(RowSide idx) {
@@ -568,7 +561,6 @@ class HighsDomain {
   HighsHashTable<HighsInt> redundantRows_;
   bool recordRedundantRows_ = false;
   bool dualFixProbingActive_ = false;
-  bool keepBoundsWithinTolerance_ = false;
 
  public:
   std::vector<double> col_lower_;
@@ -686,12 +678,9 @@ class HighsDomain {
   double explanationSlack(HighsInt col, double side, double activity,
                           double val, bool isConflictCut) const;
 
-  // whether to keep the bound of an integer column although a row implies
-  // boundVal, because the row is then violated by no more than feastol. unless
-  // keepBoundsWithinTolerance_ is set, only if that holds for each value of the
-  // column
-  bool withinRowTolerance(HighsInt col, double colBound, double boundVal,
-                          double val) const;
+  // whether a row keeps the bounds of an integer column, because no value of
+  // the column violates it by more than feastol
+  bool withinRowTolerance(HighsInt col, double val) const;
 
   HighsInt propagateRowUpper(const HighsInt* Rindex, const double* Rvalue,
                              HighsInt Rlen, double Rupper,
@@ -952,6 +941,14 @@ class HighsDomain {
             activitymax_[row] - mipsolver->rowUpper(row) <= feastol());
   }
 
+  // Whether a row side that is missed by the given amount is redundant. Allow
+  // only rounding errors: a column fixed because the row is redundant stays in
+  // the row, and propagating the row can then cut off feasible points. What was
+  // derived from a row that is removed can do so too
+  bool isMissNegligible(const HighsCDouble& miss, double side) const {
+    return miss <= std::min(feastol(), 5e-15 * std::max(1.0, std::abs(side)));
+  }
+
   double getMinCutActivity(const HighsCutPool& cutpool, HighsInt cut) const;
 
   bool isBinary(HighsInt col) const {
@@ -1006,13 +1003,6 @@ class HighsDomain {
   }
 
   void setDualFixProbingActive(const bool val) { dualFixProbingActive_ = val; }
-
-  // Propagate no bound of an integer column that a row implies only because of
-  // a violation within feastol. Presolve removes a row that no point violates
-  // by more than that, and what is derived here can outlive the row
-  void setKeepBoundsWithinTolerance(const bool val) {
-    keepBoundsWithinTolerance_ = val;
-  }
 
   bool getDualFixProbingActive() const { return dualFixProbingActive_; }
 };

@@ -340,8 +340,11 @@ HPresolve::Result HPresolve::fourierMotzkin(
     // check for infeasibility
     if (lower > nr.upper + primal_feastol) return Result::kPrimalInfeasible;
 
-    // check for redundancy
-    isRedundant = upper <= nr.upper + primal_feastol;
+    // check for redundancy up to rounding errors, see redundancyTolerance
+    isRedundant =
+        upper <=
+        nr.upper + std::min(primal_feastol,
+                            kHighsTiny * std::max(1.0, std::abs(nr.upper)));
 
     return Result::kOk;
   };

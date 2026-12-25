@@ -22,15 +22,16 @@ PresolveProbingScope::~PresolveProbingScope() {
 
 SingletonRowResult computeSingletonRowBounds(
     double val, double rowLower, double rowUpper, double colLower,
-    double colUpper, double primalFeastol, bool isIntegral, double& lb,
-    double& ub, bool& lowerTightened, bool& upperTightened, double sideError) {
+    double colUpper, double primalFeastol, double redundancyTol,
+    bool isIntegral, double& lb, double& ub, bool& lowerTightened,
+    bool& upperTightened, double sideError) {
   if (val > 0) {
-    if (colUpper * val <= rowUpper + primalFeastol &&
-        colLower * val >= rowLower - primalFeastol)
+    if (colUpper * val <= rowUpper + redundancyTol &&
+        colLower * val >= rowLower - redundancyTol)
       return SingletonRowResult::kRedundant;
   } else {
-    if (colLower * val <= rowUpper + primalFeastol &&
-        colUpper * val >= rowLower - primalFeastol)
+    if (colLower * val <= rowUpper + redundancyTol &&
+        colUpper * val >= rowLower - redundancyTol)
       return SingletonRowResult::kRedundant;
   }
 
@@ -62,12 +63,17 @@ SingletonRowResult computeSingletonRowBounds(
        std::min(sideError / std::abs(val), 0.5),
        0.1 * sideError / std::abs(val)});
 
-  lowerTightened = newColLower > colLower + boundTol;
-  upperTightened = newColUpper < colUpper - boundTol;
+  // the row is removed, so unless it is redundant, a bound takes its place
+  const double tightenTol =
+      std::min(boundTol, std::max(redundancyTol / std::abs(val),
+                                  std::numeric_limits<double>::epsilon()));
+  lowerTightened = newColLower > colLower + tightenTol;
+  upperTightened = newColUpper < colUpper - tightenTol;
 
   if (lowerTightened) {
     if (isIntegral)
       newColLower = std::max(colLower, std::ceil(newColLower - integralTol));
+    lowerTightened = newColLower > colLower;
     lb = newColLower;
   } else
     lb = colLower;
@@ -75,6 +81,7 @@ SingletonRowResult computeSingletonRowBounds(
   if (upperTightened) {
     if (isIntegral)
       newColUpper = std::min(colUpper, std::floor(newColUpper + integralTol));
+    upperTightened = newColUpper < colUpper;
     ub = newColUpper;
   } else
     ub = colUpper;
