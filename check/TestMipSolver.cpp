@@ -4519,6 +4519,53 @@ TEST_CASE("doubleton-equation-magnifies-side-error",
   checkOptimumOfPresolve(lp, 112.2);
 }
 
+TEST_CASE("side-error-of-substitution-in-objective",
+          "[highs_test_mip_solver]") {
+  // min e,  30 a - 278 b + 35 c - d - e = -219
+  // 100 a - 850 b + 105 c - 3 d - 3 e >= -657.29999999455
+  // -5003.9999999994 b + 630.00000001 c - 18 d - 18 e = -5021.9999999994
+  // 51 a - 556 b + 75 c - 2 e = -454
+  // a <= 3 and b <= 1 integer,  c <= 63,  e <= 4
+  // The optimum is 0 with a = 2, b = 1, c = 0 and d = 1. The first and third
+  // row give 6e-10 b + 1e-8 c = 6e-10, with the rounding error of sides of
+  // 5000. Presolve substituted c with that. The rows of c could take the error,
+  // but the objective couldn't: HiGHS ended at 3e-5
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  // a, b, c, d, e
+  lp.col_cost_ = {0, 0, 0, 0, 1};
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_ = {3, 1, 63, kHighsInf, 4};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-219, -657.29999999455, -5021.9999999994, -454};
+  lp.row_upper_ = {-219, kHighsInf, -5021.9999999994, -454};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 14, 18};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 1, 2, 3, 4, 0, 1, 2, 4};
+  lp.a_matrix_.value_ = {30,
+                         -278,
+                         35,
+                         -1,
+                         -1,
+                         100,
+                         -850,
+                         105,
+                         -3,
+                         -3,
+                         -5003.9999999994,
+                         630.00000001,
+                         -18,
+                         -18,
+                         51,
+                         -556,
+                         75,
+                         -2};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   // min 7 b + 3 c
   //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12

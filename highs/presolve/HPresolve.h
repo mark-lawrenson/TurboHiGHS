@@ -537,12 +537,15 @@ class HPresolve {
   }
 
   // whether the rounding error of a row stays within the tolerance of the other
-  // rows of column col if the row is used to substitute the column there. val
-  // is the coefficient of the column in the row. sides that presolve has not
-  // changed are exact
+  // rows of column col, and in a MIP of the objective, if the row is used to
+  // substitute the column there. val is the coefficient of the column in the
+  // row. sides that presolve has not changed are exact
   bool rowErrorFits(HighsInt row, HighsInt col, double val) const {
     if (rowMagnitude[row] == 0.0) return true;
     const double error = sideError(row) / std::abs(val);
+    if (mipsolver != nullptr && error > primal_feastol &&
+        std::abs(model->col_cost_[col]) * error > primal_feastol)
+      return false;
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
       if (nonzero.index() != row &&
           std::abs(nonzero.value()) * error > rowTolerance(nonzero.index()))
