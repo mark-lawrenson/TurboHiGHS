@@ -180,6 +180,9 @@ struct HighsMipSolverData {
   // Whether the model has a bound that counts as infinite in the reduced model.
   // Then a ray of the reduced model does not show that the model is unbounded
   bool droppedBound;
+  // The least bound of the nodes that the search has given up without a proof
+  // (including the offset). The lower bound never exceeds it
+  double unproven_bound;
   double lower_bound;
   double upper_bound;
   double upper_limit;

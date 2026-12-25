@@ -44,6 +44,9 @@ class HighsSearch {
   int64_t heurlpiterations;
   int64_t sblpiterations;
   HighsInt ndroppedsols;
+  // The least bound of the nodes that were given up without a proof, in the
+  // space of the model
+  double unproven_bound;
   double upper_limit;
   HighsCDouble treeweight;
   std::vector<HighsInt> inds;
@@ -264,10 +267,11 @@ class HighsSearch {
   // there is none
   HighsInt selectColOfViolatedRow() const;
 
-  // Whether the model itself, with the integer columns in the bounds of this
-  // node, has no solution of its LP relaxation. The LP of the search can have
-  // one all the same, because presolve scales its rows
-  bool infeasibleInOriginalSpace();
+  // Without presolve: the proven bound of the LP relaxation of the model
+  // itself, with the integer columns in the bounds of this node, in the units
+  // of the lower bound. It is infinite if that LP has no point. This LP has no
+  // cuts, and it is solved from scratch
+  double boundOfOwnModel();
 
   void evalUnreliableBranchCands();
 

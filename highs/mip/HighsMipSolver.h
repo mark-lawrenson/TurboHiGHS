@@ -173,8 +173,11 @@ class HighsMipSolver {
   // Whether a solution of the reduced model that violates the model was
   // dropped, although it is better than the incumbent by more than the gap
   bool droppedBetterSolution() const;
-  // Whether such a solution leaves the model status in doubt. An error is in
-  // doubt even if the solution is no better
+  // Whether the search has given up a node without a proof, and a solution
+  // there can be better than the incumbent by more than the gap
+  bool gaveUpBetterNode() const;
+  // Whether such a node, or such a solution, leaves the result in doubt. An
+  // error is in doubt even if the dropped solution is no better
   bool resultInDoubt() const;
   // Whether presolve found the model infeasible, or the search did after
   // presolve left a side whose error moves the row or a column by more than the

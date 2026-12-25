@@ -877,6 +877,7 @@ void HighsMipSolverData::init() {
   numDroppedSols = 0;
   dropped_objective = kHighsInf;
   droppedBound = false;
+  unproven_bound = kHighsInf;
   pruned_treeweight = 0;
   avgrootlpiters = 0;
   num_nodes = 0;
@@ -2013,6 +2014,8 @@ void HighsMipSolverData::performRestart() {
           ? num_reductions + restart_presolve_reduction_limit
           : -1;
   const double previous_lower_bound = lower_bound;
+  // Keep unproven_bound: the global domain can exclude by now what the search
+  // gave up, because it has only what the open nodes have in common
   runMipPresolve(further_presolve_reduction_limit);
 
   if (mipsolver.modelstatus_ != HighsModelStatus::kNotset) {
@@ -3235,6 +3238,9 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
   // The search has shown that the MIP is unbounded
   if (unbounded_node_found.load(std::memory_order_relaxed)) return true;
 
+  // Without a lower bound no search can prove a result
+  if (unproven_bound == -kHighsInf) return true;
+
   // Possible user interrupt
   if (!mipsolver.submip && !parallelLockActive() &&
       mipsolver.callback_->user_callback) {
@@ -3452,7 +3458,8 @@ void HighsMipSolverData::updateLowerBound(double new_lower_bound,
                                           const bool check_prev_data) {
   // Update lower bound
   double prev_lower_bound = lower_bound;
-  lower_bound = new_lower_bound;
+  lower_bound =
+      std::min(new_lower_bound, unproven_bound - mipsolver.model_->offset_);
   mipsolver.global_lower_bound_ = std::max(
       mipsolver.global_lower_bound_, lower_bound + mipsolver.model_->offset_);
   if (!mipsolver.submip && lower_bound != prev_lower_bound)

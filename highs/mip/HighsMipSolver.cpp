@@ -319,10 +319,17 @@ bool HighsMipSolver::droppedBetterSolution() const {
                                  mipdata_->upper_bound);
 }
 
+bool HighsMipSolver::gaveUpBetterNode() const {
+  return mipdata_->clearlyBetter(mipdata_->unproven_bound - model_->offset_,
+                                 mipdata_->upper_bound);
+}
+
 bool HighsMipSolver::resultInDoubt() const {
   if (options_mip_->presolve == kHighsOffString) return false;
   // Presolve has no valid result
   if (modelstatus_ == HighsModelStatus::kPresolveError) return true;
+  // A part of the search tree is left without a proof
+  if (modelstatus_ == HighsModelStatus::kUnknown) return true;
   if (!mipdata_->numDroppedSols) return false;
   return modelstatus_ == HighsModelStatus::kSolveError ||
          modelstatus_ == HighsModelStatus::kInfeasible ||
@@ -542,7 +549,8 @@ void HighsMipSolver::cleanupSolve() {
       mipdata_->checkAddSolution(from_cleanup_solve);
       if (modelstatus_ == HighsModelStatus::kInfeasible &&
           mipdata_->upper_bound != kHighsInf) {
-        mipdata_->lower_bound = mipdata_->upper_bound;
+        mipdata_->lower_bound = std::min(
+            mipdata_->upper_bound, mipdata_->unproven_bound - model_->offset_);
       }
     }
   } else {
@@ -597,7 +605,12 @@ void HighsMipSolver::cleanupSolve() {
     primal_bound_ = -primal_bound_;
   }
 
-  if (optimal)
+  if ((optimal || modelstatus_ == HighsModelStatus::kNotset ||
+       modelstatus_ == HighsModelStatus::kInfeasible) &&
+      gaveUpBetterNode())
+    // Neither the incumbent nor that there is none is proven
+    modelstatus_ = HighsModelStatus::kUnknown;
+  else if (optimal)
     modelstatus_ = HighsModelStatus::kOptimal;
   else if (modelstatus_ == HighsModelStatus::kNotset)
     modelstatus_ = HighsModelStatus::kInfeasible;

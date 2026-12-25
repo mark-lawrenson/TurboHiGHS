@@ -32,6 +32,7 @@ HighsSearch::HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost)
   heurlpiterations = 0;
   sblpiterations = 0;
   ndroppedsols = 0;
+  unproven_bound = kHighsInf;
   upper_limit = kHighsInf;
   inheuristic = false;
   inbranching = false;
@@ -942,6 +943,8 @@ void HighsSearch::flushStatistics(HighsMipSolver& mipsolver) {
   mipsolver.mipdata_->heuristic_lp_iterations += heurlpiterations;
   mipsolver.mipdata_->sb_lp_iterations += sblpiterations;
   mipsolver.mipdata_->numDroppedSols += ndroppedsols;
+  mipsolver.mipdata_->unproven_bound =
+      std::min(mipsolver.mipdata_->unproven_bound, unproven_bound);
   resetStatistics();
 }
 
@@ -953,6 +956,7 @@ void HighsSearch::resetStatistics() {
   heurlpiterations = 0;
   sblpiterations = 0;
   ndroppedsols = 0;
+  unproven_bound = kHighsInf;
 }
 
 int64_t HighsSearch::getHeuristicLpIterations() const {
@@ -1313,21 +1317,137 @@ HighsInt HighsSearch::selectColOfViolatedRow() const {
   return col;
 }
 
-bool HighsSearch::infeasibleInOriginalSpace() {
+double HighsSearch::boundOfOwnModel() {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   HighsLp node_lp = *mipsolver.orig_model_;
+  assert(node_lp.num_col_ == mipsolver.numCol());
   node_lp.integrality_.clear();
-  // getIntegralCols() does not have the columns that are fixed at the root
-  for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
-    if (!mipsolver.isColIntegral(i)) continue;
-    assert(mipdata.postSolveStack.isOrigCol(i));
-    const HighsInt orig_col = mipdata.postSolveStack.getOrigColIndex(i);
-    node_lp.col_lower_[orig_col] = localdom.col_lower_[i];
-    node_lp.col_upper_[orig_col] = localdom.col_upper_[i];
+  if (node_lp.sense_ == ObjSense::kMaximize) {
+    node_lp.sense_ = ObjSense::kMinimize;
+    node_lp.offset_ = -node_lp.offset_;
+    for (double& cost : node_lp.col_cost_) cost = -cost;
   }
+  // Domain propagation can have a bound of a continuous column where the model
+  // has none, and the proof can use it. It is in the units of the scaled model,
+  // and domain propagation moves such a bound by up to epsilon if that makes no
+  // difference to it
+  auto propagated = [&](const std::vector<double>& bounds, const double room) {
+    HighsSolution solution;
+    solution.value_valid = true;
+    solution.col_value = bounds;
+    for (double& value : solution.col_value) value += room;
+    mipsolver.mipdata_->postSolveStack.undoPrimal(*mipsolver.options_mip_,
+                                                  solution, -1, true);
+    return std::move(solution.col_value);
+  };
+  std::vector<double> lower = propagated(localdom.col_lower_, -mipdata.epsilon);
+  std::vector<double> upper = propagated(localdom.col_upper_, mipdata.epsilon);
+  for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
+    if (mipsolver.isColIntegral(i)) {
+      lower[i] = node_lp.col_lower_[i] = localdom.col_lower_[i];
+      upper[i] = node_lp.col_upper_[i] = localdom.col_upper_[i];
+      continue;
+    }
+    // A scale can be negative
+    if (lower[i] > upper[i]) std::swap(lower[i], upper[i]);
+    if (node_lp.col_lower_[i] != -kHighsInf) lower[i] = node_lp.col_lower_[i];
+    if (node_lp.col_upper_[i] != kHighsInf) upper[i] = node_lp.col_upper_[i];
+  }
+  const std::vector<double> zeros(node_lp.num_col_);
   Highs solver;
   lpiterations += mipdata.solveLpOfModel(std::move(node_lp), solver);
-  return solver.getModelStatus() == HighsModelStatus::kInfeasible;
+
+  const HighsLp& lp = solver.getLp();
+  const HighsInfo& info = solver.getInfo();
+  const HighsSolution& solution = solver.getSolution();
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  if (!solution.value_valid) return -kHighsInf;
+  const HighsLpProofColumns columns{lower.data(), upper.data(), zeros.data(),
+                                    zeros.data(), zeros.data()};
+
+  // The rows are what the user gave, up to the rounding of a number like 0.1 to
+  // a double. Near the point of the LP that moves the side of a row, or the
+  // objective, by the sum of the errors of its terms
+  auto rounded = [](const double value) {
+    const double size = std::fabs(value);
+    return size == std::round(size) || size >= kHighsInf
+               ? 0.0
+               : 0.5 * (std::nextafter(size, kHighsInf) - size);
+  };
+  std::vector<double> row_moves(lp.num_row_);
+  double cost_error = rounded(lp.offset_);
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    row_moves[i] =
+        std::max(rounded(lp.row_lower_[i]), rounded(lp.row_upper_[i]));
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    const double size = std::fabs(
+        std::min(std::max(solution.col_value[i], lower[i]), upper[i]));
+    cost_error += rounded(lp.col_cost_[i]) * size;
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el)
+      row_moves[lp.a_matrix_.index_[el]] +=
+          rounded(lp.a_matrix_.value_[el]) * size;
+  }
+
+  // What the multipliers prove as they are is sometimes better
+  auto prove = [&](std::vector<double> multipliers, const double* cost) {
+    const HighsLpProof proof =
+        proveLp<HighsCDouble>(lp, multipliers, cost, row_moves.data(), columns);
+    if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
+    std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
+        solver, lower, upper, 0.0, cost == nullptr, multipliers);
+    const HighsLpProof repaired = proveLp<HighsCDouble>(
+        lp, multipliers, cost, row_moves.data(), columns, std::move(rest));
+    return repaired.bound - repaired.charge > proof.bound - proof.charge
+               ? repaired
+               : proof;
+  };
+  HVector ray;
+  ray.setup(lp.num_row_);
+  auto provesInfeasibility = [&](const double sign) {
+    std::vector<double> multipliers = ray.array;
+    for (double& multiplier : multipliers) multiplier *= sign;
+    // These are the rows of the model itself, and every integer column is
+    // fixed. So the leaf has no point even if the ray proves that by less than
+    // the tolerance, and a point that is only within it can be much too good
+    return provesInfeasible(prove(multipliers, nullptr), 0.0);
+  };
+  bool has_ray = false;
+  if (solver.getModelStatus() == HighsModelStatus::kInfeasible)
+    solver.getDualRaySparse(has_ray, ray);
+  if (has_ray && provesInfeasibility(1.0)) return kHighsInf;
+  std::vector<HighsInt> basic_variables(lp.num_row_);
+  if (info.primal_solution_status != kSolutionStatusFeasible &&
+      solver.getBasicVariables(basic_variables.data()) == HighsStatus::kOk) {
+    // Simplex gives up on an LP that is infeasible by little more than the
+    // tolerance. Then the row of a basic variable that violates its bounds can
+    // still prove that it has no point
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const HighsInt col = basic_variables[i];
+      const HighsInt row = -col - 1;
+      const double value =
+          col < 0 ? solution.row_value[row] : solution.col_value[col];
+      if (value >=
+              (col < 0 ? lp.row_lower_[row] : lp.col_lower_[col]) - tolerance &&
+          value <=
+              (col < 0 ? lp.row_upper_[row] : lp.col_upper_[col]) + tolerance)
+        continue;
+      solver.getBasisInverseRowSparse(i, ray);
+      if (provesInfeasibility(1.0) || provesInfeasibility(-1.0))
+        return kHighsInf;
+    }
+  }
+  if (!solution.dual_valid) return -kHighsInf;
+
+  const HighsLpProof proof = prove(solution.row_dual, lp.col_cost_.data());
+  // Up to ten times the tolerance the objective stands
+  const double objective = info.objective_function_value;
+  const double bound = proof.bound - proof.charge - cost_error;
+  return (bound >= objective -
+                       10 * tolerance * std::max(1.0, std::fabs(objective))
+              ? objective
+              : bound) -
+         mipsolver.model_->offset_;
 }
 
 void HighsSearch::evaluateDiveNode() {
@@ -1596,6 +1716,19 @@ HighsSearch::NodeResult HighsSearch::branch() {
   if (currnode.opensubtrees != 2 || result == NodeResult::kSubOptimal)
     return result;
 
+  // Whether the LP relaxation of the model itself closes the node
+  bool bounded_by_own_model = false;
+  auto closedByOwnModel = [&]() {
+    if (!bounded_by_own_model)
+      currnode.lower_bound = std::max(currnode.lower_bound, boundOfOwnModel());
+    bounded_by_own_model = true;
+    if (currnode.lower_bound != kHighsInf &&
+        currnode.lower_bound <= getCutoffBound())
+      return false;
+    currnode.opensubtrees = 0;
+    return true;
+  };
+
   // In a second solve, branch where it can lead to a solution that does not
   // violate the model. Otherwise the search can enumerate the values of a
   // column that has no part in it, and never end if that column has no bound.
@@ -1618,8 +1751,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
       currnode.branchingdecision = {
           nearest, col, up ? HighsBoundType::kLower : HighsBoundType::kUpper};
       currnode.branching_point = nearest;
-    } else if (infeasibleInOriginalSpace()) {
-      currnode.opensubtrees = 0;
+    } else if (closedByOwnModel()) {
       return NodeResult::kLpInfeasible;
     }
   }
@@ -1716,16 +1848,33 @@ HighsSearch::NodeResult HighsSearch::branch() {
       currnode.opensubtrees = 0;
       return true;
     };
-    if (lpUnbounded()) return NodeResult::kLpInfeasible;
-    if (lp->getStatus() == HighsLpRelaxation::Status::kOptimal) {
-      // if the LP was solved to optimality and all columns are fixed, then this
-      // particular assignment is not feasible or has a worse objective in the
-      // original space, otherwise the node would not be open. Hence we prune
-      // this particular assignment
+    // Close the node without a proof. Its bound stays in the dual bound,
+    // because a better solution can be here. That does not matter for a
+    // heuristic or a sub-MIP, which prove nothing about the MIP
+    auto giveUp = [&]() {
+      if (!inheuristic && !mipsolver.submip)
+        unproven_bound = std::min(
+            unproven_bound, currnode.lower_bound + mipsolver.model_->offset_);
       currnode.opensubtrees = 0;
-      result = NodeResult::kLpInfeasible;
-      return result;
-    }
+    };
+    // Whether the node is closed or given up. If the LP was solved to
+    // optimality, then its point violates the model or is worse there,
+    // otherwise the node would not be open. After presolve such a point is
+    // counted as dropped, and solveMip looks for a better one. Without presolve
+    // the LP of the model itself decides
+    const bool own_model = !inheuristic && !mipsolver.submip &&
+                           mipsolver.options_mip_->presolve == kHighsOffString;
+    auto settled = [&]() {
+      if (lpUnbounded()) return true;
+      if (own_model && closedByOwnModel()) return true;
+      if (lp->getStatus() != HighsLpRelaxation::Status::kOptimal ||
+          !(inheuristic || lp->objectiveProven()))
+        return false;
+      if (own_model) giveUp();
+      currnode.opensubtrees = 0;
+      return true;
+    };
+    if (settled()) return NodeResult::kLpInfeasible;
     lp->setIterationLimit();
 
     // create a fresh LP only with model rows since all integer columns are
@@ -1747,37 +1896,31 @@ HighsSearch::NodeResult HighsSearch::branch() {
     HighsLpRelaxation* tmpLp = &lpCopy;
     std::swap(tmpLp, lp);
 
-    // reevaluate the node with LP presolve enabled
-    lp->getLpSolver().setOptionValue("presolve", kHighsOnString);
-    result = evaluateNode();
-    if (result == NodeResult::kOpen && lpUnbounded())
-      result = NodeResult::kLpInfeasible;
-
-    if (result == NodeResult::kOpen) {
-      // LP still not solved, reevaluate with primal simplex
-      lp->getLpSolver().clearSolver();
-      lp->getLpSolver().setOptionValue("simplex_strategy",
-                                       kSimplexStrategyPrimal);
+    auto reevaluate = [&]() {
       result = evaluateNode();
-      lp->getLpSolver().setOptionValue("simplex_strategy",
-                                       kSimplexStrategyDual);
-      if (result == NodeResult::kOpen && lpUnbounded())
+      if (result == NodeResult::kOpen && settled())
         result = NodeResult::kLpInfeasible;
-      if (result == NodeResult::kOpen) {
+      return result != NodeResult::kOpen;
+    };
+    Highs& solver = lp->getLpSolver();
+    // reevaluate the node with LP presolve enabled
+    solver.setOptionValue("presolve", kHighsOnString);
+    if (!reevaluate()) {
+      // LP still not solved, reevaluate with primal simplex
+      solver.clearSolver();
+      solver.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+      const bool solved = reevaluate();
+      solver.setOptionValue("simplex_strategy", kSimplexStrategyDual);
+      if (!solved) {
         // LP still not solved, reevaluate with IPM instead of simplex
-        lp->getLpSolver().clearSolver();
-        lp->getLpSolver().setOptionValue("solver", "ipm");
-        result = evaluateNode();
-        if (result == NodeResult::kOpen && lpUnbounded())
-          result = NodeResult::kLpInfeasible;
-
-        if (result == NodeResult::kOpen) {
+        solver.clearSolver();
+        solver.setOptionValue("solver", "ipm");
+        if (!reevaluate()) {
           highsLogUser(mipsolver.options_mip_->log_options,
                        HighsLogType::kWarning,
-                       "Failed to solve node with all integer columns "
-                       "fixed. Declaring node infeasible.\n");
-          // LP still not solved, give up and declare as infeasible
-          currnode.opensubtrees = 0;
+                       "Failed to solve node with all integer columns fixed. "
+                       "Its bound limits the dual bound\n");
+          giveUp();
           result = NodeResult::kLpInfeasible;
         }
       }

@@ -8778,7 +8778,8 @@ TEST_CASE("mip-values-near-largest-double", "[highs_test_mip_solver]") {
   // With y = 1 the last column is 1.34e300. That is a solution, but products
   // with such a value can be undefined in extended precision, and then HiGHS
   // ended as optimal with an undefined objective. With a last column of 1e310
-  // there is no solution with y = 1
+  // y = 1 is a solution that no double holds. So its leaf stays without a proof,
+  // and y = 0 must not end as optimal
   for (const double last : {1.34e10, 1e20 / 1e10}) {
     const HighsInt num_x = last == 1.34e10 ? 31 : 32;
     for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
@@ -8787,9 +8788,16 @@ TEST_CASE("mip-values-near-largest-double", "[highs_test_mip_solver]") {
       REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
       REQUIRE(h.passModel(chainOfEquations(num_x, 1e10, last)) ==
               HighsStatus::kOk);
-      REQUIRE(h.run() == HighsStatus::kOk);
-      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-      REQUIRE(std::isfinite(h.getInfo().objective_function_value));
+      if (num_x == 31) {
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        REQUIRE(h.getInfo().objective_function_value == -2);
+      } else {
+        REQUIRE(h.run() == HighsStatus::kWarning);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+        REQUIRE(h.getInfo().objective_function_value == 0);
+        REQUIRE(h.getInfo().mip_dual_bound == -2);
+      }
       for (const double value : h.getSolution().col_value)
         REQUIRE(std::isfinite(value));
       h.resetThreadScheduler(true);
@@ -10913,6 +10921,98 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
+  // The LPs of these models have bases that are nearly singular. The status and
+  // the objective of simplex are then wrong by far more than a tolerance, and
+  // HiGHS cut off the optimum
+  auto solve = [](const HighsLp& lp, const std::string& presolve,
+                  const HighsInt seed, const double optimum) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    highs.setOptionValue("random_seed", seed);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+    const HighsModelStatus status = highs.getModelStatus();
+    const HighsInfo& info = highs.getInfo();
+    const double limit = optimum + 1e-5 * std::fabs(optimum);
+    REQUIRE((status == HighsModelStatus::kOptimal ||
+             status == HighsModelStatus::kUnknown));
+    REQUIRE(info.mip_dual_bound <= limit);
+    if (status == HighsModelStatus::kOptimal)
+      REQUIRE(info.objective_function_value <= limit);
+    return status;
+  };
+
+  // An equation of the first five columns, and two inequalities almost parallel
+  // to it. The optimum is 64, at (0, 3, 3, 2, 1, 2) and zeros. HiGHS ended at
+  // 67 or 69 for one random seed in five
+  HighsLp lp;
+  lp.num_col_ = 10;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {9, 8, 9, 0, 1, 6, 1, 0, 7, 0};
+  lp.col_lower_ = {0, 0,          1,          1,          0,
+                   0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {4, 3,         4,         4,         4,
+                   4, kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(10, HighsVarType::kContinuous);
+  std::fill_n(lp.integrality_.begin(), 6, HighsVarType::kInteger);
+  lp.row_lower_ = {
+      -74.000003202000002, -kHighsInf, -62.500000061900003, 0, 0, 0, 0};
+  lp.row_upper_ = {
+      -74.000003202000002, -73.999999990000006, kHighsInf, 0, 0, 0, 0};
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 12, 15, 16, 18, 20, 22, 24};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2,
+                         0, 1, 2, 2, 3, 4, 3, 4, 5, 6, 5, 6};
+  lp.a_matrix_.value_ = {4,     -10,          -10,   -8,          -8,  -7.5,
+                         -10,   -9.999999996, -10,   -10.0000016, -10, -10,
+                         -2e-9, -2e-9,        -2e-9, 5,           1,   0.6,
+                         -1,    0.7,          1,     0.1,         -1,  0.1};
+  for (const HighsInt seed : {0, 13})
+    REQUIRE(solve(lp, kHighsOffString, seed, 64) == HighsModelStatus::kOptimal);
+
+  // min t - z1 - z2, x = f t, g x >= 0.002 + h t, 3 z1 + 2 z2 <= 4, where h is
+  // g f but for a relative difference of 1e-12. The optimum is 4999. The
+  // rounding of these numbers to doubles can move it by up to 1, so there can
+  // be no proof of an optimum. HiGHS returned 4999.3 as optimal, and the bound
+  // of the only node must not get lost
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 1, -1, -1};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, 10000, 1, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {0, 0.0020205, -kHighsInf};
+  lp.row_upper_ = {0, kHighsInf, 4};
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 2};
+  lp.a_matrix_.value_ = {1, 54.168, -7460.563, -404123.7765835959, 3, 2};
+  solve(lp, kHighsOffString, 0, 4999);
+
+  // min -z + 7062.87 a - 46.13 b + 7109 c, a + b = 1, c - b = 2, b >= -1e13 and
+  // 3 z - a <= 37 with free a, b and c. The costs of a, b and c along the
+  // equations add up to 1.1e-13, so the optimum is at b = -1e13, and 1.07 below
+  // that of b = -2. In doubles they add up to zero. HiGHS returned 21278.87
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-1, 7062.87, -46.13, 7109};
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {2, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {1, 2, -1e13, -kHighsInf};
+  lp.row_upper_ = {1, 2, kHighsInf, 37};
+  lp.a_matrix_.start_ = {0, 1, 3, 6, 7};
+  lp.a_matrix_.index_ = {3, 0, 3, 0, 1, 2, 1};
+  lp.a_matrix_.value_ = {3, 1, -1, 1, -1, 1, 1};
+  solve(lp, kHighsOffString, 0, 21277.804185896);
+}
+
 TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   // min 7 z + b, a = b, 0.3 a + 0.001 z = 0.299999999998 b with z binary and
   // free a and b. With z = 1 the last two are -0.001 / 2e-12, and nothing else
@@ -10940,6 +11040,98 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   REQUIRE(status != HighsModelStatus::kUnbounded);
   REQUIRE(status != HighsModelStatus::kUnboundedOrInfeasible);
   REQUIRE(highs.getInfo().mip_dual_bound <= -499997176.088);
+}
+
+TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
+  // With s = 1 this is the last model above: its optimum of 4999 has no proof,
+  // so the search has to give up leaves. With s = 0 it is three equations of
+  // binary columns at a cost of 4998.9, which have no solution, and a tree that
+  // is large enough for a restart.
+  //
+  // Once the leaves with s = 1 are given up, all open nodes have s = 0. That
+  // gets into the global domain, and a restart leaves out s = 1. HiGHS then
+  // returned 4999.3 as optimal
+  const HighsInt num_binary = 17;
+  const HighsInt num_equation = 3;
+  HighsLp lp;
+  lp.num_col_ = 5 + num_binary;
+  lp.num_row_ = 6 + num_equation;
+  lp.offset_ = 4998.9;
+  // Columns s, x, t, z1 and z2, rows x = f t, g x >= 0.0020205 s + h t,
+  // 3 z1 + 2 z2 <= 4 s, t <= 10000 s, z1 <= s and z2 <= s
+  lp.col_cost_ = {-4998.9, 0, 1, -1, -1};
+  lp.col_cost_.resize(lp.num_col_, 0);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_lower_[1] = -kHighsInf;
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.col_upper_[1] = kHighsInf;
+  lp.col_upper_[2] = 10000;
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_[1] = lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, 0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {0, kHighsInf, 0, 0, 0, 0};
+  std::vector<std::vector<double>> weights(num_equation);
+  std::vector<double> sides;
+  HighsInt draw = 1;
+  for (std::vector<double>& row : weights) {
+    HighsInt sum = 0;
+    for (HighsInt j = 0; j != num_binary; ++j) {
+      draw = draw * 75 % 65537;
+      row.push_back(1 + draw % 99);
+      sum += 1 + draw % 99;
+    }
+    sides.push_back(sum / 2);
+  }
+  // The equations have the side times 1 - s
+  lp.row_lower_.insert(lp.row_lower_.end(), sides.begin(), sides.end());
+  lp.row_upper_.insert(lp.row_upper_.end(), sides.begin(), sides.end());
+  auto add = [&](const HighsInt row, const double value) {
+    lp.a_matrix_.index_.push_back(row);
+    lp.a_matrix_.value_.push_back(value);
+  };
+  auto endCol = [&]() {
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  };
+  add(1, -0.0020205);
+  add(2, -4);
+  add(3, -10000);
+  add(4, -1);
+  add(5, -1);
+  for (HighsInt i = 0; i != num_equation; ++i) add(6 + i, sides[i]);
+  endCol();
+  add(0, 1);
+  add(1, 54.168);
+  endCol();
+  add(0, -7460.563);
+  add(1, -404123.7765835959);
+  add(3, 1);
+  endCol();
+  add(2, 3);
+  add(4, 1);
+  endCol();
+  add(2, 2);
+  add(5, 1);
+  endCol();
+  for (HighsInt j = 0; j != num_binary; ++j) {
+    for (HighsInt i = 0; i != num_equation; ++i) add(6 + i, weights[i][j]);
+    endCol();
+  }
+  for (const double min_estimates : {2.0, 3.0, 5.0}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    // Restart once, after some 100 nodes for each estimate
+    highs.setOptionValue("mip_restart_tree_size_factor", 0.0);
+    highs.setOptionValue("mip_restart_tree_gap_reduction", 1e9);
+    highs.setOptionValue("mip_restart_tree_min_estimates", min_estimates);
+    highs.setOptionValue("mip_restart_tree_growth", 1000.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnknown);
+    REQUIRE(highs.getInfo().mip_dual_bound <= 4999 + 0.05);
+  }
 }
 
 TEST_CASE("node-lp-kernel-nearly-singular", "[highs_test_mip_solver]") {
