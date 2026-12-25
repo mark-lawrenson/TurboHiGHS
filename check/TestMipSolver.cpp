@@ -7450,6 +7450,27 @@ TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
           HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+
+  // max w,  1.9997 x = 1523.7714 + d,  x <= 762,  w integer. With d = 0 x is
+  // 762. With d = 1e-9 no x meets the row and its bound, although 762 misses
+  // the row by less than the tolerance
+  lp.num_row_ = 1;
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {kHighsInf, 762, 3};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {1523.7714};
+  lp.row_upper_ = {1523.7714};
+  lp.a_matrix_.start_ = {0, 1};
+  lp.a_matrix_.index_ = {1};
+  lp.a_matrix_.value_ = {1.9997};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  REQUIRE(h.changeRowBounds(0, 1523.771400001, 1523.771400001) ==
+          HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
 }
 
 TEST_CASE("node-closed-by-rounding-of-large-terms", "[highs_test_mip_solver]") {

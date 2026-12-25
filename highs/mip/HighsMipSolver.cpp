@@ -297,18 +297,34 @@ HighsModelStatus HighsMipSolver::statusWithRay() const {
   // Presolve may have dropped the bound that limits the objective. The MIP is
   // solved again without presolve then
   if (mipdata_->droppedBound) return HighsModelStatus::kPresolveError;
-  // A solution that misses a row by more than the tolerance, and only has the
-  // room for the rounding errors of its large terms, does not show that the
-  // model has a feasible point
+  // The ray leads from any feasible point to infinity, but a solution within the
+  // tolerances does not show that there is one. It has to meet the rows within
+  // the tolerance, without the room for large terms. Moved into its bounds and to
+  // integers, it has to meet them up to the rounding errors of the solver that
+  // computed it
   bool feasible = haveFeasibleSolution();
   if (feasible) {
+    const double precision = 1e-13;
+    const double tolerance = options_mip_->mip_feasibility_tolerance;
     const HighsLp& lp = *orig_model_;
+    std::vector<double> point = solution_;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (lp.integrality_[i] == HighsVarType::kInteger)
+        point[i] = std::round(point[i]);
+      point[i] =
+          std::min(std::max(point[i], lp.col_lower_[i]), lp.col_upper_[i]);
+    }
     std::vector<double> row_value;
+    std::vector<double> point_row_value;
     calculateRowValuesQuad(lp, solution_, row_value);
+    calculateRowValuesQuad(lp, point, point_row_value);
+    const std::vector<double> errors = rowRoundingErrors(lp, point);
     for (HighsInt i = 0; feasible && i != lp.num_row_; ++i)
-      feasible =
-          mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
-                         options_mip_->mip_feasibility_tolerance);
+      feasible = mipRowFeasible(lp.row_lower_[i], row_value[i],
+                                lp.row_upper_[i], tolerance) &&
+                 mipRowFeasible(lp.row_lower_[i], point_row_value[i],
+                                lp.row_upper_[i], 0.0,
+                                errors[i] * precision / kRowRoundingError);
   }
   return feasible ? HighsModelStatus::kUnbounded
                   : HighsModelStatus::kUnboundedOrInfeasible;
