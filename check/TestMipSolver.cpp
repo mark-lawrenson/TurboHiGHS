@@ -11961,6 +11961,33 @@ TEST_CASE("side-scaled-beyond-its-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -6);
 }
 
+TEST_CASE("binary-moves-column-within-rounding", "[highs_test_mip_solver]") {
+  // The equation needs a = c = d = 1 and x = -420100000, its lower bound.
+  // Presolve removes the equation and leaves x a range of 1e-6 for the rounding
+  // error. b = 1 needs x at its lower bound, but dual fixing replaced x by its
+  // lower bound + 1e-6 b, and the second row then forbade b = 1. HiGHS 1.16.1
+  // finds the optimum
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, -8, 0, 0, 6, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, -420100000};
+  lp.col_upper_ = {1, 1, 1, 1, 1, 0};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {44951483.508, 30667307526.552, -kHighsInf};
+  lp.row_upper_ = {44951483.508, kHighsInf, 31507683.4};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 9, 14};
+  lp.a_matrix_.index_ = {0, 2, 3, 5, 0, 1, 2, 4, 5, 0, 1, 2, 4, 5};
+  lp.a_matrix_.value_ = {3.42, 780, 0.088, -0.107,
+                         // second row
+                         7610, -0.248, -83.2, 950, -73,
+                         // third row
+                         -11.4, 19, 170, 12.6, -0.075};
+  checkOptimumOfPresolve(lp, -8);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

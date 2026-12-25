@@ -51,6 +51,11 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
                            double colBound, double otherColBound) {
     assert(model->col_lower_[col] != -kHighsInf &&
            model->col_upper_[col] != kHighsInf);
+    // bounds that differ by a rounding error only are both implied up to
+    // rounding below. the binary could then move the column to the wrong one,
+    // and violate a row
+    if (std::abs(colBound - otherColBound) <= roundingAllowance(colBound))
+      return Result::kOk;
     constexpr HighsInt maxSubstRowSize = 1000;
     if (rowsizeInteger[row] == 0 || rowsize[row] > maxSubstRowSize)
       return Result::kOk;
