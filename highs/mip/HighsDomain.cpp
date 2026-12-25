@@ -4187,7 +4187,9 @@ bool HighsDomain::ConflictSet::explainBoundChange(
       return explainBoundChangeGeq(
           currentFrontier, domchg, inds, vals, len,
           localdom.mipsolver->rowLower(rowIndex), maxAct,
-          rowErrorAtAnyBounds(rowIndex, inds, vals, len, false));
+          localdom.mipsolver->isColContinuous(domchg.domchg.column)
+              ? localdom.rowError(rowIndex)
+              : rowErrorAtAnyBounds(rowIndex, inds, vals, len, false));
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.domchgreason_[domchg.pos].index;
@@ -4203,7 +4205,9 @@ bool HighsDomain::ConflictSet::explainBoundChange(
       return explainBoundChangeLeq(
           currentFrontier, domchg, inds, vals, len,
           localdom.mipsolver->rowUpper(rowIndex), minAct, false,
-          rowErrorAtAnyBounds(rowIndex, inds, vals, len, true));
+          localdom.mipsolver->isColContinuous(domchg.domchg.column)
+              ? localdom.rowError(rowIndex)
+              : rowErrorAtAnyBounds(rowIndex, inds, vals, len, true));
     }
     case Reason::kObjective: {
       HighsInt len;
