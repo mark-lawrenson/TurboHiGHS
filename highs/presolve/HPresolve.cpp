@@ -2900,7 +2900,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   // row is removed, so a solution may miss it by a small part of the
   // feasibility tolerance only
   const double error = sideError(row) / std::abs(val);
-  if (mipsolver != nullptr && error > primal_feastol && lb < ub &&
+  if (mipsolver != nullptr && error > primal_feastol &&
       model->integrality_[col] == HighsVarType::kContinuous) {
     const double room = std::min(error, 0.1 * primal_feastol / std::abs(val));
     if (lowerTightened) lb = std::max(lb - room, model->col_lower_[col]);

@@ -5949,6 +5949,32 @@ TEST_CASE("singleton-row-rounding-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 3);
 }
 
+TEST_CASE("singleton-row-fixes-column-with-side-error",
+          "[highs_test_mip_solver]") {
+  // min a,  -5 a + 5000 x + 20 y <= 630800,  5e-6 x + 8e5 y >= 232000000.000625
+  // a <= 3 integer,  -3 <= x <= 125.00000001,  -3 <= y <= 290
+  // The optimum is 0 with x = 125 and y = 290. With y = 290 the second row says
+  // 5e-6 x >= 0.000625, and the rounding error of the side is worth 1e-2 of x.
+  // That bound came out above 125.00000001 and got no room, because it fixes x.
+  // Then the first row asked for a = 1
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  // a, x, y
+  lp.col_cost_ = {1, 0, 0};
+  lp.col_lower_ = {0, -3, -3};
+  lp.col_upper_ = {3, 125.00000001, 290};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-kHighsInf, 232000000.000625};
+  lp.row_upper_ = {630800, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 1, 2};
+  lp.a_matrix_.value_ = {-5, 5000, 20, 5e-6, 8e5};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("propagation-small-coefficient", "[highs_test_mip_solver]") {
   // 1140.12 a + 0.16 x = 1140.232,  -2.1 a - 1.2 b - 2.8 x + 49 y = 43.74
   // 2.7000000006 a + 9e-7 b + 3.6 x - 63 y <= -57.7799990994
