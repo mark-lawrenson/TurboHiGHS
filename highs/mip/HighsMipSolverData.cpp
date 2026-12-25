@@ -383,18 +383,15 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
       if (!solutionRowFeasible(solution)) continue;
     }
 
-    HighsCDouble cdouble_obj = 0.0;
-    for (HighsInt iCol = 0; iCol < mipsolver.numCol(); iCol++)
-      cdouble_obj +=
-          static_cast<HighsCDouble>(mipsolver.colCost(iCol)) * solution[iCol];
-    double obj = static_cast<double>(cdouble_obj);
     const double save_upper_bound = upper_bound;
+    // The properties above are those of the integer columns alone. An implied
+    // integer column, or a column that is fixed, can still exclude the value
+    // that it has here
     const bool new_incumbent =
-        addIncumbent(solution, obj, heuristic_source[try_heuristic]);
+        trySolution(solution, heuristic_source[try_heuristic]);
     const bool lc_report = false;
     if (lc_report) {
-      printf("Trivial heuristic %d has succeeded: objective = %g",
-             int(try_heuristic), obj);
+      printf("Trivial heuristic %d has been tried", int(try_heuristic));
       if (new_incumbent) {
         printf("; upper bound from %g to %g\n", save_upper_bound, upper_bound);
       } else {

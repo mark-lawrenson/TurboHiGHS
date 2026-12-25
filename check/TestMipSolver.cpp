@@ -12996,3 +12996,36 @@ TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-trivial-point-outside-implied-integer-bounds",
+          "[highs_test_mip_solver]") {
+  // min 20 a + 30 b + 40 c - 3 d - 4 e - 5 f
+  // y <= 7 a + 9 b + 11 c,  6 d + 7 e + 8 f <= y,  a + b + c + d + e + f <= 9,
+  // 20 <= y <= 30,  a to f integer in [0, 3]
+  // Presolve makes y an implied integer. The rows allow the point 0, but y does
+  // not. It used to be tried and dropped, and as it looks better than the
+  // optimum, the MIP was solved again without presolve.
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {20, 30, 40, -3, -4, -5, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 20};
+  lp.col_upper_ = {3, 3, 3, 3, 3, 3, 30};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_.push_back(HighsVarType::kContinuous);
+  lp.row_lower_.assign(3, -kHighsInf);
+  lp.row_upper_ = {0, 0, 9};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 14};
+  lp.a_matrix_.index_ = {0, 1, 2, 6, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5};
+  lp.a_matrix_.value_ = {-7, -9, -11, 1, 6, 7, 8, -1, 1, 1, 1, 1, 1, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 48) < 1e-6);
+  h.resetThreadScheduler(true);
+}
