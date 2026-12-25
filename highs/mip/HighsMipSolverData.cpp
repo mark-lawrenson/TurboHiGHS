@@ -490,6 +490,13 @@ int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
       solver.optimizeLp();
     }
   }
+  // Dual simplex gives up if the costs or bounds lead to very large values,
+  // where primal simplex can still succeed
+  if (solver.getInfo().primal_solution_status != kSolutionStatusFeasible &&
+      solver.getModelStatus() == HighsModelStatus::kSolveError) {
+    solver.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+    solveAgain();
+  }
   return num_iterations + solver.getInfo().simplex_iteration_count;
 }
 
@@ -1783,8 +1790,9 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
                         std::max(1e-3 * tolerance, kMinimumKktTolerance));
   solver.setOptionValue("dual_feasibility_tolerance", kMinimumKktTolerance);
   solver.setOptionValue("dual_simplex_pivot_growth_tolerance", 1e-12);
-  // The first LP can have turned scaling off
+  // The first LP can have turned scaling off, and used primal simplex
   solver.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyChoose);
+  solver.setOptionValue("simplex_strategy", kSimplexStrategyDual);
   // A point that needs the room of the rows is repaired without it
   setBounds(0, point_miss <= tolerance);
   if (free_cols.empty()) {
