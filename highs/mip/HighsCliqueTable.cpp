@@ -1640,12 +1640,10 @@ void HighsCliqueTable::extractCliquesFromCut(const HighsMipSolver& mipsolver,
 
     if (vals[i] > 0) {
       if (globaldom.col_lower_[inds[i]] == -kHighsInf) return;
-      minact +=
-          vals[i] * static_cast<HighsCDouble>(globaldom.col_lower_[inds[i]]);
+      minact += HighsCDouble::product(globaldom.col_lower_[inds[i]], vals[i]);
     } else {
       if (globaldom.col_upper_[inds[i]] == kHighsInf) return;
-      minact +=
-          vals[i] * static_cast<HighsCDouble>(globaldom.col_upper_[inds[i]]);
+      minact += HighsCDouble::product(globaldom.col_upper_[inds[i]], vals[i]);
     }
   }
 

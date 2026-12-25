@@ -1197,14 +1197,14 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
     if (row_dual[i] > 0) {
       if (lp.row_lower_[i] != -kHighsInf)
         // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_lower_[i];
+        upper -= HighsCDouble::product(row_dual[i], lp.row_lower_[i]);
       else
         row_dual[i] = 0;
       // @FlipRowDual row_dual[i] > 0 became row_dual[i] < 0
     } else if (row_dual[i] < 0) {
       if (lp.row_upper_[i] != kHighsInf)
         // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_upper_[i];
+        upper -= HighsCDouble::product(row_dual[i], lp.row_upper_[i]);
       else
         row_dual[i] = 0;
     }
@@ -1224,10 +1224,10 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
     HighsCDouble exactVal = lp.col_cost_[i];
 
     for (HighsInt j = start; j != end; ++j) {
-      if (row_dual[lp.a_matrix_.index_[j]] == 0) continue;
+      const double dual = row_dual[lp.a_matrix_.index_[j]];
+      if (dual == 0) continue;
       // @FlipRowDual += became -=
-      exactVal -= static_cast<HighsCDouble>(lp.a_matrix_.value_[j]) *
-                  row_dual[lp.a_matrix_.index_[j]];
+      exactVal -= HighsCDouble::product(lp.a_matrix_.value_[j], dual);
     }
 
     double val = static_cast<double>(exactVal);

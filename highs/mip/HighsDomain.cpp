@@ -25,11 +25,11 @@ static HighsCDouble activityContributionMin(double coef, const double& lb,
   if (coef < 0) {
     if (ub == kHighsInf) return -kHighsInf;
 
-    return coef * static_cast<HighsCDouble>(ub);
+    return HighsCDouble::product(ub, coef);
   } else {
     if (lb == -kHighsInf) return -kHighsInf;
 
-    return coef * static_cast<HighsCDouble>(lb);
+    return HighsCDouble::product(lb, coef);
   }
 }
 
@@ -38,11 +38,11 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
   if (coef < 0) {
     if (lb == -kHighsInf) return kHighsInf;
 
-    return coef * static_cast<HighsCDouble>(lb);
+    return HighsCDouble::product(lb, coef);
   } else {
     if (ub == kHighsInf) return kHighsInf;
 
-    return coef * static_cast<HighsCDouble>(ub);
+    return HighsCDouble::product(ub, coef);
   }
 }
 
@@ -3343,11 +3343,11 @@ void HighsDomain::tightenCoefficients(HighsInt* inds, double* vals,
     if (vals[i] > 0) {
       if (col_upper_[inds[i]] == kHighsInf) return;
 
-      maxactivity += static_cast<HighsCDouble>(col_upper_[inds[i]]) * vals[i];
+      maxactivity += HighsCDouble::product(col_upper_[inds[i]], vals[i]);
     } else {
       if (col_lower_[inds[i]] == -kHighsInf) return;
 
-      maxactivity += static_cast<HighsCDouble>(col_lower_[inds[i]]) * vals[i];
+      maxactivity += HighsCDouble::product(col_lower_[inds[i]], vals[i]);
     }
   }
 

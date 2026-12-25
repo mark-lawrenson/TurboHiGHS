@@ -73,6 +73,14 @@ class HighsCDouble {
 
   HighsCDouble(double val) : hi(val), lo(0.0) {}
 
+  /// the product of two doubles. HighsCDouble(a) * b gives the same, but also
+  /// multiplies and adds the part of a that is zero
+  static HighsCDouble product(double a, double b) {
+    HighsCDouble res;
+    two_product(res.hi, res.lo, a, b);
+    return res;
+  }
+
   explicit operator double() const { return hi + lo; }
 
   HighsCDouble& operator+=(double v) {
