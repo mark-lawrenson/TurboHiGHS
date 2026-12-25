@@ -13647,6 +13647,30 @@ TEST_CASE("small-value-next-to-a-bound", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOnString, 622);
 }
 
+TEST_CASE("value-close-to-a-bound-is-not-at-it", "[highs_test_mip_solver]") {
+  // 201 x0 - x1 = 11255.99999999999 gives x1 = 9e-12 at x0 = 56. That is only
+  // 4 machine epsilons of the side, but it is what the doubles say, and the
+  // other rows multiply it by 50000. Presolve set one of the columns to its
+  // bound 0, and the optimum of -397 was lost.
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {-7, 0, 0, 0, 0, 0, 0, -5};
+  lp.col_lower_.assign(8, 0);
+  lp.col_upper_ = {99, 1000, 1000, 1000, 1000, 1000, 1000, 20};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_.front() = HighsVarType::kInteger;
+  lp.integrality_.back() = HighsVarType::kInteger;
+  lp.row_lower_ = {11255.99999999999, 0, 0, 0, 0, 0, -kHighsInf};
+  lp.row_upper_ = {11255.99999999999, 0, 0, 0, 0, 0, 0.99999874};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10, 12, 14};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+  lp.a_matrix_.value_ = {201, -1, -5, 1, -1, 1, -10, 1, -10, 1, -100, 1, -3, 1};
+  // without presolve, the tolerances can hide the value
+  checkOptimum(lp, kHighsOnString, -397);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long
