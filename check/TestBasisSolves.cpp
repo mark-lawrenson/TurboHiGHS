@@ -749,3 +749,27 @@ TEST_CASE("2913", "[highs_basis_solves]") {
   std::remove(basis_file.c_str());
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("Basic-variables-without-nonzeros", "[highs_basis_solves]") {
+  // An LP without nonzeros is solved without simplex. Its basis was marked as
+  // one that can be singular, no factor was formed for it, and
+  // getBasicVariables read past the end of an empty vector
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1, -1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {3, 4};
+  lp.row_lower_ = {0, -1};
+  lp.row_upper_ = {0, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 0, 0};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  std::vector<HighsInt> basic_variables(2);
+  REQUIRE(h.getBasicVariables(basic_variables.data()) == HighsStatus::kOk);
+  std::sort(basic_variables.begin(), basic_variables.end());
+  REQUIRE(basic_variables == std::vector<HighsInt>{-2, -1});
+}

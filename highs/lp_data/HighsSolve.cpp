@@ -539,6 +539,8 @@ HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
   solution.dual_valid = true;
   basis.valid = true;
   basis.useful = true;
+  // All rows are basic, so the basis needs no check for its rank
+  basis.alien = false;
   highs_info.basis_validity = kBasisValidityValid;
   setSolutionStatus(highs_info);
   if (highs_info.num_primal_infeasibilities) {
