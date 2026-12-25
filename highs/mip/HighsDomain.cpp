@@ -1741,8 +1741,8 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
     sum += std::fabs(vals[i] * ((vals[i] > 0) == minActivity
                                     ? col_lower_[inds[i]]
                                     : col_upper_[inds[i]]));
-  return kRowRoundingError * sum +
-         kHighsTiny * mipsolver->mipdata_->rowMagnitude[row];
+  const RowError error = rowError(row);
+  return (kRowRoundingError + error.coef) * sum + error.side;
 }
 
 double HighsDomain::termError(double val, double bound, bool exactBound) {
