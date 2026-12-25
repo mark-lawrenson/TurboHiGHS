@@ -6392,10 +6392,12 @@ TEST_CASE("row-missed-by-rounding-error", "[highs_test_mip_solver]") {
   lp.col_upper_[2] = 5;
   lp.integrality_[2] = continuous;
   checkOptimumOfPresolve(lp, 5);
-  // p <= 4 and q <= 1 continuous
+  // p <= 4 and q <= 1 continuous. Presolve gives p >= 4.000004 room for the
+  // error of the side. That is more than the tolerance, so the point that it
+  // ends at misses the row, and the model is solved again
   lp.col_upper_ = {53, 930, 4, 1};
   lp.integrality_[3] = continuous;
-  checkOptimumOfPresolve(lp, 4);
+  checkOptimumOfPresolve(lp, 4, true);
 
   // p <= 5 continuous and q binary with a cost of 10. Presolve used to fix q at
   // 1, because q = 0 leaves p = 5.000004, and ended at 10

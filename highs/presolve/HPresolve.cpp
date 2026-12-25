@@ -1740,6 +1740,15 @@ void HPresolve::setNonzero(HighsInt pos, double val, double error) {
     const double oldCoef = Avalue[pos];
     Avalue[pos] = val;
     matrixNonZeroChanged(row, col, oldCoef, val, false, false);
+    // Most of a coefficient can cancel, and what is left keeps the error of
+    // what was there. Over the range of the column that is an error of the row,
+    // like one of its sides. error is a multiple of the rounding errors, and a
+    // fifth of it covers them
+    const double size =
+        std::max(std::abs(std::max(model->col_lower_[col], implColLower[col])),
+                 std::abs(std::min(model->col_upper_[col], implColUpper[col])));
+    if (error > 10 * kCoefficientError * std::abs(val) && size != kHighsInf)
+      increaseRowMagnitude(row, 0.2 * error * size / kHighsTiny);
   }
 }
 
@@ -3173,7 +3182,11 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   const double error = sideError(row) / std::abs(val);
   if (mipsolver != nullptr && error > primal_feastol &&
       model->integrality_[col] == HighsVarType::kContinuous) {
-    const double room = std::min(error, 0.1 * primal_feastol / std::abs(val));
+    // error is a multiple of the rounding error. A small part of it covers
+    // that, and if it is more than the tolerance, the solution is dropped
+    const double room =
+        std::min(error, std::max(0.1 * primal_feastol, 0.05 * sideError(row)) /
+                            std::abs(val));
     if (lowerTightened) lb = std::max(lb - room, model->col_lower_[col]);
     if (upperTightened) ub = std::min(ub + room, model->col_upper_[col]);
     lowerTightened = lb > model->col_lower_[col];
