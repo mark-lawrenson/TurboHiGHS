@@ -42,11 +42,19 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
   // whether adding scale times the equation leaves an integer column with a
   // coefficient so small that the rounding error of the sides can move a bound
   // of the column past an integer. the sides can almost cancel as well, and
-  // then only rowMagnitude still tells how large that error is
+  // then only rowMagnitude still tells how large that error is. what is left of
+  // a coefficient that cancels is dropped, so its term adds to the error
   auto magnifiesSideError = [&](HighsInt eqrow, HighsInt row, double scale) {
     const double rowError = sideError(row);
     const double eqError = std::abs(scale) * sideError(eqrow);
-    const double error = std::max(rowError, eqError);
+    double dropped = 0.0;
+    for (HighsInt eqPos : rowpositions) {
+      const HighsInt pos = findNonzero(row, Acol[eqPos]);
+      if (pos != -1 && cancels(pos, eqPos, scale))
+        dropped += std::abs(Avalue[pos] + scale * Avalue[eqPos]) *
+                   largestValue(Acol[eqPos]);
+    }
+    const double error = std::max(rowError, eqError) + dropped;
     for (HighsInt eqPos : rowpositions) {
       if (model->integrality_[Acol[eqPos]] == HighsVarType::kContinuous)
         continue;
@@ -59,8 +67,8 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
       if (error > primal_feastol * std::abs(val)) return true;
     }
     // the other columns of the row keep their coefficients, so they are only
-    // worse off if the equation has the larger error
-    if (eqError <= rowError) return false;
+    // worse off if the equation has the larger error, or a term is dropped
+    if (eqError <= rowError && dropped == 0.0) return false;
     for (const HighsSliceNonzero& nonzero : getRowVector(row)) {
       const HighsInt col = nonzero.index();
       if (model->integrality_[col] == HighsVarType::kContinuous ||

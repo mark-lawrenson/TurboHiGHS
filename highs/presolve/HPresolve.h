@@ -522,6 +522,13 @@ class HPresolve {
   // accurate to a few percent
   static constexpr double kCoefficientError = 1e-14;
 
+  // the part of an error bound that rounding can really make up. a value that
+  // is stored, multiplied or divided is counted with kCoefficientError, which
+  // stands for up to four roundings here. what is left of two large
+  // coefficients that cancel is often known much better than the bound says
+  static constexpr double kRoundingShare =
+      2 * std::numeric_limits<double>::epsilon() / kCoefficientError;
+
   void increaseRowMagnitude(HighsInt row, double value) {
     if (std::abs(value) != kHighsInf)
       rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));

@@ -863,6 +863,7 @@ double HPresolve::largestValue(HighsInt col) const {
 
 bool HPresolve::isAccurate(HighsInt col, double val, double error) const {
   if (error <= 1e-13 * std::abs(val)) return true;
+  error *= kRoundingShare;
   auto largest = [](double bound, double implBound) {
     return std::min(std::abs(bound), std::abs(implBound));
   };
@@ -956,9 +957,11 @@ double HPresolve::termError(HighsInt row) const {
   for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
     const HighsInt pos = it.position();
     const double value = largestValue(Acol[pos]);
-    // the product of two integers is exact
-    if (!isInexact(pos) && Avalue[pos] == std::floor(Avalue[pos]) &&
-        value == std::floor(value))
+    // the product of two integers is exact, and so is that with a power of two
+    int exponent;
+    if (!isInexact(pos) && ((Avalue[pos] == std::floor(Avalue[pos]) &&
+                             value == std::floor(value)) ||
+                            std::abs(std::frexp(Avalue[pos], &exponent)) == 0.5))
       continue;
     error = std::max(error, Aerror[pos] * value);
   }
@@ -1775,6 +1778,10 @@ bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
   const double newSide = isUpper ? roundUp(side) : -roundUp(-side);
   if (std::fabs(static_cast<double>(side - newSide)) > 0.1 * primal_feastol)
     return false;
+
+  // the side now holds a part of the old terms, with the error that they had.
+  // the new coefficients can be far too small to show it
+  increaseRowMagnitude(row, termError(row) / kHighsTiny);
 
   for (const NonzeroChange& change : changes)
     setNonzero(change.pos, change.val, errorOf(change));

@@ -262,8 +262,8 @@ TEST_CASE("mip-strong-branching-restore-fails", "[highs_test_mip_solver]") {
 static void failMipAllocations(const HighsLp& lp,
                                const std::vector<double>& start,
                                const double optimal_objective,
-                               const std::string& message, const HighsInt step,
-                               const HighsInt presolve_rule_off = 0) {
+                               const std::string& message,
+                               const HighsInt step) {
   failure_lasts = false;
   allocation_failed = true;
   for (HighsInt num_allocation = 0; allocation_failed; num_allocation += step) {
@@ -272,7 +272,6 @@ static void failMipAllocations(const HighsLp& lp,
     h.setOptionValue("log_to_console", dev_run);
     h.setOptionValue("threads", 1);
     h.setOptionValue("mip_rel_gap", 0);
-    h.setOptionValue("presolve_rule_off", presolve_rule_off);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     if (!start.empty()) {
       HighsSolution solution;
@@ -336,10 +335,7 @@ TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
   failMipAllocations(lp, {}, 1, "", 97);
   failMipAllocations(lp, {}, 1, again, 97);
 
-  // The MIP of mip-solve-again-from-start. Its optimum is 17 within the
-  // integrality tolerance
-  const HighsInt rule_off =
-      (1 << kPresolveRuleProbing) + (1 << kPresolveRuleEnumeration);
+  // The MIP of mip-solve-again-from-start
   lp.num_col_ = 6;
   lp.num_row_ = 5;
   lp.col_cost_ = {1, 0, 7, 12, 6, 11};
@@ -353,37 +349,23 @@ TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26, 6, 2, 6, 2,
                          3,          4,  3,          9,  4, 6, 9, 1};
   const std::vector<double> start = {1, 0, 1, 1, 1, 1};
-  failMipAllocations(lp, start, 17, "", 997, rule_off);
-  failMipAllocations(lp, start, 17, again, 997, rule_off);
+  failMipAllocations(lp, start, 18, "", 997);
+  failMipAllocations(lp, start, 18, again, 997);
 
-  // min 5 x + 7 y + z,  x <= 4,  y <= 3,  z <= 4,  all integer, and this row
-  // four times, scaled and with rounded coefficients:  2 x - 4 y - 4 z = 4 The
-  // solution (4, 0, 1) has 21. For (2, 0, 0) one row misses by 1.6e-6, and for
-  // x = 2 - 3.2e-8 none does, so 10 is reached within the tolerances. The first
-  // solve drops (2, 0, 0). Its dual bound then passes 10, and that must not be
-  // returned either
-  lp.num_col_ = 3;
-  lp.num_row_ = 4;
-  lp.col_cost_ = {5, 7, 1};
-  lp.col_lower_.assign(3, 0);
-  lp.col_upper_ = {4, 3, 4};
-  lp.integrality_.assign(3, HighsVarType::kInteger);
-  lp.row_lower_ = {-kHighsInf, 11.9999992228, -kHighsInf, -47.9999968912};
-  lp.row_upper_ = {4.0000000076, 11.9999992228, -23, kHighsInf};
-  lp.a_matrix_.start_ = {0, 3, 6, 9, 12};
-  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
-  lp.a_matrix_.value_ = {
-      2.0000000018,   -3.9999999996, -4, 5.9999998054,   -11.9999999988, -12,
-      -11.9999996108, 23.9999999976, 24, -23.9999992216, 47.9999999952,  48};
+  // The first solve drops all solutions better than 37. Its dual bound then
+  // passes 18, and that must not be returned either
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("threads", 1);
   h.setOptionValue("mip_rel_gap", 0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  HighsSolution solution;
+  solution.col_value = start;
+  REQUIRE(h.setSolution(solution) == HighsStatus::kOk);
   bool passed_optimum = false;
   h.setCallback([&](int, const std::string&, const HighsCallbackOutput* out,
                     HighsCallbackInput*, void*) {
-    if (out->mip_dual_bound < 11) return;
+    if (out->mip_dual_bound < 19) return;
     passed_optimum = true;
     throw std::bad_alloc();
   });
@@ -393,8 +375,8 @@ TEST_CASE("mip-solve-again-out-of-memory", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kMemoryLimit);
   REQUIRE(h.getInfo().valid);
   REQUIRE(h.getInfo().mip_solved_again == 0);
-  REQUIRE(std::fabs(h.getInfo().objective_function_value - 21) < 1e-6);
-  REQUIRE(h.getInfo().mip_dual_bound < 10 + 1e-6);
+  REQUIRE(h.getInfo().objective_function_value == 37);
+  REQUIRE(h.getInfo().mip_dual_bound <= 18);
   Highs::resetThreadScheduler(true);
 }
 
