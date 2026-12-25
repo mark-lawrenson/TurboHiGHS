@@ -434,10 +434,6 @@ class HighsDomain {
       return miss <=
              std::min(domain->feastol(), 5e-15 * std::max(1.0, std::abs(side)));
     }
-    // Records the sides that a tighter bound of a column has made redundant,
-    // among the rows of its entries from start to end
-    void updateRedundantSides(HighsInt start, HighsInt end,
-                              bool lowerTightened);
 
     // Record a side of a row if its activity makes it redundant
     void updateRhsRedundant(HighsInt row) {
@@ -572,7 +568,10 @@ class HighsDomain {
   // Whether an activity is what the bounds give, for assertions
   bool isRowActivityExact(HighsInt row, bool isMin) const;
 
-  template <bool kLower, bool kFlip>
+  template <bool kLower, bool kFlip, bool kTrackRedundancy>
+  HighsInt updateRowActivities(HighsInt col, double oldbound, double newbound);
+
+  template <bool kLower>
   HighsInt updateRowActivities(HighsInt col, double oldbound, double newbound);
 
   void updateActivityLbChange(HighsInt col, double oldbound, double newbound);

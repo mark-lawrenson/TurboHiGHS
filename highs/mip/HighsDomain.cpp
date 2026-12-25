@@ -756,35 +756,6 @@ void HighsDomain::DualFixProbingPropagation::recomputeLocks() {
   }
 }
 
-void HighsDomain::DualFixProbingPropagation::updateRedundantSides(
-    HighsInt start, HighsInt end, bool lowerTightened) {
-  const HighsLp& model = *mipsolver->model_;
-  const HighsInt* Aindex = model.a_matrix_.index_.data();
-  const double* Avalue = model.a_matrix_.value_.data();
-  const double* rowLower = model.row_lower_.data();
-  const double* rowUpper = model.row_upper_.data();
-  const HighsCDouble* minAct = domain->activitymin_.data();
-  const HighsCDouble* maxAct = domain->activitymax_.data();
-  const HighsInt* minInf = domain->activitymininf_.data();
-  const HighsInt* maxInf = domain->activitymaxinf_.data();
-  const HighsBool* flags = redundantRowFlags_.data();
-  const HighsBool skipMask = skipMask_;
-  const double tol = domain->feastol();
-
-  for (HighsInt i = start; i != end; ++i) {
-    const HighsInt row = Aindex[i];
-    const RowSide idx{row, (Avalue[i] > 0) != lowerTightened};
-    if ((flags[idx] & skipMask) || (idx.isRhs ? maxInf : minInf)[row] != 0)
-      continue;
-    const double side = idx.isRhs ? rowUpper[row] : rowLower[row];
-    if (std::fabs(side) == kHighsInf) continue;
-    const HighsCDouble miss =
-        idx.isRhs ? maxAct[row] - side : side - minAct[row];
-    // No miss above feastol is negligible, and most are far above it
-    if (miss <= tol && isMissNegligible(miss, side)) addRedundantRow(idx);
-  }
-}
-
 void HighsDomain::DualFixProbingPropagation::cacheGlobalRedundantRows() {
   // Go through rows made redundant via domain changes made while
   // dualFixProbingPropagation was not enabled
@@ -2085,7 +2056,7 @@ bool HighsDomain::isRowActivityExact(HighsInt row, bool isMin) const {
 // become infeasible.
 // What the loops do not change is read before them. The compiler must assume
 // that a write to an activity changes it, and would read it again for each row.
-template <bool kLower, bool kFlip>
+template <bool kLower, bool kFlip, bool kTrackRedundancy>
 HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
                                           double newbound) {
   const HighsLp& model = *mipsolver->model_;
@@ -2141,6 +2112,9 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
   HighsInt* minInf = activitymininf_.data();
   HighsInt* maxInf = activitymaxinf_.data();
   HighsBool* marked = propagateflags_.data();
+  const HighsBool* sideFlags =
+      dualFixProbingPropagation.redundantRowFlags_.data();
+  const HighsBool skipMask = dualFixProbingPropagation.skipMask_;
   for (HighsInt i = start; i != end; ++i) {
     const HighsInt row = Aindex[i];
     const double val = Avalue[i];
@@ -2156,6 +2130,22 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
     if (recordRows && (lower != -kHighsInf) == isMin &&
         (upper == kHighsInf) == isMin)
       updateRedundantRows(row);
+
+    // The side that dual-fix probing may now record as redundant is the one
+    // that the activity has moved away from
+    if (kTrackRedundancy) {
+      const DualFixProbingPropagation::RowSide idx{row, !isMin};
+      const double side = isMin ? lower : upper;
+      if (!(sideFlags[idx] & skipMask) && (isMin ? minInf : maxInf)[row] == 0 &&
+          std::fabs(side) != kHighsInf) {
+        const HighsCDouble miss =
+            isMin ? side - minAct[row] : maxAct[row] - side;
+        // No miss above feastol is negligible, and most are far above it
+        if (miss <= tol &&
+            dualFixProbingPropagation.isMissNegligible(miss, side))
+          dualFixProbingPropagation.addRedundantRow(idx);
+      }
+    }
 
     if (isMin ? delta <= 0 : delta >= 0) {
       if (hasRange)
@@ -2204,6 +2194,26 @@ HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
   return end;
 }
 
+template <bool kLower>
+HighsInt HighsDomain::updateRowActivities(HighsInt col, double oldbound,
+                                          double newbound) {
+  const bool trackRedundancy =
+      (kLower ? newbound > oldbound : newbound < oldbound) &&
+      getDualFixProbingActive();
+  // The change of a binary column to one of its bounds, or back
+  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
+                      (oldbound == 1.0 && newbound == 0.0);
+  if (trackRedundancy)
+    return isFlip ? updateRowActivities<kLower, true, true>(col, oldbound,
+                                                            newbound)
+                  : updateRowActivities<kLower, false, true>(col, oldbound,
+                                                             newbound);
+  return isFlip
+             ? updateRowActivities<kLower, true, false>(col, oldbound, newbound)
+             : updateRowActivities<kLower, false, false>(col, oldbound,
+                                                         newbound);
+}
+
 void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
                                          double newbound) {
   auto mip = mipsolver->model_;
@@ -2220,18 +2230,7 @@ void HighsDomain::updateActivityLbChange(HighsInt col, double oldbound,
     if (infeasible_) return;
   }
 
-  const bool trackRedundancy = newbound > oldbound && getDualFixProbingActive();
-
-  // The change of a binary column to one of its bounds, or back
-  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
-                      (oldbound == 1.0 && newbound == 0.0);
-  end = isFlip ? updateRowActivities<true, true>(col, oldbound, newbound)
-               : updateRowActivities<true, false>(col, oldbound, newbound);
-
-  // Rows that the change may have made redundant for dual-fix probing, checked
-  // after the loop with the activities that it leaves
-  if (trackRedundancy)
-    dualFixProbingPropagation.updateRedundantSides(start, end, true);
+  end = updateRowActivities<true>(col, oldbound, newbound);
 
   if (infeasible_) {
     assert(infeasible_reason.type == Reason::kModelRowLower ||
@@ -2303,18 +2302,7 @@ void HighsDomain::updateActivityUbChange(HighsInt col, double oldbound,
     if (infeasible_) return;
   }
 
-  const bool trackRedundancy = newbound < oldbound && getDualFixProbingActive();
-
-  // The change of a binary column to one of its bounds, or back
-  const bool isFlip = (oldbound == 0.0 && newbound == 1.0) ||
-                      (oldbound == 1.0 && newbound == 0.0);
-  end = isFlip ? updateRowActivities<false, true>(col, oldbound, newbound)
-               : updateRowActivities<false, false>(col, oldbound, newbound);
-
-  // Rows that the change may have made redundant for dual-fix probing, checked
-  // after the loop with the activities that it leaves
-  if (trackRedundancy)
-    dualFixProbingPropagation.updateRedundantSides(start, end, false);
+  end = updateRowActivities<false>(col, oldbound, newbound);
 
   if (infeasible_) {
     assert(infeasible_reason.type == Reason::kModelRowLower ||
