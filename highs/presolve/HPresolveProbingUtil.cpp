@@ -100,14 +100,15 @@ HPresolve::Result HPresolve::normaliseCliqueRows(
     HighsCDouble update;
     transformRow(row, nzs, direction * intScale, update);
 
-    // update lhs / rhs
+    // update lhs / rhs. the scale magnifies the rounding error of the sides
+    const double tolerance = roundingTolerance(row, intScale);
     lhs *= direction * intScale;
     rhs *= direction * intScale;
     if (direction < 0) std::swap(lhs, rhs);
     if (lhs > -kHighsInf)
-      lhs = static_cast<double>(ceil(lhs - update - primal_feastol));
+      lhs = static_cast<double>(ceil(lhs - update - tolerance));
     if (rhs < kHighsInf)
-      rhs = static_cast<double>(floor(rhs - update + primal_feastol));
+      rhs = static_cast<double>(floor(rhs - update + tolerance));
 
     // equation?
     bool equation = rhs == lhs;

@@ -11895,6 +11895,28 @@ TEST_CASE("fourier-motzkin-sides-that-cancel", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 3);
 }
 
+TEST_CASE("clique-row-with-side-error", "[highs_test_mip_solver]") {
+  // Without x the row is 5820 a + 758 b + 0.061 c <= 758.061. This side is the
+  // difference of numbers of 3e10, and has their rounding error. Presolve
+  // scales the row by 1000 to look for cliques, and rounded the side to 758060.
+  // So b and c could not both be one, but b = 1 needs c = 1
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {7, -7, 0, 0};
+  lp.col_lower_ = {0, 0, 0, -154100000000};
+  lp.col_upper_ = {1, 1, 1, 0};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.integrality_[3] = HighsVarType::kContinuous;
+  lp.row_lower_ = {32361000758.061};
+  lp.row_upper_ = {32361000758.061};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_ = {5820, 758, 0.061, -0.21};
+  checkOptimumOfPresolve(lp, -7);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;
