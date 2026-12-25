@@ -1426,20 +1426,17 @@ double HighsSearch::boundOfOwnModel() {
     solver.getDualRaySparse(has_ray, ray);
   if (has_ray && provesInfeasibility(1.0)) return kHighsInf;
   std::vector<HighsInt> basic_variables(lp.num_row_);
-  if (info.primal_solution_status != kSolutionStatusFeasible &&
-      solver.getBasicVariables(basic_variables.data()) == HighsStatus::kOk) {
+  if (solver.getBasicVariables(basic_variables.data()) == HighsStatus::kOk) {
     // Simplex gives up on an LP that is infeasible by little more than the
-    // tolerance. Then the row of a basic variable that violates its bounds can
-    // still prove that it has no point
+    // tolerance, and accepts a point within it. The row of a basic variable
+    // that violates its bounds can still prove that the LP has no point
     for (HighsInt i = 0; i != lp.num_row_; ++i) {
       const HighsInt col = basic_variables[i];
       const HighsInt row = -col - 1;
       const double value =
           col < 0 ? solution.row_value[row] : solution.col_value[col];
-      if (value >=
-              (col < 0 ? lp.row_lower_[row] : lp.col_lower_[col]) - tolerance &&
-          value <=
-              (col < 0 ? lp.row_upper_[row] : lp.col_upper_[col]) + tolerance)
+      if (value >= (col < 0 ? lp.row_lower_[row] : lp.col_lower_[col]) &&
+          value <= (col < 0 ? lp.row_upper_[row] : lp.col_upper_[col]))
         continue;
       solver.getBasisInverseRowSparse(i, ray);
       if (provesInfeasibility(1.0) || provesInfeasibility(-1.0))

@@ -12075,6 +12075,20 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1, 1, -1, first, second, 1};
   REQUIRE(std::fabs(solve(lp, HighsModelStatus::kOptimal) - 4367.0 / 1024) <
           0.01);
+
+  // -4 x + 5e-6 z = -4 and 0.01 z = 6.1e-6, so x is 1 + 7.6e-10. The row that
+  // proves that this is no integer isn't the one of the ray
+  lp = HighsLp();
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {0, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {-4, 0.0000061};
+  lp.row_upper_ = {-4, 0.0000061};
+  lp.a_matrix_.start_ = {0, 1, 3};
+  lp.a_matrix_.index_ = {0, 0, 1};
+  lp.a_matrix_.value_ = {-4, 0.000005, 0.01};
+  solve(lp, HighsModelStatus::kInfeasible);
 }
 
 TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {
