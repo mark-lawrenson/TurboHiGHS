@@ -11094,6 +11094,111 @@ TEST_CASE("box-search-reduced-cost", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("doubleton-equation-ratio", "[highs_test_mip_solver]") {
+  // The ratio of the coefficients is next to an integer, and rounding it moves
+  // the row by more than the feasibility tolerance over the range of a column
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  SECTION("one side is no multiple after rounding") {
+    // x0 = 40000 and x1 = 1271906 are feasible. It used to end at 5
+    lp.num_col_ = 3;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {0, 0, 5};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {40000, 4000000, 1};
+    lp.row_lower_ = {2463811.99998704};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.start_ = {0, 3};
+    lp.a_matrix_.index_ = {0, 1, 2};
+    lp.a_matrix_.value_ = {-2.000000000324, 2, -4};
+    lp.integrality_.assign(3, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, 0);
+  }
+
+  SECTION("no value of the binary column is left") {
+    // It used to end as infeasible
+    lp.num_col_ = 3;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {0, 3, 0};
+    lp.col_lower_ = {0, 0, 0};
+    lp.col_upper_ = {24000000, 1, 1};
+    lp.row_lower_ = {96000004.0012};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.start_ = {0, 3};
+    lp.a_matrix_.index_ = {0, 1, 2};
+    lp.a_matrix_.value_ = {4.00000000005, 4, 5};
+    lp.integrality_.assign(3, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, 3);
+  }
+
+  SECTION("column without a lower bound") {
+    // It used to end as infeasible
+    lp.num_col_ = 5;
+    lp.num_row_ = 3;
+    lp.col_cost_ = {0, -6, 0, 0, 0};
+    lp.col_lower_ = {-kHighsInf, -1, 0, -1000, 0};
+    lp.col_upper_ = {14000000, 0, 0, kHighsInf, 1};
+    lp.row_lower_ = {521500, -kHighsInf, 41999999.98928167};
+    lp.row_upper_ = {kHighsInf, -55999997, 41999999.98928167};
+    lp.a_matrix_.start_ = {0, 2, 4, 7};
+    lp.a_matrix_.index_ = {2, 4, 0, 1, 0, 3, 4};
+    lp.a_matrix_.value_ = {-1, 521600, -4, 3, 2.999999999235, -1, -0.00000833};
+    lp.integrality_.assign(5, HighsVarType::kInteger);
+    lp.integrality_[4] = HighsVarType::kContinuous;
+    checkOptimumOfPresolve(lp, 0);
+  }
+
+  SECTION("the side misses a multiple by what the rounding hides") {
+    // All numbers are exact doubles, and x0 = -x1 = 2^32 - 3 is feasible with
+    // (1 + 2^-50) x0 + x1 = 2^-18 up to 3e-15. Presolve used to say infeasible
+    const double large = std::ldexp(1.0, 32);
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {1, 0};
+    lp.col_lower_ = {large - 3, -large - 5};
+    lp.col_upper_ = {large, 0};
+    lp.row_lower_ = {std::ldexp(1.0, -18)};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.start_ = {0, 2};
+    lp.a_matrix_.index_ = {0, 1};
+    lp.a_matrix_.value_ = {1 + std::ldexp(1.0, -50), 1};
+    lp.integrality_.assign(2, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, large - 3);
+  }
+
+  SECTION("decimals on unbounded columns") {
+    // 0.3 is not three times 0.1 in doubles, but this must not keep the row
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {1, 1};
+    lp.col_lower_.assign(2, -kHighsInf);
+    lp.col_upper_.assign(2, kHighsInf);
+    lp.row_lower_ = {0.7, -50};
+    lp.row_upper_ = {0.7, kHighsInf};
+    lp.a_matrix_.start_ = {0, 2, 4};
+    lp.a_matrix_.index_ = {0, 1, 0, 1};
+    lp.a_matrix_.value_ = {0.3, 0.1, 1, 2};
+    lp.integrality_.assign(2, HighsVarType::kInteger);
+    checkOptimumOfPresolve(lp, -17);
+
+    // allow no other rule that can be switched off
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    HighsInt rule_off = 0;
+    for (HighsInt rule = 0; rule <= kPresolveRuleLastAllowOff; rule++)
+      if (rule != kPresolveRuleDoubletonEquation) rule_off += 1 << rule;
+    REQUIRE(h.setOptionValue("presolve_rule_off", rule_off) ==
+            HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.presolve() == HighsStatus::kOk);
+    REQUIRE(h.getPresolvedLp().num_row_ < 2);
+    REQUIRE(h.getPresolvedLp().num_col_ < 2);
+
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

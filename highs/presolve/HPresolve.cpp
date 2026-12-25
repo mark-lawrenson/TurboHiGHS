@@ -2708,14 +2708,17 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     staycoef = Avalue[nzPos1];
   }
 
-  // else a feasible point can miss a row by more than the tolerance after the
-  // substitution
-  if (isTinyInRow(row, substcoef) || !rowErrorFits(row, substcol, substcoef)) {
+  auto keepRow = [&]() {
     analysis_.logging_on_ = logging_on;
     if (logging_on)
       analysis_.stopPresolveRuleLog(kPresolveRuleDoubletonEquation);
     return Result::kOk;
-  }
+  };
+
+  // else a feasible point can miss a row by more than the tolerance after the
+  // substitution
+  if (isTinyInRow(row, substcoef) || !rowErrorFits(row, substcol, substcoef))
+    return keepRow();
 
   double rhs = model->row_upper_[row];
   if (model->integrality_[substcol] == HighsVarType::kInteger &&
@@ -2723,15 +2726,35 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     // check integrality conditions. the ratio of the coefficients must be
     // integral as well, since any ratio passes a test with a tolerance as large
     // as substcoef
-    double roundCoef = std::round(staycoef / substcoef) * substcoef;
+    const double ratio = std::round(staycoef / substcoef);
+    const double roundCoef = ratio * substcoef;
     if (std::fabs(roundCoef - staycoef) >
         std::min(options->small_matrix_value,
                  primal_feastol * std::fabs(substcoef)))
-      return Result::kOk;
+      return keepRow();
+
+    // rounding the ratio moves the row by the change of the coefficient times
+    // the value of the column, so it counts over the bounds of the column. a
+    // change that comes from storing decimals such as 0.3 and 0.1 as doubles is
+    // allowed on any column: it is within the rounding error of the term itself
+    const double change = std::fabs(static_cast<double>(
+        static_cast<HighsCDouble>(substcoef) * ratio - staycoef));
+    const double maxChange =
+        change == 0.0
+            ? 0.0
+            : change * std::max(std::fabs(model->col_lower_[staycol]),
+                                std::fabs(model->col_upper_[staycol]));
+    if (maxChange > 0.1 * primal_feastol &&
+        !HighsIntegers::isStorageError(change, staycoef))
+      return keepRow();
+
+    // the side must be a multiple of substcoef. if it misses one by no more
+    // than what the rounding hides, a point of the row can still exist
+    const double roundRhs = std::round(rhs / substcoef) * substcoef;
+    const double miss = std::fabs(rhs - roundRhs);
+    if (miss > rowTolerance(row) + maxChange) return Result::kPrimalInfeasible;
+    if (miss > rowTolerance(row)) return keepRow();
     staycoef = roundCoef;
-    double roundRhs = std::round(rhs / substcoef) * substcoef;
-    if (std::fabs(rhs - roundRhs) > rowTolerance(row))
-      return Result::kPrimalInfeasible;
     rhs = roundRhs;
   }
 
