@@ -9549,7 +9549,9 @@ TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
                          -6.13,        -43.75000002, -100.00000006,
                          -25.00000007, 100.00000003, -43.75,
                          -8.74999991};
-  checkOptimumOfPresolve(lp, -4518824);
+  // The tolerance is relative, since integers may be off by 1e-6
+  const double optimum = -4518824;
+  checkOptimumOfPresolve(lp, optimum, false, 1e-9 * std::fabs(optimum));
 }
 
 TEST_CASE("mip-warns-of-better-dropped-solution", "[highs_test_mip_solver]") {
