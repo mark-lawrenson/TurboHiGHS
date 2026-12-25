@@ -170,6 +170,13 @@ class HighsDomain {
                                double maxActivity,
                                const RowError& rowError = RowError());
 
+    // The error that presolve can have left in a model row, for any bounds that
+    // an explanation can end with. It starts from the local bounds and relaxes
+    // them, at most to the global ones, and the terms can be larger there
+    RowError rowErrorAtAnyBounds(HighsInt row, const HighsInt* inds,
+                                 const double* vals, HighsInt len,
+                                 bool minActivity) const;
+
     bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals);
 
     bool resolveLinearGeq(HighsCDouble M, double Mupper, const double* vals);
@@ -709,9 +716,6 @@ class HighsDomain {
 
   // The error that presolve can have left in a model row
   RowError rowError(HighsInt row) const;
-
-  // A bound on that error for any values of the columns
-  double rowSideError(HighsInt row) const;
 
   // How far to widen the bound of a column that a row gives, because of
   // rounding errors. Zero if they do not matter. terms is the sum of

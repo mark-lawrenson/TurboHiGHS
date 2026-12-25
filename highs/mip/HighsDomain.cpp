@@ -1778,10 +1778,6 @@ HighsDomain::RowError HighsDomain::rowError(HighsInt row) const {
           mipsolver->mipdata_->rowCoefError[row]};
 }
 
-double HighsDomain::rowSideError(HighsInt row) const {
-  return kHighsTiny * mipsolver->mipdata_->rowMagnitude[row];
-}
-
 double HighsDomain::boundError(HighsInt col, double side,
                                const RowError& rowError, double terms,
                                double val, double bound,
@@ -3809,6 +3805,26 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
   return true;
 }
 
+HighsDomain::RowError HighsDomain::ConflictSet::rowErrorAtAnyBounds(
+    HighsInt row, const HighsInt* inds, const double* vals, HighsInt len,
+    bool minActivity) const {
+  RowError error = localdom.rowError(row);
+  if (error.coef == 0.0) return error;
+  double terms = 0.0;
+  for (HighsInt i = 0; i != len; ++i) {
+    const HighsInt col = inds[i];
+    const bool lower = (vals[i] > 0) == minActivity;
+    const double globalBound =
+        lower ? globaldom.col_lower_[col] : globaldom.col_upper_[col];
+    const double localBound =
+        lower ? localdom.col_lower_[col] : localdom.col_upper_[col];
+    terms += std::fabs(vals[i]) *
+             std::max(std::fabs(globalBound), std::fabs(localBound));
+  }
+  error.side += error.coef * terms;
+  return error;
+}
+
 bool HighsDomain::ConflictSet::explainInfeasibility() {
   switch (localdom.infeasible_reason.type) {
     case Reason::kUnknown:
@@ -3854,9 +3870,9 @@ bool HighsDomain::ConflictSet::explainInfeasibility() {
 
       double maxAct = globaldom.getMaxActivity(rowIndex);
 
-      return explainInfeasibilityGeq(inds, vals, len,
-                                     localdom.mipsolver->rowLower(rowIndex),
-                                     maxAct, localdom.rowSideError(rowIndex));
+      return explainInfeasibilityGeq(
+          inds, vals, len, localdom.mipsolver->rowLower(rowIndex), maxAct,
+          rowErrorAtAnyBounds(rowIndex, inds, vals, len, false).side);
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.infeasible_reason.index;
@@ -3869,9 +3885,9 @@ bool HighsDomain::ConflictSet::explainInfeasibility() {
 
       double minAct = globaldom.getMinActivity(rowIndex);
 
-      return explainInfeasibilityLeq(inds, vals, len,
-                                     localdom.mipsolver->rowUpper(rowIndex),
-                                     minAct, localdom.rowSideError(rowIndex));
+      return explainInfeasibilityLeq(
+          inds, vals, len, localdom.mipsolver->rowUpper(rowIndex), minAct,
+          rowErrorAtAnyBounds(rowIndex, inds, vals, len, true).side);
     }
     case Reason::kObjective: {
       HighsInt len;
@@ -4114,9 +4130,10 @@ bool HighsDomain::ConflictSet::explainBoundChange(
 
       double maxAct = globaldom.getMaxActivity(rowIndex);
 
-      return explainBoundChangeGeq(currentFrontier, domchg, inds, vals, len,
-                                   localdom.mipsolver->rowLower(rowIndex),
-                                   maxAct, localdom.rowError(rowIndex));
+      return explainBoundChangeGeq(
+          currentFrontier, domchg, inds, vals, len,
+          localdom.mipsolver->rowLower(rowIndex), maxAct,
+          rowErrorAtAnyBounds(rowIndex, inds, vals, len, false));
     }
     case Reason::kModelRowUpper: {
       HighsInt rowIndex = localdom.domchgreason_[domchg.pos].index;
@@ -4129,10 +4146,10 @@ bool HighsDomain::ConflictSet::explainBoundChange(
 
       double minAct = globaldom.getMinActivity(rowIndex);
 
-      return explainBoundChangeLeq(currentFrontier, domchg, inds, vals, len,
-                                   localdom.mipsolver->rowUpper(rowIndex),
-                                   minAct, false,
-                                   localdom.rowError(rowIndex));
+      return explainBoundChangeLeq(
+          currentFrontier, domchg, inds, vals, len,
+          localdom.mipsolver->rowUpper(rowIndex), minAct, false,
+          rowErrorAtAnyBounds(rowIndex, inds, vals, len, true));
     }
     case Reason::kObjective: {
       HighsInt len;
