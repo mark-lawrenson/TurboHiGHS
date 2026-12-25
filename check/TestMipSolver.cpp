@@ -7082,6 +7082,27 @@ TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-row-dual-with-wrong-sign", "[highs_test_mip_solver]") {
+  // min 2^-33 y,  267 <= 7 x + 4 y <= 2^27,  x binary,  y >= 0
+  // The dual of the row is 2^-35, so the row is tight at its lower side.
+  // Presolve took this as non-positive within the tolerance and used the upper
+  // side instead, with y = 2^25 and an objective of 2^-8
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, std::ldexp(1, -33)};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, kHighsInf};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {267};
+  lp.row_upper_ = {std::ldexp(1, 27)};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {7, 4};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   // The objective of each solution is a multiple of a step. The search ends
   // once its lower bound exceeds the last multiple before the incumbent

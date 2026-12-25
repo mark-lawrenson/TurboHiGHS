@@ -541,6 +541,14 @@ class HPresolve {
                                 : std::min(primal_feastol, sideError(row));
   }
 
+  // how far the implied bound of a row dual may have the wrong sign if the row
+  // is then used as an equation at one of its sides. this costs the value of
+  // the dual times the slack of the row, which can be large, so a MIP allows
+  // none
+  double rowDualSignTolerance() const {
+    return mipsolver == nullptr ? options->dual_feasibility_tolerance : 0.0;
+  }
+
   // tolerance for rounding a side of a row to an integer after multiplying it
   // by scale, which magnifies the rounding error of the side. it moves a side
   // to the nearest integer at most

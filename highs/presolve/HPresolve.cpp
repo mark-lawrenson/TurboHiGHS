@@ -322,7 +322,7 @@ bool HPresolve::isDualImpliedLeq(HighsInt row, double implUpper) const {
   // checks whether the row has a finite upper bound and the given implied
   // upper bound implies that the row dual is non-positive
   return (model->row_upper_[row] != kHighsInf &&
-          implUpper <= options->dual_feasibility_tolerance);
+          implUpper <= rowDualSignTolerance());
 }
 
 bool HPresolve::isDualImpliedGeq(HighsInt row) const {
@@ -333,7 +333,7 @@ bool HPresolve::isDualImpliedGeq(HighsInt row, double implLower) const {
   // checks whether the row has a finite lower bound and the given implied
   // lower bound implies that the row dual is non-negative
   return (model->row_lower_[row] != -kHighsInf &&
-          implLower >= -options->dual_feasibility_tolerance);
+          implLower >= -rowDualSignTolerance());
 }
 
 void HPresolve::dualImpliedFreeGetRhsAndRowType(
