@@ -374,9 +374,10 @@ bool HPresolve::isRanged(HighsInt row) const {
 
 bool HPresolve::isRedundant(HighsInt row, double sumLower,
                             double sumUpper) const {
-  // an empty row has no column left that could satisfy it
+  // an empty row has no column left that could satisfy it. it either makes the
+  // model infeasible or goes, so allow as much as the test for infeasibility
   const double tolerance =
-      rowsize[row] == 0 ? primal_feastol : redundancyTolerance(row);
+      rowsize[row] == 0 ? rowTolerance(row) : redundancyTolerance(row);
   return sumLower >= model->row_lower_[row] - tolerance &&
          sumUpper <= model->row_upper_[row] + tolerance;
 }
