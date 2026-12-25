@@ -11284,6 +11284,27 @@ TEST_CASE("small-coefficient-of-unbounded-column", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("dropped-term-of-large-side", "[highs_test_mip_solver]") {
+  // The term of x0 is negligible and is dropped. The side used to get room of
+  // 2.7e-5 for that. The solution used all of it and was refused, and the
+  // solver ended with another objective or searched on
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 0, 1};
+  lp.col_lower_ = {0, -kHighsInf, 0};
+  lp.col_upper_ = {1, 9100000, 1};
+  lp.row_lower_ = {2669999996.98908};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {-2e-11, -1.2e-9, 2};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   // A knapsack model whose tree has rounds with threads to spare
   const HighsInt num_col = 35;

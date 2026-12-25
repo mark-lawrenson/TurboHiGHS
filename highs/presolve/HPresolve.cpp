@@ -1511,9 +1511,14 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
     return;
   }
-  // a side has a rounding error of its own, which must not outweigh the term
-  auto sideError = [](double side) {
-    return kCoefficientError * std::max(1.0, std::abs(side));
+  // a side has a rounding error of its own, which must not outweigh the term.
+  // room for more than a small part of the feasibility tolerance would let in
+  // points that miss the row by more than the tolerance
+  auto sideError = [&](double side) {
+    const double size = std::max(1.0, std::abs(side));
+    return std::min(kCoefficientError * size,
+                    std::max(0.1 * primal_feastol,
+                             std::numeric_limits<double>::epsilon() * size));
   };
   addToRowLower(row, -static_cast<HighsCDouble>(std::max(atLower, atUpper)) -
                          sideError(model->row_lower_[row]));
