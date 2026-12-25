@@ -3991,3 +3991,38 @@ TEST_CASE("coefficient-underflow", "[highs_test_presolve]") {
     }
   }
 }
+
+TEST_CASE("optimal-objective-undefined", "[highs_test_presolve]") {
+  // min x_31,  x_1 = 1,  x_k = 1e10 x_(k-1)  for k = 2, ..., 30,
+  // x_31 = 1e13 x_30
+  // The objective is 1e303. Without fused multiply-add a product of that size
+  // is undefined in extended precision, and HiGHS ended as optimal with an
+  // undefined objective
+  const HighsInt num_col = 31;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_col;
+  lp.col_cost_.assign(num_col, 0);
+  lp.col_cost_.back() = 1;
+  lp.col_lower_.assign(num_col, -kHighsInf);
+  lp.col_upper_.assign(num_col, kHighsInf);
+  lp.row_lower_.assign(num_col, 0);
+  lp.row_lower_[0] = 1;
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1};
+  lp.a_matrix_.start_ = {0, 1};
+  for (HighsInt k = 1; k != num_col; ++k) {
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {k - 1, k});
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(),
+                               {k + 1 == num_col ? -1e13 : -1e10, 1});
+    lp.a_matrix_.start_.push_back(2 * k + 1);
+  }
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  if (h.getModelStatus() == HighsModelStatus::kOptimal)
+    REQUIRE(std::isfinite(h.getInfo().objective_function_value));
+}

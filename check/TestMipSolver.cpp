@@ -8257,6 +8257,31 @@ TEST_CASE("mip-presolved-value-too-large", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-objective-beyond-largest-double", "[highs_test_mip_solver]") {
+  // With y = 1 the last column is 1e300 and its cost is -1e9, so the objective
+  // is -1e309. HiGHS ended as optimal with an objective of minus infinity
+  HighsLp lp = chainOfEquations(31, 1e10, 1e10);
+  lp.col_cost_.back() = -1e9;
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    for (const bool start : {false, true}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      if (start) {
+        HighsSolution solution;
+        solution.col_value = {1, 1};
+        while (solution.col_value.size() != 32)
+          solution.col_value.push_back(1e10 * solution.col_value.back());
+        h.setSolution(solution);
+      }
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25

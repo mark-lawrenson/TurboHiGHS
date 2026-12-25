@@ -1631,6 +1631,10 @@ void lpKktCheck(HighsModelStatus& model_status, HighsInfo& info,
                max_tolerance_relative_violation);
   max_tolerance_relative_violation = std::max(
       max_dual_tolerance_relative_violation, max_tolerance_relative_violation);
+  // Values can be so large that the objective is infinite or undefined. No
+  // comparison with an undefined value holds, so the tests above find nothing
+  if (!std::isfinite(info.objective_function_value))
+    max_tolerance_relative_violation = kHighsInf;
   //
   // Now see whether optimality is compromised or permitted given the tolerance
   // failures

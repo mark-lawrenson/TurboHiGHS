@@ -2250,7 +2250,9 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
 
       return Status::kUnbounded;
     case HighsModelStatus::kUnknown:
-      if (info.basis_validity == kBasisValidityInvalid) return Status::kError;
+      if (info.basis_validity == kBasisValidityInvalid ||
+          !std::isfinite(info.objective_function_value))
+        return Status::kError;
       // fall through
     case HighsModelStatus::kOptimal:
       assert(info.max_primal_infeasibility >= 0);

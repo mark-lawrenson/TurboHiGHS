@@ -954,6 +954,12 @@ bool HighsMipSolver::solutionFeasible(const HighsLp* lp,
     updatePrimalViolationCol(value, i);
   }
 
+  // The values can be finite and the objective not. It can't be compared with
+  // that of another solution or with a bound then
+  if (!std::isfinite(static_cast<double>(obj)))
+    updateViolation(kHighsInf, -1, num_bound_violations, bound_violation,
+                    col_of_max_bound_violation);
+
   // Check row feasibility if there is a positive number of rows
   //
   // If there are no rows and pass_row_value is nullptr, then
