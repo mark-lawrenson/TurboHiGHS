@@ -1888,6 +1888,7 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
                       : solution.row_value[var - lp.num_col_];
   };
   std::vector<double> rest(num_row);
+  bool has_rest = false;
   auto reducedCost = [&](const HighsInt var) -> HighsCDouble {
     if (!isCol(var))
       return HighsCDouble(multipliers[var - lp.num_col_]) +
@@ -1897,7 +1898,7 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       const HighsCDouble coefficient = matrix.value_[el];
       const HighsInt row = matrix.index_[el];
       d -= coefficient * multipliers[row];
-      d -= coefficient * rest[row];
+      if (has_rest) d -= coefficient * rest[row];
     }
     return d;
   };
@@ -1995,11 +1996,19 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
           HighsStatus::kOk)
         return false;
       for (HighsInt i = 0; i != num_row; ++i) {
-        const HighsCDouble sum =
-            HighsCDouble(multipliers[i]) + rest[i] + change[i] / scale;
+        const double step = change[i] / scale;
+        HighsCDouble sum = HighsCDouble(multipliers[i]) + rest[i] + step;
+        // What is left is the error of the step, and the exact multiplier is
+        // zero or much smaller. Without this a multiplier of zero would only
+        // get smaller with each step, and its sign would decide whether a
+        // column without a bound has to enter the basis. The next step corrects
+        // it if it isn't zero
+        if (std::fabs(static_cast<double>(sum)) <= 1e-9 * std::fabs(step))
+          sum = 0.0;
         multipliers[i] = static_cast<double>(sum);
         rest[i] = static_cast<double>(sum - multipliers[i]);
       }
+      has_rest = true;
       // A basic row has a multiplier of zero
       for (HighsInt i = 0; i != num_row; ++i)
         if (is_basic[lp.num_col_ + i] &&
@@ -2059,6 +2068,28 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
            HighsLpProofSum::reducedCostError(num_cost, slope_size);
   };
 
+  // Whether the reduced cost has a finite bound on its side for sure. Most have
+  // one, and then its value is not needed
+  auto isBounded = [&](const HighsInt var) {
+    const bool has_lower = lower(var) > -kHighsInf;
+    const bool has_upper = upper(var) < kHighsInf;
+    if (has_lower && has_upper) return true;
+    if (!isCol(var) || !(has_lower || has_upper)) return false;
+    double d = ray ? 0.0 : lp.col_cost_[var];
+    double spread = std::fabs(d);
+    const HighsInt start = matrix.start_[var];
+    const HighsInt end = matrix.start_[var + 1];
+    for (HighsInt el = start; el != end; ++el) {
+      const double term = matrix.value_[el] * multipliers[matrix.index_[el]];
+      d -= term;
+      spread += std::fabs(term);
+    }
+    // Twice the error, for the rests of the multipliers
+    const double error =
+        2 * HighsLpProofSum::reducedCostError(end - start, spread);
+    return has_lower ? d > error : d < -error;
+  };
+
   // A variable that has left has a price that was accepted, unless its bound
   // turns out to be the infinite one
   std::vector<bool> accepted(num_var);
@@ -2067,6 +2098,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     bool changed = false;
     for (HighsInt var = 0; var != num_var; ++var) {
       if (is_basic[var] || lower(var) == upper(var)) continue;
+      if ((accepted[var] || max_loss == std::numeric_limits<double>::max()) &&
+          isBounded(var))
+        continue;
       const double d = static_cast<double>(reducedCost(var));
       const double bound = d > 0 ? lower(var) : upper(var);
       if (d == 0.0 || (std::fabs(bound) < kHighsInf &&
