@@ -16118,3 +16118,52 @@ TEST_CASE("mip-search-payoffs", "[highs_test_mip_solver]") {
   same();
   REQUIRE(state[part].streak == 1);
 }
+
+TEST_CASE("mip-conflict-explained-bound-not-relaxed",
+          "[highs_test_mip_solver]") {
+  // Ten binaries a with two rows that a single a meets, and it has a5 = 1.
+  // x >= 0.1 y - 0.1,  x <= 1e-5 z,  z <= 20000 b,  b + a5 <= 1
+  // So b = 0, y <= 1, and the optimum is -60. y >= 2 gives x >= 0.1, z >=
+  // 10000, b = 1 and a5 = 0. Conflict analysis needs z >= 1 to explain b = 1,
+  // and x >= 1e-10 to explain that. It used to explain x >= 1e-10 - 1e-9, which
+  // y >= 1 is enough for. The conflict was that y >= 1 and a5 = 1 cannot both
+  // hold, and -40 was returned as optimal. HiGHS 1.16.1 returns -40 too
+  HighsLp lp;
+  lp.num_col_ = 14;
+  lp.num_row_ = 6;
+  // Columns a0 to a9, y, x, z, b
+  const HighsInt x = 11;
+  lp.col_cost_ = {0, 0, -40, -20, 0, 0, 0, 0, 0, 0, -20, 0, 0, 0};
+  lp.col_lower_.assign(14, 0);
+  lp.col_lower_[x] = -1;
+  lp.col_upper_ = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 20000, 1};
+  lp.integrality_.assign(14, HighsVarType::kInteger);
+  lp.integrality_[x] = HighsVarType::kContinuous;
+  lp.row_lower_ = {172, 162, -0.1, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {174, 164, kHighsInf, 0, 0, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 10, 20, 22, 24, 26, 28};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6,  7,  8,  9,  0,  1,  2,  3,
+                         4, 5, 6, 7, 8, 9, 11, 10, 11, 12, 12, 13, 13, 5};
+  lp.a_matrix_.value_ = {47, 58,   58, 33,    4, 50,     16, 30, 26, 2,
+                         14, 22,   15, 44,    7, 45,     31, 32, 13, 59,
+                         1,  -0.1, 1,  -1e-5, 1, -20000, 1,  1};
+
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    for (const bool jump : {false, true}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("mip_heuristic_run_feasibility_jump", jump);
+        h.setOptionValue("random_seed", seed);
+        h.setOptionValue("mip_rel_gap", 0);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        REQUIRE(std::fabs(h.getInfo().objective_function_value + 60) < 1e-6);
+        h.resetThreadScheduler(true);
+      }
+    }
+  }
+}

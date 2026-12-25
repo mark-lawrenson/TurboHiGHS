@@ -177,9 +177,11 @@ class HighsDomain {
                                  const double* vals, HighsInt len,
                                  bool minActivity) const;
 
-    bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals);
+    bool resolveLinearLeq(HighsCDouble M, double Mlower, const double* vals,
+                          double allReasonsRoom = 0.0);
 
-    bool resolveLinearGeq(HighsCDouble M, double Mupper, const double* vals);
+    bool resolveLinearGeq(HighsCDouble M, double Mupper, const double* vals,
+                          double allReasonsRoom = 0.0);
   };
 
   struct CutpoolPropagation {

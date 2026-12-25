@@ -3328,6 +3328,8 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   // the rounding errors of the terms of the other columns when the bound
   // changed
   double terms = 0.0;
+  // the terms of all columns at the global bounds that M starts from
+  double globalTerms = 0.0;
 
   resolveBuffer.reserve(len);
   resolveBuffer.clear();
@@ -3335,6 +3337,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   HighsCDouble M = maxAct;
   for (HighsInt i = 0; i < len; ++i) {
     HighsInt col = inds[i];
+    globalTerms +=
+        std::fabs(vals[i] * (vals[i] > 0 ? globaldom.col_upper_[col]
+                                         : globaldom.col_lower_[col]));
 
     if (col == domchg.domchg.column) {
       domchgVal = vals[i];
@@ -3398,21 +3403,18 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   // sufficiently small the bound constraint is implied. Therefore we
   // decrease M by updating it with the stronger local bounds until
   // M <= b - b0 holds.
+  const HighsInt domchgCol = domchg.domchg.column;
+  const bool isContinuous = localdom.mipsolver->isColContinuous(domchgCol);
   double b0 = domchg.domchg.boundval;
-  if (!localdom.mipsolver->isColContinuous(domchg.domchg.column)) {
+  // the bound of a continuous variable is not relaxed: other rows can multiply
+  // even a tiny difference
+  if (!isContinuous) {
     // in case of an integral variable the bound was rounded and can be
     // relaxed by 1-feastol. We use 1 - 10 * feastol for numerical safety.
     if (domchg.domchg.boundtype == HighsBoundType::kLower)
       b0 -= (1.0 - 10 * localdom.feastol());
     else
       b0 += (1.0 - 10 * localdom.feastol());
-  } else {
-    // for a continuous variable we relax the bound by epsilon to
-    // accommodate for tiny rounding errors
-    if (domchg.domchg.boundtype == HighsBoundType::kLower)
-      b0 -= localdom.epsilon();
-    else
-      b0 += localdom.epsilon();
   }
 
   // now multiply the bound constraint with the coefficient value in the
@@ -3422,9 +3424,22 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
   // compute the lower bound of M that is necessary
   double Mupper = rhs - b0;
   // as in propagateRowLower
-  Mupper -=
-      localdom.explanationSlack(domchg.domchg.column, rhs, rowError, terms,
-                                domchgVal, domchg.domchg.boundval, false);
+  double slack =
+      localdom.explanationSlack(domchgCol, rhs, rowError, terms, domchgVal,
+                                domchg.domchg.boundval, false);
+  // M is a rounded activity, and all its terms count for its error, also those
+  // of integers. The errors of the coefficients count at the global bounds,
+  // since reasons are left out or relaxed. All reasons together made the bound
+  // change, so only such an error can be missing then
+  double allReasonsRoom = 0.0;
+  if (isContinuous) {
+    const double activityError =
+        kRowRoundingError * (globalTerms + std::fabs(rhs) + std::fabs(b0)) +
+        rowError.coef * (globalTerms + std::fabs(b0));
+    slack += activityError;
+    allReasonsRoom = 2 * activityError;
+  }
+  Mupper -= slack;
 
   // M is the current residual activity initially
   if (domchgVal < 0)
@@ -3434,7 +3449,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
     M -= static_cast<HighsCDouble>(domchgVal) *
          globaldom.col_upper_[domchg.domchg.column];
 
-  return resolveLinearGeq(M, Mupper, vals);
+  return resolveLinearGeq(M, Mupper, vals, allReasonsRoom);
 }
 
 bool HighsDomain::ConflictSet::explainBoundChangeLeq(
@@ -3448,6 +3463,8 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // the rounding errors of the terms of the other columns when the bound
   // changed
   double terms = 0.0;
+  // the terms of all columns at the global bounds that M starts from
+  double globalTerms = 0.0;
 
   resolveBuffer.reserve(len);
   resolveBuffer.clear();
@@ -3455,6 +3472,9 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   HighsCDouble M = minAct;
   for (HighsInt i = 0; i < len; ++i) {
     HighsInt col = inds[i];
+    globalTerms +=
+        std::fabs(vals[i] * (vals[i] > 0 ? globaldom.col_lower_[col]
+                                         : globaldom.col_upper_[col]));
 
     if (col == domchg.domchg.column) {
       domchgVal = vals[i];
@@ -3527,21 +3547,18 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // sufficiently large the bound constraint is implied. Therefore we
   // increase M by updating it with the stronger local bounds until
   // M >= b - b0 holds.
+  const HighsInt domchgCol = domchg.domchg.column;
+  const bool isContinuous = localdom.mipsolver->isColContinuous(domchgCol);
   double b0 = domchg.domchg.boundval;
-  if (!localdom.mipsolver->isColContinuous(domchg.domchg.column)) {
+  // the bound of a continuous variable is not relaxed: other rows can multiply
+  // even a tiny difference
+  if (!isContinuous) {
     // in case of an integral variable the bound was rounded and can be
     // relaxed by 1-feastol. We use 1 - 10 * feastol for numerical safety
     if (domchg.domchg.boundtype == HighsBoundType::kLower)
       b0 -= (1.0 - 10 * localdom.feastol());
     else
       b0 += (1.0 - 10 * localdom.feastol());
-  } else {
-    // for a continuous variable we relax the bound by epsilon to
-    // accommodate for tiny rounding errors
-    if (domchg.domchg.boundtype == HighsBoundType::kLower)
-      b0 -= localdom.epsilon();
-    else
-      b0 += localdom.epsilon();
   }
 
   // now multiply the bound constraint with the coefficient value in the
@@ -3551,9 +3568,19 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // compute the lower bound of M that is necessary
   double Mlower = rhs - b0;
   // as in propagateRowUpper
-  Mlower += localdom.explanationSlack(domchg.domchg.column, rhs, rowError,
-                                      terms, domchgVal, domchg.domchg.boundval,
-                                      isConflictCut);
+  double slack =
+      localdom.explanationSlack(domchgCol, rhs, rowError, terms, domchgVal,
+                                domchg.domchg.boundval, isConflictCut);
+  // as in explainBoundChangeGeq
+  double allReasonsRoom = 0.0;
+  if (isContinuous) {
+    const double activityError =
+        kRowRoundingError * (globalTerms + std::fabs(rhs) + std::fabs(b0)) +
+        rowError.coef * (globalTerms + std::fabs(b0));
+    slack += activityError;
+    allReasonsRoom = 2 * activityError;
+  }
+  Mlower += slack;
 
   // M is the global residual activity initially
   if (domchgVal < 0)
@@ -3563,7 +3590,7 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
     M -= static_cast<HighsCDouble>(domchgVal) *
          globaldom.col_lower_[domchg.domchg.column];
 
-  return resolveLinearLeq(M, Mlower, vals);
+  return resolveLinearLeq(M, Mlower, vals, allReasonsRoom);
 }
 
 // Whether a reason is needed, but by less than the tolerance from its base
@@ -3577,7 +3604,8 @@ static bool neededNearBase(double distance, const HighsCDouble& missed,
 }
 
 bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
-                                                const double* vals) {
+                                                const double* vals,
+                                                double allReasonsRoom) {
   resolvedDomainChanges.clear();
   double covered = static_cast<double>(M - Mupper);
   if (covered > 0) {
@@ -3594,7 +3622,8 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
       if (covered <= 0) break;
     }
 
-    if (covered > 0) return false;
+    // none of the reasons is relaxed if they miss by no more than the room
+    if (covered > allReasonsRoom) return false;
 
     if (covered < -localdom.feastol()) {
       // there is room for relaxing bounds / dropping unneeded bound changes
@@ -3699,7 +3728,8 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
 }
 
 bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
-                                                const double* vals) {
+                                                const double* vals,
+                                                double allReasonsRoom) {
   resolvedDomainChanges.clear();
   double covered = static_cast<double>(M - Mlower);
   if (covered < 0) {
@@ -3716,7 +3746,8 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
       if (covered >= 0) break;
     }
 
-    if (covered < 0) {
+    // as in resolveLinearGeq
+    if (covered < -allReasonsRoom) {
       // printf("local bounds reach only value of %.12g, need at least
       // %.12g\n",
       //        M, Mlower);
