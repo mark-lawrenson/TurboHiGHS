@@ -1763,6 +1763,8 @@ HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
     proof_upper_moves.resize(lp.num_col_);
     proof_sizes.resize(lp.num_col_);
     proof_rows_version = nodeLpVersion;
+    if (quick_proof_version == nodeLpVersion && quick_proof.usable())
+      coverRowMoves();
   }
   // Those of a repair are for the bounds that it has set. Most bounds are the
   // same as for the last proof
@@ -1794,6 +1796,36 @@ HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
                        {lower.data(), upper.data(), proof_lower_moves.data(),
                         proof_upper_moves.data(), proof_sizes.data()},
                        std::move(rest));
+}
+
+double HighsLpRelaxation::quickBound(const double negligible) {
+  const HighsLp& lp = lpsolver.getLp();
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const HighsDomain& globaldomain = (worker_ && mipdata.parallelLockActive())
+                                        ? worker_->getGlobalDomain()
+                                        : mipdata.getDomain();
+  if (quick_proof_version != nodeLpVersion) {
+    quick_proof.setup(lp, globaldomain.col_lower_.data(),
+                      globaldomain.col_upper_.data());
+    quick_proof_version = nodeLpVersion;
+    if (!quick_proof.usable()) return -kHighsInf;
+    // At least rowRoundingError() and boundRoundingError()
+    for (HighsInt i = 0; i != getNumModelRows(); ++i)
+      quick_proof.coverMove(i, 1.1e-15 * mipdata.rowMagnitude[i]);
+    if (proof_rows_version == nodeLpVersion) coverRowMoves();
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      if (!mipsolver.isColInteger(i))
+        quick_proof.setMove(
+            i, std::max(mipdata.epsilon, kHighsTiny * quick_proof.largest(i)));
+  }
+  return quick_proof.lowerBound(lp, globaldomain.col_lower_.data(),
+                                globaldomain.col_upper_.data(),
+                                lpsolver.getSolution().row_dual, negligible);
+}
+
+void HighsLpRelaxation::coverRowMoves() const {
+  for (size_t i = 0; i != proof_row_moves.size(); ++i)
+    quick_proof.coverMove(i, 1.1 * proof_row_moves[i]);
 }
 
 bool HighsLpRelaxation::rayProven() {
@@ -2260,6 +2292,11 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
   if (!solution.dual_valid) return -kHighsInf;
   const double tolerance = objectiveTolerance(lp_objective);
   const double negligible = negligibleCharge(lp_objective);
+  if (quickBound(negligible) >= lp_objective - tolerance) {
+    // It leaves out the same duals as the full proof
+    setRowDuals(solution.row_dual);
+    return lp_objective;
+  }
   const HighsLpProof proof = prove<double>(solution.row_dual, false);
   double bound = proof.lowerBound(negligible);
   std::vector<double> multipliers = solution.row_dual;
@@ -2274,6 +2311,7 @@ bool HighsLpRelaxation::limitProven() {
   const HighsSolution& solution = lpsolver.getSolution();
   if (!solution.dual_valid) return false;
   const double negligible = negligibleCharge(objective_limit);
+  if (quickBound(negligible) > objective_limit) return true;
   const HighsLpProof proof = prove<double>(solution.row_dual, false);
   if (proof.lowerBound(negligible) > objective_limit) return true;
   if (proof.bound != -kHighsInf &&

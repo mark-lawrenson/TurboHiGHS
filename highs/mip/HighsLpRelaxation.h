@@ -193,6 +193,14 @@ class HighsLpRelaxation {
   // and the reduced costs that belong to them. Reduced cost fixing is only
   // right if the bound and the reduced costs come from the same duals
   void setRowDuals(const std::vector<double>& row_dual);
+  // A lower bound that is never above that of prove(), for much less work, or
+  // minus infinity. It is all that is needed if it reaches a limit
+  double quickBound(double negligible);
+  mutable HighsLpQuickProof quick_proof;
+  int64_t quick_proof_version = -1;
+  // The global bounds can differ between the first quick proof for the current
+  // rows and the first full one
+  void coverRowMoves() const;
   mutable std::vector<double> proof_row_moves;  // for the current rows
   mutable int64_t proof_rows_version = -1;
   mutable std::vector<double> proof_col_lower;

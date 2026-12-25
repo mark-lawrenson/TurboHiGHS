@@ -11916,6 +11916,165 @@ TEST_CASE("mip-lp-proof", "[highs_test_mip_solver]") {
   REQUIRE(std::fabs(proveColumn({1 - delta, 0}, {}) - 5) < 1e-13);
 }
 
+TEST_CASE("mip-lp-quick-proof", "[highs_test_mip_solver]") {
+  // The quick proof stands in for the full one if it reaches a limit, so it
+  // must never prove more, and should seldom prove much less
+  HighsLp lp;
+  std::vector<double> row_move;
+  std::vector<double> col_move;
+  std::vector<double> global_lower;
+  std::vector<double> global_upper;
+  HighsLpQuickProof quick;
+  auto setup = [&]() {
+    quick.setup(lp, global_lower.data(), global_upper.data());
+    if (!quick.usable()) return;
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      quick.coverMove(i, 1.1 * row_move[i]);
+    for (HighsInt j = 0; j != lp.num_col_; ++j) quick.setMove(j, col_move[j]);
+  };
+  auto quickBound = [&](const std::vector<double>& multipliers,
+                        const double negligible) {
+    return quick.lowerBound(lp, global_lower.data(), global_upper.data(),
+                            multipliers, negligible);
+  };
+  auto fullBound = [&](const std::vector<double>& multipliers,
+                       const double negligible) {
+    std::vector<double> lower = lp.col_lower_;
+    std::vector<double> upper = lp.col_upper_;
+    for (HighsInt j = 0; j != lp.num_col_; ++j) {
+      if (lower[j] == -kHighsInf) lower[j] = global_lower[j];
+      if (upper[j] == kHighsInf) upper[j] = global_upper[j];
+    }
+    const std::vector<double> size(lp.num_col_, 0.0);
+    return proveLp<double>(lp, multipliers, lp.col_cost_.data(),
+                           row_move.data(),
+                           {lower.data(), upper.data(), col_move.data(),
+                            col_move.data(), size.data()})
+        .lowerBound(negligible);
+  };
+
+  // min 10 + x + 2 y + z, x + y >= 3, x - z <= 4
+  // 0 <= x <= 1000, 1 <= y <= 5, -2 <= z <= 8, where the LP lacks the 1000
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.offset_ = 10;
+  lp.col_cost_ = {1, 2, 1};
+  lp.col_lower_ = {0, 1, -2};
+  lp.col_upper_ = {kHighsInf, 5, 8};
+  lp.row_lower_ = {3, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 4};
+  lp.a_matrix_.start_ = {0, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, 1, 1, -1};
+  global_lower = {0, 1, -2};
+  global_upper = {1000, 5, 8};
+  row_move = {0, 0};
+  col_move = {0, 0, 0};
+  setup();
+  REQUIRE(quick.usable());
+  auto requireNear = [&](const std::vector<double>& multipliers,
+                         const double expected) {
+    const double bound = quickBound(multipliers, 1e-6);
+    REQUIRE(bound <= expected);
+    REQUIRE(bound > expected - 1e-9);
+    REQUIRE(bound <= fullBound(multipliers, 1e-6));
+  };
+  requireNear({1, -0.5}, 11);
+  // The first row has no upper side, so its multiplier does not count
+  requireNear({-1, -0.5}, 9);
+  REQUIRE(quickBound({1, std::nan("")}, 1e-6) == -kHighsInf);
+  REQUIRE(quickBound({1, -kHighsInf}, 1e-6) == -kHighsInf);
+  // The costs can change while the rows stay as they are. The reduced costs are
+  // -1e9 and 1, and the terms 10 + 3 - 1e12 + 1 - 2
+  lp.col_cost_ = {1 - 1e9, 2, 1};
+  double bound = quickBound({1, 0}, 1e-6);
+  REQUIRE(bound <= fullBound({1, 0}, 1e-6));
+  REQUIRE(bound > 12 - 1e12 - 1);
+  lp.col_cost_ = {1, 2, 1};
+  // A charge counts in full if it is not negligible: 0.5 for x and z each
+  col_move = {1e-3, 0, 1e-3};
+  setup();
+  REQUIRE(quickBound({1, -0.5}, 1e-2) > 11 - 1e-9);
+  REQUIRE(quickBound({1, -0.5}, 1e-4) < 11 - 1e-3);
+  REQUIRE(quickBound({1, -0.5}, 1e-4) > 11 - 1.001e-3);
+  // The move of a row can be what makes it count
+  row_move[0] = 1e-9;
+  setup();
+  REQUIRE(quickBound({1, -0.5}, 1e-3 + 5e-10) < 11 - 1e-3);
+  REQUIRE(quickBound({1, -0.5}, 1e-3 + 5e-10) <=
+          fullBound({1, -0.5}, 1e-3 + 5e-10));
+  REQUIRE(quickBound({1, -0.5}, 1e-3 + 5e-9) > 11 - 1e-6);
+  row_move[0] = 0;
+  setup();
+  // Another domain can have bounds that the setup does not cover
+  global_upper[0] = 2000;
+  REQUIRE(quickBound({1, -0.5}, 1e-6) == -kHighsInf);
+  setup();
+  REQUIRE(quickBound({1, -0.5}, 1e-2) > 11 - 1e-9);
+  global_upper[0] = kHighsInf;
+  REQUIRE(quickBound({1, -0.5}, 1e-6) == -kHighsInf);
+  setup();
+  REQUIRE(!quick.usable());
+  REQUIRE(quickBound({1, -0.5}, 1e-6) == -kHighsInf);
+
+  // Sizes from 1e-6 to 1e6 in one LP, and terms that cancel
+  HighsRandom random(1);
+  auto draw = [&]() {
+    const double size = std::pow(10.0, random.real(-6, 6));
+    return random.integer(2) == 0 ? size : -size;
+  };
+  for (HighsInt test = 0; test != 300; ++test) {
+    lp = HighsLp();
+    lp.num_col_ = 1 + random.integer(200);
+    lp.num_row_ = 1 + random.integer(30);
+    lp.offset_ = draw();
+    std::vector<double> multipliers;
+    row_move.clear();
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      multipliers.push_back(random.integer(4) == 0 ? 0 : draw());
+      const double side = draw();
+      const HighsInt kind = random.integer(3);
+      lp.row_lower_.push_back(kind == 0 ? -kHighsInf : side);
+      lp.row_upper_.push_back(kind == 1 ? kHighsInf : side);
+      row_move.push_back(1e-15 * std::fabs(side));
+    }
+    col_move.clear();
+    lp.a_matrix_.start_ = {0};
+    for (HighsInt j = 0; j != lp.num_col_; ++j) {
+      double cost = draw();
+      const bool cancels = random.integer(2) == 0;
+      if (cancels) cost = 0;
+      for (HighsInt i = 0; i != lp.num_row_; ++i) {
+        if (random.integer(3) != 0) continue;
+        lp.a_matrix_.index_.push_back(i);
+        lp.a_matrix_.value_.push_back(draw());
+        const double multiplier = multipliers[i];
+        const double side =
+            multiplier > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
+        if (cancels && std::fabs(side) < kHighsInf)
+          cost += lp.a_matrix_.value_.back() * multiplier;
+      }
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+      lp.col_cost_.push_back(cost);
+      const double lower = draw();
+      lp.col_lower_.push_back(lower);
+      lp.col_upper_.push_back(lower + std::fabs(draw()));
+      col_move.push_back(random.integer(2) == 0 ? 0 : 1e-9);
+    }
+    global_lower = lp.col_lower_;
+    global_upper = lp.col_upper_;
+    if (random.integer(2) == 0) lp.col_upper_[0] = kHighsInf;
+    setup();
+    REQUIRE(quick.usable());
+    for (const double negligible : {0.0, 1e300}) {
+      bound = quickBound(multipliers, negligible);
+      const double full = fullBound(multipliers, negligible);
+      REQUIRE(bound > -kHighsInf);
+      REQUIRE(bound <= full);
+    }
+  }
+}
+
 TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   // Free columns v, w1 and w2 with w1 = v and w2 = w1, so that v moves both of
   // them. The basis has v at zero

@@ -215,6 +215,9 @@ class HighsLpProofSum {
     return kRounding * (num_term + 2) * spread;
   }
 
+  // As wide as a double, so that a loop over doubles can still be vectorised
+  static uint64_t mask(const bool test) { return test ? ~uint64_t{0} : 0; }
+
  private:
   double sum_;
   double lost_ = 0;  // by the additions
@@ -222,8 +225,6 @@ class HighsLpProofSum {
   double rounded_ = 0;  // the errors of the d_j, times the bounds
   double charge_ = 0;
   uint64_t endless_ = 0;  // whether a d_j can need a bound that is not there
-
-  static uint64_t mask(const bool test) { return test ? ~uint64_t{0} : 0; }
 
   void add(const double term) {
     // Exact, whichever of the two is larger
@@ -296,5 +297,152 @@ HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
   }
   return sum.proof();
 }
+
+// A weaker bound than that of proveLp, for much less work. Most proofs only
+// have to reach a limit, and this one reaches it nearly always. It has a single
+// price for all errors, a part of
+//   size = |offset| + sum_j |c_j| B_j + sum_i |y_i| R_i
+// with B_j the largest size that a bound of column j can have while the rows
+// stay as they are, and R_i = |side_i| + sum_j |a_ij| B_j. That is at least the
+// sum of the sizes of all terms. The parts are those of the worst case for all
+// that the full proof pays and for all that the two can differ by, so this
+// bound is never above that of the full proof. If a bound of a column is beyond
+// B_j, or is not there at all, it proves nothing
+class HighsLpQuickProof {
+ public:
+  // The bounds given here are those that stand in for infinite ones of the LP
+  void setup(const HighsLp& lp, const double* lower, const double* upper) {
+    const HighsSparseMatrix& matrix = lp.a_matrix_;
+    assert(matrix.isColwise());
+    largest_.resize(lp.num_col_);
+    move_.assign(lp.num_col_, 0.0);
+    row_size_.assign(lp.num_row_, 0.0);
+    usable_ = true;
+    HighsInt max_len = 0;
+    for (HighsInt j = 0; j != lp.num_col_; ++j) {
+      double size = std::max(std::fabs(lower[j]), std::fabs(upper[j]));
+      for (const double bound : {lp.col_lower_[j], lp.col_upper_[j]})
+        if (std::fabs(bound) < kHighsInf)
+          size = std::max(size, std::fabs(bound));
+      usable_ = usable_ && size < kHighsInf;
+      if (!usable_) return;
+      largest_[j] = size;
+      for (HighsInt el = matrix.start_[j]; el != matrix.start_[j + 1]; ++el)
+        row_size_[matrix.index_[el]] += std::fabs(matrix.value_[el]) * size;
+      max_len = std::max(max_len, matrix.start_[j + 1] - matrix.start_[j]);
+    }
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      for (const double side : {lp.row_lower_[i], lp.row_upper_[i]})
+        if (std::fabs(side) < kHighsInf) row_size_[i] += std::fabs(side);
+    // The full proof pays for the error of each reduced cost, and they can
+    // differ by two such errors. Here a term goes through the sum over the
+    // rows, or through that of its block and of the blocks. The rest is what
+    // the full proof pays for its own sum
+    const double num_add = lp.num_row_ + HighsLpProofSum::kBlock +
+                           lp.num_col_ / HighsLpProofSum::kBlock + 2.0;
+    error_ = 3 * HighsLpProofSum::kRounding * (max_len + 2.0 + num_add) + 2e-15;
+    // For the sums of the charges and sizes, which have no terms that cancel
+    growth_ = 1 + 1e-12 +
+              4 * HighsLpProofSum::kRounding *
+                  (static_cast<double>(lp.num_col_) + lp.num_row_ + max_len);
+  }
+
+  bool usable() const { return usable_; }
+  double largest(const HighsInt col) const { return largest_[col]; }
+  // The most by which a solution of the MIP can miss any bound of the column
+  void setMove(const HighsInt col, const double move) { move_[col] = move; }
+  // Makes the price of a row cover this move of its sides
+  void coverMove(const HighsInt row, const double move) {
+    row_size_[row] = std::max(row_size_[row], move / kCharge);
+  }
+
+  // Minus infinity without a proof. A NaN anywhere ends up in the bound or in
+  // the charge
+  double lowerBound(const HighsLp& lp, const double* lower, const double* upper,
+                    const std::vector<double>& multipliers,
+                    const double negligible) {
+    if (!usable_) return -kHighsInf;
+    y_.resize(lp.num_row_);
+    double sum = lp.offset_;
+    double size = std::fabs(lp.offset_);
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      // As in the full proof, a multiplier does not count on an infinite side
+      const double multiplier = multipliers[i];
+      const double side = multiplier > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
+      y_[i] = 0.0;
+      if (multiplier == 0 || std::fabs(side) >= kHighsInf) continue;
+      y_[i] = multiplier;
+      sum += multiplier * side;
+      size += std::fabs(multiplier) * row_size_[i];
+    }
+    const double* y = y_.data();
+    const HighsInt* start = lp.a_matrix_.start_.data();
+    const HighsInt* index = lp.a_matrix_.index_.data();
+    const double* value = lp.a_matrix_.value_.data();
+    constexpr HighsInt kBlock = HighsLpProofSum::kBlock;
+    double charge = 0.0;
+    double d[kBlock];
+    double term[kBlock];
+    double term_size[kBlock];
+    double term_charge[kBlock];
+    for (HighsInt from = 0; from < lp.num_col_; from += kBlock) {
+      const HighsInt left = lp.num_col_ - from;
+      const HighsInt num = left < kBlock ? left : kBlock;
+      const double* cost = lp.col_cost_.data() + from;
+      const double* lp_lower = lp.col_lower_.data() + from;
+      const double* lp_upper = lp.col_upper_.data() + from;
+      const double* other_lower = lower + from;
+      const double* other_upper = upper + from;
+      const double* largest = largest_.data() + from;
+      const double* move = move_.data() + from;
+      for (HighsInt k = 0; k != num; ++k) {
+        d[k] = 0.0;
+        // Such as a binary column that is fixed
+        if (lp_lower[k] == 0 && lp_upper[k] == 0 && move[k] == 0) continue;
+        double reduced_cost = cost[k];
+        for (HighsInt el = start[from + k]; el != start[from + k + 1]; ++el)
+          reduced_cost -= value[el] * y[index[el]];
+        d[k] = reduced_cost;
+      }
+      // Side by side, and then the sums
+      uint64_t beyond = 0;
+      for (HighsInt k = 0; k < num; ++k) {
+        const double low =
+            lp_lower[k] <= -kHighsInf ? other_lower[k] : lp_lower[k];
+        const double up =
+            lp_upper[k] >= kHighsInf ? other_upper[k] : lp_upper[k];
+        term[k] = d[k] * (d[k] > 0 ? low : up);
+        term_size[k] = std::fabs(cost[k]) * largest[k];
+        term_charge[k] = std::fabs(d[k]) * move[k];
+        beyond |= HighsLpProofSum::mask(!(std::fabs(low) <= largest[k])) |
+                  HighsLpProofSum::mask(!(std::fabs(up) <= largest[k]));
+      }
+      if (beyond) return -kHighsInf;
+      double block_sum = 0.0;
+      for (HighsInt k = 0; k < num; ++k) {
+        block_sum += term[k];
+        size += term_size[k];
+        charge += term_charge[k];
+      }
+      sum += block_sum;
+    }
+    size *= growth_;
+    charge = growth_ * (charge + kCharge * size);
+    const double bound = sum - error_ * size;
+    if (!std::isfinite(bound) || !std::isfinite(charge)) return -kHighsInf;
+    return charge <= negligible ? bound : bound - charge;
+  }
+
+ private:
+  // The part of its size by which a side of a row can be off
+  static constexpr double kCharge = 1e-15;
+  std::vector<double> largest_;
+  std::vector<double> move_;
+  std::vector<double> row_size_;
+  std::vector<double> y_;
+  double error_ = 0;
+  double growth_ = 1;
+  bool usable_ = false;
+};
 
 #endif
