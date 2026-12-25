@@ -3935,6 +3935,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             }
           }
           if (refRange < 0.0) return false;
+          double storageError = 0.0;
           // intScale is rounded, so measure against the scale that makes
           // this coefficient integral. it leaves no difference at all in a
           // row that is a multiple of the integral one, since the products
@@ -3951,12 +3952,15 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             // columns, however small coefDelta is: a bound can be large
             double lb = model->col_lower_[rowIndex[i]];
             double ub = model->col_upper_[rowIndex[i]];
+            const double absDelta = std::abs(static_cast<double>(coefDelta));
+            const bool isStorageError =
+                HighsIntegers::isStorageError(absDelta, intCoefs[i]);
             if (lb == -kHighsInf || ub == kHighsInf) {
-              if (HighsIntegers::isStorageError(static_cast<double>(coefDelta),
-                                                intCoefs[i]))
-                continue;
+              if (isStorageError) continue;
               return false;
             }
+            if (isStorageError)
+              storageError += absDelta * std::max(std::abs(lb), std::abs(ub));
             minShift += coefDelta * (coefDelta > 0.0 ? lb : ub);
             maxShift += coefDelta * (coefDelta > 0.0 ? ub : lb);
           }
@@ -3988,6 +3992,14 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           if (rhsFinite)
             roundRhs(rhs, roundedRhs, fractionRhs, minTightening, rhsTightened,
                      HighsInt{1}, tolerance, roundingTol);
+          // the coefficients may be integral but for the error of storing
+          // decimals as doubles. a side that this error alone rounds to the
+          // next integer would cut off points with large activities
+          if ((lhsFinite &&
+               ceil(lhs - roundingTol - storageError) != roundedLhs) ||
+              (rhsFinite &&
+               floor(rhs + roundingTol + storageError) != roundedRhs))
+            return false;
           // check for infeasibility
           isInfeasible =
               lhsFinite && rhsFinite && roundedRhs < roundedLhs - 0.5;

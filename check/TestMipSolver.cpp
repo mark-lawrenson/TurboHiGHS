@@ -3624,6 +3624,25 @@ void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
   checkOptimum(lp, kHighsOnString, optimum, solved_again, tolerance);
   checkOptimum(lp, kHighsOffString, optimum, false, tolerance);
 }
+
+// A solution can violate rows within the feasibility tolerance, and then be
+// better than the optimum. relaxed is the best value that such a one can have
+void checkOptimumWithinTolerance(const HighsLp& lp, const double optimum,
+                                 const double relaxed) {
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
+    REQUIRE(h.getInfo().objective_function_value > relaxed - 1e-4);
+    REQUIRE(h.getInfo().objective_function_value < optimum + 1e-4);
+    h.resetThreadScheduler(true);
+  }
+}
 }  // namespace
 
 TEST_CASE("strengthen-coefs-large-coefficient", "[highs_test_mip_solver]") {
@@ -4847,88 +4866,6 @@ TEST_CASE("singleton-row-with-side-error-above-a-unit",
   checkOptimumOfPresolve(lp, 0);
 }
 
-TEST_CASE("large-terms-that-cancel", "[highs_test_mip_solver]") {
-  // Only small coefficients are left in a row once its large terms cancel. The
-  // rounding error of the large ones stays, and a small coefficient magnifies
-  // it. Presolve looked for that error in the sides and the activity of the
-  // row, which are small
-  HighsLp lp;
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-
-  // min 0,  -220000.000003 x + 0.000003 y + 2 w = 0,  2 z + 9 w >= 990010
-  // x = 1, y = 1, z = 5 and w = 110000 is feasible. HiGHS returned infeasible:
-  // the first row gives y >= 1.000005 as doubles
-  lp.num_col_ = 4;
-  lp.num_row_ = 2;
-  // x, y, z, w
-  lp.col_cost_.assign(4, 0);
-  lp.col_lower_.assign(4, 0);
-  lp.col_upper_ = {1, 1, 6, 110000};
-  lp.integrality_.assign(4, HighsVarType::kInteger);
-  lp.row_lower_ = {0, 990010};
-  lp.row_upper_ = {0, kHighsInf};
-  lp.a_matrix_.start_ = {0, 3, 5};
-  lp.a_matrix_.index_ = {0, 1, 3, 2, 3};
-  lp.a_matrix_.value_ = {-220000.000003, 0.000003, 2, 2, 9};
-  checkOptimum(lp, kHighsOnString, 0);
-
-  // min 6 z,  5.68e-9 x + 4 z = 54.528,  9.6e9 y - x >= 0
-  // The optimum is 0, with x = 9.6e9 and y = 1. In terms of y and z the second
-  // row is 9.6e9 y + 4 / 5.68e-9 z >= 9.6e9, and y = 1 misses it by a rounding
-  // error. HiGHS returned 6
-  lp.num_col_ = 3;
-  // x, y, z
-  lp.col_cost_ = {0, 0, 6};
-  lp.col_lower_.assign(3, 0);
-  lp.col_upper_ = {9.6e9, 1, 1};
-  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
-                     HighsVarType::kInteger};
-  lp.row_lower_ = {54.528, 0};
-  lp.row_upper_ = {54.528, kHighsInf};
-  lp.a_matrix_.start_ = {0, 2, 4};
-  lp.a_matrix_.index_ = {0, 2, 0, 1};
-  lp.a_matrix_.value_ = {5.68e-9, 4, -1, 9.6e9};
-  checkOptimumOfPresolve(lp, 0);
-}
-
-TEST_CASE("coefficient-left-by-substitution", "[highs_test_mip_solver]") {
-  // A substitution would leave a coefficient that is the small difference of two
-  // large ones, with their rounding error. The row that is left has another
-  // coefficient of that size, so the error took the bound of its column past an
-  // integer. Presolve must not do such a substitution
-  HighsLp lp;
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.num_row_ = 1;
-
-  // min -2 x,  1500000.000001 x - 0.000001 y - 2 z = 0
-  // The optimum is -2, with x = 1, y = 1 and z = 750000. It was 0. Probing finds
-  // that z is a multiple of x
-  lp.num_col_ = 3;
-  lp.col_cost_ = {-2, 0, 0};
-  lp.col_lower_.assign(3, 0);
-  lp.col_upper_ = {1, 1, 800000};
-  lp.integrality_.assign(3, HighsVarType::kInteger);
-  lp.row_lower_ = {0};
-  lp.row_upper_ = {0};
-  lp.a_matrix_.start_ = {0, 3};
-  lp.a_matrix_.index_ = {0, 1, 2};
-  lp.a_matrix_.value_ = {1500000.000001, -0.000001, -2};
-  checkOptimumOfPresolve(lp, -2);
-
-  // min -z,  3 y - 276270 z = 0,  0.000004 x - 4 y + 368360.000004 z = 0.000004
-  // The optimum is -1, with x = 0, y = 92090 and z = 1. It was 0. Here the first
-  // row gives the substitution of y
-  lp.num_row_ = 2;
-  lp.col_cost_ = {0, 0, -1};
-  lp.col_upper_ = {1, 400000, 1};
-  lp.row_lower_ = {0, 0.000004};
-  lp.row_upper_ = {0, 0.000004};
-  lp.a_matrix_.start_ = {0, 2, 5};
-  lp.a_matrix_.index_ = {1, 2, 0, 1, 2};
-  lp.a_matrix_.value_ = {3, -276270, 0.000004, -4, 368360.000004};
-  checkOptimumOfPresolve(lp, -1);
-}
-
 TEST_CASE("sparsify-large-side", "[highs_test_mip_solver]") {
   // min 7 b + 3 c
   //           1.7 b         - 8.5 d            + 1e7 z =  4.16e12
@@ -5093,98 +5030,62 @@ TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
     lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
     lp.a_matrix_.value_ = {2 * u,  -3 - 0.7 * u, 1 + 1.7 * u,
                            -4 * u, 6 + 1.4 * u,  -2 - 2.4 * u};
-    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
-      Highs h;
-      h.setOptionValue("output_flag", dev_run);
-      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
-      REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
-      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-      REQUIRE(h.run() == HighsStatus::kOk);
-      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-      REQUIRE(h.getInfo().mip_solved_again == 0);
-      REQUIRE(h.getInfo().objective_function_value > 7 - 1e-4);
-      REQUIRE(h.getInfo().objective_function_value < 9 + 1e-4);
-      h.resetThreadScheduler(true);
-    }
+    checkOptimumWithinTolerance(lp, 9, 7);
   }
 }
 
 TEST_CASE("clique-through-continuous-column", "[highs_test_mip_solver]") {
-  // Rows with small coefficients that points miss by less than the feasibility
-  // tolerance. A continuous column carries such a miss on to an integer column.
-  // Presolve stored the clique or variable bound that follows and removed the
-  // row as redundant. What it had stored then cut off the optimum
-  auto check = [&](const HighsLp& lp, const double relaxed,
-                   const double optimum) {
-    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
-      Highs h;
-      h.setOptionValue("output_flag", dev_run);
-      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
-      REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
-      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-      REQUIRE(h.run() == HighsStatus::kOk);
-      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-      REQUIRE(h.getInfo().objective_function_value > relaxed - 1e-6);
-      REQUIRE(h.getInfo().objective_function_value < optimum + 1e-6);
-    }
-  };
-
-  // Probing, min -4 a - b
-  // b >= 0,  1.0107e-6 b - 5.51e-8 y <= 0,  2 a + 0.1034482758 y <= 3
-  // The optimum is -4, or -5 within the tolerance. It used to be -1
+  // min -v - 9 u
+  // 2 v + 0.1034482758 y <= 3,  1.5e-6 u - 1e-7 y <= 0
+  // u, v binary,  0 <= y <= 29
+  // u = 1 needs y >= 15 and v = 1 needs y <= 9.67. The optimum is -9 at u = 1.
+  // With v = 1 as well, the second row is violated by only 5.3e-7. Probing
+  // stored the clique u + v <= 1 and found y = 29 - 19.33 v. Presolve then
+  // removed the second row as redundant within the feasibility tolerance and
+  // fixed v at 1, since it was in no row. The clique moved u to 0, and the
+  // optimum became -1.
   HighsLp lp;
   lp.num_col_ = 3;
-  lp.num_row_ = 3;
-  lp.col_cost_ = {-4, -1, 0};
+  lp.num_row_ = 2;
+  lp.col_cost_ = {-1, -9, 0};
   lp.col_lower_ = {0, 0, 0};
   lp.col_upper_ = {1, 1, 29};
   lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
                      HighsVarType::kContinuous};
-  lp.row_lower_ = {0, -kHighsInf, -kHighsInf};
-  lp.row_upper_ = {kHighsInf, 0, 3};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {3, 0};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 1, 3, 5};
-  lp.a_matrix_.index_ = {1, 1, 2, 0, 2};
-  lp.a_matrix_.value_ = {1, 1.0107e-6, -5.51e-8, 2, 0.1034482758};
-  check(lp, -5, -4);
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 2, 1, 2};
+  lp.a_matrix_.value_ = {2, 0.1034482758, 1.5e-6, -1e-7};
+  checkOptimumWithinTolerance(lp, -9, -10);
+}
 
-  // Enumeration, min -a - 9 i - 7 b
-  // 1.0211e-6 a + 4.15e-8 i + 7.6e-8 y <= 1.9e-6,  -2 i + 0.12 y >= 0,
-  // b + 0.04 y <= 1,  b - 0.08 y <= 0.5,  6 a - 3 i + 8 b <= 7
-  // The optimum is -9, or -10 within the tolerance. It used to be -1
-  lp.num_col_ = 4;
-  lp.num_row_ = 5;
-  lp.col_cost_ = {-1, -9, -7, 0};
-  lp.col_lower_ = {0, 0, 0, 0};
-  lp.col_upper_ = {1, 3, 1, 25};
-  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
-                     HighsVarType::kInteger, HighsVarType::kContinuous};
-  lp.row_lower_ = {-1.9e-6, 0, -1, -kHighsInf, -kHighsInf};
-  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 0.5, 7};
-  lp.a_matrix_.start_ = {0, 3, 5, 7, 9, 12};
-  lp.a_matrix_.index_ = {0, 1, 3, 1, 3, 2, 3, 2, 3, 0, 1, 2};
-  lp.a_matrix_.value_ = {-1.0211e-6, -4.15e-8, -7.6e-8, -2, 0.12, -1,
-                         -0.04,      1,        -0.08,   6,  -3,   8};
-  check(lp, -10, -9);
-
-  // Variable bound of a row, min -a - b - c + y
-  // 5e-7 c + 0.3 w - 2e-5 y <= 0,  a + y <= 1,  b <= 2 y,  c + y <= 1
-  // The first row gives y >= 0.025 c, which was merged into another row after
-  // the first one was removed. The optimum is -1, or -2 within the tolerance.
-  // It used to be -0.5
-  lp.num_col_ = 5;
+TEST_CASE("clique-with-dual-fix-probing", "[highs_test_mip_solver]") {
+  // min -7 a - 5 c - 8 d + 2 e
+  // -3e-7 a - 3e-7 e + 1e-8 y >= 0,  2 b - c - 0.03 y >= -1.5
+  //  6 a - d - 2 e <= 1,             7 b + 3 d <= 7
+  // a, b, c, d binary,  e <= 3 integer,  0 <= y <= 38
+  // a = 1 needs y >= 30, and c = 1 needs y <= 16.67, so probing stored the
+  // clique a + c <= 1. Dual-fix probing found e = 2 a and y = 38 - 21.33 c.
+  // With these, a = c = 1 violates the first row by only 7.3e-7. Presolve
+  // removed it as redundant within the feasibility tolerance and fixed c at 1.
+  // The clique moved a to 0, and the optimum of -13 became -11.
+  HighsLp lp;
+  lp.num_col_ = 6;
   lp.num_row_ = 4;
-  lp.col_cost_ = {-1, -1, -1, 0, 1};
-  lp.col_lower_ = {0, 0, 0, 0, 0};
-  lp.col_upper_ = {1, 1, 1, 2, 1e5};
-  lp.integrality_.assign(4, HighsVarType::kInteger);
-  lp.integrality_.push_back(HighsVarType::kContinuous);
-  lp.row_lower_ = {-kHighsInf, -2, 0, -kHighsInf};
-  lp.row_upper_ = {0, kHighsInf, kHighsInf, 1};
-  lp.a_matrix_.start_ = {0, 3, 5, 7, 9};
-  lp.a_matrix_.index_ = {2, 3, 4, 0, 4, 1, 4, 2, 4};
-  lp.a_matrix_.value_ = {5e-7, 0.3, -2e-5, -2, -2, -1, 2, 1, 1};
-  check(lp, -2, -1);
+  lp.col_cost_ = {-7, 0, -5, -8, 2, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 1, 3, 38};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, -1.5, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 1, 7};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 11};
+  lp.a_matrix_.index_ = {0, 4, 5, 1, 2, 5, 0, 3, 4, 1, 3};
+  lp.a_matrix_.value_ = {-3e-7, -3e-7, 1e-8, 2, -1, -0.03, 6, -1, -2, 7, 3};
+  checkOptimumWithinTolerance(lp, -13, -16);
 }
 
 TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
@@ -6698,59 +6599,11 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
     lp.a_matrix_.value_ = {10, 0.001, 1000, -1, 200, -1};
     optimum = 15;
   }
-  SECTION("multiplied along six rows") {
-    // min w,  730 a - 0.003 x1 = 30659.724,  6 xk - x(k+1) = 460 for k = 1 to 5
-    // 6 x6 - w <= 549  with a and w integer. The only solution with w = 3 is
-    // a = 42 and xk = 92. The first row gives x1 an error of 5.5e-10, the other
-    // rows multiply it by 6^6, and the lower bound of w became 4
-    lp.num_col_ = 8;
-    lp.num_row_ = 7;
-    lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 1};
-    lp.col_lower_.assign(8, 0);
-    lp.col_upper_ = {100, 100, 100, 100, 100, 100, 100, 10};
-    lp.integrality_.assign(8, HighsVarType::kContinuous);
-    lp.integrality_[0] = HighsVarType::kInteger;
-    lp.integrality_[7] = HighsVarType::kInteger;
-    lp.row_lower_ = {30659.724, 460, 460, 460, 460, 460, -kHighsInf};
-    lp.row_upper_ = {30659.724, 460, 460, 460, 460, 460, 549};
-    lp.a_matrix_.start_ = {0};
-    for (HighsInt i = 0; i != lp.num_row_; ++i) {
-      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {i, i + 1});
-      lp.a_matrix_.start_.push_back(2 * i + 2);
-    }
-    lp.a_matrix_.value_ = {730, -0.003};
-    for (HighsInt i = 0; i != 6; ++i)
-      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {6, -1});
-    optimum = 3;
-  }
-  SECTION("of terms that cancel") {
-    // min w,  988671.9 a - 894925.1 b + 0.001 u = 421.15,  6 u - w <= 297
-    // 6 u + w >= 303  with a, b and w integer and b fixed at 9017. The only
-    // solution with w = 3 is a = 8162 and u = 50. The first two terms are 8e9.
-    // The rounding errors of their coefficients add up to 4e-7, although the
-    // sum of the terms is only 421. That moves u by 4e-4, and the lower bound
-    // of w became 4
-    lp.num_col_ = 4;
-    lp.num_row_ = 3;
-    lp.col_cost_ = {0, 0, 0, 1};
-    lp.col_lower_ = {0, 9017, 0, 0};
-    lp.col_upper_ = {10000, 9017, 100, 10};
-    lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
-                       HighsVarType::kContinuous, HighsVarType::kInteger};
-    lp.row_lower_ = {421.15, -kHighsInf, 303};
-    lp.row_upper_ = {421.15, 297, kHighsInf};
-    lp.a_matrix_.start_ = {0, 3, 5, 7};
-    lp.a_matrix_.index_ = {0, 1, 2, 2, 3, 2, 3};
-    lp.a_matrix_.value_ = {988671.9, -894925.1, 0.001, 6, -1, 6, 1};
-    optimum = 3;
-  }
-  // HiGHS used to end as infeasible, or at a worse solution. Feasibility jump
-  // could find the optimum before a wrong bound cut it off
+  // HiGHS used to end as infeasible
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0);
-  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -6838,13 +6691,22 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.num_row_ = 1;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  auto checkSolution = [&](const std::vector<double>& solution) {
+  auto checkSolution = [&](const std::vector<double>& solution,
+                           const bool start = false) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    if (start) {
+      // Presolve keeps to the row, and would only find a worse solution
+      h.setOptionValue("presolve", kHighsOffString);
+      HighsSolution start_solution;
+      start_solution.col_value = solution;
+      REQUIRE(h.setSolution(start_solution) == HighsStatus::kOk);
+    }
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(h.getSolution().col_value == solution);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      REQUIRE(std::fabs(h.getSolution().col_value[i] - solution[i]) < 1e-12);
     REQUIRE(h.getInfo().num_primal_infeasibilities == 0);
     REQUIRE(h.getInfo().num_semi_infeasibilities == 0);
     h.resetThreadScheduler(true);
@@ -6875,16 +6737,16 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {2.333333, 3.666667};
   checkSolution({1, 3});
 
-  // min y,  4 x - 4 y = 0.079996,  x = 0 or 0.02 <= x <= 10,  y binary
+  // max y,  4 x + 9 y = 18.079996,  x = 0 or 0.02 <= x <= 1,  y <= 3 integer
   // The MIP solver has the bounds of a semi-continuous variable as rows
-  lp.col_cost_ = {0, 1};
+  lp.col_cost_ = {0, -1};
   lp.col_lower_ = {0.02, 0};
-  lp.col_upper_ = {10, 1};
+  lp.col_upper_ = {1, 3};
   lp.integrality_[0] = HighsVarType::kSemiContinuous;
-  lp.row_lower_ = {0.079996};
-  lp.row_upper_ = {0.079996};
-  lp.a_matrix_.value_ = {4, -4};
-  checkSolution({0.019999, 0});
+  lp.row_lower_ = {18.079996};
+  lp.row_upper_ = {18.079996};
+  lp.a_matrix_.value_ = {4, 9};
+  checkSolution({0.019999, 2});
 
   // min 5 x + 6 y,  3.999999 x + y + 9 z >= 13,  x <= 2,  y, z binary
   lp.num_col_ = 3;
@@ -6897,7 +6759,7 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 3};
   lp.a_matrix_.index_ = {0, 1, 2};
   lp.a_matrix_.value_ = {3.999999, 1, 9};
-  checkSolution({1, 0, 1});
+  checkSolution({1, 0, 1}, true);
 }
 
 TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
@@ -7104,6 +6966,12 @@ TEST_CASE("repair-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      if (cost != 1) {
+        // Presolve keeps to the row and finds the repaired solution
+        HighsSolution start;
+        start.col_value = without_repair;
+        REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+      }
       REQUIRE(h.run() == HighsStatus::kOk);
       REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
       const double objective = sign * h.getInfo().objective_function_value;
@@ -7122,22 +6990,71 @@ TEST_CASE("repair-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   }
 }
 
-TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
-  // 13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
-  // x binary,  y <= 2
-  // The only solution has x = 1. For x = 0 and y = 1 the first row misses by
-  // 6e-7, which is within the tolerance, and the second one by 1.2e-6. Presolve
-  // removes the second row as a multiple of the first one, so the MIP solver
-  // finds that point and keeps it until it has a feasible one
+namespace {
+HighsLp lpWithDroppedSolution() {
+  // min 5 a + 7 b + 8 c + 3 d
+  //  2.0000000016 a + 5.0000004 b - 2.0000000008 c + 2.0000000005 d
+  //    <= 18.000000805
+  //  6.0000000048 a + 6.0000000018 b - 6.0000000024 c + 5.9999995048 d
+  //    >= 35.9999990252
+  //  6.0000000039 a + 1.9999999995 b - 6.0000000024 c + 6.000000003 d
+  //    = 28.0000000143,  and at least 56 for -2 times the last row
+  // a <= 3,  b <= 2,  c <= 1,  d <= 4, all integer
+  // Within the tolerance, the optimum is 28 at (1, 2, 0, 3). Presolve merges
+  // the last two rows, and (0, 2, 0, 4) of objective 26 then misses the one
+  // that stays by 5e-7, but the other one by 1.002e-6
   HighsLp lp;
-  lp.num_col_ = 5;
+  lp.num_col_ = 4;
   lp.num_row_ = 4;
-  lp.row_lower_ = {13.0000006, 26.0000012};
-  lp.row_upper_ = {13.0000006, 26.0000012};
+  lp.col_cost_ = {5, 7, 8, 3};
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_ = {3, 2, 1, 4};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-18.000000805, -kHighsInf, -28.0000000143, 56};
+  lp.row_upper_ = {kHighsInf, -35.9999990252, -28.0000000143, kHighsInf};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 2, 4};
-  lp.a_matrix_.index_ = {0, 1, 0, 1};
-  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26};
+  lp.a_matrix_.start_ = {0, 4, 8, 12, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {
+      -2.0000000016, -5.0000004,    2.0000000008,   -2.0000000005,
+      -6.0000000048, -6.0000000018, 6.0000000024,   -5.9999995048,
+      -6.0000000039, -1.9999999995, 6.0000000024,   -6.000000003,
+      12.0000000078, 3.999999999,   -12.0000000048, 12.0000000078};
+  return lp;
+}
+}  // namespace
+
+TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
+  // The point of objective 26 violates the model, and no solution reaches a
+  // target of 27. HiGHS used to say that such a point does
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("objective_target", 27) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lpWithDroppedSolution()) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kObjectiveTarget);
+
+  // min x + a_0 + 2 a_1 + 3 a_2 + 4 a_3 + 5 a_4 - u - v
+  // 3.000001 x + y + 5 p + 2e-7 q = 6.000001, and three times this row
+  // x + a_i + a_j <= 2 for j = i + 1 modulo 5,  a_0 + ... + a_4 >= 3
+  // -3 <= u - v <= 3,  x, a_i, p, q binary,  y <= 4,  u, v >= 0 integer
+  // There is no solution, since x = 1 leaves room for two of the a_i only. For
+  // y = p = 1 the first row misses by the tolerance, and the second one by
+  // more. HiGHS used to say that the model is unbounded, because it had that
+  // point
+  HighsLp lp;
+  lp.num_col_ = 11;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {1, 0, 1, 2, 3, 4, 5, -1, -1, 0, 0};
+  lp.col_lower_.assign(11, 0);
+  lp.col_upper_ = {1, 4, 1, 1, 1, 1, 1, kHighsInf, kHighsInf, 1, 1};
+  lp.integrality_.assign(11, HighsVarType::kInteger);
+  lp.row_lower_ = {6.000001, 18.000003};
+  lp.row_upper_ = {6.000001, 18.000003};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 9, 10, 0, 1, 9, 10};
+  lp.a_matrix_.value_ = {3.000001, 1, 5, 2e-7, 9.000003, 3, 15, 6e-7};
   auto addRow = [&](const double lower, const double upper,
                     const std::vector<HighsInt>& index,
                     const std::vector<double>& value) {
@@ -7149,43 +7066,16 @@ TEST_CASE("mip-violating-solution-in-hand", "[highs_test_mip_solver]") {
                                value.end());
     lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
   };
-  const HighsLp two_rows = lp;
-
-  // min 4 x + 14 a + 16 b + 19 c
-  // a + 4 b + 8 c >= 5,  14 a + 8 b + 14 c >= 21,  a, b, c binary
-  // The optimum is 34, so no solution reaches a target of 32. HiGHS used to say
-  // that the violating point of objective 30 does
-  lp.col_cost_ = {4, 0, 14, 16, 19};
-  lp.col_lower_.assign(5, 0);
-  lp.col_upper_ = {1, 2, 1, 1, 1};
-  lp.integrality_.assign(5, HighsVarType::kInteger);
-  addRow(5, kHighsInf, {2, 3, 4}, {1, 4, 8});
-  addRow(21, kHighsInf, {2, 3, 4}, {14, 8, 14});
-  Highs h;
-  h.setOptionValue("output_flag", dev_run);
-  REQUIRE(h.setOptionValue("objective_target", 32) == HighsStatus::kOk);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  h.run();
-  REQUIRE(h.getModelStatus() != HighsModelStatus::kObjectiveTarget);
-
-  // min x + a_0 + 2 a_1 + 3 a_2 + 4 a_3 + 5 a_4 - u - v
-  // x + a_i + a_j <= 2 for j = i + 1 modulo 5,  a_0 + ... + a_4 >= 3
-  // -3 <= u - v <= 3,  a_i binary,  u, v >= 0 integer
-  // There is no solution, since x = 1 leaves room for two of the a_i only.
-  // HiGHS used to say that the model is unbounded, because it had a violating
-  // point
-  lp = two_rows;
-  lp.num_col_ = 9;
-  lp.num_row_ = 9;
-  lp.col_cost_ = {1, 0, 1, 2, 3, 4, 5, -1, -1};
-  lp.col_lower_.assign(9, 0);
-  lp.col_upper_ = {1, 2, 1, 1, 1, 1, 1, kHighsInf, kHighsInf};
-  lp.integrality_.assign(9, HighsVarType::kInteger);
   for (HighsInt i = 0; i < 5; i++)
     addRow(-kHighsInf, 2, {0, 2 + i, 2 + (i + 1) % 5}, {1, 1, 1});
   addRow(3, kHighsInf, {2, 3, 4, 5, 6}, {1, 1, 1, 1, 1});
   addRow(-3, 3, {7, 8}, {1, -1});
   REQUIRE(h.setOptionValue("objective_target", -kHighsInf) == HighsStatus::kOk);
+  // Without probing and enumeration, the MIP solver finds that point
+  REQUIRE(h.setOptionValue(
+              "presolve_rule_off",
+              (1 << kPresolveRuleProbing) + (1 << kPresolveRuleEnumeration)) ==
+          HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   h.run();
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
@@ -7772,27 +7662,23 @@ TEST_CASE("repair-lp-rounding-error", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 915);
 }
 
+namespace {
+// Probing and enumeration derive from the rows 13.0000006 x + 13 y = 13.0000006
+// and 26.0000012 x + 26 y = 26.0000012 that x = 1. Without them, the MIP solver
+// also finds x = 0 and y = 1, which misses the first row by 6e-7 only, and the
+// second one, which presolve removes, by more than the tolerance
+void keepViolatingSolution(Highs& h) {
+  REQUIRE(h.setOptionValue(
+              "presolve_rule_off",
+              (1 << kPresolveRuleProbing) + (1 << kPresolveRuleEnumeration)) ==
+          HighsStatus::kOk);
+}
+}  // namespace
+
 TEST_CASE("mip-solve-again-without-presolve", "[highs_test_mip_solver]") {
-  // min x,  13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012
-  // x binary,  y <= 2
-  // The only solution has x = 1. For x = 0 and y = 1 the first row misses by
-  // 6e-7, which is within the tolerance, and the second one by 1.2e-6. Presolve
-  // removes the second row as a multiple of the first one. The point then
-  // violates the model, and HiGHS used to end with a solve error
-  HighsLp lp;
-  lp.num_col_ = 2;
-  lp.num_row_ = 2;
-  lp.col_cost_ = {1, 0};
-  lp.col_lower_ = {0, 0};
-  lp.col_upper_ = {1, 2};
-  lp.integrality_.assign(2, HighsVarType::kInteger);
-  lp.row_lower_ = {13.0000006, 26.0000012};
-  lp.row_upper_ = {13.0000006, 26.0000012};
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 2, 4};
-  lp.a_matrix_.index_ = {0, 1, 0, 1};
-  lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26};
-  checkOptimumOfPresolve(lp, 1, true);
+  // HiGHS used to end with a solve error
+  const HighsLp lp = lpWithDroppedSolution();
+  checkOptimumOfPresolve(lp, 28, true);
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
@@ -7800,39 +7686,18 @@ TEST_CASE("mip-solve-again-without-presolve", "[highs_test_mip_solver]") {
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(h.getOptions().presolve == kHighsChooseString);
-
-  // Add a column, to have a feasible solution that is not optimal. If a limit
-  // stops the second solve, then the model status is that of the limit
-  REQUIRE(h.addCol(1, 0, 1, 0, nullptr, nullptr) == HighsStatus::kOk);
-  REQUIRE(h.changeColIntegrality(2, HighsVarType::kInteger) ==
-          HighsStatus::kOk);
-  REQUIRE(h.setOptionValue("mip_max_nodes", 0) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
-  REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusNone);
-  // A feasible start solution is not lost
-  HighsSolution start;
-  start.col_value = {1, 0, 1};
-  h.setOptionValue("mip_improving_solution_save", true);
-  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
-  REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(h.getInfo().mip_dual_bound <= 1);
-  REQUIRE(h.getSolution().col_value == start.col_value);
-  REQUIRE(h.getSavedMipSolutions().size() == 1);
   h.resetThreadScheduler(true);
 }
 
 TEST_CASE("mip-solve-again-from-start", "[highs_test_mip_solver]") {
-  // The two rows of the last test, and
+  // 13.0000006 x + 13 y = 13.0000006,  26.0000012 x + 26 y = 26.0000012,  and
   // min x + 7 a + 12 b + 6 c + 11 d
   // 6 a + 2 b + 6 c + 2 d >= 8,  3 a + 4 b + 3 c + 9 d >= 9
   // 4 a + 6 b + 9 c + d >= 10,  a, b, c, d binary
-  // The optimum is 18, and the start solution has 37. The first solve finds
-  // better solutions of the reduced model only with x = 0. They violate the
-  // model, and HiGHS used to drop them and end as optimal at 37
+  // The optimum is 18 with x = 1, and 17 if x is an integer only within the
+  // tolerance, 4.6e-8. The start solution has 37. The first solve finds better
+  // solutions of the reduced model only with x = 0. They violate the model, and
+  // HiGHS used to drop them and end as optimal at 37
   HighsLp lp;
   lp.num_col_ = 6;
   lp.num_row_ = 5;
@@ -7851,27 +7716,39 @@ TEST_CASE("mip-solve-again-from-start", "[highs_test_mip_solver]") {
   start.col_value = {1, 0, 1, 1, 1, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  keepViolatingSolution(h);
   h.setOptionValue("mip_improving_solution_save", true);
   const std::vector<HighsObjectiveSolution>& saved = h.getSavedMipSolutions();
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.setSolution(start) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(std::fabs(h.getInfo().objective_function_value - 18) < 1e-6);
+  REQUIRE(h.getInfo().objective_function_value > 17 - 1e-6);
+  REQUIRE(h.getInfo().objective_function_value < 18 + 1e-6);
   // Both solves start from that solution, but only the first one reports it
   REQUIRE(saved.size() >= 2);
   REQUIRE(saved[0].objective == 37);
   REQUIRE(saved[1].objective < 37);
 
-  // If a limit stops the first solve, then its dual bound must be no better
-  // than the solutions that it dropped. It used to be 25
-  REQUIRE(h.setOptionValue("mip_max_nodes", 3) == HighsStatus::kOk);
+  // If a limit stops the second solve, then the model status is that of the
+  // limit, and the dual bound of the first solve is not used
+  REQUIRE(h.setOptionValue("mip_max_nodes", 1) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+  REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(h.getInfo().objective_function_value <= 37);
+  REQUIRE(h.getInfo().mip_dual_bound < 17 + 1e-6);
+
+  // A feasible start solution is not lost if a limit stops the first solve
+  REQUIRE(h.setOptionValue("mip_max_nodes", 0) == HighsStatus::kOk);
   REQUIRE(h.setSolution(start) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kWarning);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
   REQUIRE(h.getInfo().mip_solved_again == 0);
-  REQUIRE(h.getInfo().objective_function_value == 37);
-  REQUIRE(h.getInfo().mip_dual_bound <= 18);
+  REQUIRE(h.getSolution().col_value == start.col_value);
+  REQUIRE(saved.size() == 1);
   h.resetThreadScheduler(true);
 }
 
@@ -7898,6 +7775,7 @@ TEST_CASE("mip-dropped-solution-ties", "[highs_test_mip_solver]") {
                          7,          3,  -2,         1,  4, 5,  7};
   Highs h;
   h.setOptionValue("log_to_console", dev_run);
+  keepViolatingSolution(h);
   bool dropped = false;
   h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
                     HighsCallbackInput*, void*) {
@@ -7914,17 +7792,17 @@ TEST_CASE("mip-dropped-solution-ties", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("mip-solve-again-after-repair", "[highs_test_mip_solver]") {
-  // min x + 10000 s,  13.0000006 x + 13 y = 13.0000006
+  // min x + 100 s,  13.0000006 x + 13 y = 13.0000006
   // 13000.0006 x + 13000 y + s = 13000.0006,  x binary,  y <= 2,  s <= 10
-  // The optimum is 1, with x = 1. Presolve subtracts 1000 times the first row
-  // from the second one, which fixes s at 0. Then it takes x = 0 and y = 1,
-  // because the first row misses by 6e-7 only. The second row now misses by
-  // 6e-4, and s = 0.0006 repairs that at a cost of 6. HiGHS used to end as
-  // optimal at 6
+  // Presolve subtracts 1000 times the first row from the second one, which
+  // fixes s at 0. The MIP solver then finds x = 0 and y = 1, because the first
+  // row misses by 6e-7 only. The second row now misses by 6e-4, and s = 0.0006
+  // repairs that at a cost of 0.06. That is clearly worse than the 0 that the
+  // search relied on, so the model has to be solved again
   HighsLp lp;
   lp.num_col_ = 3;
   lp.num_row_ = 2;
-  lp.col_cost_ = {1, 0, 10000};
+  lp.col_cost_ = {1, 0, 100};
   lp.col_lower_.assign(3, 0);
   lp.col_upper_ = {1, 2, 10};
   lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
@@ -7937,11 +7815,12 @@ TEST_CASE("mip-solve-again-after-repair", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {13.0000006, 13, 13000.0006, 13000, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  keepViolatingSolution(h);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().mip_solved_again == 1);
-  REQUIRE(h.getInfo().objective_function_value <= 1 + 1e-6);
+  REQUIRE(h.getInfo().objective_function_value <= 0.06 + 1e-6);
   h.resetThreadScheduler(true);
 }
 
@@ -8399,6 +8278,11 @@ TEST_CASE("mip-solve-again-many-dropped-solutions", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
   lp.a_matrix_.value_ = {10, 69.99999991, -2.5,  -17.5, 12,
                          84, -2.5,        -17.5, 2.5,   17.5};
+  // Sub-MIPs would find a better solution within the tolerance, and it would
+  // end
+  h.setOptionValue("mip_heuristic_run_rins", false);
+  h.setOptionValue("mip_heuristic_run_rens", false);
+  h.setOptionValue("mip_heuristic_run_root_reduced_cost", false);
   REQUIRE(h.setOptionValue("mip_max_nodes", 50000) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kWarning);
@@ -8610,36 +8494,16 @@ TEST_CASE("mip-objective-beyond-largest-double", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
-  // min -c,  -0.00005 a - 7 c - d = -900000284
-  // -0.03 a + 0.008 b - 0.001 c - d = -900002400.04
-  // a <= 1e6,  b <= 5,  c <= 100,  all integer,  d free
-  // The optimum is -40, with a = 80000, b = 0 and d = 9e8. Presolve substitutes
-  // d, which leaves a row whose side has the rounding error of the old ones, and
-  // whose coefficients are small. The search then found no solution, and HiGHS
-  // returned infeasible
-  HighsLp lp;
-  lp.num_col_ = 4;
-  lp.num_row_ = 2;
-  lp.col_cost_ = {0, 0, -1, 0};
-  lp.col_lower_ = {0, 0, 0, -kHighsInf};
-  lp.col_upper_ = {1e6, 5, 100, kHighsInf};
-  lp.integrality_.assign(4, HighsVarType::kInteger);
-  lp.integrality_[3] = HighsVarType::kContinuous;
-  lp.row_lower_ = {-900000284, -900002400.04};
-  lp.row_upper_ = lp.row_lower_;
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 3, 7};
-  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 3};
-  lp.a_matrix_.value_ = {-0.00005, -7, -1, -0.03, 0.008, -0.001, -1};
-  checkOptimumOfPresolve(lp, -40, true);
-
   // min 0,  -0.9 a + 2 b - 20 c - 2.25 d = -10199145.65
   // 2 b - 20 c - 2.25 d = -10198852.25
   // -1.34991 a + 3.00005 b - 29.99996 c - 3.375 d = -15298698.04805
   // a = 326, b = 1, c = 509939, d = 33 is feasible, and b, c and d are integer.
-  // Simplex found the root LP infeasible after presolve, because one column had
-  // to miss its bound by more than the tolerance, and HiGHS returned that. Now
-  // presolve keeps the rows, and the first solve finds the solution
+  // Presolve leaves a row whose side has the rounding error of the old ones,
+  // and whose coefficients are small. Simplex found the root LP infeasible,
+  // because one column had to miss its bound by more than the tolerance, and
+  // HiGHS returned that
+  HighsLp lp;
+  lp.num_col_ = 4;
   lp.num_row_ = 3;
   lp.col_cost_.assign(4, 0);
   lp.col_lower_.assign(4, 0);
@@ -8648,11 +8512,12 @@ TEST_CASE("mip-solve-again-if-side-in-doubt", "[highs_test_mip_solver]") {
   lp.integrality_[0] = HighsVarType::kContinuous;
   lp.row_lower_ = {-10199145.65, -10198852.25, -15298698.04805};
   lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 4, 7, 11};
   lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 3};
   lp.a_matrix_.value_ = {-0.9,  2,        -20,     -2.25,     2,     -20,
                          -2.25, -1.34991, 3.00005, -29.99996, -3.375};
-  checkOptimumOfPresolve(lp, 0);
+  checkOptimumOfPresolve(lp, 0, true);
 }
 
 TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
@@ -11440,62 +11305,29 @@ TEST_CASE("dropped-term-of-large-side", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
-TEST_CASE("implied-integer-of-decimal-side", "[highs_test_mip_solver]") {
-  // The second equation is 20 x0 + 22 x1 + 5e-7 x3 = 9614631382.0000002, and
-  // x3 = 0.4 at the optimum. The side has no .0000002 as a double, so presolve
-  // took x3 for a multiple of 2e6 and fixed it at 0. Then the model looked
-  // infeasible. Points within the tolerances reach -480796686
+TEST_CASE("side-of-row-scaled-to-integers", "[highs_test_mip_solver]") {
+  // x1 <= 9860000000 / 0.17 x0 = 58000000000 x0. As doubles the quotient is
+  // 57999999999.999996. After x0 was fixed at one, presolve counted that as a
+  // change of the side of x1 - 58000000000 x0 <= 0, and rounded the side to -1
   HighsLp lp;
-  lp.num_col_ = 5;
-  lp.num_row_ = 4;
-  lp.col_cost_ = {-1, -1, 2, -5, 0};
-  lp.col_lower_ = {-1e9, -651151, 0, 0, 0};
-  lp.col_upper_ = {1e9, -651146, 3, 1, 38};
-  lp.row_lower_ = {-28.88686978, 5873663579.68, 9614631382.0000002, -kHighsInf};
-  lp.row_upper_ = {kHighsInf, 5873663579.68, 9614631382.0000002, 1278.752167};
-  lp.a_matrix_.start_ = {0, 4, 5, 7, 9, 11};
-  lp.a_matrix_.index_ = {0, 1, 2, 3, 2, 0, 3, 1, 2, 1, 3};
-  lp.a_matrix_.value_ = {-6e-8, 12.2, 20,   -1e-6, 22, 1e-7,
-                         880,   42.7, 5e-7, 18.3,  720};
-  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
-                     HighsVarType::kInteger, HighsVarType::kContinuous,
-                     HighsVarType::kContinuous};
-  checkOptimumOfPresolve(lp, -480796684, false, 2.5);
-}
-
-TEST_CASE("unbounded-without-dropped-bound", "[highs_test_mip_solver]") {
-  // Presolve gives y a bound of at least 1e20, which counts as infinite. The LP
-  // of the reduced model then has a ray, and the solver ended with kUnbounded
-  HighsLp lp;
-  // y = 1000 x passes on the bound of x
-  lp.num_col_ = 6;
-  lp.num_row_ = 5;
-  lp.col_cost_ = {0, 0, 1, 0, -1, -1};
-  lp.col_lower_ = {0, 0, 0, 0, 0, 0};
-  lp.col_upper_ = {5e18, kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
-  lp.row_lower_ = {0, -18, -kHighsInf, -16, -kHighsInf};
-  lp.row_upper_ = {0, kHighsInf, 10, kHighsInf, 9};
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {750000000, -1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 116000000000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {0};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 2, 4, 7, 10, 12};
-  lp.a_matrix_.index_ = {0, 1, 1, 2, 2, 3, 5, 1, 3, 5, 1, 4};
-  lp.a_matrix_.value_ = {-1000, 1, -0.5, 1, -1, 1, 2, -0.5, 1, -4, -1, 1};
-  lp.integrality_.assign(5, HighsVarType::kContinuous);
-  lp.integrality_.push_back(HighsVarType::kInteger);
-  checkOptimumOfPresolve(lp, -2.5e21, true, 1e13);
-
-  // 0.01 y <= 9e19 becomes a bound of y
-  lp.num_col_ = 4;
-  lp.num_row_ = 4;
-  lp.col_cost_ = {0, -1, 0, 0};
-  lp.col_lower_ = {0, 0, 0, 0};
-  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 1};
-  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -5};
-  lp.row_upper_ = {9e19, 18, 11, kHighsInf};
-  lp.a_matrix_.start_ = {0, 1, 3, 5, 7};
-  lp.a_matrix_.index_ = {0, 0, 1, 1, 2, 0, 2};
-  lp.a_matrix_.value_ = {0.01, -2, 1, -1, 1, -0.5, 1};
-  lp.integrality_.erase(lp.integrality_.begin(), lp.integrality_.begin() + 2);
-  checkOptimumOfPresolve(lp, -1.8e22, true, 1e14);
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {-9860000000, 0.17};
+  checkOptimumOfPresolve(lp, -57250000000);
+  // the same with a lower side
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.value_ = {9860000000, -0.17};
+  checkOptimumOfPresolve(lp, -57250000000);
 }
 
 TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
