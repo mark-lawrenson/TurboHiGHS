@@ -2116,10 +2116,16 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
   // scaled to small_matrix_value or less is dropped, here or when the LP is
   // loaded, and a term that counts over a wide range is lost with it. So scale
   // down only as far as minAbsVal stays above that value.
-  // Do not scale up by more than 2^30, or rounding errors in the coefficients
-  // and sides become larger than the feasibility tolerance
-  auto computeScale = [&](double minAbsVal, double maxAbsVal) {
-    double scale = std::exp2(std::min(30.0, std::round(-std::log2(maxAbsVal))));
+  // Do not scale up so far that magnitude, or one if that is larger, exceeds
+  // 2^30. The rounding error of a larger value can exceed the feasibility
+  // tolerance, and the LP solver refuses a coefficient of 1e15 and takes a side
+  // of 1e20 as infinite
+  auto computeScale = [&](double minAbsVal, double maxAbsVal,
+                          double magnitude) {
+    const double maxExponent =
+        std::max(0.0, 30.0 - std::ceil(std::log2(std::max(1.0, magnitude))));
+    double scale =
+        std::exp2(std::min(maxExponent, std::round(-std::log2(maxAbsVal))));
     while (scale < 1.0 && minAbsVal * scale <= options->small_matrix_value)
       scale *= 2.0;
     return scale;
@@ -2133,20 +2139,26 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
     double minAbsVal = kHighsInf;
     double minAbsValKept = kHighsInf;
     double maxAbsVal = 0.0;
+    // the largest side or coefficient of an integer column
+    double magnitude = sideMagnitude(i);
 
     for (size_t j = 0; j < rowpositions.size(); ++j) {
       HighsInt nzPos = rowpositions[j];
       minAbsVal = std::min(std::abs(Avalue[nzPos]), minAbsVal);
       if (!isCancelled(Avalue[nzPos], i, Acol[nzPos], Aerror[nzPos]))
         minAbsValKept = std::min(std::abs(Avalue[nzPos]), minAbsValKept);
-      if (model->integrality_[Acol[nzPos]] != HighsVarType::kContinuous)
+      if (model->integrality_[Acol[nzPos]] != HighsVarType::kContinuous) {
+        magnitude = std::max(std::abs(Avalue[nzPos]), magnitude);
         continue;
+      }
 
       maxAbsVal = std::max(std::abs(Avalue[nzPos]), maxAbsVal);
     }
 
     // rows without continuous columns are not scaled to one
-    double scale = maxAbsVal == 0.0 ? 1.0 : computeScale(minAbsVal, maxAbsVal);
+    double scale = maxAbsVal == 0.0
+                       ? 1.0
+                       : computeScale(minAbsVal, maxAbsVal, magnitude);
 
     // the other reductions can leave a coefficient of small_matrix_value or
     // less that still counts over the range of its column. scale the row up, so
@@ -2174,7 +2186,7 @@ HPresolve::Result HPresolve::scaleMIP(HighsPostsolveStack& postsolve_stack) {
       maxAbsVal = std::max(std::abs(nonz.value()), maxAbsVal);
     }
 
-    double scale = computeScale(minAbsVal, maxAbsVal);
+    double scale = computeScale(minAbsVal, maxAbsVal, 1.0);
     if (scale == 1.0) continue;
 
     HPRESOLVE_CHECKED_CALL(transformColumn(postsolve_stack, i, scale, 0.0));

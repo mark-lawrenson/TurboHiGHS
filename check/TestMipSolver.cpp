@@ -7242,6 +7242,45 @@ TEST_CASE("reduced-side-of-small-coefficient", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -1);
 }
 
+TEST_CASE("mip-scale-row-of-large-terms", "[highs_test_mip_solver]") {
+  // Presolve scaled a row so that its largest coefficient of a continuous
+  // column became about one, whatever else the row has
+  HighsLp lp;
+  lp.num_row_ = 2;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // min x + y,  7 x - 4e-9 y >= 490000000003,  x - y <= 69999999999.5
+  // The optimum has x = 70000000001 and y = 1.5. The scaled side was 1.3e20,
+  // which counts as infinite, so the LP was refused
+  lp.num_col_ = 2;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1e12, 1e6};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {490000000003, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 69999999999.5};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {7, -4e-9, 1, -1};
+  checkOptimumOfPresolve(lp, 70000000002.5);
+
+  // min x + z,  7 x + z + 2 y >= 2016,  3e11 z + 1e-4 y = 0.0999
+  // The optimum has x = 3, z = 0 and y = 999. The scaled coefficient of z was
+  // 2.5e15, so the LP was refused, and HiGHS crashed without presolve
+  lp.num_col_ = 3;
+  lp.col_cost_ = {1, 1, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {10, 1, 1000};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {2016, 0.0999};
+  lp.row_upper_ = {kHighsInf, 0.0999};
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 1, 2};
+  lp.a_matrix_.value_ = {7, 1, 2, 3e11, 1e-4};
+  checkOptimumOfPresolve(lp, 3);
+}
+
 TEST_CASE("mip-scale-up-tiny-coefficient", "[highs_test_mip_solver]") {
   // min x,  0.09 x + 2e-12 y = 0.090000000002,  x binary,  y = 1
   // The optimum is 1. The row was scaled so that the coefficient of the only
