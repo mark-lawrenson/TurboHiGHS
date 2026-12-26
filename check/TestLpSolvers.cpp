@@ -1432,3 +1432,67 @@ TEST_CASE("simplex-singular-basis-again", "[highs_lp_solver]") {
   highs.run();
   REQUIRE(highs.getModelStatus() != HighsModelStatus::kIterationLimit);
 }
+
+TEST_CASE("primal-phase-1-flips-without-end", "[highs_lp_solver]") {
+  // 7 x0 - 0.02 x1 against a side near 4.9e15,  k x1 + x2 = b,  and x0 is fixed
+  // near 7e14. Once x1 has left the basis by the first row, the updated factor
+  // gives x2 with an error of 16 or more. Its rounding differs at the two
+  // bounds of x1, so x1 looked better at the other bound after each rebuild,
+  // and flipped without end
+  const auto solve = [](const std::vector<double>& cost,
+                        const std::vector<double>& col_lower,
+                        const std::vector<double>& col_upper, const double k,
+                        const std::vector<double>& row_lower,
+                        const std::vector<double>& row_upper,
+                        const HighsBasis& basis, const HighsInt scale,
+                        Highs& highs) {
+    HighsLp lp;
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = cost;
+    lp.col_lower_ = col_lower;
+    lp.col_upper_ = col_upper;
+    lp.row_lower_ = row_lower;
+    lp.row_upper_ = row_upper;
+    lp.a_matrix_.start_ = {0, 1, 3, 4};
+    lp.a_matrix_.index_ = {0, 0, 1, 1};
+    lp.a_matrix_.value_ = {7, -0.02, k, 1};
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("solver", kSimplexString);
+    highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+    highs.setOptionValue("simplex_scale_strategy", scale);
+    highs.setOptionValue("primal_feasibility_tolerance", 1e-6);
+    highs.setOptionValue("time_limit", 10.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    highs.run();
+  };
+  const HighsBasisStatus lower = HighsBasisStatus::kLower;
+  const HighsBasisStatus upper = HighsBasisStatus::kUpper;
+  const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  {
+    // A new factor gives the right values, and the optimum is at x1 = 17
+    basis.col_status = {lower, basic, basic};
+    basis.row_status = {upper, lower};
+    Highs highs;
+    solve({0, 0, -3}, {700000000000050, 17, 23}, {700000000000050, 32, 36}, 4,
+          {4900000000000347, 97}, {kHighsInf, 97}, basis, 0, highs);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(-87));
+  }
+  {
+    // x1 + x2 = 39 can't hold, and the flips go on with a new factor. So any
+    // status without a claim will do as well
+    basis.col_status = {lower, basic, lower};
+    basis.row_status = {basic, upper};
+    Highs highs;
+    solve({0, 3, 2}, {700000000000001, 0, 4}, {700000000000001, 1, 21}, 1,
+          {-kHighsInf, 39}, {4900000000000006, 39}, basis, 2, highs);
+    REQUIRE((highs.getModelStatus() == HighsModelStatus::kInfeasible ||
+             highs.getModelStatus() == HighsModelStatus::kUnknown));
+  }
+}

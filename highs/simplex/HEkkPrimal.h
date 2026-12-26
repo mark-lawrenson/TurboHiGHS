@@ -142,6 +142,10 @@ class HEkkPrimal {
   double numericalTrouble;
 
   HighsInt num_flip_since_rebuild;
+  // Iteration count at the last rebuild, and the settings of the nonbasic
+  // variables at the rebuilds of phase 1 that only flips have separated
+  HighsInt rebuild_iteration_count;
+  HighsHashTable<uint64_t> flipped_states;
   // Primal phase 1 tools
   vector<pair<double, HighsInt>> ph1SorterR;
   vector<pair<double, HighsInt>> ph1SorterT;
