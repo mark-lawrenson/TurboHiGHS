@@ -10,8 +10,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <new>
 #include <vector>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "lp_data/HStruct.h"
 #include "lp_data/HighsLp.h"
@@ -104,8 +109,10 @@ class HighsBox {
     integralBounds_ = true;
     numFree_ = 0;
     fixed_.resize(model_.num_col_);
+    range_.resize(model_.num_col_);
     for (HighsInt c = 0; c != model_.num_col_; ++c) {
       fixed_[c] = lower_[c] == upper_[c];
+      range_[c] = Range(lower_[c], upper_[c]);
       numFree_ += isInteger(c) && !isFixed(c);
       if (model_.integrality_[c] != HighsVarType::kContinuous &&
           (lower_[c] != std::floor(lower_[c]) ||
@@ -113,6 +120,7 @@ class HighsBox {
         integralBounds_ = false;
     }
     baseFixed_ = fixed_;
+    baseRange_ = range_;
     for (HighsInt r = 0; r <= numRow_; ++r) queueRow(r);
     return settleBase();
   }
@@ -131,11 +139,13 @@ class HighsBox {
       lower_ = baseLower_;
       upper_ = baseUpper_;
       fixed_ = baseFixed_;
+      range_ = baseRange_;
     } else {
       for (const Change& change : trail_) {
         lower_[change.col] = baseLower_[change.col];
         upper_[change.col] = baseUpper_[change.col];
         fixed_[change.col] = baseFixed_[change.col];
+        range_[change.col] = baseRange_[change.col];
       }
     }
     trail_.clear();
@@ -169,7 +179,8 @@ class HighsBox {
   }
 
   // Sets tighter bounds and propagates. Returns false if they leave no point;
-  // the caller goes back to a mark then.
+  // the caller goes back to a mark then. The bounds of an integer column must be
+  // integral: propagateRow() relies on it.
   bool restrict(HighsInt col, double lower, double upper) {
     lower = std::max(lower, lower_[col]);
     upper = std::min(upper, upper_[col]);
@@ -306,6 +317,7 @@ class HighsBox {
   // asked for
   void prefetchColumn(HighsInt col) const {
     prefetch(fixed_.data() + col);
+    prefetch(range_.data() + col);
     prefetch(lower_.data() + col);
     prefetch(upper_.data() + col);
     prefetch(model_.a_matrix_.start_.data() + col);
@@ -358,6 +370,21 @@ class HighsBox {
   };
   static_assert(sizeof(Row) == 64 || sizeof(HighsInt) != 4,
                 "a row fills one cache line");
+  // What a row asks first about a column: how far apart its bounds are, and the
+  // same with a margin that is far above all rounding errors. Any room rules
+  // out a fixed column
+  struct Range {
+    double exact = 0.0, reach = 0.0;
+    Range() = default;
+    Range(double lower, double upper)
+        : exact(upper - lower),
+          reach(lower == upper ? -kHighsInf
+                               : exact + kMargin * (std::fabs(lower) +
+                                                    std::fabs(upper))) {}
+  };
+  static_assert(sizeof(Range) == 2 * sizeof(double),
+                "mostOfFour() loads a range as two doubles");
+  static constexpr double kMargin = 1e-11;
   struct Change {
     HighsInt col;
     double lower, upper;
@@ -395,6 +422,7 @@ class HighsBox {
     baseLower_ = lower_;
     baseUpper_ = upper_;
     baseFixed_ = fixed_;
+    baseRange_ = range_;
     trail_.clear();
     forTouched([&](HighsInt r) { base_[r] = row_[r].act; });
     baseFree_ = numFree_;
@@ -475,6 +503,7 @@ class HighsBox {
     lower_[col] = lower;
     upper_[col] = upper;
     fixed_[col] = fixed;
+    range_[col] = Range(lower, upper);
     HighsWorkClock::add(HighsWorkClock::kBoxEntry, (end - start + 4) / 2);
   }
 
@@ -520,6 +549,31 @@ class HighsBox {
     tighten(col, lower, upper);
   }
 
+  // The largest |a| times range of four entries. An entry that is zero can give
+  // NaN, which is left out: it neither tightens a column nor adds capacity
+  Range mostOfFour(const HighsInt* index, const double* value) const {
+    Range most;
+    most.reach = -kHighsInf;
+#if defined(__SSE2__)
+    const __m128d sign = _mm_set1_pd(-0.0);
+    __m128d both = _mm_loadu_pd(&most.exact);
+    for (int k = 0; k != 4; ++k)
+      both = _mm_max_pd(
+          _mm_mul_pd(_mm_andnot_pd(sign, _mm_load1_pd(value + k)),
+                     _mm_loadu_pd(&range_[index[k]].exact)),
+          both);
+    _mm_storeu_pd(&most.exact, both);
+#else
+    for (int k = 0; k != 4; ++k) {
+      const Range& range = range_[index[k]];
+      const double a = std::fabs(value[k]);
+      most.exact = std::max(most.exact, a * range.exact);
+      most.reach = std::max(most.reach, a * range.reach);
+    }
+#endif
+    return most;
+  }
+
   void propagateRow(HighsInt r) {
     const HighsInt* index = rowIndex(r) + row_[r].start;
     const double* value = rowValue(r) + row_[r].start;
@@ -540,51 +594,59 @@ class HighsBox {
     // margins are far above the rounding errors of what implied() would get. The
     // bound of an integer column is rounded after that, which changes nothing
     // here if the bound that the column has is integral.
-    const double kMargin = 1e-11;
-    double room = kHighsInf;
-    if (!integralBounds_ || (up && act.inf[0] != 0) || (low && act.inf[1] != 0))
-      room = -kHighsInf;
-    if (up)
+    // A side with an infinite term can tighten the column of that term only. The
+    // range of that column is infinite, so a finite room never rules it out.
+    double room = integralBounds_ ? std::numeric_limits<double>::max()
+                                  : -kHighsInf;
+    if (up && act.inf[0] == 0)
       room = std::min(room, rowUpper - act.sum[0] -
                                 kMargin * (std::fabs(rowUpper) +
                                            std::fabs(act.sum[0])));
-    if (low)
+    if (low && act.inf[1] == 0)
       room = std::min(room, act.sum[1] - rowLower -
                                 kMargin * (std::fabs(rowLower) +
                                            std::fabs(act.sum[1])));
     double capacity = 0.0;
-    for (HighsInt e = 0; e != len; ++e) {
-      const HighsInt c = index[e];
-      if (isFixed(c)) continue;
-      const double a = value[e];
-      const double most = std::fabs(a) * (upper_[c] - lower_[c]);
-      if (most + kMargin * std::fabs(a) *
-                     (std::fabs(lower_[c]) + std::fabs(upper_[c])) <=
-          room) {
-        capacity = std::max(capacity, most);
-        continue;
-      }
-      if (a == 0.0) continue;
-      if (up) {
-        // the least that the others can add
-        const double at = a > 0 ? lower_[c] : upper_[c];
-        const bool alone = std::fabs(at) == kHighsInf;
-        if (act.inf[0] == (alone ? 1 : 0)) {
-          const double rest = alone ? act.sum[0] : act.sum[0] - a * at;
-          implied(c, (rowUpper - rest) / a, a > 0);
-          if (infeasible_) return;
+    for (HighsInt from = 0; from < len; from += 4) {
+      const HighsInt to = std::min(from + 4, len);
+      // Mostly all four are ruled out, and one branch says so
+      if (to - from == 4) {
+        const Range most = mostOfFour(index + from, value + from);
+        if (most.reach <= room) {
+          capacity = std::max(capacity, most.exact);
+          continue;
         }
       }
-      if (low && !isFixed(c)) {
-        const double at = a > 0 ? upper_[c] : lower_[c];
-        const bool alone = std::fabs(at) == kHighsInf;
-        if (act.inf[1] == (alone ? 1 : 0)) {
-          const double rest = alone ? act.sum[1] : act.sum[1] - a * at;
-          implied(c, (rowLower - rest) / a, a < 0);
-          if (infeasible_) return;
+      for (HighsInt e = from; e != to; ++e) {
+        const HighsInt c = index[e];
+        const double a = value[e];
+        const double most = std::fabs(a) * range_[c].exact;
+        if (std::fabs(a) * range_[c].reach <= room) {
+          capacity = std::max(capacity, most);
+          continue;
         }
+        if (a == 0.0) continue;
+        if (up) {
+          // the least that the others can add
+          const double at = a > 0 ? lower_[c] : upper_[c];
+          const bool alone = std::fabs(at) == kHighsInf;
+          if (act.inf[0] == (alone ? 1 : 0)) {
+            const double rest = alone ? act.sum[0] : act.sum[0] - a * at;
+            implied(c, (rowUpper - rest) / a, a > 0);
+            if (infeasible_) return;
+          }
+        }
+        if (low && !isFixed(c)) {
+          const double at = a > 0 ? upper_[c] : lower_[c];
+          const bool alone = std::fabs(at) == kHighsInf;
+          if (act.inf[1] == (alone ? 1 : 0)) {
+            const double rest = alone ? act.sum[1] : act.sum[1] - a * at;
+            implied(c, (rowLower - rest) / a, a < 0);
+            if (infeasible_) return;
+          }
+        }
+        capacity = std::max(capacity, std::fabs(a) * (upper_[c] - lower_[c]));
       }
-      capacity = std::max(capacity, std::fabs(a) * (upper_[c] - lower_[c]));
     }
     touch(r);
     row_[r].act.capacity = capacity;
@@ -617,6 +679,7 @@ class HighsBox {
   std::vector<double> baseLower_, baseUpper_, lower_, upper_;
   // Whether the bounds of a column are equal
   std::vector<uint8_t> baseFixed_, fixed_;
+  std::vector<Range> baseRange_, range_;
   std::vector<Activity> base_;
   HighsInt rowCapacity_ = 0;
   highs::cache_aligned::unique_ptr<Row[]> row_;
