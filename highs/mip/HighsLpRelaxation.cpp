@@ -325,10 +325,6 @@ std::vector<double> HighsLpRelaxation::proofMoves() const {
   return moves;
 }
 
-double HighsLpRelaxation::certifiedBound(double lpobjective) const {
-  return nodeLpSolved ? std::min(lpobjective, nodeLp->bound) : lpobjective;
-}
-
 // Simplex ends with values from a fresh factor, where an integer column is
 // mostly an exact integer. The kernel ends with updated values, which can be a
 // few units of rounding off, and a big-M coefficient turns 1e-16 into a visible
@@ -2367,10 +2363,17 @@ void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
 }
 
 double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
-  // The node LP kernel has a certified bound
-  if (nodeLpSolved) return certifiedBound(lp_objective);
+  // The node LP kernel has a certified bound. It charges every row and every
+  // continuous column alike, and has only doubles. So if that alone keeps the
+  // bound from the limit, the proofs here have to decide
+  double known = -kHighsInf;
+  if (nodeLpSolved) {
+    known = std::min(lp_objective, nodeLp->bound);
+    if (known > objective_limit || lp_objective <= objective_limit)
+      return known;
+  }
   const HighsSolution& solution = lpsolver.getSolution();
-  if (!solution.dual_valid) return -kHighsInf;
+  if (!solution.dual_valid) return known;
   const double tolerance = objectiveTolerance(lp_objective);
   const double negligible = negligibleCharge(lp_objective);
   if (quickBound(negligible) >= lp_objective - tolerance) {
@@ -2385,8 +2388,11 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
   if (bound < lp_objective - tolerance &&
       (bound == -kHighsInf || proof.rounding > tolerance))
     bound = proveAgain(multipliers, false, row_values).lowerBound(negligible);
+  const bool reached = bound >= lp_objective - tolerance;
+  // A bound goes with its duals
+  if (nodeLpSolved && !reached && !(bound > known)) return known;
   setRowDuals(multipliers, row_values);
-  return bound >= lp_objective - tolerance ? lp_objective : bound;
+  return reached ? lp_objective : bound;
 }
 
 bool HighsLpRelaxation::limitProven() {

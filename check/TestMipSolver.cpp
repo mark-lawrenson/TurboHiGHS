@@ -11184,6 +11184,60 @@ TEST_CASE("node-lp-kernel-fixed-column", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-large-duals", "[highs_test_mip_solver]") {
+  // min 8 a - 3 b + 3 x + 6 y,  3 a + 0.1 x + 90000 y = 31950000.1,
+  // -58000 x + 40900000 y >= 14519441998.6,  4 b + 600 x + 62000 y >= 22010592,
+  // sum_j w_j z_j = 3000,  a and z binary,  b in {-2, ..., 1},  x <= 1,
+  // y <= 355,  x and y >= 0
+  // The optimum is 2130 at a = 0, b = x = 1 and y = 355. There the reduced cost
+  // of y is -2.7e6. What the certificate of the node LP kernel charges for it
+  // kept the bound of each node 0.005 below the optimum. So no node closed, and
+  // the search went through the solutions of the last row, which cost nothing
+  const std::vector<double> w = {677, 158, 244, 945, 310, 593, 178,
+                                 117, 39,  184, 734, 634, 995, 764};
+  const HighsInt num_z = static_cast<HighsInt>(w.size());
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.addVar(0, 1);
+  h.addVar(-2, 1);
+  h.addVar(0, 1);
+  h.addVar(0, 355);
+  const std::vector<double> cost = {8, -3, 3, 6};
+  for (HighsInt col = 0; col < 4; col++) h.changeColCost(col, cost[col]);
+  std::vector<HighsInt> z(num_z);
+  for (HighsInt j = 0; j < num_z; j++) {
+    z[j] = 4 + j;
+    h.addVar(0, 1);
+  }
+  for (HighsInt col = 0; col < 4 + num_z; col++)
+    if (col != 2 && col != 3)
+      h.changeColIntegrality(col, HighsVarType::kInteger);
+  const std::vector<HighsInt> a_x_y = {0, 2, 3};
+  const std::vector<HighsInt> b_x_y = {1, 2, 3};
+  const std::vector<double> row0 = {3, 0.1, 90000};
+  const std::vector<double> row1 = {-58000, 40900000};
+  const std::vector<double> row2 = {4, 600, 62000};
+  h.addRow(31950000.1, 31950000.1, 3, a_x_y.data(), row0.data());
+  h.addRow(14519441998.6, kHighsInf, 2, a_x_y.data() + 1, row1.data());
+  h.addRow(22010592, kHighsInf, 3, b_x_y.data(), row2.data());
+  h.addRow(3000, 3000, num_z, z.data(), w.data());
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (const bool kernel : {true, false}) {
+    h.setOptionValue("mip_node_lp_kernel", kernel);
+    for (HighsInt seed = 0; seed < 3; seed++) {
+      h.setOptionValue("random_seed", seed);
+      h.clearSolver();
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - 2130) < 0.1);
+      REQUIRE(h.getInfo().mip_node_count < 100);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
   // min 1e-4 x + 9.5e-7 y + 97 b,  100 x + y + z >= 1e8,  x + 100 y <= 2e10,
   // z <= 2e8 b,  x, y and z >= 0,  b binary

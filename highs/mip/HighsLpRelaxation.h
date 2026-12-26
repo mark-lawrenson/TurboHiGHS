@@ -238,10 +238,6 @@ class HighsLpRelaxation {
   void startNodeLpInverseRows(const std::vector<HighsInt>& vars);
   void nextNodeLpInverseRow(HVector& row_ep);
 
-  // What an objective of the last LP proves as a lower bound: the objective
-  // itself, or the bound of the certified duals if the kernel solved the LP
-  double certifiedBound(double lpobjective) const;
-
   // Makes integer columns of a point from the node LP kernel exact integers, if
   // the point can improve on the incumbent
   void roundNodeLpPoint(std::vector<double>& point, double obj) const;
@@ -318,6 +314,9 @@ class HighsLpRelaxation {
         lp->fixedNodeLpStart = true;
         lp->run();
         lp->fixedNodeLpStart = false;
+        // The node LP kernel can end at other duals than before
+        if (lp->nodeLpSolved)
+          lp->objective_bound = lp->computeObjectiveBound(lp->objective);
         // If desired, here is the place to clear the stored iterate
       } catch (...) {
         lp->restore_exception = std::current_exception();
@@ -679,12 +678,8 @@ class HighsLpRelaxation {
 
   double getObjective() const { return objective; }
 
-  // What the last LP gives as a lower bound, if it is dual feasible. After
-  // strong branching the LP is solved again, and the node LP kernel then has
-  // another bound, that of the new duals
-  double getObjectiveBound() const {
-    return nodeLpSolved ? certifiedBound(objective) : objective_bound;
-  }
+  // What the last LP gives as a lower bound, if it is dual feasible
+  double getObjectiveBound() const { return objective_bound; }
 
   void setIterationLimit(HighsInt limit = kHighsIInf) {
     lpsolver.setOptionValue("simplex_iteration_limit", limit);
