@@ -2755,6 +2755,149 @@ class HighsNodeLp {
     }
     nt = (int)nz;
   }
+  // The first part of the ratio test. The candidates have an alpha above Ta and
+  // a dual value that goes towards zero, both in the direction of mv. Puts
+  // those that the step may pass into cand, group by group: all within the
+  // largest step that keeps the dual values of the ones that are left above
+  // -dtol. Group g begins at grpv[g]. Takes groups until left is negative,
+  // which each candidate lowers by alpha times its range, and returns their
+  // number. If left is infinite, it is NaN after a candidate without a bound:
+  // that one can't be passed either
+  int groups(const double sg, const double Ta, double& left) {
+    double *a = ca.data(), *dj = cd.data();
+    int *var = cj.data(), *grp = grpv.data(), *hit = at.data();
+    Cand* C = cand.data();
+    grp[0] = 0;
+    if (fewTaken && firstGroup(sg, Ta, left)) {  // the same, but faster
+      fewTaken = grp[1] <= nt / 16;
+      return grp[1] > 0;
+    }
+    double slope = left;
+    int cn = 0, ng = 0;
+
+    // The candidates. The sign of alpha is as good as random, so that no
+    // branch depends on it
+    const double dir[4] = {-1, 0, 1, 1}, dirsg[4] = {-sg, 0, sg, sg};
+    int64_t nc = 0;
+    for (int64_t k = 0, z_ = nt; k < z_; k++) {
+      const int j = tj[k];
+      const int64_t mj = mv[j];
+      double al = ta[k] * dirsg[mj + 1], dual = d[j] * dir[mj + 1];
+      if (mj == 2) {
+        al = std::fabs(al);
+        dual = 0;
+      }
+      a[nc] = al;
+      dj[nc] = dual;
+      var[nc] = j;
+      nc += al > Ta;
+    }
+    int from = 0;  // hit[from..cn): where the last group was
+    for (int pass = 0; cn < nc && slope >= 0; pass++) {
+      double step = INF;
+      int kn = -1, num = cn;
+      for (int k = from; k < nc; k++) {
+        if (!(dj[k] <= step * a[k])) continue;
+        hit[num++] = k;  // the step only shrinks: all within it are here
+        const double rel = dj[k] + dtol;
+        if (rel < step * a[k]) {
+          step = rel / a[k];
+          kn = k;
+        }
+      }
+      if (kn < 0) break;
+      auto take = [&](int k) {
+        const int j = var[k];
+        C[cn] = {a[k], dj[k], up[j] - lo[j], j};
+        slope -= C[cn].range * C[cn].a;
+        hit[cn++] = k;
+        a[k] = NAN;  // no scan finds it again
+      };
+      if (pass == 0) {
+        for (int i = 0; i < num; i++)
+          if (dj[hit[i]] <= step * a[hit[i]]) take(hit[i]);
+      } else {
+        // The entries in front move to the places of the last group, as if
+        // swapped with it: their order decides ties. The one that set the
+        // step is taken even if rounding leaves it outside
+        for (; from < cn; from++) {
+          const int k = hit[from];
+          a[k] = a[from];
+          dj[k] = dj[from];
+          var[k] = var[from];
+          if (kn == from) kn = k;
+        }
+        for (int k = from; k < nc; k++)
+          if (dj[k] <= step * a[k] || k == kn) take(k);
+      }
+      if (cn > from) grp[++ng] = cn;
+    }
+    fewTaken = ng < 2 && cn <= nt / 16;
+    left = slope;
+    return ng;
+  }
+  // Most ratio tests end in the first group and take few candidates of many.
+  // The step only shrinks, so that few are within it when this scan meets them,
+  // and the others need no place in a list. If another group may follow, this
+  // returns false and leaves slope as it was. A test that takes many candidates
+  // or groups is slower this way: the next one then goes without this scan
+  bool fewTaken = true;
+  bool firstGroup(const double sg, const double Ta, double& slope) {
+    // A fixed variable is no candidate. A free one is at an alpha of any sign,
+    // with a dual value of zero
+    const double dir[4] = {-1, NAN, 1, 0};
+    double *a = ca.data(), *dj = cd.data();
+    int* var = cj.data();
+    int nc = 0;
+    // Not infinite, so that a product with zero is zero
+    double step = std::numeric_limits<double>::max();
+    auto meet = [&](int k) {
+      const int j = tj[k], mj = mv[j];
+      const double al = mj == 2 ? std::fabs(ta[k]) : ta[k] * dir[mj + 1] * sg,
+                   dual = d[j] * dir[mj + 1];
+      if (!(al > Ta) || !(dual <= step * al)) return;
+      a[nc] = al;
+      dj[nc] = dual;
+      var[nc++] = j;
+      const double rel = dual + dtol;
+      if (rel < step * al) step = rel / al;
+    };
+    int k = 0;
+#if defined(__SSE2__)
+    const int8_t* move = mv.data();
+    const int* col = tj.data();
+    const double *row = ta.data(), *dual = d.data(), *to = dir + 1;
+    __m128d limit = _mm_set1_pd(step * sg);
+    for (const int z_ = nt - 1; k < z_; k += 2) {
+      const int j0 = col[k], j1 = col[k + 1];
+      const __m128d side =
+                        _mm_loadh_pd(_mm_load_sd(to + move[j0]), to + move[j1]),
+                    dv = _mm_loadh_pd(_mm_load_sd(dual + j0), dual + j1),
+                    al = _mm_mul_pd(_mm_loadu_pd(row + k), side);
+      // true wherever meet() keeps one, and at a free variable: 0 <= 0
+      if (_mm_movemask_pd(
+              _mm_cmple_pd(_mm_mul_pd(dv, side), _mm_mul_pd(al, limit)))) {
+        meet(k);
+        meet(k + 1);
+        limit = _mm_set1_pd(step * sg);
+      }
+    }
+#endif
+    for (; k < nt; k++) meet(k);
+    double rest = slope;
+    int cn = 0;
+    for (k = 0; k < nc; k++)
+      if (dj[k] <= step * a[k]) {
+        const int j = var[k];
+        cand[cn] = {a[k], dj[k], up[j] - lo[j], j};
+        rest -= cand[cn].range * cand[cn].a;
+        cn++;
+      }
+    if (nc > 0 && !(rest < 0)) return false;
+    slope = rest;
+    grpv[1] = cn;
+    return true;
+  }
   // Where step() finds its numbers: at the places 0, 1, ..., or at those in a
   // list. where() gives zero where the column is zero, so that nothing changes
   // there, not even the sign of a zero
@@ -3147,75 +3290,12 @@ class HighsNodeLp {
                    sg = below ? -1.0 : 1.0;
       price();
 
-      // The candidates: alpha and dual value, both in the direction of mv. The
-      // sign of alpha is as good as random, so that no branch depends on it
       const double Ta = nup < 10 ? 1e-9 : nup < 20 ? 3e-8 : 1e-6;
-      const double dir[4] = {-1, 0, 1, 1}, dirsg[4] = {-sg, 0, sg, sg};
-      double *a = ca.data(), *dj = cd.data();
-      int* var = cj.data();
-      int64_t nc = 0;
-      for (int64_t k = 0, z_ = nt; k < z_; k++) {
-        const int j = tj[k];
-        const int64_t mj = mv[j];
-        double al = ta[k] * dirsg[mj + 1], dual = d[j] * dir[mj + 1];
-        if (mj == 2) {
-          al = std::fabs(al);
-          dual = 0;
-        }
-        a[nc] = al;
-        dj[nc] = dual;
-        var[nc] = j;
-        nc += al > Ta;
-      }
-      // Group by group, those within the largest step that keeps the dual
-      // values of all that are left above -dtol. If delta is infinite, slope is
-      // NaN after a candidate without a bound: that one can't be passed either
-      Cand* C = cand.data();
-      int *grp = grpv.data(), *hit = at.data();
       double slope = std::fabs(delta);
-      int cn = 0, ng = 0, from = 0;  // hit[from..cn): where the last group was
-      grp[0] = 0;                    // a step can pass any number of groups
-      for (int pass = 0; cn < nc && slope >= 0; pass++) {
-        double step = INF;
-        int kn = -1, num = cn;
-        for (int k = from; k < nc; k++) {
-          if (!(dj[k] <= step * a[k])) continue;
-          hit[num++] = k;  // the step only shrinks: all within it are here
-          const double rel = dj[k] + dtol;
-          if (rel < step * a[k]) {
-            step = rel / a[k];
-            kn = k;
-          }
-        }
-        if (kn < 0) break;
-        auto take = [&](int k) {
-          const int j = var[k];
-          C[cn] = {a[k], dj[k], up[j] - lo[j], j};
-          slope -= C[cn].range * C[cn].a;
-          hit[cn++] = k;
-          a[k] = NAN;  // no scan finds it again
-        };
-        if (pass == 0) {
-          for (int i = 0; i < num; i++)
-            if (dj[hit[i]] <= step * a[hit[i]]) take(hit[i]);
-        } else {
-          // The entries in front move to the places of the last group, as if
-          // swapped with it: their order decides ties. The one that set the
-          // step is taken even if rounding leaves it outside
-          for (; from < cn; from++) {
-            const int k = hit[from];
-            a[k] = a[from];
-            dj[k] = dj[from];
-            var[k] = var[from];
-            if (kn == from) kn = k;
-          }
-          for (int k = from; k < nc; k++)
-            if (dj[k] <= step * a[k] || k == kn) take(k);
-        }
-        if (cn > from) grp[++ng] = cn;
-      }
-
-      if (nc == 0 || slope > ptb[r]) {
+      const int ng = groups(sg, Ta, slope), cn = grpv[ng];
+      const Cand* C = cand.data();
+      const int* grp = grpv.data();
+      if (cn == 0 || slope > ptb[r]) {
         double room = 0;
         for (int k = 0; k < nt; k++) {
           const int j = tj[k];

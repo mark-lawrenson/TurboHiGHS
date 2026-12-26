@@ -15201,6 +15201,118 @@ TEST_CASE("node-lp-step-same-bits", "[highs_test_mip_solver]") {
   REQUIRE(num_tail > 1000);
 }
 
+TEST_CASE("node-lp-ratio-test-groups", "[highs_test_mip_solver]") {
+  // The ratio test of the node LP kernel moves its candidates lazily, and lists
+  // only a few if it can. The search path stays the same only if the groups and
+  // their order, which decides ties, are those of lists with plain swaps
+  typedef nodelp::HighsNodeLp Kernel;
+  struct Candidate {
+    double alpha, dual;
+    int var;
+  };
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  HighsInt num_taken = 0;
+  HighsInt num_later = 0;  // groups after the first
+  HighsInt num_all = 0;    // tests that take every candidate
+  for (int trial = 0; trial < 30000; trial++) {
+    const int num_var = 1 + below(trial % 2 ? 6 : 40);
+    Kernel kernel;
+    kernel.load(0, num_var, {0}, {}, {}, {}, {}, {},
+                std::vector<double>(num_var, 0.0),
+                std::vector<double>(num_var, 0.0), 0.0);
+    // Few values, so that there are many ties, or any
+    const bool few = below(2) > 0;
+    auto size = [&]() {
+      return few ? 0.1 * (1 + below(7)) : std::ldexp(1.0 + random() % 1000, -9);
+    };
+    std::vector<int> order(num_var);
+    for (int j = 0; j < num_var; j++) order[j] = j;
+    std::shuffle(order.begin(), order.end(), random);
+    const bool degenerate = below(4) == 0;
+    const bool boxed = below(3) > 0;
+    // Next to a large dual value the tolerance is a rounding error, and the
+    // candidate that sets the step can end outside it
+    const double large = below(2) ? 1 : 1e12;
+    kernel.nt = below(num_var + 1);
+    for (int k = 0; k < num_var; k++) {
+      const int j = order[k];
+      kernel.tj[k] = j;
+      kernel.ta[k] = (below(2) ? 1 : -1) * size();
+      if (below(8) == 0) kernel.ta[k] *= 1e-9;
+      const int move = below(12) == 0  ? 2
+                       : below(8) == 0 ? 0
+                                       : below(2) * 2 - 1;
+      kernel.mv[j] = static_cast<int8_t>(move);
+      // A dual value can have the wrong sign by less than the tolerance
+      const int choice = below(degenerate ? 2 : 8);
+      const double dual = choice == 0   ? 0.0
+                          : choice == 1 ? -1e-8 * below(10)
+                                        : large * size();
+      kernel.d[j] =
+          move == 2 ? 1e-9 * (below(3) - 1) : (move == 0 ? 1 : move) * dual;
+      const bool box = move != 2 && (boxed || below(4) == 0);
+      kernel.lo[j] = move == 2 || (!box && move < 0) ? -kHighsInf : 0.0;
+      kernel.up[j] = move == 0 ? 0.0 : box || move < 0 ? size() : kHighsInf;
+    }
+    const double sg = below(2) ? 1 : -1;
+    const double least = below(2) ? 1e-9 : 1e-6;
+    const double delta = below(12) * size();
+
+    std::vector<Candidate> all;
+    for (int k = 0; k < kernel.nt; k++) {
+      const int j = kernel.tj[k], move = kernel.mv[j];
+      const Candidate c = {
+          move == 2 ? std::fabs(kernel.ta[k]) : kernel.ta[k] * sg * move,
+          move == 2 ? 0.0 : kernel.d[j] * move, j};
+      if (c.alpha > least) all.push_back(c);
+    }
+    std::vector<int> begin(1, 0);
+    double left = delta;
+    size_t num = 0;
+    for (bool first = true; num < all.size() && !(left < 0); first = false) {
+      double step = kHighsInf;
+      size_t at = 0;
+      for (size_t k = num; k < all.size(); k++)
+        if (all[k].dual + kernel.dtol < step * all[k].alpha) {
+          step = (all[k].dual + kernel.dtol) / all[k].alpha;
+          at = k;
+        }
+      const size_t num0 = num;
+      for (size_t k = num; k < all.size(); k++) {
+        if (!(all[k].dual <= step * all[k].alpha) && (first || k != at))
+          continue;
+        left -= (kernel.up[all[k].var] - kernel.lo[all[k].var]) * all[k].alpha;
+        std::swap(all[k], all[num++]);
+      }
+      if (num > num0) begin.push_back(static_cast<int>(num));
+    }
+
+    int num_group = 0;
+    for (const bool shortcut : {false, true}) {
+      kernel.fewTaken = shortcut;
+      double slope = delta;
+      num_group = kernel.groups(sg, least, slope);
+      REQUIRE(std::vector<int>(kernel.grpv.begin(),
+                               kernel.grpv.begin() + num_group + 1) == begin);
+      REQUIRE(slope == left);
+      for (size_t k = 0; k < num; k++) {
+        REQUIRE(kernel.cand[k].j == all[k].var);
+        REQUIRE(kernel.cand[k].a == all[k].alpha);
+        REQUIRE(kernel.cand[k].dj == all[k].dual);
+        REQUIRE(kernel.cand[k].range ==
+                kernel.up[all[k].var] - kernel.lo[all[k].var]);
+      }
+    }
+    num_taken += static_cast<HighsInt>(num);
+    num_later += num_group > 1;
+    num_all += num > 0 && num == all.size();
+  }
+  REQUIRE(num_taken > 20000);
+  REQUIRE(num_later > 1000);
+  REQUIRE(num_all > 1000);
+}
+
 TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
   // a fixed-charge network of five node pairs a, b. a column x runs from b to a
   // with coefficient 1 at a and -0.9999999991 at b, and has a bound of 1e9.
