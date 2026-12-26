@@ -6,7 +6,6 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <climits>
 #include <cmath>
@@ -62,6 +61,14 @@ struct Var {
   std::vector<IdxCoeff> coeffs;
 };
 
+// The violation of a constraint of the given sense by an LHS value
+template <RowType sense>
+double violation(double lhs, double rhs) {
+  return sense == RowType::Equal ? fabs(lhs - rhs)
+         : sense == RowType::Lte ? std::max(0., lhs - rhs)
+                                 : std::max(0., rhs - lhs);
+}
+
 struct Constraint {
   RowType sense;
   double rhs;
@@ -73,13 +80,26 @@ struct Constraint {
   // Computes the constraint's contribution to the feasibility score:
   // If the constraint is satisfied by the given LHS value, returns 0.
   // If the constraint is violated by the given LHS value, returns -|lhs-rhs|.
-  double score(double lhs) {
+  double score(double lhs) const {
     if (sense == RowType::Equal)
-      return -fabs(lhs - rhs);
+      return -violation<RowType::Equal>(lhs, rhs);
     else if (sense == RowType::Lte)
-      return -(std::max(0., lhs - rhs));
+      return -violation<RowType::Lte>(lhs, rhs);
     else
-      return -(std::max(0., rhs - lhs));
+      return -violation<RowType::Gte>(lhs, rhs);
+  }
+
+  // score(newLhs) - score(oldLhs), with one look at the sense
+  double scoreChange(double oldLhs, double newLhs) const {
+    if (sense == RowType::Equal)
+      return violation<RowType::Equal>(oldLhs, rhs) -
+             violation<RowType::Equal>(newLhs, rhs);
+    else if (sense == RowType::Lte)
+      return violation<RowType::Lte>(oldLhs, rhs) -
+             violation<RowType::Lte>(newLhs, rhs);
+    else
+      return violation<RowType::Gte>(oldLhs, rhs) -
+             violation<RowType::Gte>(newLhs, rhs);
   }
 };
 
@@ -102,9 +122,6 @@ struct LhsModification {
   uint32_t constraintIdx;
   double oldLhs;
   double newLhs;
-  // The constraint's score at oldLhs and newLhs.
-  double oldScore;
-  double newScore;
 };
 
 // Stores the MIP problem, an incumbent assignment, and the set of constraints
@@ -252,41 +269,35 @@ class Problem {
     // newValue);
 
     // Update the LHSs of all involved constraints.
-    for (auto& cstrCoeff : vars[varIdx].coeffs) {
-      double oldLhs = constraints[cstrCoeff.idx].incumbentLhs;
-      double newLhs = oldLhs + cstrCoeff.coeff * delta;
-      constraints[cstrCoeff.idx].incumbentLhs = newLhs;
-      double newCost = constraints[cstrCoeff.idx].score(newLhs);
+    for (const auto& cstrCoeff : vars[varIdx].coeffs) {
+      Constraint& constraint = constraints[cstrCoeff.idx];
+      const double oldLhs = constraint.incumbentLhs;
+      const double newLhs = oldLhs + cstrCoeff.coeff * delta;
+      constraint.incumbentLhs = newLhs;
 
       // Add/remove from the violatedConstraints list.
-      if (newCost < -violationTolerance &&
-          constraints[cstrCoeff.idx].violatedIdx == -1) {
-        // Became violated.
-        constraints[cstrCoeff.idx].violatedIdx = violatedConstraints.size();
-        violatedConstraints.push_back(cstrCoeff.idx);
-      }
-      if (newCost >= -violationTolerance &&
-          constraints[cstrCoeff.idx].violatedIdx != -1) {
-        // Became satisfied.
-        auto lastViolatedIdx = violatedConstraints.size() - 1;
-        auto lastConstraintIdx = violatedConstraints[lastViolatedIdx];
-        auto thisViolatedIdx = constraints[cstrCoeff.idx].violatedIdx;
-        std::swap(violatedConstraints[thisViolatedIdx],
-                  violatedConstraints[lastViolatedIdx]);
-        constraints[lastConstraintIdx].violatedIdx = thisViolatedIdx;
-        constraints[cstrCoeff.idx].violatedIdx = -1;
-        violatedConstraints.pop_back();
+      const bool isViolated = constraint.score(newLhs) < -violationTolerance;
+      if (isViolated != (constraint.violatedIdx != -1)) {
+        if (isViolated) {
+          // Became violated.
+          constraint.violatedIdx = violatedConstraints.size();
+          violatedConstraints.push_back(cstrCoeff.idx);
+        } else {
+          // Became satisfied.
+          auto lastViolatedIdx = violatedConstraints.size() - 1;
+          auto lastConstraintIdx = violatedConstraints[lastViolatedIdx];
+          auto thisViolatedIdx = constraint.violatedIdx;
+          std::swap(violatedConstraints[thisViolatedIdx],
+                    violatedConstraints[lastViolatedIdx]);
+          constraints[lastConstraintIdx].violatedIdx = thisViolatedIdx;
+          constraint.violatedIdx = -1;
+          violatedConstraints.pop_back();
+        }
       }
 
       // Now, report the changes in LHS for other variables.
-      dt += constraints[cstrCoeff.idx].coeffs.size();
-      LhsModification m;
-      m.constraintIdx = cstrCoeff.idx;
-      m.oldLhs = oldLhs;
-      m.newLhs = newLhs;
-      m.oldScore = constraints[cstrCoeff.idx].score(oldLhs);
-      m.newScore = newCost;
-      f(m);
+      dt += constraint.coeffs.size();
+      f(LhsModification{cstrCoeff.idx, oldLhs, newLhs});
     }
 
     return dt;
@@ -302,96 +313,98 @@ class JumpMove {
 
  public:
   JumpMove(double equalityTolerance) : equalityTolerance(equalityTolerance) {}
-  void init(Problem& problem) { moves.resize(problem.vars.size()); }
+  void init(const Problem& problem) {
+    moves.resize(problem.vars.size());
+    // Two shifts for each row of a variable, and its bounds
+    size_t maxNumCoeffs = 0;
+    for (const auto& var : problem.vars)
+      maxNumCoeffs = std::max(maxNumCoeffs, var.coeffs.size());
+    bestShiftBuffer.resize(2 * maxNumCoeffs + 2);
+  }
+
+  Move* data() { return moves.data(); }
 
   template <typename F>
   void forEachVarMove(int32_t varIdx, F f) {
     f(moves[varIdx]);
   }
 
-  void updateValue(Problem& problem, uint32_t varIdx) {
-    bestShiftBuffer.clear();
-    auto varIncumbentValue = problem.incumbentAssignment[varIdx];
-    double lower = problem.vars[varIdx].lb;
-    double upper = problem.vars[varIdx].ub;
-    double currentValue = lower;  // can be -inf!
+  void updateValue(const Problem& problem, uint32_t varIdx) {
+    const Var& var = problem.vars[varIdx];
+    const double varIncumbentValue = problem.incumbentAssignment[varIdx];
+    const double lower = var.lb;  // can be -inf!
+    const double upper = var.ub;
+    const bool isInteger = var.vartype == VarType::Integer;
 
+    // The slope of the weighted violation at the lower bound
     double currentSlope = 0.0;
 
-    // printf(" updatevalue lb %g ub %g numcells %d\n",
-    //        lower,
-    //        upper, problem.vars[varIdx].coeffs.size());
+    // Every shift added for a row is strictly between the bounds, so the bounds
+    // are the first and the last entry, and only the shifts need sorting
+    std::pair<double, double>* const begin = bestShiftBuffer.data();
+    std::pair<double, double>* end = begin;
+    if (std::isfinite(lower)) *end++ = {lower, 0.0};
+    std::pair<double, double>* const firstShift = end;
 
-    for (auto& cell : problem.vars[varIdx].coeffs) {
-      auto& constraint = problem.constraints[cell.idx];
+    for (const auto& cell : var.coeffs) {
+      const Constraint& constraint = problem.constraints[cell.idx];
+      const double weight = constraint.weight;
+      // The value of the variable at which the constraint holds with equality
+      const double residualIncumbent =
+          constraint.incumbentLhs - cell.coeff * varIncumbentValue;
+      const double shift =
+          (1.0 / cell.coeff) * (constraint.rhs - residualIncumbent);
 
-      const double inf = std::numeric_limits<double>::infinity();
-      std::array<std::pair<double, double>, 2> constraintBounds;
-      size_t numConstraintBounds = 0;
-      if (constraint.sense != RowType::Gte)
-        constraintBounds[numConstraintBounds++] = {-inf, constraint.rhs};
-      if (constraint.sense != RowType::Lte)
-        constraintBounds[numConstraintBounds++] = {constraint.rhs, inf};
-
-      for (size_t b = 0; b < numConstraintBounds; ++b) {
-        const auto& bound = constraintBounds[b];
-        double residualIncumbent =
-            constraint.incumbentLhs - cell.coeff * varIncumbentValue;
-
-        double boundForValidLower, boundForValidUpper;
-        if (cell.coeff < 0.) {
-          boundForValidLower = bound.second;
-          boundForValidUpper = bound.first;
-        } else {
-          boundForValidLower = bound.first;
-          boundForValidUpper = bound.second;
+      // The constraint is violated below the shift
+      auto validFrom = [&]() {
+        const double value =
+            isInteger ? std::ceil(shift - equalityTolerance) : shift;
+        if (value > lower) {
+          currentSlope -= weight;
+          if (value < upper) *end++ = {value, weight};
         }
-        std::pair<double, double> validRange = {
-            ((1.0 / cell.coeff) * (boundForValidLower - residualIncumbent)),
-            ((1.0 / cell.coeff) * (boundForValidUpper - residualIncumbent)),
-        };
+      };
+      // The constraint is violated above the shift
+      auto validUpTo = [&]() {
+        const double value =
+            isInteger ? std::floor(shift + equalityTolerance) : shift;
+        if (value <= lower)
+          currentSlope += weight;
+        else if (value < upper)
+          *end++ = {value, weight};
+      };
 
-        if (problem.vars[varIdx].vartype == VarType::Integer)
-          validRange = {
-              std::ceil(validRange.first - equalityTolerance),
-              std::floor(validRange.second + equalityTolerance),
-          };
-
-        if (validRange.first > currentValue) {
-          currentSlope -= constraint.weight;
-          if (validRange.first < upper)
-            bestShiftBuffer.emplace_back(validRange.first, constraint.weight);
-        }
-
-        if (validRange.second <= currentValue) {
-          currentSlope += constraint.weight;
-        } else if (validRange.second < upper)
-          bestShiftBuffer.emplace_back(validRange.second, constraint.weight);
+      const bool isNegative = cell.coeff < 0.;
+      if (constraint.sense != RowType::Gte) {
+        if (isNegative)
+          validFrom();
+        else
+          validUpTo();
+      }
+      if (constraint.sense != RowType::Lte) {
+        if (isNegative)
+          validUpTo();
+        else
+          validFrom();
       }
     }
 
-    if (std::isfinite(lower)) {
-      bestShiftBuffer.emplace_back(lower, 0);
-    }
-    if (std::isfinite(upper)) {
-      bestShiftBuffer.emplace_back(upper, 0);
-    }
-    std::sort(bestShiftBuffer.begin(), bestShiftBuffer.end());
+    if (end - firstShift > 1) std::sort(firstShift, end);
+    if (std::isfinite(upper)) *end++ = {upper, 0.0};
 
     // We only care about relative scores, so can pick an arbitrary start level
     double currentScore = 0.0;
-    currentValue =
-        bestShiftBuffer.empty() ? varIncumbentValue : bestShiftBuffer[0].first;
+    double currentValue = begin == end ? varIncumbentValue : begin->first;
 
     double bestScore = currentScore;
     double bestValue = currentValue;
 
     // printf("evaluating best shift buffer size %d \n",
-    // bestShiftBuffer.size());
-    for (auto& item : bestShiftBuffer) {
-      currentScore += (item.first - currentValue) * currentSlope;
-      currentSlope += item.second;
-      currentValue = item.first;
+    // end - begin);
+    for (const auto* item = begin; item != end; ++item) {
+      currentScore += (item->first - currentValue) * currentSlope;
+      currentSlope += item->second;
+      currentValue = item->first;
 
       // printf("bestshift cscore %g cslope %g cval %g bestval %g bestscore
       // %g\n", currentScore,currentSlope, currentValue, bestScore, bestValue
@@ -631,8 +644,9 @@ class FeasibilityJumpSolver {
   }
 
   void updateWeights() {
-    highsLogDev(logOptions, HighsLogType::kVerbose,
-                FJ_LOG_PREFIX "Reached a local minimum.\n");
+    if (*logOptions.log_dev_level)
+      highsLogDev(logOptions, HighsLogType::kVerbose,
+                  FJ_LOG_PREFIX "Reached a local minimum.\n");
     nBumps += 1;
     bool rescaleAllWeights = false;
     size_t dt = 0;
@@ -656,16 +670,15 @@ class FeasibilityJumpSolver {
         if (constraint.weight > 1.0e20) rescaleAllWeights = true;
 
         dt += constraint.coeffs.size();
-        for (auto& cell : constraint.coeffs) {
+        const double oldScore = constraint.score(constraint.incumbentLhs);
+        const double* const incumbent = problem.incumbentAssignment.data();
+        for (const auto& cell : constraint.coeffs) {
           forEachMove(cell.idx, [&](Move& move) {
-            double candidateLhs =
+            const double candidateLhs =
                 constraint.incumbentLhs +
-                cell.coeff *
-                    (move.value - problem.incumbentAssignment[cell.idx]);
-            double diff = weightUpdateIncrement *
-                          (constraint.score(candidateLhs) -
-                           constraint.score(constraint.incumbentLhs));
-            move.score += diff;
+                cell.coeff * (move.value - incumbent[cell.idx]);
+            move.score += weightUpdateIncrement *
+                          (constraint.score(candidateLhs) - oldScore);
           });
 
           updateGoodMoves(cell.idx);
@@ -730,26 +743,24 @@ class FeasibilityJumpSolver {
     const double rhs = constraint.rhs;
     const double oldLhs = mod.oldLhs;
     const double newLhs = mod.newLhs;
-    // the constraint's violation, which is its score with the other sign
-    const double oldViolation = -mod.oldScore;
-    const double newViolation = -mod.newScore;
-    auto violation = [rhs](double lhs) {
-      return sense == RowType::Equal ? fabs(lhs - rhs)
-             : sense == RowType::Lte ? std::max(0., lhs - rhs)
-                                     : std::max(0., rhs - lhs);
-    };
+    const double oldViolation = violation<sense>(oldLhs, rhs);
+    const double newViolation = violation<sense>(newLhs, rhs);
+    Move* const moves = jumpMove.data();
+    const double* const incumbent = problem.incumbentAssignment.data();
+    const int32_t* const goodIdx = goodVarsSetIdx.data();
     for (const auto& cell : constraint.coeffs) {
       if (cell.idx == varIdx) continue;
-      const double incumbent = problem.incumbentAssignment[cell.idx];
-      forEachMove(cell.idx, [&](Move& move) {
-        const double shift = cell.coeff * (move.value - incumbent);
-        const double oldTerm =
-            weight * (oldViolation - violation(oldLhs + shift));
-        const double newTerm =
-            weight * (newViolation - violation(newLhs + shift));
-        move.score += newTerm - oldTerm;
-      });
-      updateGoodMoves(cell.idx);
+      Move& move = moves[cell.idx];
+      const double shift = cell.coeff * (move.value - incumbent[cell.idx]);
+      const double oldTerm =
+          weight * (oldViolation - violation<sense>(oldLhs + shift, rhs));
+      const double newTerm =
+          weight * (newViolation - violation<sense>(newLhs + shift, rhs));
+      move.score += newTerm - oldTerm;
+      if (move.score > 0.) {
+        if (goodIdx[cell.idx] == -1) updateGoodMoves(cell.idx);
+      } else if (goodIdx[cell.idx] != -1)
+        updateGoodMoves(cell.idx);
     }
   }
 
@@ -792,14 +803,13 @@ class FeasibilityJumpSolver {
       move.score -= objectiveWeight * problem.vars[varIdx].objectiveCoeff *
                     (move.value - problem.incumbentAssignment[varIdx]);
 
-      for (auto& cell : problem.vars[varIdx].coeffs) {
-        auto& constraint = problem.constraints[cell.idx];
-        auto candidateLhs =
-            constraint.incumbentLhs +
-            cell.coeff * (move.value - problem.incumbentAssignment[varIdx]);
+      const double delta = move.value - problem.incumbentAssignment[varIdx];
+      for (const auto& cell : problem.vars[varIdx].coeffs) {
+        const Constraint& constraint = problem.constraints[cell.idx];
         move.score +=
-            constraint.weight * (constraint.score(candidateLhs) -
-                                 constraint.score(constraint.incumbentLhs));
+            constraint.weight * constraint.scoreChange(constraint.incumbentLhs,
+                                                       constraint.incumbentLhs +
+                                                           cell.coeff * delta);
       }
     });
 
