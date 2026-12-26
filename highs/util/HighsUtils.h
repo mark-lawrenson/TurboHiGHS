@@ -335,4 +335,20 @@ inline HighsInt wordIsFiniteDouble(const std::string& word, double& value) {
   }
   return kDoubleStatusIllegal;
 }
+
+// Whether the number in word is no integer although value, the double nearest
+// to it, is one. It is an integer if its last nonzero digit does not come after
+// the decimal point
+inline bool isRoundedInteger(const std::string& word, const double value) {
+  if (value != std::floor(value)) return false;
+  const size_t end = std::min(word.find_first_of("eEdD"), word.size());
+  const size_t last = word.substr(0, end).find_last_of("123456789");
+  if (last == std::string::npos) return false;
+  const size_t point = std::min(word.find('.'), end);
+  const long exponent =
+      end < word.size() ? strtol(word.c_str() + end + 1, nullptr, 10) : 0;
+  const long digits_after =
+      static_cast<long>(last) - static_cast<long>(point) + (last < point);
+  return digits_after > exponent;
+}
 #endif  // UTIL_HIGHSUTILS_H_

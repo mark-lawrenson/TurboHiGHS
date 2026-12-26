@@ -1749,13 +1749,14 @@ double HighsDomain::rowRoundingError(HighsInt row, bool minActivity) const {
   return (kRowRoundingError + error.coef) * sum + error.side;
 }
 
+// Propagation asks this for many terms, and a cast is cheaper than a call of
+// round. From 2^53 on, a double can stand for another integer
+static bool isInteger(double x) {
+  return std::fabs(x) < 9007199254740992.0 &&
+         x == static_cast<double>(static_cast<int64_t>(x));
+}
+
 double HighsDomain::termError(double val, double bound, bool exactBound) {
-  // propagation asks this for many terms, and a cast is cheaper than a call of
-  // round. from 2^53 on, a double can stand for another integer
-  auto isInteger = [](double x) {
-    return std::fabs(x) < 9007199254740992.0 &&
-           x == static_cast<double>(static_cast<int64_t>(x));
-  };
   const double size = std::fabs(val * bound);
   return exactBound && isInteger(val) && isInteger(bound) ? 0.25 * size : size;
 }
@@ -1765,9 +1766,18 @@ HighsDomain::TermErrors HighsDomain::termErrors(const HighsInt* inds,
                                                 HighsInt len,
                                                 bool minActivity) const {
   TermErrors terms;
-  for (HighsInt i = 0; i != len; ++i)
+  for (HighsInt i = 0; i != len; ++i) {
     terms.add(i, activityTermError(inds[i], vals[i], minActivity));
+    terms.numFractional += !isIntegerTerm(inds[i], vals[i], minActivity);
+  }
   return terms;
+}
+
+bool HighsDomain::isIntegerTerm(HighsInt col, double val,
+                                bool minActivity) const {
+  return isInteger(val) &&
+         isInteger((val > 0) == minActivity ? col_lower_[col]
+                                            : col_upper_[col]);
 }
 
 double HighsDomain::activityTermError(HighsInt col, double val,
@@ -1784,8 +1794,8 @@ HighsDomain::RowError HighsDomain::rowError(HighsInt row) const {
 
 double HighsDomain::boundError(HighsInt col, double side,
                                const RowError& rowError, double terms,
-                               double val, double bound,
-                               bool isConflictCut) const {
+                               double val, double bound, bool isConflictCut,
+                               bool integerTerms) const {
   terms += termError(val, bound, true);
   double error = kRowRoundingError * (terms + termError(1.0, side, true)) +
                  rowError.coef * terms + rowError.side;
@@ -1798,9 +1808,17 @@ double HighsDomain::boundError(HighsInt col, double side,
   // only an error that is hardly more than that of storing the bound is left
   // out, so that rows of small integers give exact bounds. the terms of
   // continuous columns count in full, and that covers what was left out here
-  const double negligible = mipsolver->isColIntegral(col)
-                                ? feastol()
-                                : 1.5 * kHighsMacheps * std::fabs(bound);
+  double negligible = mipsolver->isColIntegral(col)
+                          ? feastol()
+                          : 1.5 * kHighsMacheps * std::fabs(bound);
+  // if all numbers are integers, the only error is that one of them may have
+  // been rounded when the file was read. if none was, such a bound is exact.
+  // otherwise s + k >= 4 with s <= 3 gives k a bound just below 1, and
+  // k <= 1e6 u then lets the integer column u stay at feastol
+  if (integerTerms && !mipsolver->model_->has_rounded_integer_ &&
+      rowError.coef == 0.0 && rowError.side == 0.0 && isInteger(val) &&
+      isInteger(side) && isInteger(bound))
+    negligible = std::max(negligible, 1e-12);
   return error <= negligible ? 0.0 : error;
 }
 
@@ -1859,8 +1877,11 @@ HighsInt HighsDomain::propagateRowUpper(
     if (terms.pos == -1) terms = termErrors(Rindex, Rvalue, Rlen, true);
     const double others =
         terms.without(i, activityTermError(Rindex[i], Rvalue[i], true));
+    const bool integerTerms =
+        terms.numFractional == !isIntegerTerm(Rindex[i], Rvalue[i], true);
     return boundError(Rindex[i], Rupper, rowError, others, Rvalue[i],
-                      static_cast<double>(boundVal), isConflictCut);
+                      static_cast<double>(boundVal), isConflictCut,
+                      integerTerms);
   };
   // because of a rounding error, a row can miss its side although each column
   // is at the bound that suits the row best. the bounds that follow from the
@@ -1946,8 +1967,10 @@ HighsInt HighsDomain::propagateRowLower(
     if (terms.pos == -1) terms = termErrors(Rindex, Rvalue, Rlen, false);
     const double others =
         terms.without(i, activityTermError(Rindex[i], Rvalue[i], false));
+    const bool integerTerms =
+        terms.numFractional == !isIntegerTerm(Rindex[i], Rvalue[i], false);
     return boundError(Rindex[i], Rlower, rowError, others, Rvalue[i],
-                      static_cast<double>(boundVal), false);
+                      static_cast<double>(boundVal), false, integerTerms);
   };
   // as in propagateRowUpper
   const bool fixColumns =

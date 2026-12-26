@@ -68,6 +68,8 @@ FilereaderRetcode FilereaderMps::readModelFromFile(const HighsOptions& options,
               hessian.index_, hessian.value_, lp.cost_row_location_,
               warning_issued, options.keep_n_rows);
   if (return_code == FilereaderRetcode::kOk) lp.ensureColwise();
+  // This parser does not look for numbers that it rounds to integers
+  lp.has_rounded_integer_ = true;
   // Comment on existence of names with spaces
   hasNamesWithSpaces(options.log_options, lp);
   warning_issued = options.mps_parser_type_free || warning_issued;

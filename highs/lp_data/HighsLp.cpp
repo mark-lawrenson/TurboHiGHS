@@ -232,6 +232,7 @@ void HighsLp::clear() {
   this->cost_row_location_ = -1;
   this->has_infinite_cost_ = false;
   this->fme_obj_col_ = -1;
+  this->has_rounded_integer_ = false;
   this->mods_.clear();
 }
 

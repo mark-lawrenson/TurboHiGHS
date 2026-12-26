@@ -327,6 +327,9 @@ class Lexer {
     return std::string(data(token), token.len);
   }
 
+  // As in HighsLp
+  bool hasRoundedInteger() const { return has_rounded_integer_; }
+
  private:
   // The byte at `pos`, or -1 at the end of the file
   int at(size_t pos) {
@@ -359,6 +362,7 @@ class Lexer {
   Token tokens_[kMaxLookahead];
   size_t first_token_ = 0;
   size_t num_tokens_ = 0;
+  bool has_rounded_integer_ = false;
 };
 
 // Read the file until it contains `pos`, discarding bytes that are no longer
@@ -494,7 +498,9 @@ void Lexer::lexNumber(Token& token) {
   }
   token.kind = TokenKind::kNumber;
   token.len = end - pos_;
-  token.value = std::strtod(text(token).c_str(), nullptr);
+  const std::string number = text(token);
+  token.value = std::strtod(number.c_str(), nullptr);
+  if (isRoundedInteger(number, token.value)) has_rounded_integer_ = true;
 }
 
 enum class Section {
@@ -995,6 +1001,9 @@ void Parser::addVariableTerm(HighsInt col, const Token& var, double coef,
             "repeated here", "the coefficients are summed");
       entry.repeated = true;
       entry.value += coef;
+      // The sum of two numbers can be rounded to an integer too
+      if (coef != std::floor(coef) && entry.value == std::floor(entry.value))
+        lp_.has_rounded_integer_ = true;
     }
   }
   const Token& next = lexer_.peek();
@@ -1248,6 +1257,7 @@ void Parser::finish(const HighsLogOptions& log_options) {
   for (const HighsInt col : binary_cols_)
     if (lp_.col_upper_[col] == kHighsInf) lp_.col_upper_[col] = 1;
   if (!has_integrality_) lp_.integrality_.clear();
+  if (lexer_.hasRoundedInteger()) lp_.has_rounded_integer_ = true;
 
   if (used_prefix_ && !prefix_ok_) {
     lp_.row_names_.clear();

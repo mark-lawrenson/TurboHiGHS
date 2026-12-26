@@ -59,6 +59,10 @@ class HighsLp {
   HighsInt cost_row_location_;
   bool has_infinite_cost_;
   HighsInt fme_obj_col_ = -1;
+  // Whether the file of the model has a number that is no integer but was
+  // rounded to one, as 1000.00000000000005 is. Otherwise the integers of the
+  // model are exact
+  bool has_rounded_integer_ = false;
   HighsLpMods mods_;
 
   bool operator==(const HighsLp& lp) const;

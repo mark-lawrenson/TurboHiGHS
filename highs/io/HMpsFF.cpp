@@ -127,8 +127,15 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
   // Set the objective name, creating one if necessary
   lp.objective_name_ = findModelObjectiveName(&lp, &hessian);
   lp.cost_row_location_ = cost_row_location;
+  lp.has_rounded_integer_ = has_rounded_integer_;
 
   return FreeFormatParserReturnCode::kSuccess;
+}
+
+HighsInt HMpsFF::readNumber(const std::string& word, double& value) {
+  const HighsInt status = wordIsFiniteDouble(word, value);
+  if (isRoundedInteger(word, value)) has_rounded_integer_ = true;
+  return status;
 }
 
 HighsInt HMpsFF::fillMatrix() {
@@ -925,7 +932,7 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
       }
     } else {
       double value;
-      HighsInt value_status = wordIsFiniteDouble(word, value);
+      HighsInt value_status = readNumber(word, value);
       if (value_status) {
         highsLogUser(
             log_options_, HighsLogType::kError,
@@ -1012,7 +1019,7 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
         continue;
       };
       double value;
-      HighsInt value_status = wordIsFiniteDouble(word, value);
+      HighsInt value_status = readNumber(word, value);
       if (value_status) {
         highsLogUser(
             log_options_, HighsLogType::kError,
@@ -1193,7 +1200,7 @@ HMpsFF::Parsekey HMpsFF::parseRhs(std::istream& file) {
       }
     } else {
       double value;
-      HighsInt value_status = wordIsFiniteDouble(word, value);
+      HighsInt value_status = readNumber(word, value);
       parseName(marker, rowidx, has_entry);
       if (has_entry) {
         num_ignored_duplicate_rhs++;
@@ -1260,7 +1267,7 @@ HMpsFF::Parsekey HMpsFF::parseRhs(std::istream& file) {
 
       parseName(marker, rowidx, has_entry);
       double value;
-      HighsInt value_status = wordIsFiniteDouble(word, value);
+      HighsInt value_status = readNumber(word, value);
       if (has_entry) {
         num_ignored_duplicate_rhs++;
         if (num_ignored_duplicate_rhs %
@@ -1519,7 +1526,7 @@ HMpsFF::Parsekey HMpsFF::parseBounds(std::istream& file) {
       return HMpsFF::Parsekey::kFail;
     }
     double value;
-    HighsInt value_status = wordIsFiniteDouble(word, value);
+    HighsInt value_status = readNumber(word, value);
     if (value_status == kDoubleStatusNan ||
         value_status == kDoubleStatusIllegal) {
       highsLogUser(log_options_, HighsLogType::kError,
@@ -1599,6 +1606,11 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
       assert(row_lower.at(rowidx) > (-kHighsInf));
       row_upper.at(rowidx) = row_lower.at(rowidx) + fabs(val);
     }
+    // The sum of two numbers can be rounded to an integer too
+    if (val != std::floor(val) &&
+        (row_lower.at(rowidx) == std::floor(row_lower.at(rowidx)) ||
+         row_upper.at(rowidx) == std::floor(row_upper.at(rowidx))))
+      has_rounded_integer_ = true;
     has_row_entry_[rowidx] = true;
   };
 
@@ -1672,7 +1684,7 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
         }
       } else {
         double value;
-        HighsInt value_status = wordIsFiniteDouble(word, value);
+        HighsInt value_status = readNumber(word, value);
         if (has_row_entry_[rowidx]) {
           num_ignored_duplicate_range++;
           if (num_ignored_duplicate_range %
@@ -1736,7 +1748,7 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
           }
         } else {
           double value;
-          HighsInt value_status = wordIsFiniteDouble(word, value);
+          HighsInt value_status = readNumber(word, value);
           if (has_row_entry_[rowidx]) {
             num_ignored_duplicate_range++;
             if (num_ignored_duplicate_range %
@@ -1905,7 +1917,7 @@ typename HMpsFF::Parsekey HMpsFF::parseQuadMatrix(
       assert(rowidx >= 0 && rowidx < num_col);
 
       double coeff;
-      HighsInt value_status = wordIsFiniteDouble(coeff_name, coeff);
+      HighsInt value_status = readNumber(coeff_name, coeff);
       if (value_status) {
         highsLogUser(log_options_, HighsLogType::kError,
                      "Illegal coefficient (%s) for entry \"%s\" in column "
@@ -2112,7 +2124,7 @@ typename HMpsFF::Parsekey HMpsFF::parseSos(std::istream& file,
     double weight = 0.0;
     if (!is_end(strline, end)) {
       word = first_word(strline, end);
-      HighsInt value_status = wordIsFiniteDouble(word, weight);
+      HighsInt value_status = readNumber(word, weight);
       if (value_status) {
         highsLogUser(log_options_, HighsLogType::kError,
                      "Illegal SOS weight (%s) for column \"%s\"\n",

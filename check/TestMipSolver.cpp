@@ -7428,6 +7428,52 @@ TEST_CASE("lp-proof-stored-side", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("bound-from-small-integers", "[highs_test_mip_solver]") {
+  // min 4 s + 27 z + 7 k + 34 u,  s <= 1e6 z,  k <= 1e6 u,  s + k >= 4
+  // with s <= 3, k <= 2 and z, u binary. s + k >= 4 gives k >= 1, so that u has
+  // to be positive. When k was allowed to be 4e-16 less, u could stay at 1e-6,
+  // and the search ended at 46.000034 instead of 80
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  // Columns s, z, k, u
+  lp.col_cost_ = {4, 27, 7, 34};
+  lp.col_lower_ = {0, 0, 0, 0};
+  lp.col_upper_ = {3, 1, 2, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 4};
+  lp.row_upper_ = {0, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 2};
+  lp.a_matrix_.value_ = {1, -1e6, 1, -1e6, 1, 1};
+  checkOptimumOfPresolve(lp, 80);
+}
+
+TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
+  // min x,  1000 x + y = 1000 + 5e-14,  z = 1e8 y,  z >= 4e-6 with x binary and
+  // y <= 1. So x = 1 and y = 5e-14. The side is stored as 1000. Taken as exact,
+  // it gives y = 0, and then z misses its row by more than the tolerance
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "min\n x\nst\n 1000 x + y = 1000.00000000000005\n z - 1e8 y = 0\n "
+          "z - 4e-6 w >= 0\nbounds\n y <= 1\n w = 1\nbinary\n x\nend\n");
+  fclose(file);
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(1));
+  }
+  std::remove(filename.c_str());
+}
+
 TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;

@@ -720,6 +720,8 @@ class HighsDomain {
     HighsInt pos = -1;
     double largest = 0.0;
     double others = 0.0;
+    // how many terms have a coefficient or a bound that is no integer
+    HighsInt numFractional = 0;
 
     void add(HighsInt i, double term) {
       if (pos == -1 || term > largest) {
@@ -739,6 +741,7 @@ class HighsDomain {
   TermErrors termErrors(const HighsInt* inds, const double* vals, HighsInt len,
                         bool minActivity) const;
   double activityTermError(HighsInt col, double val, bool minActivity) const;
+  bool isIntegerTerm(HighsInt col, double val, bool minActivity) const;
 
   // The error that presolve can have left in a model row
   RowError rowError(HighsInt row) const;
@@ -747,10 +750,12 @@ class HighsDomain {
   // rounding errors. Zero if they do not matter. terms is the sum of
   // termError() over the other columns. The side of the row and the bound
   // itself count too. rowError is what the row has on top of that from
-  // presolve. The side of a cut has room for its error already
+  // presolve. The side of a cut has room for its error already. integerTerms
+  // says that the other terms are products of integers, whose tiny errors do
+  // not matter
   double boundError(HighsInt col, double side, const RowError& rowError,
-                    double terms, double val, double bound,
-                    bool isConflictCut) const;
+                    double terms, double val, double bound, bool isConflictCut,
+                    bool integerTerms = false) const;
 
   // How much more than its right-hand side a conflict cut must allow for a
   // column with this coefficient. The cut is scaled up when it is built, by up

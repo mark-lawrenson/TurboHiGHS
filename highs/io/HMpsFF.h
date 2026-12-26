@@ -105,6 +105,8 @@ class HMpsFF {
   // Record whether there are duplicate row or column names, and the
   // name and indices of the first duplicates
   bool has_duplicate_row_name_;
+  // As in HighsLp
+  bool has_rounded_integer_ = false;
   bool has_duplicate_col_name_;
   std::string duplicate_row_name_;
   HighsInt duplicate_row_name_index0_;
@@ -202,6 +204,9 @@ class HMpsFF {
   // Get index of column from column name, possibly adding new column
   // if no index is found
   HighsInt getColIdx(const std::string& colname, const bool add_if_new = true);
+
+  // wordIsFiniteDouble(), and a record of the numbers that it rounds
+  HighsInt readNumber(const std::string& word, double& value);
 
   HMpsFF::Parsekey parseDefault(std::istream& file);
   HMpsFF::Parsekey parseObjsense(std::istream& file);

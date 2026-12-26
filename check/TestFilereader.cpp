@@ -1117,6 +1117,47 @@ TEST_CASE("word-is-finite-double", "[highs_filereader]") {
   testWord("abc", kDoubleStatusIllegal);
 }
 
+TEST_CASE("rounded-integers", "[highs_filereader]") {
+  const std::string test_name = Catch::getResultCapture().getCurrentTestName();
+  // Whether the reader says that it rounded a number of the file to an integer
+  auto testFile = [&](const std::string& extension, const std::string& text) {
+    const std::string filename = test_name + extension;
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.readModel(filename) != HighsStatus::kError);
+    std::remove(filename.c_str());
+    return h.getLp().has_rounded_integer_;
+  };
+  auto testMps = [&](const std::string& number, const std::string& range) {
+    return testFile(
+        ".mps", "NAME\nROWS\n N OBJ\n G R1\nCOLUMNS\n C1 OBJ 1 R1 " + number +
+                    "\nRHS\n RHS R1 999.75\nRANGES\n RNG R1 " + range +
+                    "\nENDATA\n");
+  };
+  auto testLp = [&](const std::string& terms) {
+    return testFile(".lp", "min\n x\nst\n " + terms + " >= 1\nend\n");
+  };
+  for (const std::string& number :
+       {"1000", "-1000.", "1000.000000000000000000", "1.5e1", "150e-1", "1E+3",
+        "0.001d3", "0", "0.5", "1000.3"}) {
+    REQUIRE(!testMps(number, "1000"));
+    if (number.find('d') == std::string::npos) REQUIRE(!testLp(number + " x"));
+  }
+  for (const std::string& number :
+       {"1000.00000000000005", "-999.99999999999999", "1.00000000000000005e3",
+        "100000000000000005e-14", "1e-400"}) {
+    REQUIRE(testMps(number, "1000"));
+    REQUIRE(testLp(number + " x"));
+  }
+  // The sum of two numbers is rounded
+  REQUIRE(testMps("1", "0.25000000000000005"));
+  REQUIRE(testLp("0.3 x + 0.70000000000000005 x"));
+  REQUIRE(!testLp("3 x + 4 x"));
+}
+
 TEST_CASE("issue-3657", "[highs_filereader]") {
   const std::string test_name = Catch::getResultCapture().getCurrentTestName();
   std::string filename = test_name + ".mps";
