@@ -11336,6 +11336,42 @@ TEST_CASE("node-lp-kernel-large-duals", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-rounded-objective", "[highs_test_mip_solver]") {
+  // min 13 x - 0.62 a - 0.17 b + 0.41 c - 0.59 d,
+  // 0.01 x + 62 a + 17 b - 41 c + 59 d = 51376204.06,  x >= 0,
+  // a, b, c and d integer
+  // The integers add up to 51376204 at most, so x is at least 6, and the
+  // optimum is 78 - 513762.04. Rounding takes the bound of an LP further below
+  // that than the limit is, though by less than the tolerance of an objective
+  // of this size. Such a bound has to close the node
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  const std::vector<double> cost = {13, -0.62, -0.17, 0.41, -0.59};
+  const std::vector<double> lower = {0, 0, 100, -1000000, 100000};
+  const std::vector<double> upper = {kHighsInf, 10000, 100100, 0, 200000};
+  const std::vector<double> row = {0.01, 62, 17, -41, 59};
+  const std::vector<HighsInt> index = {0, 1, 2, 3, 4};
+  for (HighsInt col = 0; col < 5; col++) {
+    h.addVar(lower[col], upper[col]);
+    h.changeColCost(col, cost[col]);
+    if (col > 0) h.changeColIntegrality(col, HighsVarType::kInteger);
+  }
+  h.addRow(51376204.06, 51376204.06, 5, index.data(), row.data());
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 1000);
+  h.setOptionValue("mip_node_lp_kernel", true);
+  for (HighsInt seed = 0; seed < 3; seed++) {
+    h.setOptionValue("random_seed", seed);
+    h.clearSolver();
+    h.run();
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 513684.04) < 1e-3);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
   // min 1e-4 x + 9.5e-7 y + 97 b,  100 x + y + z >= 1e8,  x + 100 y <= 2e10,
   // z <= 2e8 b,  x, y and z >= 0,  b binary
