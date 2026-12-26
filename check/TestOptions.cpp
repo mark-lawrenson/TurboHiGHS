@@ -545,6 +545,18 @@ TEST_CASE("default-options", "[highs_options]") {
   REQUIRE(h.passOptions(options) == HighsStatus::kOk);
 }
 
+TEST_CASE("mip-root-sepa-rounds-default", "[highs_options]") {
+  // Both the value a new Highs uses and the one it documents as the default
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  double value = -1, default_value = -1;
+  REQUIRE(h.getDoubleOptionValues("mip_root_sepa_rounds_factor", &value,
+                                  nullptr, nullptr,
+                                  &default_value) == HighsStatus::kOk);
+  REQUIRE(value == 1.0);
+  REQUIRE(default_value == 1.0);
+}
+
 TEST_CASE("options-copy-move", "[highs_options]") {
   // the option records of a copied or moved HighsOptions object must refer
   // to its own members, not to those of the source

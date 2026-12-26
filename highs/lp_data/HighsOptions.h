@@ -758,7 +758,7 @@ struct HighsOptionsStruct {
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
-        mip_root_sepa_rounds_factor(2.0),
+        mip_root_sepa_rounds_factor(1.0),
         mip_root_sepa_stall_rounds(3),
         mip_node_sepa_max_rounds(kHighsIInf),
         mip_node_sepa_progress_factor(1.01),
@@ -1443,7 +1443,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_root_sepa_rounds_factor",
         "Before the first restart, the root runs at most this factor times "
         "the square root of log2 of the estimated tree size in cut rounds",
-        advanced, &mip_root_sepa_rounds_factor, 0.0, 2.0, kHighsInf);
+        advanced, &mip_root_sepa_rounds_factor, 0.0, 1.0, kHighsInf);
     records.push_back(record_double);
 
     record_int = new OptionRecordInt(
