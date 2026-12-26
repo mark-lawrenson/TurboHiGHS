@@ -15936,6 +15936,88 @@ TEST_CASE("mip-conflict-needed-reason-near-global-bound",
   check();
 }
 
+TEST_CASE("mip-split-beside-unproven-ray", "[highs_test_mip_solver]") {
+  // min costs y,  weights y <= capacity,  x_0 = y_0,  x_i = 1e11 x_(i-1)
+  // y_0 = 1 needs values above the largest double, and a ray that shows it is
+  // no proof. Nodes were given up if no column of the ray was left to split,
+  // even if a split of another column fixes one of them
+  auto solve = [&](const std::vector<double>& costs,
+                   const std::vector<double>& weights, const double capacity,
+                   const HighsInt length, const bool wide, const bool kernel,
+                   const HighsInt threads, Highs& highs) {
+    const HighsInt num_y = costs.size();
+    HighsLp lp;
+    lp.num_col_ = num_y + wide + length;
+    lp.num_row_ = length + 1 + wide;
+    lp.col_cost_ = costs;
+    lp.col_cost_.resize(lp.num_col_);
+    lp.col_lower_.assign(lp.num_col_, -kHighsInf);
+    lp.col_upper_.assign(lp.num_col_, kHighsInf);
+    lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+    lp.row_lower_.assign(lp.num_row_, 0);
+    lp.row_upper_.assign(lp.num_row_, 0);
+    lp.a_matrix_.start_ = {0};
+    auto add = [&](const HighsInt row, const double value) {
+      lp.a_matrix_.index_.push_back(row);
+      lp.a_matrix_.value_.push_back(value);
+    };
+    auto end = [&]() {
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    };
+    for (HighsInt i = 0; i != num_y + wide; ++i) {
+      lp.col_lower_[i] = 0;
+      lp.col_upper_[i] = i < num_y ? 1 : 1e9;
+      lp.integrality_[i] = HighsVarType::kInteger;
+      if (i == 0) add(0, -1);
+      // The wide column can have any value, whatever the others are
+      add(i < num_y ? length : length + 1, i < num_y ? weights[i] : 1);
+      end();
+    }
+    for (HighsInt i = 0; i != length; ++i) {
+      add(i, 1);
+      if (i + 1 != length) add(i + 1, -1e11);
+      end();
+    }
+    lp.row_lower_[length] = -kHighsInf;
+    lp.row_upper_[length] = capacity;
+    if (wide) {
+      lp.row_lower_[length + 1] = -kHighsInf;
+      lp.row_upper_[length + 1] = 2e9;
+    }
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("threads", threads);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_node_lp_kernel", kernel);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    highs.setOptionValue("mip_max_nodes", 1000);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+  };
+  for (const bool kernel : {false, true}) {
+    for (const HighsInt threads : {1, 2}) {
+      // The best solution has y_0 = 0
+      Highs highs;
+      solve({-4, -5, -4, -8, -5, -5, -7, -7}, {8, 5, 4, 5, 4, 2, 4, 6}, 19.5,
+            36, false, kernel, threads, highs);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getInfo().objective_function_value + 29) < 1e-6);
+      highs.resetThreadScheduler(true);
+
+      // The best solution has y_0 = 1 and no double holds it. The search split
+      // the wide column until it reached a limit
+      Highs beside;
+      solve({-20, -8, -9, -8, -7}, {5, 7, 6, 8, 9}, 17.5, 30, true, kernel,
+            threads, beside);
+      REQUIRE(beside.getModelStatus() == HighsModelStatus::kUnknown);
+      REQUIRE(std::fabs(beside.getInfo().objective_function_value + 17) < 1e-6);
+      REQUIRE(beside.getInfo().mip_dual_bound < -29 + 1e-6);
+      REQUIRE(beside.getInfo().mip_node_count < 100);
+      beside.resetThreadScheduler(true);
+    }
+  }
+}
+
 TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
   // max 18 x - 0.0002 y
   // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,

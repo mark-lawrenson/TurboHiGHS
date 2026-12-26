@@ -444,11 +444,14 @@ class HighsLpRelaxation {
 
   Status getStatus() const { return status; }
 
-  // Null unless the last LP is infeasible and its ray doesn't prove that. Then
-  // it stays so if any other column is split
+  // Null unless the last LP is infeasible and its ray doesn't prove that
   const std::vector<HighsInt>* getUnprovenRayCols() const {
     return has_unproven_ray ? &unproven_ray_cols : nullptr;
   }
+
+  // Which columns that are not fixed have a part in what that ray says, or
+  // otherwise in what the duals of the last LP say
+  std::vector<bool> getColsOfProof() const;
 
   const HighsInfo& getSolverInfo() const { return lpsolver.getInfo(); }
 

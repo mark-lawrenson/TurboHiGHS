@@ -275,7 +275,10 @@ class HighsSearch {
   // their own, and those of the rows that share a continuous column with them.
   // Returns one that is not fixed, a column of a violated row first, or -1 if
   // there is none
-  HighsInt selectColOfViolatedRow() const;
+  HighsInt selectColOfViolatedRow(bool& violated) const;
+  // Whether the value of the column can matter in the current domain. Without a
+  // cost and with rows that can't bind it doesn't
+  bool canMatter(HighsInt col) const;
 
   // Without presolve: the proven bound of the LP relaxation of the model
   // itself, with the integer columns in the bounds of this node, in the units

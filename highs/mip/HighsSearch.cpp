@@ -7,6 +7,7 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsSearch.h"
 
+#include <functional>
 #include <numeric>
 #include <tuple>
 
@@ -1410,7 +1411,19 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
   return result;
 }
 
-HighsInt HighsSearch::selectColOfViolatedRow() const {
+bool HighsSearch::canMatter(const HighsInt col) const {
+  if (mipsolver.colCost(col) != 0) return true;
+  const HighsSparseMatrix& matrix = mipsolver.model_->a_matrix_;
+  for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el) {
+    const HighsInt row = matrix.index_[el];
+    if (localdom.getMinActivity(row) < mipsolver.rowLower(row) ||
+        localdom.getMaxActivity(row) > mipsolver.rowUpper(row))
+      return true;
+  }
+  return false;
+}
+
+HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
   const HighsLp& orig_model = *mipsolver.orig_model_;
   const HighsLp& model = *mipsolver.model_;
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
@@ -1446,6 +1459,7 @@ HighsInt HighsSearch::selectColOfViolatedRow() const {
   HighsInt col = -1;
   double max_change = -1.0;
   const size_t num_violated = rows.size();
+  violated = num_violated != 0;
   for (size_t k = 0; k != rows.size(); ++k) {
     if (k >= num_violated && col != -1) break;
     const HighsInt* inds;
@@ -1506,7 +1520,7 @@ double HighsSearch::boundOfOwnModel() {
     if (mipsolver.isColIntegral(i)) {
       lower[i] = node_lp.col_lower_[i] = localdom.col_lower_[i];
       upper[i] = node_lp.col_upper_[i] = localdom.col_upper_[i];
-      is_leaf = is_leaf && lower[i] == upper[i];
+      is_leaf = is_leaf && (lower[i] == upper[i] || !canMatter(i));
       continue;
     }
     // A scale can be negative
@@ -1740,6 +1754,41 @@ double HighsSearch::boundOfOwnModel() {
     evaluatePoint();
     if (provesNoPoint(step_solver, step_lower, step_upper)) return kHighsInf;
     settledBy(step_solver, step_lower, step_upper, tolerance);
+  }
+
+  // The rows of a ray without a proof contradict each other by less than their
+  // errors, and then the LP has no bound. What the other rows prove holds as
+  // well
+  HighsLp rest_lp = lp;
+  Highs rest_solver;
+  auto dropRowsOfRay = [&](Highs& last) {
+    HVector ray;
+    ray.setup(lp.num_row_);
+    bool has_ray = false;
+    if (last.getModelStatus() == HighsModelStatus::kInfeasible)
+      last.getDualRaySparse(has_ray, ray);
+    bool dropped = false;
+    for (HighsInt i = 0; has_ray && i != lp.num_row_; ++i) {
+      if (ray.array[i] == 0.0 || (rest_lp.row_lower_[i] == -kHighsInf &&
+                                  rest_lp.row_upper_[i] == kHighsInf))
+        continue;
+      rest_lp.row_lower_[i] = -kHighsInf;
+      rest_lp.row_upper_[i] = kHighsInf;
+      dropped = true;
+    }
+    if (dropped) lpiterations += mipdata.solveLpOfModel(rest_lp, rest_solver);
+    return dropped;
+  };
+  if (dropRowsOfRay(solver)) {
+    while (dropRowsOfRay(rest_solver));
+    if (rest_solver.getModelStatus() == HighsModelStatus::kOptimal) {
+      point = rest_solver.getSolution().col_value;
+      evaluatePoint();
+      const HighsLpProof proof =
+          prove(rest_solver, lower, upper, rest_solver.getSolution().row_dual,
+                lp.col_cost_.data());
+      bound = std::max(bound, proof.bound - proof.charge - cost_error);
+    }
   }
   return bound - mipsolver.model_->offset_;
 }
@@ -2066,12 +2115,15 @@ HighsSearch::NodeResult HighsSearch::branch() {
   // Otherwise the search can enumerate the values of a column that has no part
   // in it, and never end if that column has no bound. The LP can miss the
   // tolerances once its scaling is taken back
+  bool never_met = false;  // whether no split can change the violated rows
   if (currnode.branchingdecision.column == -1 && own_model &&
       lp->scaledOptimal(lp->getStatus())) {
     // Such a solution was not even tried, but the limit of the dropped solutions
     // has to count it
     if (!lp->unscaledPrimalFeasible(lp->getStatus())) ++ndroppedsols;
-    const HighsInt col = selectColOfViolatedRow();
+    bool violated;
+    const HighsInt col = selectColOfViolatedRow(violated);
+    never_met = violated && col == -1;
     if (col != -1) {
       // Split next to the value of the column in the LP. Its nearest integer
       // goes first, and two such splits fix the column there
@@ -2087,13 +2139,46 @@ HighsSearch::NodeResult HighsSearch::branch() {
     }
   }
 
-  // The LP can be infeasible by less than its errors allow for. Then only a
-  // column that the ray needs can make a difference, and any other one could be
-  // split without end
+  // The LP can be infeasible by less than its errors allow for, or its solution
+  // can violate rows that have no column to split. A split can leave that as it
+  // is, and such splits could go on without end. So the column needs a part in
+  // what the multipliers say, or propagation has to change a bound of another
+  // column that has one
   const std::vector<HighsInt>* const ray_cols =
       currnode.branchingdecision.column == -1 ? lp->getUnprovenRayCols()
                                               : nullptr;
-  if (currnode.branchingdecision.column == -1) {
+  std::vector<bool> in_proof;
+  auto changesProof = [&](const HighsDomainChange& split) {
+    const size_t num_changes = localdom.getDomainChangeStack().size();
+    localdom.changeBound(split);
+    localdom.propagate();
+    const auto& changes = localdom.getDomainChangeStack();
+    const bool changed =
+        localdom.infeasible() ||
+        std::any_of(changes.begin() + num_changes, changes.end(),
+                    [&](const HighsDomainChange& change) {
+                      return change.column != split.column &&
+                             in_proof[change.column];
+                    });
+    localdom.backtrack();
+    localdom.clearChangedCols();
+    return changed;
+  };
+  auto hasPart = [&](const HighsInt col, const double value) {
+    return (!ray_cols && in_proof[col]) ||
+           changesProof({std::ceil(value), col, HighsBoundType::kLower}) ||
+           changesProof({std::floor(value), col, HighsBoundType::kUpper});
+  };
+  auto matters = [&](const HighsInt col, double) { return canMatter(col); };
+  // Splits of a column with a cost raise the bound that the rows beside the ray
+  // prove, and a binary column can be split only once
+  auto raisesBound = [&](const HighsInt col, double) {
+    return canMatter(col) &&
+           (mipsolver.colCost(col) != 0 ||
+            localdom.col_upper_[col] - localdom.col_lower_[col] == 1);
+  };
+  auto splitAnyOf = [&](const std::vector<HighsInt>& cols,
+                        const std::function<bool(HighsInt, double)>& helps) {
     double bestscore = -1.0;
     // solution branching failed, so choose any integer variable to branch
     // on in case we have a different solution status could happen due to a
@@ -2105,7 +2190,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
     const bool at_solution =
         lp->getStatus() == HighsLpRelaxation::Status::kOptimal;
 
-    for (HighsInt i : ray_cols ? *ray_cols : getIntegralCols()) {
+    for (HighsInt i : cols) {
       if (localdom.col_upper_[i] - localdom.col_lower_[i] < 0.5) continue;
 
       double fracval;
@@ -2131,7 +2216,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
       double score = pseudocost.getScore(i, fracval);
       assert(score >= 0.0);
 
-      if (score > bestscore) {
+      if (score > bestscore && helps(i, fracval)) {
         bestscore = score;
         bool branchUpwards;
         double cost = lp->unscaledDualFeasible(lp->getStatus())
@@ -2178,11 +2263,27 @@ HighsSearch::NodeResult HighsSearch::branch() {
     }
 
     pseudocost.setDegeneracyFactor(1);
+  };
+  if (ray_cols) {
+    splitAnyOf(*ray_cols, matters);
+    if (currnode.branchingdecision.column == -1) {
+      in_proof = lp->getColsOfProof();
+      splitAnyOf(getIntegralCols(), hasPart);
+    }
+    if (currnode.branchingdecision.column == -1)
+      splitAnyOf(getIntegralCols(), raisesBound);
+  } else if (currnode.branchingdecision.column == -1) {
+    if (never_met) in_proof = lp->getColsOfProof();
+    splitAnyOf(
+        getIntegralCols(),
+        never_met ? std::function<bool(HighsInt, double)>(hasPart) : matters);
   }
 
   if (currnode.branchingdecision.column == -1 && ray_cols &&
       std::any_of(getIntegralCols().begin(), getIntegralCols().end(),
-                  [&](const HighsInt i) { return !localdom.isFixed(i); })) {
+                  [&](const HighsInt i) {
+                    return !localdom.isFixed(i) && canMatter(i);
+                  })) {
     giveUp();
     return NodeResult::kLpInfeasible;
   }

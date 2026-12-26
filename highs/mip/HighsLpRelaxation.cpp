@@ -2457,6 +2457,25 @@ void HighsLpRelaxation::storeUnprovenRayCols() {
   }
 }
 
+std::vector<bool> HighsLpRelaxation::getColsOfProof() const {
+  const HighsLp& lp = lpsolver.getLp();
+  std::vector<double> multipliers(lp.num_row_);
+  if (has_unproven_ray)
+    for (HighsInt i = 0; i != row_ep.count; ++i)
+      multipliers[row_ep.index[i]] = row_ep.array[row_ep.index[i]];
+  else
+    multipliers = lpsolver.getSolution().row_dual;
+  std::vector<bool> in_proof(lp.num_col_);
+  for (HighsInt col = 0; col != lp.num_col_; ++col) {
+    if (lp.col_lower_[col] == lp.col_upper_[col]) continue;
+    in_proof[col] = !has_unproven_ray && lp.col_cost_[col] != 0;
+    for (HighsInt el = lp.a_matrix_.start_[col];
+         el != lp.a_matrix_.start_[col + 1]; ++el)
+      if (multipliers[lp.a_matrix_.index_[el]] != 0) in_proof[col] = true;
+  }
+  return in_proof;
+}
+
 bool HighsLpRelaxation::objectiveUnproven(double limit) const {
   // The node LP kernel would only give the same certified bound again
   if (nodeLpSolved || !unscaledDualFeasible(status) ||
