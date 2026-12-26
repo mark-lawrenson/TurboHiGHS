@@ -101,11 +101,16 @@ class HighsBox {
                              static_cast<HighsInt>(data_.costIndex.size()));
     trail_.clear();
     infeasible_ = false;
+    integralBounds_ = true;
     numFree_ = 0;
     fixed_.resize(model_.num_col_);
     for (HighsInt c = 0; c != model_.num_col_; ++c) {
       fixed_[c] = lower_[c] == upper_[c];
       numFree_ += isInteger(c) && !isFixed(c);
+      if (model_.integrality_[c] != HighsVarType::kContinuous &&
+          (lower_[c] != std::floor(lower_[c]) ||
+           upper_[c] != std::floor(upper_[c])))
+        integralBounds_ = false;
     }
     baseFixed_ = fixed_;
     for (HighsInt r = 0; r <= numRow_; ++r) queueRow(r);
@@ -530,11 +535,35 @@ class HighsBox {
       infeasible_ = true;
       return;
     }
+    // A side with this much room beyond the range of a column says nothing about
+    // it. Few columns are near that, so this spares most of them a division. The
+    // margins are far above the rounding errors of what implied() would get. The
+    // bound of an integer column is rounded after that, which changes nothing
+    // here if the bound that the column has is integral.
+    const double kMargin = 1e-11;
+    double room = kHighsInf;
+    if (!integralBounds_ || (up && act.inf[0] != 0) || (low && act.inf[1] != 0))
+      room = -kHighsInf;
+    if (up)
+      room = std::min(room, rowUpper - act.sum[0] -
+                                kMargin * (std::fabs(rowUpper) +
+                                           std::fabs(act.sum[0])));
+    if (low)
+      room = std::min(room, act.sum[1] - rowLower -
+                                kMargin * (std::fabs(rowLower) +
+                                           std::fabs(act.sum[1])));
     double capacity = 0.0;
     for (HighsInt e = 0; e != len; ++e) {
       const HighsInt c = index[e];
       if (isFixed(c)) continue;
       const double a = value[e];
+      const double most = std::fabs(a) * (upper_[c] - lower_[c]);
+      if (most + kMargin * std::fabs(a) *
+                     (std::fabs(lower_[c]) + std::fabs(upper_[c])) <=
+          room) {
+        capacity = std::max(capacity, most);
+        continue;
+      }
       if (a == 0.0) continue;
       if (up) {
         // the least that the others can add
@@ -581,6 +610,7 @@ class HighsBox {
   const double feastol_;
   HighsInt numRow_ = 0;  // the objective is row numRow_
   bool infeasible_ = false;
+  bool integralBounds_ = true;  // those of the integer columns at reset()
   HighsInt conflictRow_ = 0;
   const std::atomic<bool>* stop_ = nullptr;
   HighsInt numFree_ = 0, baseFree_ = 0;
