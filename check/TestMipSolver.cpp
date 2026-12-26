@@ -12565,6 +12565,30 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
       REQUIRE(std::fabs(prove(lp, loss) + 0.01) < 1e-3);
   }
 
+  // w1 = v, w2 = w1 and k <= v, with k at its upper bound of 1e9 and v there
+  // too. The reduced cost of k is about 5e-9, a rounding error of the large
+  // costs, and k has no lower bound. All columns at zero are a solution of cost
+  // zero. So the value of k can stand in, but its price of about 5 is no part
+  // of a lower bound
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-0.5 + 5e-9, 100000000.5, -100000000, 0};
+  lp.col_lower_.assign(4, -kFree);
+  lp.col_upper_ = {kFree, kFree, kFree, 1e9};
+  lp.row_lower_ = {0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0};
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 1, 2};
+  lp.a_matrix_.value_ = {-1, -1, 1, -1, 1, 1};
+  basis.col_status = {basic, basic, basic, HighsBasisStatus::kUpper};
+  basis.row_status = {at_lower, at_lower, HighsBasisStatus::kUpper};
+  for (const double loss : {0.0, max_loss}) {
+    const double bound = prove(lp, loss);
+    REQUIRE(bound <= 0);
+    REQUIRE(bound > -1e-6);
+  }
+
   // v again, with q <= 1000 basic and q - v >= 0, whose multiplier of -5e-8
   // needs the upper side that the row lacks. The other columns need an exchange
   // each, and there are at most 50. A proof leaves out the multiplier of the

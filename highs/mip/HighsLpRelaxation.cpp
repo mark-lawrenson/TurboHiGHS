@@ -2207,10 +2207,13 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     else
       stand_ins.push_back({var, largest, isCol(var) ? col_lower[var] : 0.0,
                            isCol(var) ? col_upper[var] : 0.0});
+    // The reduced cost is zero but for errors, so its term is no gain
+    const double stand_in = reduced_cost > 0 ? std::min(value(var), 0.0)
+                                             : std::max(value(var), 0.0);
     if (isCol(var))
-      (reduced_cost > 0 ? col_lower : col_upper)[var] = value(var);
+      (reduced_cost > 0 ? col_lower : col_upper)[var] = stand_in;
     else
-      row_values[var - lp.num_col_] = value(var);
+      row_values[var - lp.num_col_] = stand_in;
   };
   auto dropStandIns = [&]() {
     for (size_t k = 0; k != stand_ins.size();) {
