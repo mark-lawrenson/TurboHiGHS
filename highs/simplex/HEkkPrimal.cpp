@@ -140,6 +140,14 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
   // visited under other costs, in the other phase or by the dual simplex
   // before this solve, is no evidence of it
   HighsInt phase_of_visited_bases = kSolvePhaseUnknown;
+  // The solve can go round through both phases without end. It then starts a
+  // phase again from a basis that it has started this phase from before. If the
+  // factor has been updated, its errors can be the cause, so it is computed
+  // afresh. If the solve still goes round after that, the record goes on when
+  // the phase changes
+  HighsHashTable<uint64_t> phase_start_bases;
+  bool refactored = false;
+  bool restarted_phase = false;
   while (solve_phase) {
     HighsInt it0 = ekk_instance_.iteration_count_;
     // When starting a new phase the (updated) primal objective function
@@ -163,9 +171,20 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
     }
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
     if (solve_phase != phase_of_visited_bases) {
-      ekk_instance_.visited_basis_.clear();
+      if (!phase_start_bases.insert(ekk_instance_.basis_.hash ^ solve_phase)) {
+        if (refactored || info.update_count == 0) {
+          restarted_phase = true;
+        } else {
+          refactored = true;
+          rebuild_reason = kRebuildReasonForceRefactor;
+          phase_start_bases.clear();
+        }
+      }
+      if (!restarted_phase) {
+        ekk_instance_.visited_basis_.clear();
+        ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
+      }
       ekk_instance_.visited_basis_.insert(ekk_instance_.basis_.hash);
-      ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
       phase_of_visited_bases = solve_phase;
     }
     if (solve_phase == kSolvePhase1) {

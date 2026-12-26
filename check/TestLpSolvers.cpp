@@ -806,6 +806,50 @@ TEST_CASE("primal-cycling-across-phases", "[highs_lp_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("primal-loop-through-both-phases", "[highs_lp_solver]") {
+  // The upper bound of 1e15 and the row side of 6e15 are so large that the
+  // primal simplex solver goes back to phase 1 from phase 2, and then comes to
+  // the same bases again. The record of the bases visited was cleared each time
+  // the phase changed, so nothing saw the loop. It ended after 5000 iterations,
+  // when the factor was computed afresh, and other LPs never got out
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 1, 0, 0};
+  lp.col_lower_ = {0, 0, 16, 0, 0};
+  lp.col_upper_ = {1000000000000010, 0, 61, 36, 11};
+  lp.row_lower_ = {-kHighsInf, 80, 193, -kHighsInf};
+  lp.row_upper_ = {6000000000000050, kHighsInf, 195, 116};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 7, 10, 11};
+  lp.a_matrix_.index_ = {0, 0, 3, 0, 1, 2, 3, 0, 2, 3, 3};
+  lp.a_matrix_.value_ = {6, 1, 1, 0.1, 5, 2, 4, -0.1, 4, -5, 1};
+  HighsBasis basis;
+  basis.col_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower,
+                      HighsBasisStatus::kBasic, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kUpper, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kBasic, HighsBasisStatus::kLower};
+  basis.valid = true;
+  basis.alien = false;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  h.setOptionValue("random_seed", 1);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  // From rows 1 and 2, with x3 <= 36
+  REQUIRE(h.getInfo().objective_function_value == Approx(24.5));
+  REQUIRE(h.getInfo().simplex_iteration_count < 1000);
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("primal-ratio-test-large-side", "[highs_lp_solver]") {
   // max x + y,  3 x + 2 y <= 1e12,  x >= 0,  y >= 0
   // The distance of 1e12 to the side doesn't change when the feasibility
