@@ -7474,6 +7474,32 @@ TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
   std::remove(filename.c_str());
 }
 
+TEST_CASE("doubleton-equation-error-of-other-column",
+          "[highs_test_mip_solver]") {
+  // the side of the second row is stored as 2000139, so s <= 139 is off by up
+  // to 1e-10. y >= 0 gives s >= 139. so presolve fixes s at 139 and y at 0, but
+  // y = 9e-11 is right, and z needs it. the numbers of the third row are exact
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "min\n x\nst\n g = 1\n 2000000 g + s <= 2000139.0000000000931\n"
+          " y - s = -139\n z - 1e8 y = 0\n z - 7e-3 w >= 0\n"
+          " s - 417 x <= 0\n s + 2 x <= 556\n"
+          "bounds\n g <= 2\n s <= 278\n y <= 1\n w = 1\nbinary\n x\nend\n");
+  fclose(file);
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(1));
+  }
+  std::remove(filename.c_str());
+}
+
 TEST_CASE("doubleton-equation-rounded-integer", "[highs_test_mip_solver]") {
   // min x,  S x + y = S + d,  z = F y,  z >= need  with x binary and y <= 1. So
   // x = 1 and y = d. The side is stored as S. Presolve then gives y its lower

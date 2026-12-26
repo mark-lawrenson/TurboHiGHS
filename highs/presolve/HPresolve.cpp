@@ -3323,6 +3323,12 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                        rowMagnitude[row] == 0.0 && rhs == std::floor(rhs) &&
                        substcoef == std::floor(substcoef) &&
                        staycoef == std::floor(staycoef);
+    // the value has the error of the column that stays as well, which can be
+    // far larger than that of the equation. the bounds of that column meet, and
+    // the value of either can be the wrong one
+    const double stayValueMiss =
+        std::abs(staycoef / substcoef) *
+        std::max(errorAtLower(staycol), errorAtUpper(staycol));
     if (model->integrality_[substcol] != HighsVarType::kContinuous &&
         fractionality(offset) <= primal_feastol)
       offset = std::round(offset);
@@ -3330,10 +3336,12 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       offset = substLower;
       if (!exact) passOnSideError(row, substcol, substcoef);
       passOnError(substcol, errorAtLower(substcol));
+      passOnError(substcol, stayValueMiss);
     } else if (offset >= substUpper && offset <= substUpper + error) {
       offset = substUpper;
       if (!exact) passOnSideError(row, substcol, substcoef);
       passOnError(substcol, errorAtUpper(substcol));
+      passOnError(substcol, stayValueMiss);
     } else {
       passOnSideError(row, substcol, substcoef);
       passOnError(substcol,
