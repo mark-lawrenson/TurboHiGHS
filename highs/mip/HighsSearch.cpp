@@ -1584,16 +1584,27 @@ double HighsSearch::boundOfOwnModel() {
   const std::vector<double> zeros(lp.num_col_);
   const HighsLpProofColumns columns{lower.data(), upper.data(), zeros.data(),
                                     zeros.data(), zeros.data()};
-  auto prove = [&](Highs& solver, std::vector<double>& col_lower,
-                   std::vector<double>& col_upper,
+  auto prove = [&](Highs& solver, std::vector<double> col_lower,
+                   std::vector<double> col_upper,
                    std::vector<double> multipliers, const double* cost) {
     const HighsLpProof proof =
         proveLp<HighsCDouble>(lp, multipliers, cost, row_moves.data(), columns);
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
+    std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        solver, col_lower, col_upper, 0.0, cost == nullptr, multipliers);
+        solver, col_lower, col_upper, 0.0, cost == nullptr, multipliers,
+        row_values);
+    // A value stands in for an infinite bound if nothing in the LP stops the
+    // variable. That says nothing about the model if the LP is not the model
+    // itself. Scaled up, a side can be infinite for the solver
+    const bool is_model = &solver.getLp() == &lp;
+    if (!is_model) row_values.clear();
+    const HighsLpProofColumns new_columns{col_lower.data(), col_upper.data(),
+                                          zeros.data(), zeros.data(),
+                                          zeros.data()};
     const HighsLpProof repaired = proveLp<HighsCDouble>(
-        lp, multipliers, cost, row_moves.data(), columns, std::move(rest));
+        lp, multipliers, cost, row_moves.data(),
+        is_model ? new_columns : columns, std::move(rest), row_values);
     return repaired.bound - repaired.charge > proof.bound - proof.charge
                ? repaired
                : proof;

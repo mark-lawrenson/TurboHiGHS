@@ -248,20 +248,24 @@ class HighsLpProofSum {
 // bounds of its columns. The costs are null for a ray. A solution of the MIP
 // can miss a side of each row by row_move. With HighsCDouble for Real, a proof
 // is lost only to the rounding errors of the multipliers. The part of them that
-// a double doesn't hold can be passed as rest
+// a double doesn't hold can be passed as rest, and an activity that stands in
+// for an infinite side of a row in row_values. That is infinite for a row
+// without one
 template <typename Real>
 HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
                      const double* cost, const double* row_move,
                      const HighsLpProofColumns& columns,
-                     std::vector<double> rest = {}) {
+                     std::vector<double> rest = {},
+                     const std::vector<double>& row_values = {}) {
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
   HighsLpProofSum sum(cost ? lp.offset_ : 0);
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
-    y[i] =
-        sum.addRow<Real>(y[i], lp.row_lower_[i], lp.row_upper_[i], row_move[i]);
+    double side = y[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
+    if (std::fabs(side) >= kHighsInf && !row_values.empty())
+      side = row_values[i];
+    y[i] = sum.addRow<Real>(y[i], side, side, row_move[i]);
     if (rest.empty()) continue;
-    const double side = y[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i];
     rest[i] = y[i] == 0 ? 0 : sum.addRow<Real>(rest[i], side, side, 0);
   }
   Real d[HighsLpProofSum::kBlock];

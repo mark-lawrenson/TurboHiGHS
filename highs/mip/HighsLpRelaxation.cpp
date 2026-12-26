@@ -1743,9 +1743,9 @@ std::shared_ptr<const HighsBasis> HighsLpRelaxation::carryRows(
 }
 
 template <typename Real>
-HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
-                                      const bool ray,
-                                      std::vector<double> rest) const {
+HighsLpProof HighsLpRelaxation::prove(
+    const std::vector<double>& multipliers, const bool ray,
+    std::vector<double> rest, const std::vector<double>& row_values) const {
   const HighsLp& lp = lpsolver.getLp();
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   const HighsDomain& globaldomain = (worker_ && mipdata.parallelLockActive())
@@ -1795,7 +1795,7 @@ HighsLpProof HighsLpRelaxation::prove(const std::vector<double>& multipliers,
                        proof_row_moves.data(),
                        {lower.data(), upper.data(), proof_lower_moves.data(),
                         proof_upper_moves.data(), proof_sizes.data()},
-                       std::move(rest));
+                       std::move(rest), row_values);
 }
 
 double HighsLpRelaxation::quickBound(const double negligible) {
@@ -1949,7 +1949,7 @@ double HighsLpRelaxation::negligibleCharge(const double obj) const {
 std::vector<double> HighsLpRelaxation::repairMultipliers(
     Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
-    std::vector<double>& multipliers) {
+    std::vector<double>& multipliers, std::vector<double>& row_values) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -1964,11 +1964,19 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   for (HighsInt& var : basic)
     if (var < 0) var = lp.num_col_ - var - 1;
   auto isCol = [&](const HighsInt var) { return var < lp.num_col_; };
+  row_values.assign(num_row, kHighsInf);
+  auto sideOrValue = [&](const double side, const HighsInt row) {
+    return std::fabs(side) < kHighsInf || row_values[row] == kHighsInf
+               ? side
+               : row_values[row];
+  };
   auto lower = [&](const HighsInt var) {
-    return isCol(var) ? col_lower[var] : lp.row_lower_[var - lp.num_col_];
+    const HighsInt row = var - lp.num_col_;
+    return isCol(var) ? col_lower[var] : sideOrValue(lp.row_lower_[row], row);
   };
   auto upper = [&](const HighsInt var) {
-    return isCol(var) ? col_upper[var] : lp.row_upper_[var - lp.num_col_];
+    const HighsInt row = var - lp.num_col_;
+    return isCol(var) ? col_upper[var] : sideOrValue(lp.row_upper_[row], row);
   };
   auto value = [&](const HighsInt var) {
     return isCol(var) ? solution.col_value[var]
@@ -2111,49 +2119,53 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         infeasible = i;
   if (!refine()) return {};
 
-  // Whether a column can move without end in this direction, together with the
-  // basic variables, in a model whose numbers are those of the LP up to their
-  // rounding, and at no cost up to that of the costs
-  auto movesFreely = [&](const HighsInt col, const double direction,
-                         const std::vector<double>& column,
-                         const std::vector<double>& entered) {
+  // The largest reduced cost with which a variable can move without end against
+  // its sign, together with the basic variables, in a model whose numbers are
+  // those of the LP up to their rounding, and at no cost there. The reduced
+  // cost is the slope of the objective. The errors of the coefficients of each
+  // column that moves count in it as much as those of the costs. Negative if a
+  // bound or a side is in the way
+  auto freeSlope = [&](const HighsInt entry, const double reduced_cost,
+                       const std::vector<double>& column,
+                       const std::vector<double>& entered) {
     std::vector<HighsCDouble> activity(num_row);
     std::vector<double> size(num_row);
     std::vector<HighsInt> num_term(num_row);
-    HighsCDouble slope = 0.0;
-    double slope_size = 0.0;
-    HighsInt num_cost = 0;
+    double slope_error = 0.0;
     auto move = [&](const HighsInt var, const double step) {
       if (!isCol(var) || std::fabs(step) <= kHighsTiny) return true;
       if (std::fabs(step > 0 ? col_upper[var] : col_lower[var]) < kHighsInf)
         return false;
-      slope += HighsCDouble(lp.col_cost_[var]) * step;
-      slope_size += std::fabs(lp.col_cost_[var] * step);
-      ++num_cost;
-      for (HighsInt el = matrix.start_[var]; el != matrix.start_[var + 1];
-           ++el) {
+      double spread = std::fabs(lp.col_cost_[var]);
+      const HighsInt start = matrix.start_[var];
+      const HighsInt end = matrix.start_[var + 1];
+      for (HighsInt el = start; el != end; ++el) {
         const HighsInt row = matrix.index_[el];
+        spread += std::fabs(matrix.value_[el] * multipliers[row]);
         activity[row] += HighsCDouble(matrix.value_[el]) * step;
         size[row] += std::fabs(matrix.value_[el] * step);
         ++num_term[row];
       }
+      slope_error += std::fabs(step) *
+                     HighsLpProofSum::reducedCostError(end - start, spread);
       return true;
     };
-    if (!move(col, direction)) return false;
+    const double direction = reduced_cost > 0 ? -1.0 : 1.0;
+    if (!move(entry, direction)) return -1.0;
+    const double back = -direction * sign(entry);
     for (HighsInt i = 0; i != num_row; ++i)
-      if (!left[i] && !move(basic[i], -direction * column[i])) return false;
+      if (!left[i] && !move(basic[i], back * column[i])) return -1.0;
     for (size_t k = 0; k != entering.size(); ++k)
-      if (!move(entering[k], -direction * entered[k])) return false;
+      if (!move(entering[k], back * entered[k])) return -1.0;
     for (HighsInt row = 0; row != num_row; ++row) {
       const double step = static_cast<double>(activity[row]);
       if (std::fabs(step) >
               HighsLpProofSum::reducedCostError(num_term[row], size[row]) &&
           std::fabs(step > 0 ? lp.row_upper_[row] : lp.row_lower_[row]) <
               kHighsInf)
-        return false;
+        return -1.0;
     }
-    return std::fabs(static_cast<double>(slope)) <=
-           HighsLpProofSum::reducedCostError(num_cost, slope_size);
+    return slope_error;
   };
 
   // Whether the reduced cost has a finite bound on its side for sure. Most have
@@ -2178,6 +2190,72 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     return has_lower ? d > error : d < -error;
   };
 
+  // A variable that moves freely has a reduced cost of zero but for errors, and
+  // its value stands in for the bound that it lacks. A later pivot can give it
+  // another reduced cost, and then the value is no bound
+  struct StandIn {
+    HighsInt var;
+    double largest;  // reduced cost for which the value stands in
+    double lower;    // bounds of a column without it
+    double upper;
+  };
+  std::vector<StandIn> stand_ins;
+  auto addStandIn = [&](const HighsInt var, const double reduced_cost,
+                        const double largest) {
+    // Without two bounds a column can have a stand-in for each
+    auto s =
+        std::find_if(stand_ins.begin(), stand_ins.end(),
+                     [&](const StandIn& other) { return other.var == var; });
+    if (s != stand_ins.end())
+      s->largest = std::min(s->largest, largest);
+    else
+      stand_ins.push_back({var, largest, isCol(var) ? col_lower[var] : 0.0,
+                           isCol(var) ? col_upper[var] : 0.0});
+    if (isCol(var))
+      (reduced_cost > 0 ? col_lower : col_upper)[var] = value(var);
+    else
+      row_values[var - lp.num_col_] = value(var);
+  };
+  auto dropStandIns = [&]() {
+    for (size_t k = 0; k != stand_ins.size();) {
+      const StandIn& s = stand_ins[k];
+      if (std::fabs(static_cast<double>(reducedCost(s.var))) <= s.largest) {
+        ++k;
+        continue;
+      }
+      if (isCol(s.var)) {
+        col_lower[s.var] = s.lower;
+        col_upper[s.var] = s.upper;
+      } else {
+        row_values[s.var - lp.num_col_] = kHighsInf;
+      }
+      stand_ins[k] = stand_ins.back();
+      stand_ins.pop_back();
+    }
+  };
+
+  // The proof leaves out a multiplier on a side that is not there. This changes
+  // the reduced costs of the columns in the row, and a row that loses its value
+  // can have such a multiplier
+  auto finish = [&]() {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (HighsInt i = 0; i != num_row; ++i) {
+        if (multipliers[i] == 0.0 && rest[i] == 0.0) continue;
+        const HighsInt var = lp.num_col_ + i;
+        const double side = multipliers[i] > 0 ? lower(var) : upper(var);
+        if (multipliers[i] != 0.0 && std::fabs(side) < kHighsInf) continue;
+        multipliers[i] = rest[i] = 0.0;
+        changed = true;
+      }
+      const size_t num_stand_in = stand_ins.size();
+      dropStandIns();
+      changed = changed || stand_ins.size() != num_stand_in;
+    }
+    return rest;
+  };
+
   // A variable that has left has a price that was accepted, unless its bound
   // turns out to be the infinite one
   std::vector<bool> accepted(num_var);
@@ -2200,13 +2278,13 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
                ? solver.getReducedColumn(var, column.data())
                : solver.getBasisInverseCol(var - lp.num_col_, column.data())) !=
               HighsStatus::kOk)
-        return rest;
+        return finish();
       // In terms of the current basis
       std::vector<double> full_column = column;
       std::vector<double> entered(entering.size());
       for (size_t k = 0; k != entering.size(); ++k)
         entered[k] = column[leaving[k]];
-      if (!solve(false, entered)) return rest;
+      if (!solve(false, entered)) return finish();
       for (size_t k = 0; k != entering.size(); ++k)
         for (HighsInt i = 0; i != num_row; ++i)
           column[i] -= entered[k] * columns[k][i];
@@ -2229,10 +2307,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       for (size_t k = 0; k != entering.size(); ++k)
         consider(entering[k], entered[k], num_row + static_cast<HighsInt>(k));
       if (best == -1) {
-        if (ray || !isCol(var) ||
-            !movesFreely(var, d > 0 ? -1.0 : 1.0, column, entered))
-          return rest;
-        (d > 0 ? col_lower : col_upper)[var] = solution.col_value[var];
+        const double largest = ray ? -1.0 : freeSlope(var, d, column, entered);
+        if (!(std::fabs(d) <= largest)) return finish();
+        addStandIn(var, d, largest);
         continue;
       }
       changed = true;
@@ -2250,28 +2327,32 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         entering[best - num_row] = var;
         columns[best - num_row] = std::move(full_column);
       }
-      if (!refine()) return rest;
+      if (!refine()) return finish();
+      dropStandIns();
     }
     if (!changed) break;
   }
-  return rest;
+  return finish();
 }
 
 HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
-                                           const bool ray) {
-  std::vector<double> rest =
-      repairMultipliers(lpsolver, proof_col_lower, proof_col_upper,
-                        std::numeric_limits<double>::max(), ray, multipliers);
-  return prove<HighsCDouble>(multipliers, ray, std::move(rest));
+                                           const bool ray,
+                                           std::vector<double>& row_values) {
+  std::vector<double> rest = repairMultipliers(
+      lpsolver, proof_col_lower, proof_col_upper,
+      std::numeric_limits<double>::max(), ray, multipliers, row_values);
+  return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
 }
 
-void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual) {
+void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
+                                    const std::vector<double>& row_values) {
   const HighsLp& lp = lpsolver.getLp();
   HighsSolution& solution = const_cast<HighsSolution&>(lpsolver.getSolution());
   for (HighsInt row = 0; row != lp.num_row_; ++row) {
-    // a proof leaves out a dual on an infinite side
-    const double side =
-        row_dual[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
+    // a proof leaves out a dual on an infinite side, unless a value stands in
+    double side = row_dual[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
+    if (std::fabs(side) == kHighsInf && !row_values.empty())
+      side = row_values[row];
     const double dual = std::fabs(side) == kHighsInf ? 0.0 : row_dual[row];
     const double change = solution.row_dual[row] - dual;
     if (change == 0.0) continue;
@@ -2294,16 +2375,17 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
   const double negligible = negligibleCharge(lp_objective);
   if (quickBound(negligible) >= lp_objective - tolerance) {
     // It leaves out the same duals as the full proof
-    setRowDuals(solution.row_dual);
+    setRowDuals(solution.row_dual, {});
     return lp_objective;
   }
   const HighsLpProof proof = prove<double>(solution.row_dual, false);
   double bound = proof.lowerBound(negligible);
   std::vector<double> multipliers = solution.row_dual;
+  std::vector<double> row_values;
   if (bound < lp_objective - tolerance &&
       (bound == -kHighsInf || proof.rounding > tolerance))
-    bound = proveAgain(multipliers, false).lowerBound(negligible);
-  setRowDuals(multipliers);
+    bound = proveAgain(multipliers, false, row_values).lowerBound(negligible);
+  setRowDuals(multipliers, row_values);
   return bound >= lp_objective - tolerance ? lp_objective : bound;
 }
 
@@ -2318,7 +2400,8 @@ bool HighsLpRelaxation::limitProven() {
       proof.lowerBound(negligible) + proof.rounding <= objective_limit)
     return false;
   std::vector<double> multipliers = solution.row_dual;
-  return proveAgain(multipliers, false).lowerBound(negligible) >
+  std::vector<double> row_values;
+  return proveAgain(multipliers, false, row_values).lowerBound(negligible) >
          objective_limit;
 }
 
@@ -2346,7 +2429,8 @@ bool HighsLpRelaxation::infeasibilityProven() {
     ray[row_ep.index[i]] = row_ep.array[row_ep.index[i]];
   const HighsLpProof proof = prove<double>(ray, true);
   if (provesInfeasible(proof, tolerance)) return true;
-  return provesInfeasible(proveAgain(ray, true), tolerance);
+  std::vector<double> row_values;
+  return provesInfeasible(proveAgain(ray, true, row_values), tolerance);
 }
 
 void HighsLpRelaxation::storeUnprovenRayCols() {

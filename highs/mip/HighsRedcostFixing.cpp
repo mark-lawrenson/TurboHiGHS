@@ -101,6 +101,12 @@ void HighsRedcostFixing::propagateRedCost(const HighsMipSolver& mipsolver,
     //      <=> redcost > gap / (ub - lb)
     if (localdomain.col_upper_[col] == localdomain.col_lower_[col]) continue;
     if (std::fabs(lpredcost[col]) <= tolerance) continue;
+    // With large costs a reduced cost above the tolerance can be a rounding
+    // error, and then the column may lack the bound that it would need
+    if (std::fabs(lpredcost[col] > 0
+                      ? localdomain.col_lower_[col]
+                      : localdomain.col_upper_[col]) == kHighsInf)
+      continue;
 
     double maxIncrease = lpredcost[col] * (localdomain.col_upper_[col] -
                                            localdomain.col_lower_[col]);

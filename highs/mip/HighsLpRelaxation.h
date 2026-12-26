@@ -185,14 +185,17 @@ class HighsLpRelaxation {
   // row, or a bound of a continuous column, by a rounding error
   template <typename Real>
   HighsLpProof prove(const std::vector<double>& multipliers, bool ray,
-                     std::vector<double> rest = {}) const;
+                     std::vector<double> rest = {},
+                     const std::vector<double>& row_values = {}) const;
   // The same in extended precision and with repaired multipliers, after a proof
-  // in doubles that is not enough
-  HighsLpProof proveAgain(std::vector<double>& multipliers, bool ray);
+  // in doubles that is not enough. For row_values, see repairMultipliers()
+  HighsLpProof proveAgain(std::vector<double>& multipliers, bool ray,
+                          std::vector<double>& row_values);
   // Gives the LP solution the row duals that its bound has been proven with,
   // and the reduced costs that belong to them. Reduced cost fixing is only
   // right if the bound and the reduced costs come from the same duals
-  void setRowDuals(const std::vector<double>& row_dual);
+  void setRowDuals(const std::vector<double>& row_dual,
+                   const std::vector<double>& row_values);
   // A lower bound that is never above that of prove(), for much less work, or
   // minus infinity. It is all that is needed if it reaches a limit
   double quickBound(double negligible);
@@ -469,16 +472,22 @@ class HighsLpRelaxation {
   //
   // If no basic variable has a bound that stops the column, then it moves along
   // a ray of the LP. This is checked for the ray itself. If its slope is not
-  // more than the rounding errors of the costs, then the slope of the model is
-  // not negative, or the model would be unbounded. So the column needs no value
-  // beyond that in the LP, and this becomes its bound.
+  // more than the rounding errors of the reduced costs, then the slope of the
+  // model is not negative, or the model would be unbounded. So the column needs
+  // no value beyond that in the LP, and this becomes its bound. The same holds
+  // for a row whose multiplier needs a side that it lacks. Its activity in the
+  // LP is then in row_values, which is infinite for every other row. Such a
+  // value counts only while the reduced cost is a rounding error, and not if a
+  // later exchange gives the column or the row another one.
   //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
-  static std::vector<double> repairMultipliers(
-      Highs& solver, std::vector<double>& col_lower,
-      std::vector<double>& col_upper, double max_loss, bool ray,
-      std::vector<double>& multipliers);
+  static std::vector<double> repairMultipliers(Highs& solver,
+                                               std::vector<double>& col_lower,
+                                               std::vector<double>& col_upper,
+                                               double max_loss, bool ray,
+                                               std::vector<double>& multipliers,
+                                               std::vector<double>& row_values);
 
   // Whether the duals prove the objective of the last LP, up to that tolerance
   bool objectiveProven() const {

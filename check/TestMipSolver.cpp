@@ -12272,17 +12272,17 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   const double kFree = kHighsInf;
   const HighsBasisStatus at_lower = HighsBasisStatus::kLower;
   const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {at_lower, HighsBasisStatus::kZero, basic, basic};
+  basis.row_status = {at_lower, at_lower, basic};
   auto prove = [&](const HighsLp& lp, const double max_loss) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
     highs.setOptionValue("presolve", kHighsOffString);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
-    HighsBasis basis;
-    basis.valid = true;
-    basis.alien = false;
-    basis.useful = true;
-    basis.col_status = {at_lower, HighsBasisStatus::kZero, basic, basic};
-    basis.row_status = {at_lower, at_lower, basic};
     REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
     REQUIRE(highs.run() == HighsStatus::kOk);
     REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
@@ -12296,11 +12296,12 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     REQUIRE(proveLp<HighsCDouble>(highs.getLp(), multipliers,
                                   lp.col_cost_.data(), zeros.data(), columns)
                 .bound == -kHighsInf);
+    std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        highs, lower, upper, max_loss, false, multipliers);
+        highs, lower, upper, max_loss, false, multipliers, row_values);
     return proveLp<HighsCDouble>(highs.getLp(), multipliers,
                                  lp.col_cost_.data(), zeros.data(), columns,
-                                 std::move(rest))
+                                 std::move(rest), row_values)
         .bound;
   };
   HighsLp lp;
@@ -12338,6 +12339,114 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     REQUIRE(bound <= objective + 1e-6);
     REQUIRE(bound > objective - 1e-3);
   }
+
+  // Now v is basic and k + v <= 1000 is tight. Nothing stops v below that. The
+  // multiplier of this row is the sum of the three costs, a rounding error, and
+  // it needs the lower side that the row lacks
+  lp.col_lower_[0] = 1;
+  lp.row_lower_[2] = -kHighsInf;
+  lp.col_cost_ = {1, 0.3, -1000000.1, 999999.8};
+  basis.col_status = {at_lower, basic, basic, basic};
+  basis.row_status = {at_lower, at_lower, HighsBasisStatus::kUpper};
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(std::fabs(prove(lp, loss) - 1) < 1e-6);
+  lp.col_cost_[1] += 5e-8;
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(prove(lp, loss) == -kHighsInf);
+
+  // w1 = 1000000.1 v, w2 = 999999.8 v and z = w1 - w2, so that z = 0.3 v but
+  // for the rounding of the coefficients. That is far above the rounding of the
+  // costs, 1 for z and -0.3 for v
+  lp = HighsLp();
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, -0.3, 0, 0, 1};
+  lp.col_lower_ = {1, -kFree, -kFree, -kFree, -kFree};
+  lp.col_upper_ = {1e9, kFree, kFree, kFree, kFree};
+  lp.row_lower_ = {0, 0, 0};
+  lp.row_upper_ = {0, 0, 0};
+  lp.a_matrix_.start_ = {0, 0, 2, 4, 6, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 1, 2, 2};
+  lp.a_matrix_.value_ = {-1000000.1, -999999.8, 1, -1, 1, 1, 1};
+  basis.col_status = {at_lower, HighsBasisStatus::kZero, basic, basic, basic};
+  basis.row_status = {at_lower, at_lower, at_lower};
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(std::fabs(prove(lp, loss) - 1) < 1e-6);
+  lp.col_cost_[1] = -0.3 + 5e-8;
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(prove(lp, loss) == -kHighsInf);
+
+  // v, k, w1 and w2 with w1 = v, w2 = w1 and v + k <= 1000. The reduced cost of
+  // v is a rounding error and nothing stops it on its way down, so its value
+  // stands in for a lower bound. Then k, with a cost of -1e-8, moves up to
+  // where the row stops it. This gives v a reduced cost of 1e-8, for which its
+  // value is no bound: v and k can move on together. Once with v as a column
+  // that is not basic, and once with rows that hold v and k at zero from one
+  // side
+  for (const bool rows : {false, true}) {
+    lp = HighsLp();
+    lp.num_col_ = 4;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {-0.7, -1e-8, 1000000.9, -1000000.2};
+    lp.col_lower_.assign(4, -kFree);
+    lp.col_upper_.assign(4, kFree);
+    lp.row_lower_ = {0, 0, -kHighsInf, -kHighsInf, rows ? 0 : -kHighsInf};
+    lp.row_upper_ = {0, 0, 1000, rows ? 0 : kHighsInf, kHighsInf};
+    lp.a_matrix_.start_ = {0, 3, 5, 7, 8};
+    lp.a_matrix_.index_ = {0, 2, 3, 2, 4, 0, 1, 1};
+    lp.a_matrix_.value_ = {-1, 1, 1, 1, 1, 1, -1, 1};
+    if (rows) {
+      basis.col_status = {basic, basic, basic, basic};
+      basis.row_status = {at_lower, at_lower, basic, HighsBasisStatus::kUpper,
+                          at_lower};
+    } else {
+      basis.col_status = {HighsBasisStatus::kZero, HighsBasisStatus::kZero,
+                          basic, basic};
+      basis.row_status = {at_lower, at_lower, basic, basic, basic};
+    }
+    for (const double loss : {0.0, max_loss})
+      REQUIRE(prove(lp, loss) == -kHighsInf);
+    // An upper bound of k stops both
+    if (!rows) continue;
+    lp.col_upper_[1] = 1e6;
+    for (const double loss : {0.0, max_loss})
+      REQUIRE(std::fabs(prove(lp, loss) + 0.01) < 1e-3);
+  }
+
+  // v again, with q <= 1000 basic and q - v >= 0, whose multiplier of -5e-8
+  // needs the upper side that the row lacks. The other columns need an exchange
+  // each, and there are at most 50. A proof leaves out the multiplier of the
+  // row then, which gives v a reduced cost of 5e-8. The LP is unbounded
+  const HighsInt num_exchange = 50;
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-0.7 + 5e-8, 1000000.9, -1000000.2, -5e-8};
+  lp.col_lower_ = {-kFree, -kFree, -kFree, -kFree};
+  lp.col_upper_ = {kFree, kFree, kFree, 1000};
+  lp.row_lower_ = {0, 0, 0};
+  lp.row_upper_ = {0, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 1, 2};
+  lp.a_matrix_.value_ = {-1, -1, 1, -1, 1, 1};
+  basis.col_status = {HighsBasisStatus::kZero, basic, basic, basic};
+  basis.row_status = {at_lower, at_lower, at_lower};
+  for (HighsInt i = 0; i != num_exchange; ++i) {
+    lp.a_matrix_.index_.push_back(lp.num_row_++);
+    lp.a_matrix_.value_.push_back(1);
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+    ++lp.num_col_;
+    lp.col_cost_.push_back(-1e-8);
+    lp.col_lower_.push_back(-kFree);
+    lp.col_upper_.push_back(kFree);
+    lp.row_lower_.push_back(-kHighsInf);
+    lp.row_upper_.push_back(1);
+    basis.col_status.push_back(HighsBasisStatus::kZero);
+    basis.row_status.push_back(basic);
+  }
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(prove(lp, loss) == -kHighsInf);
 }
 
 TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
