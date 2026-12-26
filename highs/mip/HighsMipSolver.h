@@ -166,23 +166,27 @@ class HighsMipSolver {
   std::unique_ptr<HighsEarlySearch> early_search_;
   // Objective of the last improving solution that was reported
   double reported_objective_ = kHighsInf;
-  // Whether this is the second solve, without presolve
+  // Whether the MIP is solved again without presolve
   bool solves_again_ = false;
+  // Whether presolve keeps the small matrix values that the first solve drops
+  bool keeps_small_terms_ = false;
 
   // The best solution of the search beside presolve. The MIP search never sees
   // it: see HighsEarlySearch
   HighsEarlySolution early_solution_;
+  // The solution that a repeated solve has from the one before
+  HighsEarlySolution start_solution_;
   // Reports a new solution of the search beside presolve to the user. For the
   // main thread
   void reportEarlySolution();
   // Ends the search beside presolve and reports what it found last
   void endEarlySearch();
-  // Whether that solution is better than the incumbent
-  bool earlySolutionIsBetter() const;
+  // Whether the solution is better than the incumbent
+  bool isBetter(const HighsEarlySolution& solution) const;
   // Whether it shows that the model status is wrong
   bool earlySolutionDeniesResult() const;
-  // Makes it the incumbent in the original space
-  void useEarlySolution();
+  // Makes the solution the incumbent in the original space
+  void useSolution(const HighsEarlySolution& solution);
 
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model
@@ -199,6 +203,11 @@ class HighsMipSolver {
   // Whether such a node, or such a solution, leaves the result in doubt. An
   // error is in doubt even if the dropped solution is no better
   bool resultInDoubt() const;
+  // Whether the result must not stand because presolve dropped small matrix
+  // values of columns without a bound. However small such a term is, it can
+  // decide the value of an integer column, or move a column whose coefficient
+  // is small as well
+  bool droppedTermsCanCount() const;
   // Whether presolve found the model infeasible, or the search did after
   // presolve left a side whose error moves the row or a column by more than the
   // feasibility tolerance, but that can be a rounding error: there is a feasible

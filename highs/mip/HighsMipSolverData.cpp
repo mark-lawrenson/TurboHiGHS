@@ -991,6 +991,7 @@ void HighsMipSolverData::init() {
   numRestartsRoot = 0;
   numImprovingSols = 0;
   numDroppedSols = 0;
+  numDroppedUnboundedTerms = 0;
   dropped_objective = kHighsInf;
   droppedBound = false;
   unproven_bound = kHighsInf;
@@ -3838,7 +3839,9 @@ void HighsMipSolverData::saveReportMipSolution(const double new_upper_limit) {
   // that the second one starts from
   if (mipsolver.solution_objective_ == mipsolver.reported_objective_) return;
   // The user already has a better one from the search beside presolve
-  if (mipsolver.earlySolutionIsBetter()) return;
+  if (mipsolver.isBetter(mipsolver.early_solution_)) return;
+  // or from the solve before
+  if (mipsolver.isBetter(mipsolver.start_solution_)) return;
   mipsolver.reported_objective_ = mipsolver.solution_objective_;
   reportImprovingSolution(mipsolver.solution_objective_, mipsolver.solution_);
 }

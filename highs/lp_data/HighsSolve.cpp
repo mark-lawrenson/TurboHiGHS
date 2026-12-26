@@ -1217,16 +1217,35 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // whatever ends that solve, HiGHS returns its status and bounds. So an
         // exception from here on must not return the bound of the first solve
         solver.global_lower_bound_ = -kHighsInf;
+        // The first solve leaves out the small matrix values of columns without
+        // a bound, so a second one has to have them. It is a solve like any
+        // other, but the solution of the first is returned if it is better.
+        // That can use the tolerances, so it raises no doubt if the model is
+        // infeasible with the values
+        bool within_tolerances = false;
+        if (solver.droppedTermsCanCount()) {
+          solved_again = true;
+          within_tolerances = solver.haveFeasibleSolution();
+          highsLogUser(options.log_options, HighsLogType::kInfo,
+                       "MIP solver ended with \"%s\" without small matrix "
+                       "values that can matter. Solving the MIP again with "
+                       "them\n",
+                       utilModelStatusToString(solver.modelstatus_).c_str());
+          solver.keeps_small_terms_ = true;
+          solver.run(true);
+          solver.global_lower_bound_ = -kHighsInf;
+        }
         const HighsModelStatus status = solver.modelstatus_;
-        const bool infeasible_in_doubt = solver.infeasibleInDoubt();
+        const bool infeasible_in_doubt =
+            !within_tolerances && solver.infeasibleInDoubt();
         // A solution from the search beside presolve can show that the result
         // is wrong
         const bool denied = solver.earlySolutionDeniesResult();
-        solved_again = infeasible_in_doubt || solver.resultInDoubt();
-        if (!solved_again) {
+        if (!infeasible_in_doubt && !solver.resultInDoubt()) {
           warnIfDroppedBetter();
           return HighsStatus::kOk;
         }
+        solved_again = true;
         highsLogUser(options.log_options, HighsLogType::kWarning,
                      "MIP solver ended with \"%s\" after %s. Solving the MIP "
                      "again without presolve\n",
@@ -1240,6 +1259,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                          ? "it left a part of the search tree without a proof"
                          : "it dropped a solution that violates the MIP");
         options_undo.set(options.presolve, kHighsOffString);
+        solver.solves_again_ = true;
         solver.run(true);
         // A solution that violates the model is not returned
         if (!solver.haveFeasibleSolution())

@@ -95,8 +95,20 @@ void HighsMipSolver::run(const bool again) {
       solution_.clear();
       solution_objective_ = kHighsInf;
     }
-    if (earlySolutionIsBetter()) useEarlySolution();
-    solves_again_ = true;
+    if (isBetter(early_solution_)) useSolution(early_solution_);
+    if (haveFeasibleSolution()) {
+      start_solution_.x = solution_;
+      start_solution_.objective = solution_objective_;
+      start_solution_.bound_violation = bound_violation_;
+      start_solution_.integrality_violation = integrality_violation_;
+      start_solution_.row_violation = row_violation_;
+    }
+    // The solve with the small matrix values that the first left out takes no
+    // solution over. A cutoff that uses the tolerances could spoil its proof
+    if (!solves_again_) {
+      solution_.clear();
+      solution_objective_ = kHighsInf;
+    }
     // A restart that solves the model leaves pointers to its own data
     rootbasis = nullptr;
     pscostinit = nullptr;
@@ -467,6 +479,18 @@ static bool propagationProvesInfeasible(const HighsLp& lp,
   return false;
 }
 
+bool HighsMipSolver::droppedTermsCanCount() const {
+  // A limit of the user ends the solve
+  return mipdata_->numDroppedUnboundedTerms != 0 &&
+         (modelstatus_ == HighsModelStatus::kOptimal ||
+          modelstatus_ == HighsModelStatus::kInfeasible ||
+          modelstatus_ == HighsModelStatus::kUnbounded ||
+          modelstatus_ == HighsModelStatus::kUnboundedOrInfeasible ||
+          modelstatus_ == HighsModelStatus::kSolveError ||
+          modelstatus_ == HighsModelStatus::kPresolveError ||
+          modelstatus_ == HighsModelStatus::kUnknown);
+}
+
 bool HighsMipSolver::infeasibleInDoubt() const {
   assert(!submip && options_mip_->objective_bound == kHighsInf);
   if (options_mip_->presolve == kHighsOffString) return false;
@@ -514,11 +538,11 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   return solver.getPresolveStatus() != HighsPresolveStatus::kInfeasible;
 }
 
-bool HighsMipSolver::earlySolutionIsBetter() const {
+bool HighsMipSolver::isBetter(const HighsEarlySolution& solution) const {
   const int sense = static_cast<int>(orig_model_->sense_);
-  return early_solution_.exists() &&
+  return solution.exists() &&
          (solution_objective_ == kHighsInf ||
-          sense * early_solution_.objective < sense * solution_objective_);
+          sense * solution.objective < sense * solution_objective_);
 }
 
 bool HighsMipSolver::earlySolutionDeniesResult() const {
@@ -532,12 +556,12 @@ bool HighsMipSolver::earlySolutionDeniesResult() const {
               mipdata_->upper_bound));
 }
 
-void HighsMipSolver::useEarlySolution() {
-  solution_ = early_solution_.x;
-  solution_objective_ = early_solution_.objective;
-  bound_violation_ = early_solution_.bound_violation;
-  integrality_violation_ = early_solution_.integrality_violation;
-  row_violation_ = early_solution_.row_violation;
+void HighsMipSolver::useSolution(const HighsEarlySolution& solution) {
+  solution_ = solution.x;
+  solution_objective_ = solution.objective;
+  bound_violation_ = solution.bound_violation;
+  integrality_violation_ = solution.integrality_violation;
+  row_violation_ = solution.row_violation;
 }
 
 void HighsMipSolver::endEarlySearch() {
@@ -553,7 +577,7 @@ void HighsMipSolver::reportEarlySolution() {
   if (!early_search_->hasNews()) return;
   const double last_objective = early_solution_.objective;
   early_solution_ = early_search_->take();
-  if (early_solution_.objective == last_objective || !earlySolutionIsBetter())
+  if (early_solution_.objective == last_objective || !isBetter(early_solution_))
     return;
   mipdata_->reportImprovingSolution(early_solution_.objective,
                                     early_solution_.x);
@@ -606,11 +630,23 @@ void HighsMipSolver::cleanupSolve() {
   }
 
   // A limit has stopped the search before it had a better solution
-  if (earlySolutionIsBetter() &&
+  if (isBetter(early_solution_) &&
       highsStatusFromHighsModelStatus(modelstatus_) == HighsStatus::kWarning) {
-    useEarlySolution();
+    useSolution(early_solution_);
     mipdata_->upper_bound = mipdata_->reportedUpperBound();
   }
+  // The solution of the solve before uses the tolerances, so presolve can cut
+  // it off, and what is left can have a worse optimum. The bound holds for the
+  // whole model, so the solution before is optimal then: below, the bound is
+  // limited by its objective. If it needs the room for rounding errors, then
+  // its true objective can be worse by the price of that
+  const int sense = static_cast<int>(orig_model_->sense_);
+  if (isBetter(start_solution_) &&
+      (solution_objective_ == kHighsInf ||
+       sense * start_solution_.objective +
+               mipdata_->roomPrice(start_solution_.x) <
+           sense * solution_objective_))
+    useSolution(start_solution_);
 
   bool havesolution = solution_objective_ != kHighsInf;
   bool feasible;
@@ -889,6 +925,8 @@ void HighsMipSolver::solvingReport(const std::string& solutionstatus) const {
 
 // Only called in Highs::runPresolve and infeasibleInDoubt
 void HighsMipSolver::runMipPresolve(const HighsInt presolve_reduction_limit) {
+  // No second solve follows that could put the values back
+  keeps_small_terms_ = true;
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
   mipdata_->init();
   presolveKeepingSymmetry(presolve_reduction_limit);

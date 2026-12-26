@@ -203,6 +203,9 @@ struct HighsMipSolverData {
   // number, and the best objective of one (including the offset)
   HighsInt numDroppedSols;
   double dropped_objective;
+  // Matrix values of at most small_matrix_value that the first presolve dropped
+  // although their columns lack a bound
+  HighsInt numDroppedUnboundedTerms;
   // Whether the model has a bound that counts as infinite in the reduced model.
   // Then a ray of the reduced model does not show that the model is unbounded
   bool droppedBound;

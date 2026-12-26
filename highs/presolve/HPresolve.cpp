@@ -5439,24 +5439,44 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral. also remove the smallest values if all that a row loses stays
-  // within the feasibility tolerance, because a solution can miss the row by
-  // that. a restart doesn't know what its rows have lost, so it keeps the rest.
+  // integral. also remove the others if all that a row loses stays within the
+  // feasibility tolerance, because a solution can miss the row by that. a
+  // restart doesn't know what its rows have lost, so it keeps the rest. a
+  // sub-MIP and a second solve remove only the smallest of them.
+  //
+  // the term of a column without a bound has no limit, but a column at a usual
+  // value misses the row by far less than the tolerance. such a value is often
+  // left of a sum that cancels in the model. if it stayed, a row could fix or
+  // bound the column by it alone. so remove it as well, and solve the MIP again
+  // with it: see HighsMipSolver::droppedTermsCanCount.
+  //
   // the sides are relaxed for the terms, and that can make an equation a ranged
   // row. the LP or a cut would take the sides of an equation as they are and
   // divide the miss by another small coefficient
   if (mipsolver != nullptr) {
     std::vector<double> loss(model->num_row_, 0.0);
+    const bool first_presolve = !mipsolver->submip &&
+                                !mipsolver->keeps_small_terms_ &&
+                                mipsolver->mipdata_->numRestarts == 0;
+    HighsInt& num_unbounded = mipsolver->mipdata_->numDroppedUnboundedTerms;
+    HighsInt num_bounded = 0;
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
       const double size = std::abs(Avalue[pos]);
       if (size > options->small_matrix_value) continue;
       const HighsInt row = Arow[pos];
       const HighsInt col = Acol[pos];
+      if (first_presolve && (model->col_lower_[col] == -kHighsInf ||
+                             model->col_upper_[col] == kHighsInf)) {
+        unlink(pos);
+        reinsertEquation(row);
+        ++num_unbounded;
+        continue;
+      }
       const double miss =
           size * (model->col_upper_[col] - model->col_lower_[col]) +
           std::min(sideError(row), 0.1 * primal_feastol);
       if (!isCancelled(Avalue[pos], row, col, 0.0) &&
-          (size > kDefaultMipSmallMatrixValue ||
+          ((size > kDefaultMipSmallMatrixValue && !first_presolve) ||
            mipsolver->mipdata_->numRestarts != 0 ||
            !isCancelled(Avalue[pos], col, 0.0, primal_feastol) ||
            loss[row] + miss > primal_feastol))
@@ -5469,7 +5489,14 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
         eqiters[row] = equations.end();
       }
       reinsertEquation(row);
+      ++num_bounded;
     }
+    if (!silentLog() && num_bounded + num_unbounded != 0)
+      highsLogUser(options->log_options, HighsLogType::kInfo,
+                   "Dropped %d matrix values of at most %g, %d of them of "
+                   "columns without a bound\n",
+                   int(num_bounded + num_unbounded),
+                   options->small_matrix_value, int(num_unbounded));
   }
 
   // initialize substitution opportunities
