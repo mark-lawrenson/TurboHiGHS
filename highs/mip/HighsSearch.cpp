@@ -1676,10 +1676,10 @@ double HighsSearch::boundOfOwnModel() {
   };
 
   double bound = -kHighsInf;
-  // Takes the bound that the duals of an LP prove, and returns whether the
-  // point attains it and misses the rows by no more than max_miss. Then it
-  // settles the node, and can be the next incumbent. The search can miss it,
-  // because its own LP has scaled rows
+  // Takes the bound that the duals of an LP prove, and returns whether it
+  // settles the node: the point attains it and misses the rows by no more than
+  // max_miss. A point that comes near it can be the next incumbent. The search
+  // can miss that, because its own LP has scaled rows
   auto settledBy = [&](Highs& solver, std::vector<double>& col_lower,
                        std::vector<double>& col_upper, const double max_miss) {
     if (!solver.getSolution().dual_valid) return false;
@@ -1688,26 +1688,33 @@ double HighsSearch::boundOfOwnModel() {
               lp.col_cost_.data());
     const double value = static_cast<double>(objective);
     const double proven = proof.bound - proof.charge - cost_error;
-    // Up to ten times the tolerance the objective stands. A point that misses
-    // its rows by the tolerance can be far below what the duals prove
-    const bool attained = std::fabs(proven - value) <=
-                          10 * tolerance * std::max(1.0, std::fabs(value));
+    // A point that misses its rows by the tolerance can be far below what the
+    // duals prove. If its value is above that, then it is no bound: it can come
+    // from an LP that simplex didn't solve. The errors of the costs are those
+    // of its value too. A point that keeps to all rows is compared with what
+    // the duals prove without the moves of the rows
+    const bool near = std::fabs(proven - value) <=
+                      10 * tolerance * std::max(1.0, std::fabs(value));
+    const double lowest = miss > 0.0 ? proof.bound - proof.charge : proof.bound;
+    const bool attained =
+        near && value - lowest <= this->lp->objectiveTolerance(
+                                      value - mipsolver.model_->offset_);
     bound = std::max(bound, attained ? value : proven);
-    if (!attained || miss > max_miss) return false;
+    if (!near || miss > max_miss) return false;
     // If the node has no point, then one that is only within the tolerance is
     // left to the search. But one that misses its rows by no more than rounding
     // errors counts, or the search could go on without end
-    if (!has_point && miss > 0.0) return true;
+    if (!has_point && miss > 0.0) return attained;
     std::vector<double> solution = point;
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       if (!mipsolver.isColIntegral(i)) continue;
-      if (fractionality(solution[i]) > tolerance) return true;
+      if (fractionality(solution[i]) > tolerance) return attained;
       solution[i] = std::round(solution[i]);
     }
     addIncumbent(mipdata.postSolveStack.getReducedPrimalSolution(solution),
                  value - mipsolver.model_->offset_,
                  kSolutionSourceEvaluateNode);
-    return true;
+    return attained;
   };
 
   evaluatePoint();

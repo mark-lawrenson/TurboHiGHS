@@ -16018,6 +16018,97 @@ TEST_CASE("mip-split-beside-unproven-ray", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-point-of-lp-of-model-is-no-bound", "[highs_test_mip_solver]") {
+  // A solution has the value 1036179985. Without presolve the LP of the model
+  // itself gives a bound of each node that is left without a column to split.
+  // Simplex stopped at a point above what its duals prove, and the value of
+  // that point was taken as the bound. So the search ended at 1036180010. The
+  // columns without entries are needed to see that
+  HighsLp lp;
+  lp.num_col_ = 20;
+  lp.num_row_ = 12;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0,      0, -3, 0, 0, 0, 0,
+                   0, 0, 0, -13600, 0, 0,  0, 0, 0, -22500000};
+  lp.col_upper_ = {1, 1, 1,         1,     1, 4, 1, 36, 34,   1,
+                   1, 1, 534000000, 20400, 1, 1, 1, 1,  5600, 15000000};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_.back() = HighsVarType::kContinuous;
+  lp.row_lower_ = {-135120.000019,
+                   0,
+                   180428820.049,
+                   -6766079999.902,
+                   0,
+                   -45000000,
+                   315000000,
+                   -65.964085,
+                   -33780,
+                   0,
+                   -2255360000,
+                   -202680.000057};
+  lp.row_upper_ = {-135120.000019, 0,         kHighsInf,   kHighsInf,
+                   kHighsInf,      -45000000, 315000000,   kHighsInf,
+                   -33780,         0,         -2255360000, -202680.000057};
+  lp.a_matrix_.start_ = {0,  0,  2,  5,  6,  9,  10, 13, 15, 18, 21,
+                         21, 23, 26, 29, 32, 32, 32, 35, 37, 39};
+  lp.a_matrix_.index_ = {1, 9, 1,  5, 6,  1,  0, 8,  11, 4,  0, 8, 11,
+                         2, 4, 0,  8, 11, 3,  4, 10, 3,  10, 2, 3, 10,
+                         0, 8, 11, 2, 3,  10, 0, 8,  11, 1,  9, 5, 6};
+  lp.a_matrix_.value_ = {-5808.0000291,
+                         726,
+                         -3,
+                         -2285000,
+                         15995000,
+                         -0.0000097,
+                         -27200.000019,
+                         -6800,
+                         -40800.000019,
+                         -7,
+                         -28488,
+                         -7122,
+                         -42732.000057,
+                         2,
+                         4,
+                         -36,
+                         -9,
+                         -54,
+                         238650000,
+                         -8,
+                         79550000,
+                         801000000.049,
+                         267000000,
+                         0.4,
+                         -15,
+                         -5,
+                         4,
+                         1,
+                         6,
+                         -5447200.049,
+                         204270000.049,
+                         68090000,
+                         -24456,
+                         -6114,
+                         -36683.999981,
+                         8,
+                         -1,
+                         2,
+                         -14};
+  for (const bool kernel : {false, true}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_node_lp_kernel", kernel);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value < 1036179986);
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
   // max 18 x - 0.0002 y
   // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,
