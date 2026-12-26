@@ -8,6 +8,7 @@
 #include "mip/HighsNodeQueue.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 #include <tuple>
 
@@ -225,8 +226,11 @@ void HighsNodeQueue::setNumCol(HighsInt numCol) {
 void HighsNodeQueue::checkGlobalBounds(HighsInt col, double lb, double ub,
                                        double feastol,
                                        HighsCDouble& treeweight) {
-  const double maxLower = ub + feastol;
-  const double minUpper = lb - feastol;
+  // The tolerance is lost in the rounding of a large bound. A node whose bound
+  // is only equal to the global one is not infeasible
+  const double maxLower = std::max(ub + feastol, std::nextafter(ub, kHighsInf));
+  const double minUpper =
+      std::min(lb - feastol, std::nextafter(lb, -kHighsInf));
   BoundNodes& lowerNodes = colLowerNodes[col];
   BoundNodes& upperNodes = colUpperNodes[col];
   const bool checkLower = lowerNodes.tightest >= maxLower;

@@ -13823,26 +13823,29 @@ TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 3, 5, 8, 10, 12};
   lp.a_matrix_.index_ = {0, 2, 4, 0, 4, 1, 3, 4, 0, 1, 1, 3};
   lp.a_matrix_.value_ = {3, 1, 8, -0.001, 4, -0.1, 4, 1, -1, 3, -1, 1};
-  // The search meets this conflict with one thread, so the case doesn't depend
-  // on the machine. With two threads, without presolve, seeds 3, 5, 6 and 17
-  // still end "Optimal" at 64: that fault is another one and isn't tested here
-  Highs::resetGlobalScheduler(true);
-  for (const char* presolve : {"on", "off"}) {
-    for (HighsInt seed = 0; seed < 10; ++seed) {
-      Highs highs;
-      highs.setOptionValue("output_flag", dev_run);
-      highs.setOptionValue("threads", 1);
-      highs.setOptionValue("presolve", presolve);
-      highs.setOptionValue("random_seed", seed);
-      highs.setOptionValue("mip_node_lp_kernel", false);
-      highs.setOptionValue("mip_root_sepa_rounds_factor", 2.0);
-      highs.setOptionValue("mip_rel_gap", 0.0);
-      highs.setOptionValue("mip_abs_gap", 0.0);
-      highs.setOptionValue("time_limit", 10.0);
-      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
-      REQUIRE(highs.run() != HighsStatus::kError);
-      // The terms are too large for a proof of 32
-      REQUIRE(highs.getInfo().mip_dual_bound <= 32 + 1e-3);
+  // With one thread the search meets that conflict. With two and without
+  // presolve it met the same loss in the node queue: the node with this point
+  // has x4 >= 270000000000269, and once x4 <= 270000000000269 held everywhere,
+  // the node was deleted as infeasible
+  for (const HighsInt threads : {1, 2}) {
+    Highs::resetGlobalScheduler(true);
+    for (const char* presolve : {"on", "off"}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs highs;
+        highs.setOptionValue("output_flag", dev_run);
+        highs.setOptionValue("threads", threads);
+        highs.setOptionValue("presolve", presolve);
+        highs.setOptionValue("random_seed", seed);
+        highs.setOptionValue("mip_node_lp_kernel", false);
+        highs.setOptionValue("mip_root_sepa_rounds_factor", 2.0);
+        highs.setOptionValue("mip_rel_gap", 0.0);
+        highs.setOptionValue("mip_abs_gap", 0.0);
+        // The terms are too large for a proof of 32, so the search goes on
+        highs.setOptionValue("mip_max_nodes", 150);
+        REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(highs.run() != HighsStatus::kError);
+        REQUIRE(highs.getInfo().mip_dual_bound <= 32 + 1e-3);
+      }
     }
   }
   Highs::resetGlobalScheduler(true);
