@@ -110,14 +110,14 @@ void HighsModkSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     lpRelaxation.getRow(row, rowlen, rowinds, rowvals);
 
     if (leqRow) {
-      rhs = lp.row_upper_[row];
+      rhs = lpRelaxation.rowUpper(row);
       inds.assign(rowinds, rowinds + rowlen);
       vals.assign(rowvals, rowvals + rowlen);
     } else {
       assert(lpSolution.row_value[row] - lp.row_lower_[row] <=
              mipsolver.mipdata_->feastol);
 
-      rhs = -lp.row_lower_[row];
+      rhs = -lpRelaxation.rowLower(row);
       inds.assign(rowinds, rowinds + rowlen);
       vals.resize(rowlen);
       std::transform(rowvals, rowvals + rowlen, vals.begin(),

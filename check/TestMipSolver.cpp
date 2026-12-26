@@ -17781,3 +17781,84 @@ TEST_CASE("mip-conflict-explained-bound-not-relaxed",
     }
   }
 }
+
+TEST_CASE("mip-lp-small-coefficient-counts", "[highs_test_mip_solver]") {
+  // Presolve keeps a coefficient of 1e-12 or less if its term counts over the
+  // range of the column. The LP solver drops it. The LP of the reduced model
+  // was then infeasible, or cut off the optimum, and a worse solution of a
+  // heuristic was returned as optimal
+  HighsLp lp;
+  // -2^-52 z is -2.2204e-4 to within 1e-15, and the row allows -2.2192e-4 for
+  // all terms with a small coefficient. So x0 = 0, x1 = 2 and x2 = 1 leave them
+  // room, and each of the other columns is at the bound that its cost prefers
+  lp.num_col_ = 7;
+  lp.num_row_ = 1;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {7, 7, 100, 2, -std::ldexp(1.0, -10), std::ldexp(1.0, -20),
+                  -1};
+  lp.col_lower_ = {0, 0, 0, 0, -1000, 0, 1e12};
+  lp.col_upper_ = {1, 2, 1, 1e7, 1000, 1e5, 1e12 + 1};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  for (HighsInt col = 3; col != 6; ++col)
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-0.0002219163973464777228628008742816746234893798828125};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 7};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 6};
+  lp.a_matrix_.value_ = {5e7,
+                         -2e7,
+                         -1e7,
+                         std::ldexp(5.0, -45),
+                         -std::ldexp(1.0, -50),
+                         std::ldexp(3.0, -48),
+                         -std::ldexp(1.0, -52)};
+  auto test = [&](const double optimal_objective) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("random_seed", seed);
+        h.setOptionValue("mip_rel_gap", 0);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                          optimal_objective) < 100);
+        h.resetThreadScheduler(true);
+      }
+    }
+  };
+  // 14 + 100 + 2e7 + 1000 / 1024 + 1e5 / 2^20 - 1e12
+  test(-999979999885);
+
+  // The optimum has x0 = 0, x1 = 4 and the other columns at the bounds that
+  // their costs prefer
+  lp.num_col_ = 6;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMinimize;
+  lp.col_cost_ = {0, 2, -std::ldexp(1.0, -10), std::ldexp(1.0, -19), -1, 1};
+  lp.col_lower_ = {0, 0, -1e8, -1e6, 0, 1e10};
+  lp.col_upper_ = {5, 5, 1e8, 1e6, 1e9, 1e10 + 1};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  for (HighsInt col = 2; col != 5; ++col)
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, 59999.99970265015144832432270050048828125};
+  lp.row_upper_ = {419999.9997340884874574840068817138671875, kHighsInf};
+  lp.a_matrix_.start_ = {0, 6, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 0, 1, 2, 4, 5};
+  lp.a_matrix_.value_ = {7e4,
+                         7e4,
+                         -std::ldexp(1.0, -46),
+                         -std::ldexp(5.0, -48),
+                         -std::ldexp(1.0, -40),
+                         -std::ldexp(3.0, -50),
+                         -1e4,
+                         2e4,
+                         -std::ldexp(5.0, -49),
+                         -std::ldexp(5.0, -42),
+                         std::ldexp(1.0, -52)};
+  // 8 - 1e8 / 1024 - 1e6 / 2^19 - 1e9 + 1e10
+  test(8999902349.84);
+}

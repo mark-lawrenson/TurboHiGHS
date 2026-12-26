@@ -401,15 +401,63 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
   return HighsModelStatus::kNotset;
 }
 
-bool HighsMipSolverData::passLp(HighsLp lp, Highs& solver) const {
+bool HighsMipSolverData::passLp(HighsLp lp, Highs& solver,
+                                const bool relax) const {
   // Keep any small matrix values that the MIP keeps. Presolve of the LP depends
   // on the option, so leave it as it is for an LP without such values
   double min_value;
   double max_value;
   if (lp.a_matrix_.hasExtremeValues(kDefaultSmallMatrixValue, kHighsInf,
-                                    min_value, max_value))
+                                    min_value, max_value)) {
     solver.setOptionValue("small_matrix_value",
                           smallMatrixValue(*mipsolver.options_mip_, true));
+    // The LP solver drops the values up to this one. Over the range of a column
+    // such a term can count, and an LP without it could be infeasible while the
+    // MIP is not. So move the sides of its row by the least and the largest
+    // value of the term: then the LP is a relaxation. Only these sides go with
+    // the row that the LP solver has, and only those of the model with the row
+    // of the model
+    const double smallest = solver.getOptions().small_matrix_value;
+    if (relax && min_value <= smallest) {
+      const HighsSparseMatrix& a = lp.a_matrix_;
+      std::vector<HighsCDouble> lower_terms(lp.num_row_, 0.0);
+      std::vector<HighsCDouble> upper_terms(lp.num_row_, 0.0);
+      const HighsInt num_vec = a.isColwise() ? lp.num_col_ : lp.num_row_;
+      for (HighsInt vec = 0; vec != num_vec; ++vec) {
+        for (HighsInt el = a.start_[vec]; el != a.start_[vec + 1]; ++el) {
+          const double value = a.value_[el];
+          if (value == 0.0 || std::fabs(value) > smallest) continue;
+          const HighsInt col = a.isColwise() ? vec : a.index_[el];
+          const HighsInt row = a.isColwise() ? a.index_[el] : vec;
+          double least = lp.col_lower_[col];
+          double most = lp.col_upper_[col];
+          if (value < 0) std::swap(least, most);
+          if (std::fabs(most) == kHighsInf)
+            lp.row_lower_[row] = -kHighsInf;
+          else
+            lower_terms[row] += HighsCDouble(value) * most;
+          if (std::fabs(least) == kHighsInf)
+            lp.row_upper_[row] = kHighsInf;
+          else
+            upper_terms[row] += HighsCDouble(value) * least;
+        }
+      }
+      // Rounded to a double, a side may only move outwards
+      auto moveSide = [](double& side, const HighsCDouble& terms,
+                         const double outwards) {
+        if (terms == 0.0 || std::fabs(side) == kHighsInf) return;
+        const HighsCDouble exact = side - terms;
+        side = static_cast<double>(exact);
+        const double rest = static_cast<double>(exact - side);
+        if (outwards > 0 ? rest > 0 : rest < 0)
+          side = std::nextafter(side, outwards);
+      };
+      for (HighsInt i = 0; i != lp.num_row_; ++i) {
+        moveSide(lp.row_lower_[i], lower_terms[i], -kHighsInf);
+        moveSide(lp.row_upper_[i], upper_terms[i], kHighsInf);
+      }
+    }
+  }
   // The user can allow larger values than the default options
   solver.setOptionValue("large_matrix_value",
                         mipsolver.options_mip_->large_matrix_value);
@@ -1900,7 +1948,9 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   setBounds(0, !polish && point_miss <= tolerance);
   if (free_cols.empty()) {
     acceptIfFeasible(col_value);
-  } else if (passLp(moves_lp, solver)) {
+    // These sides have the terms of col_value already, and a point is wanted
+    // here, not a relaxation
+  } else if (passLp(moves_lp, solver, false)) {
     if (basis.valid) {
       // The columns that are left out can be basic
       basis.col_status.resize(free_cols.size());
@@ -2138,9 +2188,42 @@ void HighsMipSolverData::performRestart() {
   postSolveStack.appendCutsToModel(numCuts);
   auto integrality = std::move(presolvedModel.integrality_);
   double offset = presolvedModel.offset_;
+  HighsLp model = std::move(presolvedModel);
   presolvedModel = getLp().getLp();
   presolvedModel.offset_ = offset;
   presolvedModel.integrality_ = std::move(integrality);
+  // The rows of the model are those of the LP but for the coefficients that its
+  // solver has dropped, and the sides that passLp() has moved for them. Without
+  // such coefficients keep the matrix of the LP: its entries can have another
+  // order, and presolve depends on it
+  const double smallest = getLp().getLpSolver().getOptions().small_matrix_value;
+  const std::vector<double>& values = model.a_matrix_.value_;
+  if (std::any_of(values.begin(), values.end(), [&](const double value) {
+        return value != 0.0 && std::fabs(value) <= smallest;
+      })) {
+    std::copy(model.row_lower_.begin(), model.row_lower_.end(),
+              presolvedModel.row_lower_.begin());
+    std::copy(model.row_upper_.begin(), model.row_upper_.end(),
+              presolvedModel.row_upper_.begin());
+    const HighsSparseMatrix lp_matrix = std::move(presolvedModel.a_matrix_);
+    HighsSparseMatrix& matrix = presolvedModel.a_matrix_;
+    matrix = HighsSparseMatrix();
+    matrix.num_col_ = lp_matrix.num_col_;
+    matrix.num_row_ = lp_matrix.num_row_;
+    auto addEntries = [&](const HighsSparseMatrix& from, const HighsInt col,
+                          const HighsInt first_row) {
+      for (HighsInt el = from.start_[col]; el != from.start_[col + 1]; ++el) {
+        if (from.index_[el] < first_row) continue;
+        matrix.index_.push_back(from.index_[el]);
+        matrix.value_.push_back(from.value_[el]);
+      }
+    };
+    for (HighsInt col = 0; col != matrix.num_col_; ++col) {
+      addEntries(model.a_matrix_, col, 0);
+      addEntries(lp_matrix, col, numModelRows);
+      matrix.start_.push_back(static_cast<HighsInt>(matrix.index_.size()));
+    }
+  }
 #ifdef HIGHS_DEBUGSOL
   bool debugSolActive = false;
   std::swap(debugSolution.debugSolActive, debugSolActive);

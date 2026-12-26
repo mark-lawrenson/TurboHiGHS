@@ -665,7 +665,7 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         const double val = sign * row_ep.array[iRow];
         if (val == 0) continue;
         // only this side proves a bound, however small the multiplier is
-        const double side = val > 0 ? lp.row_upper_[iRow] : lp.row_lower_[iRow];
+        const double side = val > 0 ? rowUpper(iRow) : rowLower(iRow);
         if (std::fabs(side) == kHighsInf) validProof = false;
         rhs += static_cast<HighsCDouble>(val) * side;
         roundingError += std::fabs(val) * rowRoundingError(iRow, globaldom);
@@ -712,7 +712,8 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       const double slack = val > 0 ? solution.row_value[iRow] - lb
                                    : ub - solution.row_value[iRow];
       const bool isLimit = slack > mipsolver.mipdata_->feastol;
-      const double side = (val > 0) != isLimit ? lb : ub;
+      const double side =
+          (val > 0) != isLimit ? rowLower(iRow) : rowUpper(iRow);
       const std::pair<HighsCDouble, double>& activity = rowActivity(iRow);
       const double miss = static_cast<double>(activity.first - side);
       error += std::fabs(val) * (std::fabs(miss) + activity.second);
@@ -1401,11 +1402,11 @@ void HighsLpRelaxation::storeDualInfProof() {
         mipsolver.mipdata_->epsilon)
       continue;
     else if (weight > 0) {
-      if (lp.row_upper_[iRow] == kHighsInf) continue;
-      upper += static_cast<HighsCDouble>(weight) * lp.row_upper_[iRow];
+      if (rowUpper(iRow) == kHighsInf) continue;
+      upper += static_cast<HighsCDouble>(weight) * rowUpper(iRow);
     } else {
-      if (lp.row_lower_[iRow] == -kHighsInf) continue;
-      upper += static_cast<HighsCDouble>(weight) * lp.row_lower_[iRow];
+      if (rowLower(iRow) == -kHighsInf) continue;
+      upper += static_cast<HighsCDouble>(weight) * rowLower(iRow);
     }
 
     HighsInt len;
@@ -2358,6 +2359,7 @@ void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
                                     const std::vector<double>& row_values) {
   const HighsLp& lp = lpsolver.getLp();
   HighsSolution& solution = const_cast<HighsSolution&>(lpsolver.getSolution());
+  const double smallest = lpsolver.getOptions().small_matrix_value;
   for (HighsInt row = 0; row != lp.num_row_; ++row) {
     // a proof leaves out a dual on an infinite side, unless a value stands in
     double side = row_dual[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
@@ -2371,8 +2373,10 @@ void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
     const HighsInt* inds;
     const double* vals;
     getRow(row, len, inds, vals);
+    // the LP solver has dropped the smaller ones
     for (HighsInt j = 0; j != len; ++j)
-      solution.col_dual[inds[j]] += change * vals[j];
+      if (std::fabs(vals[j]) > smallest)
+        solution.col_dual[inds[j]] += change * vals[j];
   }
 }
 

@@ -407,12 +407,16 @@ class HighsLpRelaxation {
 
   double maxRowActivity(HighsInt row, const HighsDomain& globaldom) const;
 
+  // The sides that go with getRow(). Those of the LP go with its own matrix,
+  // which lacks the coefficients that the LP solver drops: see passLp()
   double rowLower(HighsInt row) const {
-    return lpsolver.getLp().row_lower_[row];
+    return row < getNumModelRows() ? mipsolver.rowLower(row)
+                                   : lpsolver.getLp().row_lower_[row];
   }
 
   double rowUpper(HighsInt row) const {
-    return lpsolver.getLp().row_upper_[row];
+    return row < getNumModelRows() ? mipsolver.rowUpper(row)
+                                   : lpsolver.getLp().row_upper_[row];
   }
 
   double colLower(HighsInt col, const HighsDomain& globaldom) const {
