@@ -12656,6 +12656,70 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     REQUIRE(prove(lp, loss) == -kHighsInf);
 }
 
+TEST_CASE("mip-final-solution-without-tolerance", "[highs_test_mip_solver]") {
+  // The search looks for a solution that is better than the incumbent by 1e-6
+  // or more. With the room that bounds have for rounding errors, it found one
+  // here that misses a row by 3e-8, and gave 4.250001 and 17.3214275714 as
+  // optimal
+  auto solve = [](const HighsLp& lp, const std::string& presolve,
+                  const HighsInt seed, const double optimum) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    highs.setOptionValue("random_seed", seed);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value - optimum) <
+            1e-9);
+    const HighsSolution& solution = highs.getSolution();
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      REQUIRE(solution.row_value[i] >= lp.row_lower_[i] - 1e-9);
+      REQUIRE(solution.row_value[i] <= lp.row_upper_[i] + 1e-9);
+    }
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      if (lp.integrality_[i] == HighsVarType::kInteger)
+        REQUIRE(fractionality(solution.col_value[i]) < 1e-9);
+  };
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.offset_ = -1;
+  lp.col_cost_ = {7, -1};
+  lp.col_lower_ = {0, -2};
+  lp.col_upper_ = {1, 8};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {0.0078125, -0.1328125};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-0.109375, -0.1875, 0.09375, 0.03125};
+  for (const std::string& presolve : {kHighsOffString, kHighsChooseString})
+    for (HighsInt seed = 0; seed != 4; ++seed) solve(lp, presolve, seed, 4.25);
+
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 5;
+  lp.offset_ = -3;
+  lp.col_cost_ = {-4, 6, -5, 0};
+  lp.col_lower_ = {0, -1, 0, -2};
+  lp.col_upper_ = {1, 9, 1, 0};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {-0.65625, -kHighsInf, 2.765625, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {-0.28125, -5.5, kHighsInf, -149, 8.5};
+  lp.a_matrix_.start_ = {0, 2, 6, 9, 13};
+  lp.a_matrix_.index_ = {2, 3, 1, 2, 3, 4, 0, 1, 2, 0, 1, 3, 4};
+  lp.a_matrix_.value_ = {0.375, 64,    -4,    0.625, -56, 2, 0.625,
+                         8,     -0.75, 1.125, 4,     -56, 7};
+  for (const std::string& presolve : {kHighsOffString, kHighsChooseString})
+    for (HighsInt seed = 0; seed != 4; ++seed)
+      solve(lp, presolve, seed, 485.0 / 28);
+}
+
 TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
   // The LPs of these models have bases that are nearly singular. The status and
   // the objective of simplex are then wrong by far more than a tolerance, and

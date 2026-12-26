@@ -286,7 +286,12 @@ struct HighsMipSolverData {
   // the integer columns. If solution is feasible already, then for one that is
   // not worse, and that meets the rows within the tolerance or misses them by
   // less. False if there is none, and then nothing changes
-  bool repairSolution(HighsSolution& solution, const bool feasible);
+  bool repairSolution(HighsSolution& solution, const bool feasible,
+                      const bool polish = false);
+  // LP points can use the room for rounding errors that cuts and derived bounds
+  // have. If the final incumbent misses the model by more than rounding, take
+  // the best point with its integers that doesn't, if it is as good
+  void polishIncumbent();
   bool feasibleInOriginalSpace(const std::vector<double>& reduced_col_value,
                                double& transformed_solobj,
                                HighsSolution& original_space_solution,

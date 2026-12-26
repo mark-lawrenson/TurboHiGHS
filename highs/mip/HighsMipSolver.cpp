@@ -637,6 +637,8 @@ void HighsMipSolver::cleanupSolve() {
     feasible = false;
   }
 
+  if (feasible && !submip) mipdata_->polishIncumbent();
+
   dual_bound_ = mipdata_->lower_bound;
   // After an error in the presolve of a restart, the objective function is that
   // of the model before it, and the lower bound has the offset after it
