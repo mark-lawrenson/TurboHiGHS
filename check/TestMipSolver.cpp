@@ -7474,6 +7474,58 @@ TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
   std::remove(filename.c_str());
 }
 
+TEST_CASE("doubleton-equation-rounded-integer", "[highs_test_mip_solver]") {
+  // min x,  S x + y = S + d,  z = F y,  z >= need  with x binary and y <= 1. So
+  // x = 1 and y = d. The side is stored as S. Presolve then gives y its lower
+  // bound 0, and z misses its row by more than the tolerance unless the error
+  // of the equation counts. In the last section y = 1 - d is at its upper bound
+  std::string rows;
+  SECTION("large factor") {
+    rows =
+        " 1000 x + y = 1000.00000000000005\n z - 1e10 y = 0\n z - 4e-4 w >= "
+        "0\n";
+  }
+  SECTION("large side") {
+    rows =
+        " 1e9 x + y = 1000000000.00000005\n z - 1e4 y = 0\n z - 4e-4 w >= 0\n";
+  }
+  SECTION("decimal side") {
+    // no number is rounded to an integer: both are stored as the same double
+    rows =
+        " 1000.3 x + y = 1000.30000000000001\n z - 1e11 y = 0\n z - 4e-4 w >= "
+        "0\n";
+  }
+  SECTION("lost fraction above the tolerance") {
+    // the double nearest to the side is 1.6e-5 below it
+    rows =
+        " 4e11 x + y = 400000000000.000016\n z - 1e4 y = 0\n z - 0.12 w >= "
+        "0\n";
+  }
+  SECTION("upper bound") {
+    rows =
+        " 1e9 x + y = 1000000000.99999995\n z + 1e4 y = 10000\n z - 4e-4 w >= "
+        "0\n";
+  }
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(
+      file, "%s",
+      ("min\n x\nst\n" + rows + "bounds\n y <= 1\n w = 1\nbinary\n x\nend\n")
+          .c_str());
+  fclose(file);
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(1));
+  }
+  std::remove(filename.c_str());
+}
+
 TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;

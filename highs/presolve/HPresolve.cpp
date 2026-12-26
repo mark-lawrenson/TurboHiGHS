@@ -3295,16 +3295,24 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     // the value may miss an integer or a bound by the rounding error of the
     // sides. the other rows must not see that. but a value within the bounds
     // can be right however close it is to one, and other rows can multiply it
+    // a value that equals a bound can still be off it by the rounding error of
+    // the equation. only integers that nothing was rounded to have none
     const double error =
         std::min(primal_feastol, sideError(row) / std::abs(substcoef));
+    const bool exact = !model->has_rounded_integer_ &&
+                       rowMagnitude[row] == 0.0 && rhs == std::floor(rhs) &&
+                       substcoef == std::floor(substcoef) &&
+                       staycoef == std::floor(staycoef);
     if (model->integrality_[substcol] != HighsVarType::kContinuous &&
         fractionality(offset) <= primal_feastol)
       offset = std::round(offset);
     else if (offset <= substLower && offset >= substLower - error) {
       offset = substLower;
+      if (!exact) passOnSideError(row, substcol, substcoef);
       passOnError(substcol, errorAtLower(substcol));
     } else if (offset >= substUpper && offset <= substUpper + error) {
       offset = substUpper;
+      if (!exact) passOnSideError(row, substcol, substcoef);
       passOnError(substcol, errorAtUpper(substcol));
     } else {
       passOnSideError(row, substcol, substcoef);
