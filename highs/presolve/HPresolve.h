@@ -562,6 +562,10 @@ class HPresolve {
   // accurate to a few percent
   static constexpr double kCoefficientError = 1e-14;
 
+  // up to this the error of a column bound goes to the search relative to the
+  // bound, see passOnBoundError. it is that of a hundred values
+  static constexpr double kMaxRelativeBoundError = 100 * kCoefficientError;
+
   // the size of a rounding, for each kCoefficientError in an error bound
   static constexpr double kRoundingShare = 2.220446049250313e-16 / 1e-14;
 

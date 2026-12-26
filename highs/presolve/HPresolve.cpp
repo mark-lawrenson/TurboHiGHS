@@ -1009,6 +1009,14 @@ void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error) {
   if (std::abs(cost) <= kRoundingShare * error) cost = 0.0;
 }
 
+// the error that a new bound of a column has. one that is less than what
+// storing the bound can change is none: the right bound gives the same double,
+// as for a bound of the model
+static double storedBoundError(double bound, double error) {
+  const double size = std::abs(bound);
+  return error <= 0.5 * (std::nextafter(size, kHighsInf) - size) ? 0.0 : error;
+}
+
 double HPresolve::usedBoundError(HighsInt col) const {
   return std::max(
       implColLower[col] > model->col_lower_[col] ? 0.0 : colLowerError[col],
@@ -1106,13 +1114,24 @@ void HPresolve::passOnRowErrors() {
 }
 
 void HPresolve::passOnBoundError(HighsInt row, HighsInt col, double val) {
-  const double boundError = std::max(colLowerError[col], colUpperError[col]);
-  if (boundError == 0.0) return;
-  const double magnitude = std::abs(val) * boundError / kHighsTiny;
-  for (std::vector<double>* magnitudes :
-       {&mipsolver->mipdata_->rowMagnitude,
-        &mipsolver->mipdata_->rowSideMagnitude})
-    (*magnitudes)[row] = std::max((*magnitudes)[row], magnitude);
+  HighsMipSolverData& mipdata = *mipsolver->mipdata_;
+  auto passOn = [&](double bound, double error) {
+    if (error == 0.0) return;
+    const double magnitude = std::abs(val) * error / kHighsTiny;
+    mipdata.rowMagnitude[row] = std::max(mipdata.rowMagnitude[row], magnitude);
+    // propagation multiplies a relative error by the terms at the bounds that
+    // it uses, so the bound has no error where the column is at zero. it takes
+    // the largest one of the row for all terms, so a large one would count too
+    // much there
+    const double relative = error / std::abs(bound);
+    if (relative <= kMaxRelativeBoundError)
+      mipdata.rowCoefError[row] = std::max(mipdata.rowCoefError[row], relative);
+    else
+      mipdata.rowSideMagnitude[row] =
+          std::max(mipdata.rowSideMagnitude[row], magnitude);
+  };
+  passOn(model->col_lower_[col], colLowerError[col]);
+  passOn(model->col_upper_[col], colUpperError[col]);
 }
 
 HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
@@ -1776,7 +1795,7 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
   merging.mergeModel(*model, rowMagnitude, costError);
   mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
-  mipsolver->mipdata_->rowCoefError.clear();
+  mipsolver->mipdata_->rowCoefError.assign(model->num_row_, 0.0);
   for (HighsInt row = 0; row != num_row; ++row)
     if (merging.newRowIndex()[row] != -1)
       rowShrinkage[merging.newRowIndex()[row]] = rowShrinkage[row];
@@ -2129,7 +2148,7 @@ HPresolve::Result HPresolve::changeColUpper(HighsInt col, double newUpper,
   // the bound of an integer column is rounded
   const bool isContinuous =
       model->integrality_[col] == HighsVarType::kContinuous;
-  colUpperError[col] = isContinuous ? error : 0.0;
+  colUpperError[col] = isContinuous ? storedBoundError(newUpper, error) : 0.0;
   colUpperValueError[col] = isContinuous ? valueError : 0.0;
   if (!isContinuous) {
     newUpper = std::floor(newUpper + primal_feastol);
@@ -2175,7 +2194,7 @@ HPresolve::Result HPresolve::changeColLower(HighsInt col, double newLower,
   // the bound of an integer column is rounded
   const bool isContinuous =
       model->integrality_[col] == HighsVarType::kContinuous;
-  colLowerError[col] = isContinuous ? error : 0.0;
+  colLowerError[col] = isContinuous ? storedBoundError(newLower, error) : 0.0;
   colLowerValueError[col] = isContinuous ? valueError : 0.0;
   if (!isContinuous) {
     newLower = std::ceil(newLower - primal_feastol);
@@ -3418,7 +3437,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   if (ub == lb) {
     if (upperTightened) {
       colUpperError[col] = model->integrality_[col] == HighsVarType::kContinuous
-                               ? boundError
+                               ? storedBoundError(ub, boundError)
                                : 0.0;
       colUpperValueError[col] = 0.0;
     }
@@ -6104,7 +6123,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     rowMagnitude = mipsolver->mipdata_->rowMagnitude;
   } else if (mipsolver != nullptr) {
     mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
-    mipsolver->mipdata_->rowCoefError.clear();
+    mipsolver->mipdata_->rowCoefError.assign(model->num_row_, 0.0);
   }
   if (allow_merge) {
     toCSC(model->a_matrix_.value_, model->a_matrix_.index_,
