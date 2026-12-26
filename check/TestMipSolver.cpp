@@ -7526,6 +7526,41 @@ TEST_CASE("doubleton-equation-rounded-integer", "[highs_test_mip_solver]") {
   std::remove(filename.c_str());
 }
 
+TEST_CASE("singleton-row-at-other-bound", "[highs_test_mip_solver]") {
+  // min x,  S x + y = S + d,  v = F1 y,  z = F2 v,  z >= need  with x binary and
+  // 0 <= y <= 1. So x = 1 and y = d, but S + d is stored as S, and presolve
+  // fixes y at its lower bound 0. Then v = 0 is a row with one column. It moves
+  // the upper bound of v to the lower one, with an error that z needs
+  std::string rows;
+  SECTION("integer side") {
+    rows =
+        " 1000 x + y = 1000.00000000000005\n v - 1e3 y = 0\n z - 1e7 v = 0\n";
+  }
+  SECTION("decimal side") {
+    rows =
+        " 1000.3 x + y = 1000.30000000000001\n v - 1e4 y = 0\n z - 1e7 v = "
+        "0\n";
+  }
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          ("min\n x\nst\n" + rows +
+           " z - 4e-4 w >= 0\nbounds\n y <= 1\n w = 1\nbinary\n x\nend\n")
+              .c_str());
+  fclose(file);
+  for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", presolve);
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getInfo().objective_function_value == Approx(1));
+  }
+  std::remove(filename.c_str());
+}
+
 TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
