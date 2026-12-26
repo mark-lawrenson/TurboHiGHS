@@ -1257,6 +1257,11 @@ void HighsMipSolverData::checkAddSolution(const bool from_cleanup_solve) {
     }
   }
   if (!saved_solution_feasible) return;
+  const double room_price = roomPrice(mipsolver.solution_);
+  if (room_price > 0)
+    solobj = static_cast<HighsInt>(mipsolver.orig_model_->sense_) *
+                 mipsolver.solution_objective_ -
+             mipsolver.model_->offset_ + room_price;
   if (solobj < upper_bound) {
     double prev_upper_bound = upper_bound;
 
@@ -1991,6 +1996,77 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   return repaired;
 }
 
+double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  std::vector<double> row_value;
+  calculateRowValuesQuad(lp, solution, row_value);
+  bool needs_room = false;
+  for (HighsInt i = 0; i != lp.num_row_ && !needs_room; ++i)
+    needs_room = !mipRowFeasible(lp.row_lower_[i], row_value[i],
+                                 lp.row_upper_[i], tolerance);
+  if (!needs_room) return 0;
+
+  // The best way to meet all rows with the same integers. This LP is about the
+  // change of the solution, not about its values: they are too large for a
+  // double to tell a miss from a rounding error
+  HighsLp move_lp = lp;
+  move_lp.integrality_.clear();
+  move_lp.offset_ = 0;
+  std::vector<HighsCDouble> lower(lp.row_lower_.begin(), lp.row_lower_.end());
+  std::vector<HighsCDouble> upper(lp.row_upper_.begin(), lp.row_upper_.end());
+  double objective = lp.offset_;
+  double size = std::fabs(lp.offset_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (lp.integrality_[i] == HighsVarType::kInteger) {
+      move_lp.col_lower_[i] = move_lp.col_upper_[i] =
+          std::round(solution[i]) - solution[i];
+    } else {
+      move_lp.col_lower_[i] = std::min(lp.col_lower_[i] - solution[i], 0.0);
+      move_lp.col_upper_[i] = std::max(lp.col_upper_[i] - solution[i], 0.0);
+    }
+    objective += lp.col_cost_[i] * solution[i];
+    size += std::fabs(lp.col_cost_[i] * solution[i]);
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      const HighsInt row = lp.a_matrix_.index_[el];
+      const HighsCDouble term =
+          HighsCDouble(lp.a_matrix_.value_[el]) * solution[i];
+      if (lp.row_lower_[row] != -kHighsInf) lower[row] -= term;
+      if (lp.row_upper_[row] != kHighsInf) upper[row] -= term;
+    }
+  }
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    move_lp.row_lower_[i] = static_cast<double>(lower[i]);
+    move_lp.row_upper_[i] = static_cast<double>(upper[i]);
+  }
+  Highs solver;
+  ++total_repair_lp;
+  total_repair_lp_iterations += solveLpOfModel(move_lp, solver);
+  if (solver.getModelStatus() != HighsModelStatus::kOptimal) return kHighsInf;
+
+  // The LP solver drops tiny coefficients, so check the move with all of them.
+  // A move can be large too, and gets no room for that: it would have no price
+  const std::vector<double>& move = solver.getSolution().col_value;
+  std::vector<double> change;
+  calculateRowValuesQuad(move_lp, move, change);
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (!mipRowFeasible(move_lp.row_lower_[i], change[i], move_lp.row_upper_[i],
+                        tolerance))
+      return kHighsInf;
+
+  // The objective has the rounding errors of its own terms too
+  const HighsInt sense = static_cast<HighsInt>(lp.sense_);
+  HighsCDouble cost = 0;
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    cost += HighsCDouble(lp.col_cost_[i]) * move[i];
+  const double price = std::max(sense * static_cast<double>(cost), 0.0) +
+                       kRowRoundingError * size;
+  if (std::isnan(price)) return kHighsInf;
+  objective = sense * objective - mipsolver.model_->offset_;
+  return clearlyBetter(objective, objective + price) ? price : 0;
+}
+
 bool HighsMipSolverData::feasibleInOriginalSpace(
     const std::vector<double>& reduced_col_value,
     double& mipsolver_reduced_objective_value,
@@ -2059,7 +2135,7 @@ bool HighsMipSolverData::clearlyBetter(const double objective,
 
 double HighsMipSolverData::transformNewIntegerFeasibleSolution(
     const std::vector<double>& sol, const double solobj,
-    const bool possibly_store_as_new_incumbent) {
+    const bool possibly_store_as_new_incumbent, double* room_price) {
   double original_space_objective_value;
   MipViolation original_space_violation;
   HighsSolution solution;
@@ -2083,6 +2159,19 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
         "Feasible solution");
     assert(!interrupt);
   }
+
+  // A solution that needs the room for rounding errors must not cut off one
+  // that is only worse by what the first gains from them. Without a price it
+  // bounds nothing, but it is kept while there is no other. If presolve has
+  // solved the reduced model, then there is nothing to cut off, and
+  // cleanupSolve decides
+  if (feasible && possibly_store_as_new_incumbent && !sol.empty()) {
+    const double price = roomPrice(solution.col_value);
+    mipsolver_reduced_objective_value += price;
+    if (room_price) *room_price = price;
+  }
+  const bool keep = mipsolver_reduced_objective_value == kHighsInf &&
+                    !mipsolver.haveFeasibleSolution();
 
   // The search relies on solobj for this part of the reduced model. That is
   // wrong if the solution violates the model, or if it is clearly worse once
@@ -2108,7 +2197,8 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
   // Catch the case where the repaired solution now has worse
   // objective (as used by the MIP solver in the reduced space) than
   // the current stored solution
-  if (mipsolver_reduced_objective_value >= upper_bound && !sol.empty()) {
+  if (mipsolver_reduced_objective_value >= upper_bound && !sol.empty() &&
+      !keep) {
     return mipsolver_reduced_objective_value;
   }
 
@@ -2429,10 +2519,11 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
       possibly_store_as_new_incumbent || execute_mip_solution_callback;
   // Get the objective used by the MIP solver in the reduced space and
   // solution if required
+  double room_price = 0;
   const double mipsolver_reduced_objective_value =
       get_transformed_solution
-          ? transformNewIntegerFeasibleSolution(sol, solobj,
-                                                possibly_store_as_new_incumbent)
+          ? transformNewIntegerFeasibleSolution(
+                sol, solobj, possibly_store_as_new_incumbent, &room_price)
           : 0;
   const bool highs_solution_report = false;
   if (solution_source == kSolutionSourceHighsSolution && highs_solution_report
@@ -2456,6 +2547,13 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
     fflush(stdout);
   }
   if (possibly_store_as_new_incumbent) {
+    // The bound of a node holds for solutions that its LP solution must not
+    // stand for, because it needs the room for rounding errors
+    if ((solution_source == kSolutionSourceEvaluateNode ||
+         solution_source == kSolutionSourceBranching) &&
+        room_price == kHighsInf)
+      unproven_bound =
+          std::min(unproven_bound, solobj + mipsolver.model_->offset_);
     solobj = mipsolver_reduced_objective_value;
     if (solobj >= upper_bound) return false;
 
@@ -3630,7 +3728,12 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
   const auto endless = [&](HighsInt col) {
     return getDomain().col_upper_[col] - getDomain().col_lower_[col] > 1e7;
   };
-  if (mipsolver.solves_again_ && numDroppedSols >= 10000 &&
+  // With a solution that needs the room for rounding errors there is something
+  // to return, and the search has given up the bound of such a node
+  const bool unpriced =
+      upper_bound == kHighsInf && mipsolver.haveFeasibleSolution();
+  if ((unpriced ? numDroppedSols >= 1000
+                : mipsolver.solves_again_ && numDroppedSols >= 10000) &&
       std::any_of(integral_cols.begin(), integral_cols.end(), endless)) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
       mipsolver.modelstatus_ = HighsModelStatus::kUnknown;

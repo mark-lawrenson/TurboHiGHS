@@ -302,9 +302,15 @@ struct HighsMipSolverData {
   // Whether an objective value (as used by the MIP solver in the reduced space)
   // is better than another one by more than the gap
   bool clearlyBetter(const double objective, const double other) const;
+  // What a solution of the original model can gain because it meets a row only
+  // with the room that the check leaves for the rounding errors of large terms.
+  // Zero if it does not need the room, or if the gain is within the gap that
+  // counts as closed. Infinite if it is not known
+  double roomPrice(const std::vector<double>& solution);
   double transformNewIntegerFeasibleSolution(
       const std::vector<double>& sol, const double solobj,
-      const bool possibly_store_as_new_incumbent = true);
+      const bool possibly_store_as_new_incumbent = true,
+      double* room_price = nullptr);
   double percentageInactiveIntegers() const;
   void performRestart();
   bool checkSolution(const std::vector<double>& solution) const;

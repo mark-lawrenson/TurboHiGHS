@@ -8033,7 +8033,116 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
   lp.a_matrix_.start_ = {0, 2, 4, 6, 7};
   lp.a_matrix_.index_ = {1, 2, 0, 2, 2, 3, 2};
   lp.a_matrix_.value_ = {0.0000004, -2, -72, 42, 1.1, 0.000002, -622.999994};
-  checkOptimumOfPresolve(lp, -1337848507);
+  // Only the room makes the LP with these integers feasible. So nothing tells
+  // what the solution gains from it, and it does not prove the optimum
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs solver;
+    solver.setOptionValue("output_flag", dev_run);
+    REQUIRE(solver.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(solver.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(solver.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(solver.run() == HighsStatus::kWarning);
+    REQUIRE(solver.getModelStatus() == HighsModelStatus::kUnknown);
+    REQUIRE(solver.getInfo().objective_function_value == -1337848507);
+    solver.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("mip-solution-that-gains-from-rounding", "[highs_test_mip_solver]") {
+  // min x0 - 2 x1 - 2 x6, and x0 and x6 are integers without a lower bound.
+  // Feasibility jump finds points of 1e17 that miss the first row by 16 and
+  // look better than the optimum. They must not cut it off
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, -2, 0, 0, 0, 0, -2};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0, 0, 0, 0, -kHighsInf};
+  lp.col_upper_ = {0, 0, 1, 1, 0, 2, 0};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  for (HighsInt i : {0, 5, 6}) lp.integrality_[i] = HighsVarType::kInteger;
+  lp.row_lower_ = {3, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, -1.625, 7.25};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 8};
+  lp.a_matrix_.index_ = {0, 1, 6, 3, 6, 0, 3, 6};
+  lp.a_matrix_.value_ = {1, -1, -2, -1, 1, 2, 2, -3};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    for (HighsInt seed = 0; seed < 10; seed++) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("random_seed", seed);
+      h.setOptionValue("presolve", presolve);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - 3) < 1e-6);
+      h.resetThreadScheduler(true);
+    }
+
+  // min 6 b + z,  3 x - 3 y + z / 1024 >= 0,  x - y - b = -4,  b binary
+  // x and y are near 1e14, where doubles are 1/64 apart. The objective has
+  // small terms, but the rounding of y takes 113.7 from it. With b = 1 the
+  // optimum is 9222
+  lp = HighsLp();
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {6, 0, 0, 1};
+  lp.col_lower_ = {0, 1e14, 1e14, 0};
+  lp.col_upper_ = {1, 1e14 + 1e6, 1e14 + 1e6, 1e6};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, -4, 1};
+  lp.row_upper_ = {kHighsInf, -4, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 7};
+  lp.a_matrix_.index_ = {1, 2, 3, 0, 1, 2, 0};
+  lp.a_matrix_.value_ = {3, -3, 0.0009765625, -1, 1, -1, 1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    if (h.getModelStatus() == HighsModelStatus::kOptimal)
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - 9222) < 1);
+    else
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+    h.resetThreadScheduler(true);
+  }
+
+  // min -5 x1 + 100 x2 + 2 x3 - 0.5 x4
+  // 7 x0 - 0.01 x2 - 5 x4 - x5 = -9.28,  x0 >= 7e14 + 50
+  // 8 x4 + x5 = 4900000000000362,  9 x1 + 4 x2 + 4 x3 + 6 x4 = 156
+  // The sum of the first and the second of the equations gives x2 >= 28, but x5
+  // is near 4.9e15, and doubles are 1 apart there. So the first one can miss by
+  // 0.28 with x2 = 0. Its dual is 0 in a basis that doesn't stay feasible
+  // without the miss. HiGHS returned -77.5, but the optimum is 2780.5
+  lp = HighsLp();
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, -5, 100, 2, -0.5, 0};
+  lp.col_lower_ = {-1e16, -kHighsInf, 0, 0, 0, -kHighsInf};
+  lp.col_upper_ = {1e16, kHighsInf, 100, 100, 1, kHighsInf};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  for (HighsInt i : {0, 1, 4}) lp.integrality_[i] = HighsVarType::kInteger;
+  lp.row_lower_ = {-9.28, 700000000000050, 4900000000000362, 156};
+  lp.row_upper_ = {-9.28, kHighsInf, 4900000000000362, 156};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 5, 7, 11};
+  lp.a_matrix_.index_ = {0, 2, 4, 5, 0, 4, 5, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {7, -0.01, -5, -1, 1, 8, 1, 9, 4, 4, 6};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    if (h.getModelStatus() == HighsModelStatus::kOptimal)
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - 2780.5) < 1);
+    else
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+    h.resetThreadScheduler(true);
+  }
 }
 
 TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",

@@ -295,17 +295,6 @@ bool HighsMipSolver::haveFeasibleSolution() const {
          integrality_violation_ <= tolerance && row_violation_ <= tolerance;
 }
 
-bool HighsMipSolver::solutionNeedsRoom() const {
-  const HighsLp& lp = *orig_model_;
-  std::vector<double> row_value;
-  calculateRowValuesQuad(lp, solution_, row_value);
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
-                        options_mip_->mip_feasibility_tolerance))
-      return true;
-  return false;
-}
-
 HighsModelStatus HighsMipSolver::statusWithRay() const {
   // Presolve may have dropped the bound that limits the objective. The MIP is
   // solved again without presolve then
@@ -692,22 +681,13 @@ void HighsMipSolver::cleanupSolve() {
   dual_bound_ = std::min(dual_bound_, primal_bound_);
   primal_dual_integral_ = mipdata_->primal_dual_integral.value;
 
-  // If a solution misses a row by more than the tolerance because its values
-  // are rounded to doubles, then its objective has such errors too, and so does
-  // the offset that presolve leaves. They can exceed the gap that counts as
-  // closed. The bounds would meet only because both have the same errors, so the
-  // dual bound gives them up
+  // The true objective of a solution that needs the room for rounding errors
+  // can be worse by its price. The incumbent is only optimal if that is within
+  // the gap that counts as closed
   if (feasible && !submip &&
-      (optimal || modelstatus_ == HighsModelStatus::kOptimal)) {
-    double size = std::fabs(orig_model_->offset_);
-    for (HighsInt i = 0; i != orig_model_->num_col_; ++i)
-      size += std::fabs(orig_model_->col_cost_[i] * solution_[i]);
-    const double bound = primal_bound_ - kRowRoundingError * size;
-    if (mipdata_->clearlyBetter(bound - model_->offset_,
-                                primal_bound_ - model_->offset_) &&
-        solutionNeedsRoom())
-      dual_bound_ = std::min(dual_bound_, bound);
-  }
+      (optimal || modelstatus_ == HighsModelStatus::kOptimal))
+    dual_bound_ =
+        std::min(dual_bound_, primal_bound_ - mipdata_->roomPrice(solution_));
 
   // However the search ended, the incumbent is optimal only if the bounds meet.
   // They need not if the presolve of a restart reduces the rest of the model to
