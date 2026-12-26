@@ -472,13 +472,14 @@ class HighsLpRelaxation {
   //
   // If no basic variable has a bound that stops the column, then it moves along
   // a ray of the LP. This is checked for the ray itself. If its slope is not
-  // more than the rounding errors of the reduced costs, then the slope of the
-  // model is not negative, or the model would be unbounded. So the column needs
-  // no value beyond that in the LP, and this becomes its bound. The same holds
-  // for a row whose multiplier needs a side that it lacks. Its activity in the
-  // LP is then in row_values, which is infinite for every other row. Such a
-  // value counts only while the reduced cost is a rounding error, and not if a
-  // later exchange gives the column or the row another one.
+  // more than the rounding errors of the reduced costs, then a model within
+  // these errors has a reduced cost of zero there, and needs no bound. So the
+  // value of the column in the LP becomes its bound, or zero where that value
+  // would raise the bound of the LP. The same holds for a row whose multiplier
+  // needs a side that it lacks. Its activity in the LP is then in row_values,
+  // which is infinite for every other row. Such a value counts only while the
+  // reduced cost is a rounding error, and not if a later exchange gives the
+  // column or the row another one.
   //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis

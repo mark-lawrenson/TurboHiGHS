@@ -2196,12 +2196,14 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     double upper;
   };
   std::vector<StandIn> stand_ins;
+  auto findStandIn = [&](const HighsInt var) {
+    return std::find_if(stand_ins.begin(), stand_ins.end(),
+                        [&](const StandIn& s) { return s.var == var; });
+  };
   auto addStandIn = [&](const HighsInt var, const double reduced_cost,
                         const double largest) {
     // Without two bounds a column can have a stand-in for each
-    auto s =
-        std::find_if(stand_ins.begin(), stand_ins.end(),
-                     [&](const StandIn& other) { return other.var == var; });
+    auto s = findStandIn(var);
     if (s != stand_ins.end())
       s->largest = std::min(s->largest, largest);
     else
@@ -2268,8 +2270,10 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         continue;
       const double d = static_cast<double>(reducedCost(var));
       const double bound = d > 0 ? lower(var) : upper(var);
+      // Nothing stops a variable with a stand-in, whatever it costs the proof
       if (d == 0.0 || (std::fabs(bound) < kHighsInf &&
-                       (accepted[var] || d * (value(var) - bound) <= max_loss)))
+                       (accepted[var] || d * (value(var) - bound) <= max_loss ||
+                        findStandIn(var) != stand_ins.end())))
         continue;
       if (std::fabs(d) <= negligible(var)) continue;
       if (static_cast<HighsInt>(entering.size()) == max_exchanges ||

@@ -12589,6 +12589,37 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     REQUIRE(bound > -1e-6);
   }
 
+  // The same with v, w1, w2 and k, and v2, w3 and w4 that move alike, with
+  // z + v2 >= 0. The free column z has to enter the basis for that row. The
+  // value of k stands in before that. It costs the proof something, and the
+  // second look at k must not end the repair
+  lp = HighsLp();
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0.6, 9999999.4, -10000000, 0, 5e-9, 10000000, -10000000, 0};
+  lp.col_lower_.assign(8, -kFree);
+  lp.col_upper_.assign(8, kFree);
+  lp.col_upper_[3] = 1e6;
+  lp.row_lower_.assign(6, 0);
+  lp.row_upper_ = {0, 0, kHighsInf, 0, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6, 8, 10, 11, 12};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 1, 2, 3, 5, 3, 4, 4, 5};
+  lp.a_matrix_.value_ = {-1, -1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1};
+  basis.col_status = {basic,
+                      basic,
+                      basic,
+                      HighsBasisStatus::kUpper,
+                      basic,
+                      basic,
+                      HighsBasisStatus::kZero,
+                      HighsBasisStatus::kZero};
+  basis.row_status = {at_lower, at_lower, at_lower, basic, at_lower, at_lower};
+  for (const double loss : {0.0, max_loss}) {
+    const double bound = prove(lp, loss);
+    REQUIRE(bound <= 0);
+    REQUIRE(bound > -1e-6);
+  }
+
   // v again, with q <= 1000 basic and q - v >= 0, whose multiplier of -5e-8
   // needs the upper side that the row lacks. The other columns need an exchange
   // each, and there are at most 50. A proof leaves out the multiplier of the
