@@ -87,6 +87,7 @@ struct Vec {
   std::vector<double> sl;  // aq and bf: the values on the slack rows, which are
                            // listed in ix[nk..nz) and zero in a
   int nz = 0, nk = 0;  // nk: leading entries of ix that are active positions
+  bool ascending = false;  // these are in ascending order
   void init(int size) {
     a.assign(size, 0.0);
     ix.assign(size + 1, 0);
@@ -97,6 +98,15 @@ struct Vec {
     const int* q = ix.data();
     const int num = sl.empty() ? nz : nk;
     for (int k = 0; k < num; k++) p[q[k]] = 0;
+    nz = nk = 0;
+  }
+  // The same if the active positions are 0..num-1: a stretch of memory costs
+  // less than a list of a few of its places
+  void clear(int num) {
+    if (4 * (long)nk <= num) return clear();
+    std::fill_n(a.data(), num, 0.0);
+    if (sl.empty())
+      for (int k = nk; k < nz; k++) a[ix[k]] = 0;
     nz = nk = 0;
   }
   double at(int k) const { return k < nk ? a[ix[k]] : sl[k - nk]; }
@@ -119,7 +129,7 @@ class HighsNodeLp {
   const std::atomic<bool>* stop = nullptr;
   // basis by position
   std::vector<int> bv, rowOf, rowpos;
-  std::vector<double> xb, lb, ub, w, inf, ptb;
+  std::vector<double> xb, lb, ub, w, inf, ptb, least;  // least: of w
   std::vector<uint8_t> inl;
   std::vector<int> il;
   int nil = 0, na = 0, k0 = 0;
@@ -600,6 +610,7 @@ class HighsNodeLp {
       lb[CAP + i] = lo[n + i];
       ub[CAP + i] = up[n + i];
       ptb[CAP + i] = pt[n + i];
+      least[CAP + i] = wfl[n + i];
     }
     loaded = from.loaded;
   }
@@ -631,6 +642,7 @@ class HighsNodeLp {
     w.assign(sz, 1.0);
     inf.assign(sz, 0.0);
     ptb.assign(sz, 1e-6);
+    least.assign(sz, 1.0);
     inl.assign(sz, 0);
     il.assign(sz + 1, 0);
     nil = 0;
@@ -884,6 +896,7 @@ class HighsNodeLp {
     lb[p] = lo[v];
     ub[p] = up[v];
     ptb[p] = pt[v];
+    least[p] = wfl[v];
   }
   // factor of the basis in force. Slacks that are basic in active positions
   // take their rows back; the other slack rows stay as they are
@@ -1072,6 +1085,7 @@ class HighsNodeLp {
           a[p] = 0;
       }
     v.nk = v.nz = k2;
+    v.ascending = dense;
     nsl = ns;
     HighsWorkClock::add(HighsWorkClock::kNodeLpSparseEntry, k2);
     dens += 0.1 * (k2 / (na + 1.0) - dens);
@@ -1961,9 +1975,18 @@ class HighsNodeLp {
       rng = s.rng;
       return true;
     }
-    for (int j = 0; j < n; j++) {
-      const bool idle = pos[j] != Z || mv[j] == 0, active = nbp[j] >= 0;
-      if (active == idle) setActive(j);
+    const int *at = pos.data(), *listed = nbp.data(), none = Z;
+    const int8_t* move = mv.data();
+    auto misplaced = [&](int j) {
+      const bool active = (at[j] == none) & (move[j] != 0);
+      return active != (listed[j] >= 0);
+    };
+    for (int first = 0; first < n; first += 64) {
+      const int last = std::min(first + 64, n);
+      int any = 0;  // in most stretches nothing has moved
+      for (int j = first; j < last; j++) any |= misplaced(j);
+      for (int j = first; any && j < last; j++)
+        if (misplaced(j)) setActive(j);
     }
     return true;
   }
@@ -2724,55 +2747,170 @@ class HighsNodeLp {
     }
     nt = (int)nz;
   }
+  // Where step() finds its numbers: at the places 0, 1, ..., or at those in a
+  // list. where() gives zero where the column is zero, so that nothing changes
+  // there, not even the sign of a zero
+  struct All {
+    double get(const double* a, int k) const { return a[k]; }
+    int operator[](int k) const { return k; }
+#if defined(__SSE2__)
+    __m128d two(const double* a, int k) const { return _mm_loadu_pd(a + k); }
+    void set(double* a, int k, __m128d v) const { _mm_storeu_pd(a + k, v); }
+    __m128d where(__m128d v, __m128d col) const {
+      return _mm_and_pd(v, _mm_cmpneq_pd(col, _mm_setzero_pd()));
+    }
+#endif
+  };
+  struct Listed {
+    const int* ix;
+    double get(const double* a, int k) const { return a[ix[k]]; }
+    int operator[](int k) const { return ix[k]; }
+#if defined(__SSE2__)
+    __m128d two(const double* a, int k) const {
+      return _mm_loadh_pd(_mm_load_sd(a + ix[k]), a + ix[k + 1]);
+    }
+    void set(double* a, int k, __m128d v) const {
+      _mm_storel_pd(a + ix[k], v);
+      _mm_storeh_pd(a + ix[k + 1], v);
+    }
+    __m128d where(__m128d v, __m128d) const { return v; }
+#endif
+  };
+  // the same without tiny values
+  struct NotTiny {
+    Listed at;
+    double get(const double* a, int k) const {
+      const double v = at.get(a, k);
+      return std::fabs(v) > TINY ? v : 0.0;
+    }
+#if defined(__SSE2__)
+    __m128d two(const double* a, int k) const {
+      const __m128d v = at.two(a, k),
+                    size = _mm_andnot_pd(_mm_set1_pd(-0.0), v);
+      return _mm_and_pd(v, _mm_cmpgt_pd(size, _mm_set1_pd(TINY)));
+    }
+#endif
+  };
+  // Values, weights and infeasibilities at the positions at[0..num) after a
+  // step. The entries of the entering column are col, those of tau are t
+  template <class At, class Col, class Tau>
+  void step(int num, At at, Col ofCol, const double* col, Tau ofTau,
+            const double* t, double thp, double nw, double kai) {
+    const double *l_ = lb.data(), *u_ = ub.data(), *tol = ptb.data(),
+                 *min = least.data();
+    double *x_ = xb.data(), *w_ = w.data(), *f_ = inf.data();
+    uint8_t* listed = inl.data();
+    int *list = il.data(), end = nil, k = 0;
+    auto add = [&](int p) {
+      list[end] = p;
+      end += !listed[p];
+      listed[p] = 1;
+    };
+#if defined(__SSE2__)
+    const __m128d thp2 = _mm_set1_pd(thp), nw2 = _mm_set1_pd(nw),
+                  kai2 = _mm_set1_pd(kai);
+    for (; k + 2 <= num; k += 2) {
+      const __m128d v = ofCol.two(col, k);
+      const __m128d x =
+          _mm_sub_pd(at.two(x_, k), at.where(_mm_mul_pd(thp2, v), v));
+      at.set(x_, k, x);
+      const __m128d by =
+          _mm_add_pd(_mm_mul_pd(nw2, v), _mm_mul_pd(kai2, ofTau.two(t, k)));
+      at.set(w_, k,
+             _mm_max_pd(at.where(at.two(min, k), v),
+                        _mm_add_pd(at.two(w_, k), _mm_mul_pd(v, by))));
+      const __m128d q = _mm_max_pd(_mm_sub_pd(x, at.two(u_, k)),
+                                   _mm_sub_pd(at.two(l_, k), x));
+      const __m128d is = _mm_cmpgt_pd(q, at.two(tol, k));
+      at.set(f_, k, _mm_and_pd(_mm_mul_pd(q, q), is));
+      const int out = _mm_movemask_pd(is);
+      if (out & 1) add(at[k]);
+      if (out & 2) add(at[k + 1]);
+    }
+#endif
+    for (; k < num; k++) {
+      const int p = at[k];
+      const double v = ofCol.get(col, k);
+      if (v == 0) continue;
+      const double x = x_[p] - thp * v;
+      x_[p] = x;
+      w_[p] = std::max(w_[p] + v * (nw * v + kai * ofTau.get(t, k)), min[p]);
+      const double q = std::max(l_[p] - x, x - u_[p]);
+      const bool is = q > tol[p];
+      f_[p] = is ? q * q : 0;
+      if (is) add(p);
+    }
+    nil = end;
+  }
+  // The entries on the slack rows of the columns at the active positions of v,
+  // counted until there are enough
+  long slackEntries(const Vec& v, long enough) const {
+    const int *from = ss.data(), *to = se.data(), *ix = v.ix.data();
+    const double* a = v.a.data();
+    const bool all = 2 * (long)v.nk > na;
+    const int end = all ? na : v.nk;
+    long sum = 0;
+    for (int k = 0; k < end && sum < enough;) {
+      const int last = std::min(k + 64, end);
+      int some = 0;
+      if (all)
+        for (; k < last; k++) some += a[k] != 0 ? to[k] - from[k] : 0;
+      else
+        for (; k < last; k++) some += to[ix[k]] - from[ix[k]];
+      sum += some;
+    }
+    return sum;
+  }
   // steepest-edge solve on rho, on the slack rows only where aq is nonzero;
   // then primal values and weights
   void dseAndUpdate(int r, double alpha, double thp, double wr) {
     const bool dense = useStream(densT);  // as ftran decides
     std::swap(rho, tau);
     ftran(tau, densT);
-    double* t = tau.a.data();
-    const double *a = aq.a.data(), *sl = aq.sl.data();
-    const int* ix = aq.ix.data();
-    long byCol = 0, byRow = 0;
-    for (int k = 0; k < tau.nk; k++) byCol += se[tau.ix[k]] - ss[tau.ix[k]];
-    for (int k = aq.nk; k < aq.nz; k++) {
-      const int i = ix[k] - CAP;
-      byRow += rs[i + 1] - ract[i];
-    }
+    double *t = tau.a.data(), *sum = ta.data();
+    const int num = aq.nz - aq.nk, *rows = aq.ix.data() + aq.nk;
+    const int *from = ract.data(), *to = rs.data() + 1;
+    int byRow = 0;
+#pragma GCC unroll 4
+    for (int k = 0; k < num; k++)
+      byRow += to[rows[k] - CAP] - from[rows[k] - CAP];
+    const long byCol = slackEntries(tau, byRow);
 
     const double kai = -2.0 / alpha, nw = wr / (alpha * alpha);
-    auto upd = [&](int p, double v, double tp) {
-      xb[p] -= thp * v;
-      w[p] = std::max(w[p] + v * (nw * v + kai * tp), wfl[bv[p]]);
-      setInf(p);
-    };
-    for (int k = 0; k < aq.nk; k++) upd(ix[k], a[ix[k]], t[ix[k]]);
+    const Listed active = {aq.ix.data()}, slack = {rows};
+    // The order of the infeasible rows decides ties
+    if (aq.ascending && 2 * (long)aq.nk > na)
+      step(na, All(), All(), aq.a.data(), All(), t, thp, nw, kai);
+    else
+      step(aq.nk, active, active, aq.a.data(), active, t, thp, nw, kai);
     if (byRow <= byCol) {
-      for (int k = aq.nk; k < aq.nz; k++) {
-        const int p = ix[k], i = p - CAP;
-        double v = t[p];
-        for (int e = ract[i]; e < rs[i + 1]; e++) v -= rv[e] * t[pos[ri[e]]];
-        upd(p, sl[k - aq.nk], v);
+      const int *col = ri.data(), *at = pos.data();
+      const double* val = rv.data();
+      for (int k = 0; k < num; k++) {
+        const int i = rows[k] - CAP;
+        double v = t[rows[k]];
+#pragma GCC unroll 4
+        for (int e = from[i], z_ = to[i]; e < z_; e++)
+          v -= val[e] * t[at[col[e]]];
+        sum[k] = v;
       }
+      step(num, slack, All(), aq.sl.data(), All(), sum, thp, nw, kai);
       for (int k = 0; k < nsl; k++) t[sbuf[k]] = 0;
     } else {
       // zeroing all slack rows costs less than a list of the rows, unless the
       // columns have few entries
       const bool list = !plainSums || m > 4 * byCol;
-      int num = 0;
+      int num_listed = 0;
       if (list)
-        num = slackRows(tau);
+        num_listed = slackRows(tau);
       else
         slackSums(tau, dense && stop_ + 10 * (long)er.size() <
                                     byCol + 10 * (long)tau.nk);
-      for (int k = aq.nk; k < aq.nz; k++) {
-        const double v = t[ix[k]];
-        upd(ix[k], sl[k - aq.nk], std::fabs(v) > TINY ? v : 0.0);
-      }
+      step(num, slack, All(), aq.sl.data(), NotTiny{slack}, t, thp, nw, kai);
       if (!list) std::fill(t + CAP, t + CAP + m, 0.0);
-      for (int k = 0; k < num; k++) t[sbuf[k]] = 0;
+      for (int k = 0; k < num_listed; k++) t[sbuf[k]] = 0;
     }
-    tau.clear();
+    tau.clear(na);
   }
   // The sums of slackRows(v) without the list of their rows, if plainSums. The
   // caller knows the rows it reads and zeroes all slack rows in the end.
@@ -2830,7 +2968,7 @@ class HighsNodeLp {
     newColumn(np, q);
     setActive(p);
     setActive(q);
-    aq.clear();
+    aq.clear(na);
   }
 
   double freshDual(int j, double cj) const {
