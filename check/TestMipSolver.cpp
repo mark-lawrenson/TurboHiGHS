@@ -14918,6 +14918,163 @@ TEST_CASE("node-lp-sparse-right-hand-side-same-bits",
   REQUIRE(num_sparse > 1000);
 }
 
+TEST_CASE("node-lp-step-same-bits", "[highs_test_mip_solver]") {
+  // After a step the node LP kernel updates several positions at a time. The
+  // search path stays the same only if that gives the bits of a plain loop, and
+  // lists the infeasible positions in its order, since that decides ties
+  typedef nodelp::HighsNodeLp Kernel;
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  auto value = [&]() {
+    // Few values, so that sides and tolerances are met exactly, or any
+    if (below(2)) return 0.5 * (below(9) - 4);
+    return std::ldexp(static_cast<double>(random() >> 11) + 1, below(8) - 56) *
+           (below(2) ? 1 : -1);
+  };
+  // NaNs count as equal, as the compiler may swap the terms of a sum
+  auto same = [](const std::vector<double>& a, const std::vector<double>& b) {
+    for (size_t k = 0; k < a.size(); k++)
+      if (std::memcmp(&a[k], &b[k], sizeof(double)) &&
+          !(std::isnan(a[k]) && std::isnan(b[k])))
+        return false;
+    return a.size() == b.size();
+  };
+  HighsInt num_listed = 0;
+  HighsInt num_tail = 0;
+  for (int trial = 0; trial < 6000; trial++) {
+    const int num_row = 1 + below(trial % 2 ? 12 : 90);
+    // 0: every position. 1: positions in a list, with the values there.
+    // 2: the same with the values of the column and of tau packed.
+    // 3: the values of tau at the positions, without the tiny ones
+    const int kind = below(4);
+    const bool finite = below(5) > 0;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    auto load = [&](Kernel& kernel) {
+      kernel.load(0, num_row, {0}, {}, {}, {}, {}, {},
+                  std::vector<double>(num_row, 0.0),
+                  std::vector<double>(num_row, 0.0), 0.0);
+    };
+    Kernel wide;
+    load(wide);
+    const int size = static_cast<int>(wide.xb.size());
+    std::vector<int> order(size);
+    for (int p = 0; p < size; p++) order[p] = p;
+    std::shuffle(order.begin(), order.end(), random);
+    for (int p : order) {
+      wide.xb[p] = below(6) ? value() : -0.0;
+      wide.lb[p] = below(4) ? value() : -kHighsInf;
+      wide.ub[p] = below(4) ? std::max(value(), wide.lb[p]) : kHighsInf;
+      wide.ptb[p] = below(2) ? 1e-6 : 0.5;
+      wide.least[p] = below(2) ? 1.0 : 0.25;
+      wide.w[p] = 0.5 * wide.least[p] + below(3) * std::fabs(value());
+      const double q =
+          std::max(wide.lb[p] - wide.xb[p], wide.xb[p] - wide.ub[p]);
+      const bool is = q > wide.ptb[p];
+      wide.inf[p] = is ? q * q : 0.0;
+      // A position can stay in the list after it became feasible
+      if (is || below(4) == 0) {
+        wide.il[wide.nil++] = p;
+        wide.inl[p] = 1;
+      }
+    }
+
+    const int num = kind == 0 ? size : below(size + 1);
+    std::vector<double> col(size), tau(size);
+    bool has_zero = false;
+    for (int k = 0; k < size; k++) {
+      do col[k] = value();
+      while (col[k] == 0);
+      if (kind == 0 && below(3) == 0) {
+        col[k] = below(2) ? 0.0 : -0.0;
+        has_zero = true;
+      }
+      const int choice = below(6);
+      tau[k] = choice == 0 ? 0.0 : choice == 1 ? 1e-15 * value() : value();
+      if (finite) continue;
+      if (below(8) == 0) tau[k] = below(2) ? nan : kHighsInf;
+      if (below(8) == 0) wide.xb[k] = nan;
+    }
+    const double thp = value(), nw = std::fabs(value()), kai = value();
+    std::shuffle(order.begin(), order.end(), random);
+
+    // the loop that all others have to agree with
+    std::vector<double> x = wide.xb, w = wide.w, inf = wide.inf;
+    std::vector<uint8_t> listed(wide.inl.begin(), wide.inl.end());
+    std::vector<int> list(wide.il.begin(), wide.il.begin() + wide.nil);
+    for (int k = 0; k < num; k++) {
+      const int p = kind == 0 ? k : order[k];
+      const double v = col[kind == 1 ? p : k];
+      double t = tau[kind == 1 || kind == 3 ? p : k];
+      if (kind == 3 && !(std::fabs(t) > nodelp::TINY)) t = 0;
+      if (v == 0) continue;
+      x[p] -= thp * v;
+      const double weight = w[p] + v * (nw * v + kai * t);
+      w[p] = weight < wide.least[p] ? wide.least[p] : weight;
+      const double under = wide.lb[p] - x[p], over = x[p] - wide.ub[p];
+      const double q = under < over ? over : under;
+      inf[p] = q > wide.ptb[p] ? q * q : 0.0;
+      if (!(q > wide.ptb[p])) continue;
+      if (!listed[p]) list.push_back(p);
+      listed[p] = 1;
+    }
+
+    auto step = [&](Kernel& kernel) {
+      const Kernel::Listed at = {order.data()};
+      const Kernel::All all = Kernel::All();
+      const double *c = col.data(), *t = tau.data();
+      if (kind == 0) kernel.step(num, all, all, c, all, t, thp, nw, kai);
+      if (kind == 1) kernel.step(num, at, at, c, at, t, thp, nw, kai);
+      if (kind == 2) kernel.step(num, at, all, c, all, t, thp, nw, kai);
+      if (kind == 3)
+        kernel.step(num, at, all, c, Kernel::NotTiny{at}, t, thp, nw, kai);
+    };
+    auto agree = [&](const Kernel& kernel) {
+      REQUIRE(same(kernel.xb, x));
+      REQUIRE(same(kernel.w, w));
+      REQUIRE(same(kernel.inf, inf));
+      REQUIRE(std::vector<uint8_t>(kernel.inl.begin(), kernel.inl.end()) ==
+              listed);
+      REQUIRE(std::vector<int>(kernel.il.begin(),
+                               kernel.il.begin() + kernel.nil) == list);
+    };
+    num_listed += static_cast<HighsInt>(list.size()) - wide.nil;
+    num_tail += num % 4 != 0;
+#ifdef HIGHS_NODE_LP_WIDE
+    Kernel narrow;
+    load(narrow);
+    narrow.xb = wide.xb;
+    narrow.lb = wide.lb;
+    narrow.ub = wide.ub;
+    narrow.ptb = wide.ptb;
+    narrow.least = wide.least;
+    narrow.w = wide.w;
+    narrow.inf = wide.inf;
+    narrow.il = wide.il;
+    narrow.inl = wide.inl;
+    narrow.nil = wide.nil;
+    narrow.wide = false;  // as without AVX2
+    step(narrow);
+    if (!finite && has_zero) {
+      // Where the column is zero the loop above does nothing, and the others
+      // take in a value that isn't finite. They still have to agree
+      x = narrow.xb;
+      w = narrow.w;
+      inf = narrow.inf;
+      listed.assign(narrow.inl.begin(), narrow.inl.end());
+      list.assign(narrow.il.begin(), narrow.il.begin() + narrow.nil);
+    }
+    agree(narrow);
+#else
+    if (!finite && has_zero) continue;
+#endif
+    step(wide);
+    agree(wide);
+  }
+  REQUIRE(num_listed > 1000);
+  REQUIRE(num_tail > 1000);
+}
+
 TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
   // a fixed-charge network of five node pairs a, b. a column x runs from b to a
   // with coefficient 1 at a and -0.9999999991 at b, and has a bound of 1e9.
