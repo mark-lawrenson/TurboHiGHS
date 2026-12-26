@@ -169,6 +169,12 @@ std::string HighsMipSolverData::solutionSourceToString(
   }
 }
 
+double HighsMipSolverData::costRoundingError(const size_t col) const {
+  return col < costError.size()
+             ? presolve::HPresolve::kRoundingShare * costError[col]
+             : 0.0;
+}
+
 bool HighsMipSolverData::checkSolution(
     const std::vector<double>& solution) const {
   for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {

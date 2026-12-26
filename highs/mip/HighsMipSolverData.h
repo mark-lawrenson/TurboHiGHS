@@ -134,6 +134,9 @@ struct HighsMipSolverData {
   std::vector<double> rowShrinkage;
   // Bound on the rounding error of each cost of the model, see HPresolve
   std::vector<double> costError;
+  // The error of a cost itself. That of a cost that presolve hasn't changed is
+  // one rounding
+  double costRoundingError(size_t col) const;
   // For a presolve after a restart: rowMagnitude without what it has for the
   // errors of the column bounds, and those errors
   std::vector<double> presolveMagnitude;

@@ -18098,3 +18098,49 @@ TEST_CASE("mip-lp-small-coefficient-counts", "[highs_test_mip_solver]") {
   // 8 - 1e8 / 1024 - 1e6 / 2^19 - 1e9 + 1e10
   test(8999902349.84);
 }
+
+TEST_CASE("mip-ray-of-rounded-costs", "[highs_test_mip_solver]") {
+  // The costs are the last row minus seven times the third, so the LP is
+  // bounded by zero. Presolve substitutes a free column, and the other costs
+  // get rounding errors that are large compared to them. The reduced LP then
+  // has a ray that gains 1e-11. HiGHS returned unbounded
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {-35020, 188990, 0, 175000, 195990, 0};
+  lp.col_lower_.assign(6, -kHighsInf);
+  lp.col_upper_.assign(6, kHighsInf);
+  lp.col_lower_[5] = -8;
+  lp.col_upper_[5] = -1;
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[5] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, -kHighsInf, -kHighsInf, -kHighsInf, 0};
+  lp.row_upper_ = {kHighsInf, 0, 0, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 10, 13, 16};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 3, 0, 1, 3, 4, 0, 2, 4, 0, 1, 4};
+  lp.a_matrix_.value_ = {25,     1,      -22,   -27,  -17,   10,  5000, -27000,
+                         -25000, -28000, -9000, 1000, 12000, -20, -10,  -10};
+  auto test = [&](const HighsModelStatus status) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("random_seed", seed);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == status);
+        if (status == HighsModelStatus::kOptimal)
+          REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+        h.resetThreadScheduler(true);
+      }
+    }
+  };
+  test(HighsModelStatus::kOptimal);
+
+  // The first row now has a multiplier of -1e-6, but no upper side. That is
+  // much more than the rounding errors
+  lp.col_cost_ = {-35020.000025, 188990, -1e-6, 175000.000022, 195990, 0};
+  test(HighsModelStatus::kUnbounded);
+}

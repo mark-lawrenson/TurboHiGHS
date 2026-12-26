@@ -1862,21 +1862,27 @@ bool HighsLpRelaxation::rayProven() {
            (upper == kHighsInf || change <= error);
   };
 
-  // Each entry is rounded to a double
+  // Each entry is rounded to a double, and presolve has left errors in the
+  // costs. A ray that gains no more than these can be one along which the
+  // objective of the model doesn't change
   const double rounding = std::numeric_limits<double>::epsilon();
   auto isRay = [&]() {
     HighsCDouble objective = 0.0;
     double objective_size = 0.0;
+    double objective_error = 0.0;
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], 0.0)) return false;
       objective += HighsCDouble(ray[i]) * lp.col_cost_[i];
       objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
+      objective_error +=
+          std::fabs(ray[i]) * mipsolver.mipdata_->costRoundingError(i);
     }
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
                  static_cast<double>(activity[i]), rounding * activity_size[i]))
         return false;
-    return static_cast<double>(objective) < -rounding * objective_size;
+    return static_cast<double>(objective) <
+           -(rounding * objective_size + objective_error);
   };
 
   // The ray has the rounding errors of simplex. What is left of an entry that
@@ -1949,7 +1955,8 @@ double HighsLpRelaxation::negligibleCharge(const double obj) const {
 std::vector<double> HighsLpRelaxation::repairMultipliers(
     Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
-    std::vector<double>& multipliers, std::vector<double>& row_values) {
+    std::vector<double>& multipliers, std::vector<double>& row_values,
+    const std::vector<double>& cost_errors) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -2123,8 +2130,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   // its sign, together with the basic variables, in a model whose numbers are
   // those of the LP up to their rounding, and at no cost there. The reduced
   // cost is the slope of the objective. The errors of the coefficients of each
-  // column that moves count in it as much as those of the costs. Negative if a
-  // bound or a side is in the way
+  // column that moves count in it as much as those of the costs. Those that
+  // presolve has left in the costs can be larger than the costs show. Negative
+  // if a bound or a side is in the way
   auto freeSlope = [&](const HighsInt entry, const double reduced_cost,
                        const std::vector<double>& column,
                        const std::vector<double>& entered) {
@@ -2147,7 +2155,8 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         ++num_term[row];
       }
       slope_error += std::fabs(step) *
-                     HighsLpProofSum::reducedCostError(end - start, spread);
+                     (HighsLpProofSum::reducedCostError(end - start, spread) +
+                      (cost_errors.empty() ? 0.0 : cost_errors[var]));
       return true;
     };
     const double direction = reduced_cost > 0 ? -1.0 : 1.0;
@@ -2349,9 +2358,13 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
 HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
                                            const bool ray,
                                            std::vector<double>& row_values) {
-  std::vector<double> rest = repairMultipliers(
-      lpsolver, proof_col_lower, proof_col_upper,
-      std::numeric_limits<double>::max(), ray, multipliers, row_values);
+  std::vector<double> cost_errors(lpsolver.getNumCol());
+  for (size_t i = 0; i != cost_errors.size(); ++i)
+    cost_errors[i] = mipsolver.mipdata_->costRoundingError(i);
+  std::vector<double> rest =
+      repairMultipliers(lpsolver, proof_col_lower, proof_col_upper,
+                        std::numeric_limits<double>::max(), ray, multipliers,
+                        row_values, cost_errors);
   return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
 }
 

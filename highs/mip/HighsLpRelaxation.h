@@ -487,12 +487,11 @@ class HighsLpRelaxation {
   //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
-  static std::vector<double> repairMultipliers(Highs& solver,
-                                               std::vector<double>& col_lower,
-                                               std::vector<double>& col_upper,
-                                               double max_loss, bool ray,
-                                               std::vector<double>& multipliers,
-                                               std::vector<double>& row_values);
+  static std::vector<double> repairMultipliers(
+      Highs& solver, std::vector<double>& col_lower,
+      std::vector<double>& col_upper, double max_loss, bool ray,
+      std::vector<double>& multipliers, std::vector<double>& row_values,
+      const std::vector<double>& cost_errors = {});
 
   // The part of an objective of this size that doesn't matter
   double objectiveTolerance(double obj) const;
