@@ -15201,6 +15201,31 @@ TEST_CASE("node-lp-step-same-bits", "[highs_test_mip_solver]") {
   REQUIRE(num_tail > 1000);
 }
 
+TEST_CASE("node-lp-not-tiny", "[highs_test_mip_solver]") {
+  // The node LP kernel leaves out the tiny entries of a row or column, and a
+  // NaN as well. Kept in a weight, a NaN would hide its row from the next LPs
+  const double tiny = 1e-14;
+  const double less = std::nextafter(tiny, 0.0);
+  const double more = std::nextafter(tiny, 1.0);
+  std::vector<double> values = {0.0,  1e-320, less,      tiny,
+                                more, 1.0,    kHighsInf, std::nan("")};
+  std::mt19937_64 random(1);
+  for (int k = 0; k < 100000; k++) {
+    const uint64_t bits = random();
+    double v;
+    std::memcpy(&v, &bits, sizeof(double));
+    values.push_back(v);
+  }
+  bool all = true;
+  for (double value : values)
+    for (double v : {value, -value}) {
+      uint64_t bits;
+      std::memcpy(&bits, &v, sizeof(double));
+      all = all && nodelp::HighsNodeLp::notTiny(bits) == (std::fabs(v) > tiny);
+    }
+  REQUIRE(all);
+}
+
 TEST_CASE("node-lp-ratio-test-groups", "[highs_test_mip_solver]") {
   // The ratio test of the node LP kernel moves its candidates lazily, and lists
   // only a few if it can. The search path stays the same only if the groups and

@@ -444,6 +444,15 @@ class HighsNodeLp {
   double densA = 0.1, densT = 0.1, densB = 0.1, denseCut = 0.2;
   uint64_t rng = 88172645463325252ull;
 
+  // |v| > TINY from the bits of v, for loops that count. Compilers add the
+  // carry of a comparison of integers, while one of doubles first has to set a
+  // register to 0 or 1. Doubling drops the sign, and a NaN lies beyond infinity
+  static bool notTiny(uint64_t bits) {
+    uint64_t tiny, inf;
+    std::memcpy(&tiny, &TINY, 8);
+    std::memcpy(&inf, &INF, 8);
+    return 2 * bits - 2 * tiny - 1 < 2 * inf - 2 * tiny;
+  }
   static void setb(uint64_t* b, int s) { b[s >> 6] |= uint64_t{1} << (s & 63); }
   double rnd() {
     rng ^= rng << 13;
@@ -1121,11 +1130,11 @@ class HighsNodeLp {
 #pragma GCC unroll 4
       for (int64_t e = ss[p], z_ = se[p]; e < z_; e++) {
         const int i = row[e];
+        const double t = a[i] + val[e] * f;
         sb[ns] = i;
         uint64_t bits;  // no zero is negative here
         std::memcpy(&bits, a + i, 8);
         ns += bits == 0;
-        const double t = a[i] + val[e] * f;
         a[i] = Plain || t != 0 ? t : MARK;
       }
     }
@@ -1141,11 +1150,12 @@ class HighsNodeLp {
     size_t nz = 0;
     for (int k = 0; k < num; k++) {
       const int i = sb[k];
-      const double t = a[i];
+      uint64_t t;
+      std::memcpy(&t, a + i, 8);
       a[i] = 0;
       ix[nz] = i;
-      sl[nz] = t;
-      nz += std::fabs(t) > TINY;
+      std::memcpy(sl + nz, &t, 8);
+      nz += notTiny(t);
     }
     v.nz = v.nk + (int)nz;
   }
@@ -2735,11 +2745,12 @@ class HighsNodeLp {
 #pragma GCC unroll 4
     for (size_t k = 0; k < num; k++) {
       const size_t j = from[k];
-      const double v = y[j];
+      uint64_t v;
+      std::memcpy(&v, y + j, 8);
       y[j] = 0;
       jx[nz] = (int)j;
-      va[nz] = v;
-      nz += std::fabs(v) > TINY;
+      std::memcpy(va + nz, &v, 8);
+      nz += notTiny(v);
     }
     // The slack of an active row is nonbasic, at Z, or at an active position,
     // below Z. The row of a leaving slack comes after rho.nk: that is basic
@@ -3416,10 +3427,10 @@ class HighsNodeLp {
       }
       {
         const int* col = tj.data();
-        const double* row = ta.data();
-        double* dual = d.data();
+        const double *row = ta.data(), f = -thd;
+        double* dual = d.data();  // d + x * -t has the bits of d - t * x
 #pragma GCC unroll 4
-        for (int64_t k = 0, z_ = nt; k < z_; k++) dual[col[k]] -= thd * row[k];
+        for (int64_t k = 0, z_ = nt; k < z_; k++) dual[col[k]] += row[k] * f;
       }
       d[q] = 0;
       d[bv[r]] = -thd;
