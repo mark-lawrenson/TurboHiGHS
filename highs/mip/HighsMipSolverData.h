@@ -389,7 +389,14 @@ struct HighsMipSolverData {
   HighsDomain& getDomain() { return domains[0]; }
   HighsConflictPool& getConflictPool() { return conflictpools[0]; }
   HighsCutPool& getCutPool() { return cutpools[0]; }
-  HighsLpRelaxation& getLp() { return lps[0]; }
+  // The LP relaxation comes with an LP solver, which takes longer to set up
+  // than presolve needs for a small model. So the first use creates it. That is
+  // in runSetup, before there are other threads
+  HighsLpRelaxation& getLp() {
+    if (lps.empty()) createLp();
+    return lps[0];
+  }
+  void createLp();
   HighsPseudocost& getPseudoCost() { return pseudocosts[0]; }
   const HighsDomain& getDomain() const { return domains[0]; }
   const HighsConflictPool& getConflictPool() const { return conflictpools[0]; }

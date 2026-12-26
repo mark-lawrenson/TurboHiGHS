@@ -102,9 +102,6 @@ void HighsMipSolver::run(const bool again) {
     pscostinit = nullptr;
   }
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
-  for (HighsInt iLp = 0; iLp < static_cast<HighsInt>(mipdata_->lps.size());
-       iLp++)
-    mipdata_->lps[iLp].setProfiling(this->profiling_);
   assert(profiling_);
   // The solve time clock shouldn't be running on entry
   assert(!profiling_->running(kSolveTime));
@@ -928,7 +925,6 @@ void HighsMipSolver::presolveKeepingSymmetry(
   model_ = orig_model_;
   const bool merge_columns = mipdata_->mergeColumns;
   mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));
-  for (HighsLpRelaxation& lp : mipdata_->lps) lp.setProfiling(profiling_);
   mipdata_->init();
   mipdata_->aggregatorLosesSymmetry = true;
   mipdata_->mergeColumns = merge_columns;

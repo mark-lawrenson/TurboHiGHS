@@ -79,7 +79,6 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
       upper_limit(kHighsInf),
       optimality_limit(kHighsInf),
       debugSolution(mipsolver) {
-  lps.emplace_back(mipsolver);
   domains.emplace_back(mipsolver);
   conflictpools.emplace_back(5 * mipsolver.options_mip_->mip_pool_age_limit,
                              mipsolver.options_mip_->mip_pool_soft_limit);
@@ -1241,6 +1240,11 @@ void HighsMipSolverData::checkAddSolution(const bool from_cleanup_solve) {
         "Feasible solution");
     assert(!interrupt);
   }
+}
+
+void HighsMipSolverData::createLp() {
+  lps.emplace_back(mipsolver);
+  if (mipsolver.profiling_) lps[0].setProfiling(mipsolver.profiling_);
 }
 
 void HighsMipSolverData::runSetup() {
@@ -2600,7 +2604,9 @@ void HighsMipSolverData::printDisplayLine(const int solution_source) {
 
   auto print_lp_iters = convertToPrintString(total_lp_iterations);
   HighsInt dynamic_constraints_in_lp =
-      getLp().numRows() > 0 ? getLp().numRows() - getLp().getNumModelRows() : 0;
+      !lps.empty() && getLp().numRows() > 0
+          ? getLp().numRows() - getLp().getNumModelRows()
+          : 0;
   if (reported_upper_bound != kHighsInf) {
     std::array<char, 22> gap_string = {};
     if (gap >= 9999.)
