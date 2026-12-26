@@ -2158,10 +2158,14 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       if (!move(entering[k], back * entered[k])) return -1.0;
     for (HighsInt row = 0; row != num_row; ++row) {
       const double step = static_cast<double>(activity[row]);
-      if (std::fabs(step) >
-              HighsLpProofSum::reducedCostError(num_term[row], size[row]) &&
-          std::fabs(step > 0 ? lp.row_upper_[row] : lp.row_lower_[row]) <
-              kHighsInf)
+      if (std::fabs(step) <=
+          HighsLpProofSum::reducedCostError(num_term[row], size[row]))
+        continue;
+      // A nonbasic row stays where it is. If it moves, then the step of a
+      // column was left out above, and a bound can stop that column
+      if (multipliers[row] != 0.0 && entry != lp.num_col_ + row) return -1.0;
+      if (std::fabs(step > 0 ? lp.row_upper_[row] : lp.row_lower_[row]) <
+          kHighsInf)
         return -1.0;
     }
     return slope_error;

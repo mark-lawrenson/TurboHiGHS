@@ -16891,6 +16891,53 @@ TEST_CASE("mip-lp-of-model-keeps-small-terms", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-lp-stand-in-keeps-tiny-steps", "[highs_test_mip_solver]") {
+  // min cost c - (k + 1000) v_0 + k v_1 + 1000 v_2
+  // v_1 >= v_0, v_1 >= v_2, v_2 >= v_0, a c + small v_1 >= side
+  // tiny c + b <= 1
+  // The costs of v_0, v_1 and v_2 cancel, so they can grow at no cost until c
+  // is zero, and the optimum is zero. Per unit of v_1 the column c moves by
+  // less than 1e-14. That step was left out, and with it the bound of c, so the
+  // LP seemed to prove that c is large. Without presolve HiGHS returned 500000
+  // and 5 as optimal
+  struct Numbers {
+    double cost, k, a, small, side, tiny;
+  };
+  for (const Numbers& n :
+       {Numbers{1e5, 1e7, 1e6, 1e-9, 5e6, 0.0},
+        Numbers{1, 1e5, 1, 2e-12, 5, std::ldexp(1.0, -59)}}) {
+    HighsLp lp;
+    lp.num_col_ = 5;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {n.cost, -(n.k + 1000), n.k, 1000, 0};
+    lp.col_lower_.assign(5, 0);
+    lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
+    lp.integrality_.assign(5, HighsVarType::kContinuous);
+    lp.integrality_[4] = HighsVarType::kInteger;
+    lp.row_lower_ = {0, 0, 0, n.side, -kHighsInf};
+    lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
+    lp.a_matrix_.start_ = {0, 2, 4, 7, 9, 10};
+    lp.a_matrix_.index_ = {3, 4, 0, 2, 0, 1, 3, 1, 2, 4};
+    lp.a_matrix_.value_ = {n.a, n.tiny, -1, -1, 1, 1, n.small, -1, 1, 1};
+    if (n.tiny == 0.0) {
+      // The matrix has no zeros
+      lp.a_matrix_.start_ = {0, 1, 3, 6, 8, 9};
+      lp.a_matrix_.index_.erase(lp.a_matrix_.index_.begin() + 1);
+      lp.a_matrix_.value_.erase(lp.a_matrix_.value_.begin() + 1);
+    }
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("mip_rel_gap", 0.0);
+    highs.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() != HighsStatus::kError);
+    REQUIRE(highs.getInfo().mip_dual_bound <= 1e-6);
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
   // max 18 x - 0.0002 y
   // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,
