@@ -112,12 +112,29 @@ void HighsObjectiveFunction::setupCliquePartition(
   }
 }
 
-void HighsObjectiveFunction::checkIntegrality(double epsilon) {
+void HighsObjectiveFunction::checkIntegrality(double epsilon, double feastol) {
   if (numIntegral == (HighsInt)objectiveNonzeros.size()) {
     if (numIntegral) {
       objIntScale =
           HighsIntegers::integralScale(objectiveVals, epsilon, epsilon);
       if (objIntScale * kHighsTiny > epsilon) objIntScale = 0.0;
+      if (objIntScale == 0.0) return;
+      // integralScale ignores a small part of each cost, or a tiny cost as a
+      // whole. The objective is only a multiple of 1 / objIntScale if these
+      // parts can't move it by more than the tolerance of its rounding, however
+      // large the columns get
+      const double tolerance = feastol * std::max(1.0, 1.0 / objIntScale);
+      double miss = 0.0;
+      for (HighsInt i = 0; i != numIntegral; ++i) {
+        const double units = objectiveVals[i] * objIntScale;
+        const double ignored = units - std::round(units);
+        if (HighsIntegers::isStorageError(ignored, units)) continue;
+        const HighsInt col = objectiveNonzeros[i];
+        miss += std::abs(ignored) / objIntScale *
+                std::max(std::abs(model->col_lower_[col]),
+                         std::abs(model->col_upper_[col]));
+      }
+      if (miss > tolerance) objIntScale = 0.0;
     } else
       objIntScale = 1.0;
   }

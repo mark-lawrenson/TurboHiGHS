@@ -16244,6 +16244,37 @@ TEST_CASE("second-solve-drops-no-more-values", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("objective-with-tiny-cost-of-large-column",
+          "[highs_test_mip_solver]") {
+  // min 2 a + 1e-12 y,  a + 4e-9 x >= 1,  x <= y  with integer columns. The
+  // optimum is 0.00025 at x = y = 2.5e8. The tiny cost was taken for zero, so
+  // the objective counted as a multiple of 2, and a = 1 as optimal
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {2, 0, 1e-12};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, kHighsInf, kHighsInf};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {1, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 1, 2};
+  lp.a_matrix_.value_ = {1, 4e-9, 1, -1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 0.00025) < 1e-5);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("small-value-counts-in-presolve-alone", "[highs_test_mip_solver]") {
   // p + 1e-10 q >= 5 with p <= 3 needs q >= 2e10. No solve follows presolve
   // here that could put the value back, so it must not end as infeasible

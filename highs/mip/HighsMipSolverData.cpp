@@ -3793,7 +3793,7 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
 }
 
 void HighsMipSolverData::checkObjIntegrality() {
-  objectiveFunction.checkIntegrality(epsilon);
+  objectiveFunction.checkIntegrality(epsilon, feastol);
   if (objectiveFunction.isIntegral() && numRestarts == 0) {
     highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
                  "Objective function is integral with scale %g\n",

@@ -35,7 +35,7 @@ class HighsObjectiveFunction {
   void setupCliquePartition(const HighsDomain& globaldom,
                             HighsCliqueTable& cliqueTable);
 
-  void checkIntegrality(double epsilon);
+  void checkIntegrality(double epsilon, double feastol);
 
   /// returns the vector of column indices with nonzero objective value
   /// They will be ordered so that binary columns come first
