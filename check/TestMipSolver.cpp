@@ -18364,6 +18364,30 @@ TEST_CASE("mip-early-search", "[highs_test_mip_solver]") {
     }
   }
 
+  SECTION("dives and repair chains end feasible, and leave the MIP search") {
+    h.setOptionValue("mip_max_nodes", 1);
+    enum { kNone, kDives, kChains, kNumRuns };
+    HighsInt iterations[kNumRuns];
+    double bound[kNumRuns];
+    for (const HighsInt run : {kNone, kDives, kChains}) {
+      waited = false;
+      h.clearSolver();
+      h.setOptionValue("mip_heuristic_run_early_search", run != kNone);
+      h.setOptionValue("mip_heuristic_run_repair_chains", run == kChains);
+      REQUIRE(h.run() != HighsStatus::kError);
+      REQUIRE(waited);
+      const HighsInfo& info = h.getInfo();
+      iterations[run] = info.simplex_iteration_count;
+      bound[run] = info.mip_dual_bound;
+      if (run == kNone) continue;
+      REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+      REQUIRE(info.max_integrality_violation == 0);
+      REQUIRE(info.objective_function_value >= info.mip_dual_bound - 1e-6);
+      REQUIRE(iterations[run] == iterations[kNone]);
+      REQUIRE(bound[run] == bound[kNone]);
+    }
+  }
+
   SECTION("an exception ends the search") {
     stop = true;
     h.setOptionValue("mip_heuristic_run_early_search", true);

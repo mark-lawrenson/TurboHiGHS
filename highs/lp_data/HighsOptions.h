@@ -526,6 +526,7 @@ struct HighsOptionsStruct {
   bool mip_heuristic_run_shifting;
   bool mip_heuristic_run_lanes;
   bool mip_heuristic_run_early_search;
+  bool mip_heuristic_run_repair_chains;
   bool mip_find_analytic_centre;
   double mip_min_logging_interval;
   std::string mip_lp_solver;
@@ -731,6 +732,7 @@ struct HighsOptionsStruct {
         mip_heuristic_run_shifting(false),
         mip_heuristic_run_lanes(false),
         mip_heuristic_run_early_search(false),
+        mip_heuristic_run_repair_chains(false),
         mip_find_analytic_centre(false),
         mip_min_logging_interval(0.0),
         mip_lp_solver(""),
@@ -1417,6 +1419,14 @@ class HighsOptions : public HighsOptionsStruct {
         "stops the MIP search before it has a better one, but the search does "
         "not use them",
         advanced, &mip_heuristic_run_early_search, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_heuristic_run_repair_chains",
+        "Let the early search improve a solution by moving one column and "
+        "repairing the rows that this breaks by moving others, as long as that "
+        "gains more than dives do",
+        advanced, &mip_heuristic_run_repair_chains, false);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

@@ -3112,16 +3112,19 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
                          mipsolver.ownThreads();
   // Does a part of the root's work with lanes on the threads that it leaves
   // idle. Returns whether they have brought a better incumbent.
+  const auto numIdle = [&]() {
+    // The other tasks of the root can take a thread each
+    const HighsInt numBusy = 1 + static_cast<HighsInt>(detectSymmetries) +
+                             static_cast<HighsInt>(compute_analytic_centre &&
+                                                   !analyticCenterComputed);
+    return mipsolver.getMaxNumWorkers() - numBusy;
+  };
   const auto beside = [&](const std::function<void()>& work) -> bool {
     if (!lanes) {
       work();
       return false;
     }
-    // The other tasks of the root can take a thread each
-    const HighsInt numBusy = 1 + static_cast<HighsInt>(detectSymmetries) +
-                             static_cast<HighsInt>(compute_analytic_centre &&
-                                                   !analyticCenterComputed);
-    return lanes->beside(mipsolver.getMaxNumWorkers() - numBusy, work);
+    return lanes->beside(numIdle(), work);
   };
   const HighsSearchPolicy* const policy = mipsolver.search_policy;
   // Asked where the search would start the root again
@@ -3186,7 +3189,18 @@ restart:
   //  mipsolver.options_mip_->log_file);
 
   profiling->start(kMipClockEvaluateRootLp);
-  HighsLpRelaxation::Status status = evaluateRootLp(worker);
+  HighsLpRelaxation::Status status = HighsLpRelaxation::Status::kNotSet;
+  // The early search goes on while it has the only solution, or there is none.
+  // The LP can start an interior point solve beside simplex, on one thread
+  if (mipsolver.early_search_ &&
+      (mipsolver.isBetter(mipsolver.early_solution_) ||
+       mipsolver.solution_objective_ == kHighsInf))
+    mipsolver.early_search_->beside(
+        numIdle() - 1, [&]() { status = evaluateRootLp(worker); });
+  else
+    status = evaluateRootLp(worker);
+  // From here on lanes can take the idle threads
+  mipsolver.endEarlySearch();
   profiling->stop(kMipClockEvaluateRootLp);
   if (numRestarts == 0) firstrootlpiters = total_lp_iterations;
 

@@ -261,7 +261,10 @@ restart:
     }
     // End of pre-root-node heuristics. The parallel search only gives its tasks
     // threads of their own if no other task is open: see ownThreads
-    endEarlySearch();
+    if (early_search_) {
+      early_search_->stop();
+      reportEarlySolution();
+    }
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
                    "MIP-Timing: %11.2g - starting evaluate root node\n",
@@ -589,10 +592,10 @@ void HighsMipSolver::endEarlySearch() {
 
 void HighsMipSolver::reportEarlySolution() {
   if (!early_search_) return;
-  if (solution_objective_ != kHighsInf) early_search_->requestStop();
-  if (!early_search_->hasNews()) return;
   const double last_objective = early_solution_.objective;
-  early_solution_ = early_search_->take();
+  if (early_search_->hasNews()) early_solution_ = early_search_->take();
+  if (solution_objective_ != kHighsInf && !isBetter(early_solution_))
+    early_search_->requestStop();
   if (early_solution_.objective == last_objective || !isBetter(early_solution_))
     return;
   mipdata_->reportImprovingSolution(early_solution_.objective,
