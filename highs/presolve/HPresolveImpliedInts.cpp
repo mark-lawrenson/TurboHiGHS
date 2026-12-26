@@ -92,16 +92,30 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   // accept only the error of storing a row side: rounding the column moves its
   // rows by the distance to the integer times its coefficients, and another row
   // can have a larger one. a small coefficient magnifies the error of the row
-  // in the column, and there it must stay within the tolerance
-  auto sideIsIntegral = [&](HighsInt row, double side, double scale) {
+  // in the column, and there it must stay within the tolerance.
+  //
+  // the storage error of a large side can exceed the tolerance itself. the MIP
+  // solver rounds the sides of a row of integer columns with no more room than
+  // that, and would round the two sides of an equation past each other. so no
+  // row of the column may move by more than the tolerance
+  double maxAbsCoef = 0.0;
+  for (const HighsSliceNonzero& nz : getColumnVector(col))
+    maxAbsCoef = std::max(maxAbsCoef, std::abs(nz.value()));
+
+  auto sideIsIntegral = [&](HighsInt row, double side, double val) {
+    const double scale = 1.0 / val;
     const double error =
         std::max(kHighsMacheps * std::abs(side),
                  rowMagnitude[row] == 0.0 ? 0.0 : sideError(row));
-    side *= scale;
-    const double fraction = fractionality(side);
+    const double value = side * scale;
+    const double fraction = fractionality(value);
+    const double miss = std::abs(static_cast<double>(
+        HighsCDouble(side) - HighsCDouble(val) * std::round(value)));
     return error * std::abs(scale) <= std::max(primal_feastol, error) &&
            fraction <= primal_feastol &&
-           (fraction <= 1e-12 || HighsIntegers::isStorageError(fraction, side));
+           (fraction <= 1e-12 ||
+            HighsIntegers::isStorageError(fraction, value)) &&
+           miss * std::abs(scale) * maxAbsCoef <= primal_feastol;
   };
 
   bool runDualDetection = true;
@@ -129,7 +143,7 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
       runDualDetection = false;
       double scale = 1.0 / nz.value();
 
-      if (!sideIsIntegral(nz.index(), rowLower, scale)) continue;
+      if (!sideIsIntegral(nz.index(), rowLower, nz.value())) continue;
 
       if (!rowCoefficientsIntegral(nz.index(), scale)) continue;
 
@@ -148,11 +162,11 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   for (const HighsSliceNonzero& nz : getColumnVector(col)) {
     double scale = 1.0 / nz.value();
     if (model->row_upper_[nz.index()] != kHighsInf &&
-        !sideIsIntegral(nz.index(), model->row_upper_[nz.index()], scale))
+        !sideIsIntegral(nz.index(), model->row_upper_[nz.index()], nz.value()))
       return StatusResult(false);
 
     if (model->row_lower_[nz.index()] != -kHighsInf &&
-        !sideIsIntegral(nz.index(), model->row_lower_[nz.index()], scale))
+        !sideIsIntegral(nz.index(), model->row_lower_[nz.index()], nz.value()))
       return StatusResult(false);
 
     if (!rowCoefficientsIntegral(nz.index(), scale)) return StatusResult(false);

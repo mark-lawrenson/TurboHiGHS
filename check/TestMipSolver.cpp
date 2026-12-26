@@ -18201,3 +18201,38 @@ TEST_CASE("mip-ray-of-rounded-costs", "[highs_test_mip_solver]") {
   lp.col_cost_ = {-35020.000025, 188990, -1e-6, 175000.000022, 195990, 0};
   test(HighsModelStatus::kUnbounded);
 }
+
+TEST_CASE("mip-implied-integer-misses-row", "[highs_test_mip_solver]") {
+  // The second row gives column 3 a value that misses an integer by 2e-7. That
+  // is within the storage error of the side, so presolve called the column an
+  // implied integer. But the row misses by 2.4e-6 then. Its sides were rounded
+  // past each other, and HiGHS returned infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 0, -1, 5};
+  lp.col_lower_ = {0, -3, 0, 0, 0};
+  lp.col_upper_ = {1, 0, 1e8, 3e8, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {6990, 3300000065.9999978};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6};
+  lp.a_matrix_.index_ = {1, 2, 4, 0, 1, 3};
+  lp.a_matrix_.value_ = {4, 7e-5, 2, 55, -22, 11};
+  for (HighsInt seed = 0; seed < 10; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value +
+                      299999998.9999998) < 1e-5);
+    h.resetThreadScheduler(true);
+  }
+}
