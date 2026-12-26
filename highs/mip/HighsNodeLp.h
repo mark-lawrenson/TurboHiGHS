@@ -49,7 +49,12 @@
     !defined(_WIN32)
 #define HIGHS_NODE_LP_WIDE __attribute__((target("avx2,popcnt")))
 #endif
-#if defined(__AVX2__) || defined(HIGHS_NODE_LP_WIDE)
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_WIN32)
+#define HIGHS_NODE_LP_FOUR
+#elif defined(HIGHS_NODE_LP_WIDE)
+#define HIGHS_NODE_LP_FOUR HIGHS_NODE_LP_WIDE
+#endif
+#if defined(__AVX2__) || defined(HIGHS_NODE_LP_FOUR)
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -362,6 +367,9 @@ class HighsNodeLp {
 #endif
 #ifdef HIGHS_NODE_LP_WIDE
   bool wide = hasWide();
+  bool isWide() const { return wide; }
+#else
+  static bool isWide() { return true; }
 #endif
   // y += x * v. num is a multiple of eight, and y and v are aligned
   template <int Bytes>
@@ -2760,6 +2768,18 @@ class HighsNodeLp {
       return _mm_and_pd(v, _mm_cmpneq_pd(col, _mm_setzero_pd()));
     }
 #endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      return _mm256_loadu_pd(a + k);
+    }
+    HIGHS_NODE_LP_FOUR void setFour(double* a, int k, __m256d v) const {
+      _mm256_storeu_pd(a + k, v);
+    }
+    HIGHS_NODE_LP_FOUR __m256d whereFour(__m256d v, __m256d col) const {
+      return _mm256_and_pd(
+          v, _mm256_cmp_pd(col, _mm256_setzero_pd(), _CMP_NEQ_UQ));
+    }
+#endif
   };
   struct Listed {
     const int* ix;
@@ -2774,6 +2794,17 @@ class HighsNodeLp {
       _mm_storeh_pd(a + ix[k + 1], v);
     }
     __m128d where(__m128d v, __m128d) const { return v; }
+#endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      return _mm256_insertf128_pd(_mm256_castpd128_pd256(two(a, k)),
+                                  two(a, k + 2), 1);
+    }
+    HIGHS_NODE_LP_FOUR void setFour(double* a, int k, __m256d v) const {
+      set(a, k, _mm256_castpd256_pd128(v));
+      set(a, k + 2, _mm256_extractf128_pd(v, 1));
+    }
+    HIGHS_NODE_LP_FOUR __m256d whereFour(__m256d v, __m256d) const { return v; }
 #endif
   };
   // the same without tiny values
@@ -2790,7 +2821,54 @@ class HighsNodeLp {
       return _mm_and_pd(v, _mm_cmpgt_pd(size, _mm_set1_pd(TINY)));
     }
 #endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      const __m256d v = at.four(a, k),
+                    size = _mm256_andnot_pd(_mm256_set1_pd(-0.0), v);
+      return _mm256_and_pd(
+          v, _mm256_cmp_pd(size, _mm256_set1_pd(TINY), _CMP_GT_OQ));
+    }
+#endif
   };
+#ifdef HIGHS_NODE_LP_FOUR
+  // step() for four positions at a time, as far as they go. Returns how far
+  template <class At, class Col, class Tau>
+  HIGHS_NODE_LP_FOUR int stepFours(int num, At at, Col ofCol, const double* col,
+                                   Tau ofTau, const double* t, double thp,
+                                   double nw, double kai) {
+    const double *l_ = lb.data(), *u_ = ub.data(), *tol = ptb.data(),
+                 *min = least.data();
+    double *x_ = xb.data(), *w_ = w.data(), *f_ = inf.data();
+    uint8_t* listed = inl.data();
+    int *list = il.data(), end = nil, k = 0;
+    const __m256d thp4 = _mm256_set1_pd(thp), nw4 = _mm256_set1_pd(nw),
+                  kai4 = _mm256_set1_pd(kai);
+    for (; k + 4 <= num; k += 4) {
+      const __m256d v = ofCol.four(col, k);
+      const __m256d x = _mm256_sub_pd(
+          at.four(x_, k), at.whereFour(_mm256_mul_pd(thp4, v), v));
+      at.setFour(x_, k, x);
+      const __m256d by = _mm256_add_pd(_mm256_mul_pd(nw4, v),
+                                       _mm256_mul_pd(kai4, ofTau.four(t, k)));
+      at.setFour(
+          w_, k,
+          _mm256_max_pd(at.whereFour(at.four(min, k), v),
+                        _mm256_add_pd(at.four(w_, k), _mm256_mul_pd(v, by))));
+      const __m256d q = _mm256_max_pd(_mm256_sub_pd(x, at.four(u_, k)),
+                                      _mm256_sub_pd(at.four(l_, k), x));
+      const __m256d is = _mm256_cmp_pd(q, at.four(tol, k), _CMP_GT_OQ);
+      at.setFour(f_, k, _mm256_and_pd(_mm256_mul_pd(q, q), is));
+      for (unsigned out = _mm256_movemask_pd(is); out; out &= out - 1) {
+        const int p = at[k + __builtin_ctz(out)];
+        list[end] = p;
+        end += !listed[p];
+        listed[p] = 1;
+      }
+    }
+    nil = end;
+    return k;
+  }
+#endif
   // Values, weights and infeasibilities at the positions at[0..num) after a
   // step. The entries of the entering column are col, those of tau are t
   template <class At, class Col, class Tau>
@@ -2800,7 +2878,12 @@ class HighsNodeLp {
                  *min = least.data();
     double *x_ = xb.data(), *w_ = w.data(), *f_ = inf.data();
     uint8_t* listed = inl.data();
-    int *list = il.data(), end = nil, k = 0;
+    int k = 0;
+#ifdef HIGHS_NODE_LP_FOUR
+    if (isWide())
+      k = stepFours(num, at, ofCol, col, ofTau, t, thp, nw, kai);
+#endif
+    int *list = il.data(), end = nil;
     auto add = [&](int p) {
       list[end] = p;
       end += !listed[p];
