@@ -59,6 +59,9 @@ class HPresolve {
   // the row. A side keeps the rounding error of its former values, also when a
   // large term has moved to it and left a small one
   std::vector<double> rowMagnitude;
+  // whether the sides of each row can have a rounding error from presolve. a
+  // side can change without one, for example by integers
+  std::vector<HighsBool> rowRounded;
   // what a value of one in the row was before the row was scaled down to
   // integers, or one. as long as the row is integral, such a scale hides nothing
   std::vector<double> rowUnit;
@@ -570,9 +573,30 @@ class HPresolve {
   // the size of a rounding, for each kCoefficientError in an error bound
   static constexpr double kRoundingShare = 2.220446049250313e-16 / 1e-14;
 
-  void increaseRowMagnitude(HighsInt row, double value) {
-    if (std::abs(value) != kHighsInf)
-      rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
+  // rounded is whether value stands for a rounding error of the sides
+  void increaseRowMagnitude(HighsInt row, double value, bool rounded = true) {
+    if (std::abs(value) == kHighsInf) return;
+    rowMagnitude[row] = std::max(rowMagnitude[row], std::abs(value));
+    if (rounded && value != 0.0) rowRounded[row] = true;
+  }
+
+  // whether a value has so few binary digits that no rounding has reached it. a
+  // rounded result has all 53 of them, unless the exact one is as short. so if
+  // values are short and so is their sum or product, then that is exact
+  static bool isShort(double val) {
+    constexpr double kDigits = 1048576.0;
+    constexpr double kLargest = 8589934592.0;
+    if (std::abs(val) == kHighsInf) return true;
+    if (std::abs(val) > kLargest || val * kDigits != std::floor(val * kDigits))
+      return false;
+    // what is left of val with 40 binary digits
+    const double shifted = val * 8193.0;
+    return shifted - (shifted - val) == val;
+  }
+
+  // a side of the row has had this value
+  void recordSide(HighsInt row, double side) {
+    increaseRowMagnitude(row, side, !isShort(side));
   }
 
   // the largest side that a row has had
@@ -603,12 +627,20 @@ class HPresolve {
            error <= 1.5 * kCoefficientError * std::abs(val);
   }
 
+  // the same for one with few binary digits, see isShort
+  static bool isExactShort(double val, double error) {
+    return error <= 1.5 * kCoefficientError * std::abs(val) && isShort(val);
+  }
+
   // error bound of scale times the coefficient at pos. a product of integers is
-  // exact. any other is rounded, also if it looks like an integer
+  // exact, and so is a short one of short values. any other is rounded, also if
+  // it looks like an integer
   double errorOfMultiple(HighsInt pos, double scale) const {
     const double error = std::abs(scale) * Aerror[pos];
-    return scale == std::floor(scale) &&
-                   isExactInteger(Avalue[pos], Aerror[pos])
+    return (scale == std::floor(scale) &&
+            isExactInteger(Avalue[pos], Aerror[pos])) ||
+                   (isShort(scale) && isExactShort(Avalue[pos], Aerror[pos]) &&
+                    isShort(scale * Avalue[pos]))
                ? error
                : error + kCoefficientError * std::abs(scale * Avalue[pos]);
   }
@@ -616,7 +648,8 @@ class HPresolve {
   // error bound of the sum of two coefficients
   static double errorOfSum(double val1, double error1, double val2,
                            double error2) {
-    return isExactInteger(val1, error1) && isExactInteger(val2, error2)
+    return (isExactInteger(val1, error1) && isExactInteger(val2, error2)) ||
+                   (isExactShort(val1, error1) && isExactShort(val2, error2))
                ? kCoefficientError * std::abs(val1 + val2)
                : error1 + error2;
   }
@@ -728,6 +761,10 @@ class HPresolve {
     return termErrors(row).without(skipCol);
   }
 
+  // whether the sides, the coefficients and the bounds of the columns of a row
+  // are exact and short. so is what the sides leave of the activity then
+  bool isExactRow(HighsInt row) const;
+
   // the error that a row has, with that of its coefficients
   std::vector<double> rowMagnitudeWithTerms() const;
   void passOnRowErrors();
@@ -794,11 +831,13 @@ class HPresolve {
   }
 
   // a row that gives a column its value passes its rounding error on to the
-  // other rows of the column. val is the coefficient of the column in the row
-  void passOnSideError(HighsInt row, HighsInt col, double val) {
+  // other rows of the column. val is the coefficient of the column in the row.
+  // rounded is whether the value differs from what the row gives
+  void passOnSideError(HighsInt row, HighsInt col, double val, bool rounded) {
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
       increaseRowMagnitude(nonzero.index(),
-                           nonzero.value() * (sideMagnitude(row) / val));
+                           nonzero.value() * (sideMagnitude(row) / val),
+                           rounded || rowRounded[row]);
   }
 
   // the value of column col can be off by this error. its rows get as much room

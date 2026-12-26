@@ -723,7 +723,8 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
         }
 
         if (rowUpperTightened || rowLowerTightened)
-          increaseRowMagnitude(parallelRowCand, rowScale * rowMagnitude[i]);
+          increaseRowMagnitude(parallelRowCand, rowScale * rowMagnitude[i],
+                               rowRounded[i]);
         inheritShrinkage(parallelRowCand, i, rowScale);
 
         postsolve_stack.duplicateRow(parallelRowCand, rowUpperTightened,
@@ -840,7 +841,8 @@ HPresolve::Result HPresolve::equalityRowAddition(
                 static_cast<HighsCDouble>(scale) * model->row_upper_[stayrow]);
   addToRowUpper(removerow,
                 static_cast<HighsCDouble>(scale) * model->row_upper_[stayrow]);
-  increaseRowMagnitude(removerow, scale * rowMagnitude[stayrow]);
+  increaseRowMagnitude(removerow, scale * rowMagnitude[stayrow],
+                       rowRounded[stayrow]);
   // equalityRowAddition changes the size of removerow (unlink for
   // common nonzeros, addToMatrix for the rest), so removerow must be
   // re-keyed in the size-ordered equations set, otherwise the next

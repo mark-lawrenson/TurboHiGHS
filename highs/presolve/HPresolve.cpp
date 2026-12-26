@@ -153,6 +153,14 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(colUpperError, model->num_col_, 0.0)) return false;
     if (!okResize(colLowerValueError, model->num_col_, 0.0)) return false;
     if (!okResize(colUpperValueError, model->num_col_, 0.0)) return false;
+    // the initial sweep and the last presolve don't tell whether a side that
+    // they changed was rounded
+    if (!okResize(rowRounded, model->num_row_, HighsBool{false})) return false;
+    auto takeAsRounded = [&](size_t numRow) {
+      for (size_t row = 0; row != std::min(numRow, rowRounded.size()); ++row)
+        rowRounded[row] = rowMagnitude[row] != 0.0;
+    };
+    takeAsRounded(rowMagnitude.size());
     // one side of a row can be the other one minus or plus a range. it has the
     // rounding error of the larger side then, and a small coefficient magnifies
     // that in its column. integers have no such error, and a sub-MIP can only
@@ -161,8 +169,10 @@ bool HPresolve::okSetupPresolveDataStructures() {
       for (HighsInt row = 0; row != model->num_row_; ++row)
         if (isRanged(row) && !isEquation(row) &&
             (fractionality(model->row_lower_[row]) != 0.0 ||
-             fractionality(model->row_upper_[row]) != 0.0))
-          rowMagnitude[row] = sideMagnitude(row);
+             fractionality(model->row_upper_[row]) != 0.0)) {
+          recordSide(row, model->row_lower_[row]);
+          recordSide(row, model->row_upper_[row]);
+        }
     // after a restart, the rows of the model come first and the cuts follow. the
     // model has fewer rows than before if the LP was refused
     if (mipsolver != nullptr) {
@@ -172,6 +182,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
                     values.begin());
       };
       copyPrevious(mipsolver->mipdata_->presolveMagnitude, rowMagnitude);
+      takeAsRounded(mipsolver->mipdata_->presolveMagnitude.size());
       copyPrevious(mipsolver->mipdata_->rowShrinkage, rowShrinkage);
       copyPrevious(mipsolver->mipdata_->costError, costError);
       copyPrevious(mipsolver->mipdata_->colLowerError, colLowerError);
@@ -936,9 +947,14 @@ double HPresolve::substitutionError(HighsInt substcol, HighsInt staycol,
     if (integral && isExactInteger(Avalue[substpos], Aerror[substpos]) &&
         isExactInteger(Avalue[staypos], Aerror[staypos]))
       return 0.0;
+    if (isShort(scale) && isExactShort(Avalue[substpos], Aerror[substpos]) &&
+        isExactShort(Avalue[staypos], Aerror[staypos]))
+      return 0.0;
     return kCoefficientError + relativeError(substpos) + relativeError(staypos);
   }
-  if (integral && offset == std::floor(offset)) return 0.0;
+  if ((integral && offset == std::floor(offset)) ||
+      (isShort(scale) && isShort(offset)))
+    return 0.0;
   return kCoefficientError *
          std::max(1.0, std::max(std::abs(offset), std::abs(offset + scale)) /
                            std::abs(scale));
@@ -989,6 +1005,14 @@ double HPresolve::errorOfProduct(const Coefficient& coef,
       isExactInteger(coef.first, coef.second) &&
       isExactInteger(other.first, other.second))
     return kCoefficientError * product;
+  // so is the division by a power of two
+  int exponent;
+  if (std::abs(std::frexp(pivot.first, &exponent)) == 0.5 &&
+      isExactShort(pivot.first, pivot.second) &&
+      isExactShort(coef.first, coef.second) &&
+      isExactShort(other.first, other.second) &&
+      isShort(coef.first / pivot.first) && isShort(product))
+    return kCoefficientError * product;
   return product * (coef.second / std::abs(coef.first) +
                     pivot.second / std::abs(pivot.first) +
                     other.second / std::abs(other.first));
@@ -1031,7 +1055,10 @@ double HPresolve::impliedBoundError(HighsInt row, HighsInt col) const {
   for (const HighsSliceNonzero& nonzero : getColumnVector(col))
     if (nonzero.index() == row) val = nonzero.value();
   if (val == 0.0) return 0.0;
-  double error = std::max(sideError(row), termError(row, col));
+  const double rowTermError = termError(row, col);
+  const bool exactSides = rowMagnitude[row] == 0.0 ||
+                          (!rowRounded[row] && rowTermError <= sideError(row));
+  double error = std::max(sideError(row), rowTermError);
   for (double activity :
        {impliedRowBounds.getResidualSumLowerOrig(row, col, val),
         impliedRowBounds.getResidualSumUpperOrig(row, col, val)})
@@ -1039,10 +1066,8 @@ double HPresolve::impliedBoundError(HighsInt row, HighsInt col) const {
       error = std::max(error, kHighsTiny * std::abs(activity));
   error *= 2.0 / std::abs(val);
   // as in updateColImpliedBounds, the sides of a row that presolve has not
-  // changed are exact but for the rounding of their decimals
-  if (rowMagnitude[row] == 0.0 &&
-      error * getMaxAbsColVal(col) <= primal_feastol)
-    return 0.0;
+  // rounded are exact but for the rounding of their decimals
+  if (exactSides && error * getMaxAbsColVal(col) <= primal_feastol) return 0.0;
   return error;
 }
 
@@ -1083,6 +1108,23 @@ HPresolve::TermErrors HPresolve::termErrors(HighsInt row) const {
     errors.coefficients = error;
   }
   return errors;
+}
+
+bool HPresolve::isExactRow(HighsInt row) const {
+  if (rowRounded[row] || !isShort(model->row_lower_[row]) ||
+      !isShort(model->row_upper_[row]))
+    return false;
+  const auto rowVector = getRowVector(row);
+  for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
+    const HighsInt pos = it.position();
+    const HighsInt col = Acol[pos];
+    if (isInexact(pos) || !isShort(Avalue[pos]) || usedBoundError(col) > 0.0 ||
+        !isShort(model->col_lower_[col]) || !isShort(model->col_upper_[col]) ||
+        (model->integrality_[col] == HighsVarType::kContinuous &&
+         (!isShort(implColLower[col]) || !isShort(implColUpper[col]))))
+      return false;
+  }
+  return true;
 }
 
 std::vector<double> HPresolve::rowMagnitudeWithTerms() const {
@@ -1178,13 +1220,13 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
       error /= std::abs(val);
       double bound = exactBound;
       // the implied bound of a continuous column can be used in rows that
-      // magnify an error of any size. sides that presolve has not changed are
-      // exact but for the rounding of their decimals, so there only a large
-      // coefficient in the column counts. skip the search for it if the bound
-      // is of no use
+      // magnify an error of any size. sides that presolve has changed without a
+      // rounding, or not at all, are exact but for the rounding of their
+      // decimals, so there only a large coefficient in the column counts. skip
+      // the search for it if the bound is of no use
       if (error > primal_feastol ||
           (mipsolver != nullptr && isContinuous &&
-           (rowMagnitude[row] != 0.0 || errorOfBounds ||
+           (rowRounded[row] || errorOfBounds ||
             (tighter && error * getMaxAbsColVal(col) > primal_feastol))))
         bound += isUpper ? error : -error;
 
@@ -1231,7 +1273,8 @@ HPresolve::Result HPresolve::updateColImpliedBounds(HighsInt row, HighsInt col,
     const double rowTermError = errors.without(col);
     const bool errorOfBounds = errors.boundsWithout(col) > 0.0;
     if (rowTermError > error || errorOfBounds)
-      impliedBound = computeBound(std::max(error, rowTermError), errorOfBounds);
+      impliedBound = computeBound(std::max(error, rowTermError),
+                                  errorOfBounds || rowMagnitude[row] != 0.0);
     // the bound has no room for an error that is small
     const double boundError =
         impliedBound == exactBound
@@ -1434,8 +1477,8 @@ void HPresolve::changeRowLower(HighsInt row, double newLower,
   double oldLower = model->row_lower_[row];
   if (oldLower == newLower) return;
   model->row_lower_[row] = newLower;
-  increaseRowMagnitude(row, oldLower);
-  increaseRowMagnitude(row, newLower);
+  recordSide(row, oldLower);
+  recordSide(row, newLower);
 
   if (!skipRowDualUpdate) {
     if (oldLower == -kHighsInf && newLower != -kHighsInf) {
@@ -1466,8 +1509,8 @@ void HPresolve::changeRowUpper(HighsInt row, double newUpper,
   double oldUpper = model->row_upper_[row];
   if (oldUpper == newUpper) return;
   model->row_upper_[row] = newUpper;
-  increaseRowMagnitude(row, oldUpper);
-  increaseRowMagnitude(row, newUpper);
+  recordSide(row, oldUpper);
+  recordSide(row, newUpper);
 
   if (!skipRowDualUpdate) {
     if (oldUpper == kHighsInf && newUpper != kHighsInf) {
@@ -1614,6 +1657,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         assert(!std::isnan(model->row_lower_[newRowIndex[i]]));
         assert(!std::isnan(model->row_upper_[newRowIndex[i]]));
         rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
+        rowRounded[newRowIndex[i]] = rowRounded[i];
         rowUnit[newRowIndex[i]] = rowUnit[i];
         rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
@@ -1677,6 +1721,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   colLowerValueError.resize(model->num_col_);
   colUpperValueError.resize(model->num_col_);
   rowMagnitude.resize(model->num_row_);
+  rowRounded.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
   rowShrinkage.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
@@ -1844,6 +1889,7 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
     const double term = std::max(std::abs(atLower), std::abs(atUpper)) *
                         (1.0 + 0.05 * error / std::abs(val));
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
+    rowRounded[row] = true;
     return;
   }
   // a side has a rounding error of its own, which must not outweigh the term.
@@ -1977,7 +2023,13 @@ bool HPresolve::replaceNonzeros(HighsInt row, bool isUpper,
 
   // the side now holds a part of the old terms, with the error that they had.
   // the new coefficients can be far too small to show it
-  increaseRowMagnitude(row, termError(row) / kHighsTiny);
+  const bool rounded = std::any_of(
+      changes.begin(), changes.end(), [&](const NonzeroChange& change) {
+        return !isShort(Avalue[change.pos]) || !isShort(change.val) ||
+               !isShort(change.colBound) || isInexact(change.pos) ||
+               usedBoundError(Acol[change.pos]) != 0.0;
+      });
+  increaseRowMagnitude(row, termError(row) / kHighsTiny, rounded);
 
   for (const NonzeroChange& change : changes)
     setNonzero(change.pos, change.val, errorOf(change));
@@ -2012,6 +2064,7 @@ bool HPresolve::addToMatrix(
 
   // initialise row sizes
   if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
+  if (!okResize(rowRounded, model->num_row_, HighsBool{false})) return false;
   if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
   if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
@@ -2856,14 +2909,16 @@ HPresolve::Result HPresolve::transformColumn(
     double rowConstant = val * constant;
     // the sides stay as exact as they are if the column is only scaled
     if (rowConstant != 0.0) {
-      increaseRowMagnitude(row, model->row_lower_[row]);
-      increaseRowMagnitude(row, model->row_upper_[row]);
-      increaseRowMagnitude(row, rowConstant);
+      recordSide(row, model->row_lower_[row]);
+      recordSide(row, model->row_upper_[row]);
+      recordSide(row, rowConstant);
       passOnCoefficientError(pos, constant);
       if (model->row_lower_[row] != -kHighsInf)
         model->row_lower_[row] -= rowConstant;
       if (model->row_upper_[row] != kHighsInf)
         model->row_upper_[row] -= rowConstant;
+      if (!isShort(model->row_lower_[row]) || !isShort(model->row_upper_[row]))
+        rowRounded[row] = true;
     }
     if (val * scale == 0.0) {
       vanished.push_back(pos);
@@ -2921,6 +2976,7 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
   if (sides[1] != model->row_upper_[row]) changeRowUpper(row, sides[1]);
   // the sides no longer have the error of the ones they were reduced from
   rowMagnitude[row] = 0.0;
+  rowRounded[row] = false;
 }
 
 void HPresolve::scaleToIntegral(HighsInt row, double scale) {
@@ -3334,16 +3390,16 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
       offset = std::round(offset);
     else if (offset <= substLower && offset >= substLower - error) {
       offset = substLower;
-      if (!exact) passOnSideError(row, substcol, substcoef);
+      if (!exact) passOnSideError(row, substcol, substcoef, true);
       passOnError(substcol, errorAtLower(substcol));
       passOnError(substcol, stayValueMiss);
     } else if (offset >= substUpper && offset <= substUpper + error) {
       offset = substUpper;
-      if (!exact) passOnSideError(row, substcol, substcoef);
+      if (!exact) passOnSideError(row, substcol, substcoef, true);
       passOnError(substcol, errorAtUpper(substcol));
       passOnError(substcol, stayValueMiss);
     } else {
-      passOnSideError(row, substcol, substcoef);
+      passOnSideError(row, substcol, substcoef, false);
       passOnError(substcol,
                   std::abs(staycoef / substcoef) * largerBoundError(staycol));
     }
@@ -4612,16 +4668,23 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
         // max. absolute coefficient should not be negative
         assert(maxAbsCoefValue >= 0);
 
+        // most rows have no coefficient that is larger
+        const double maxCoef = static_cast<double>(maxAbsCoefValue);
+        if (std::none_of(
+                rowpositions.begin(), rowpositions.end(),
+                [&](HighsInt pos) { return std::abs(Avalue[pos]) > maxCoef; }))
+          return;
+
         // the new coefficient is what the activity of the row can pass its side
         // by. it has the error of the row, and must not be too small
         const double rowTermError = termError(row);
         const double error = std::max(sideError(row), rowTermError);
+        if (maxAbsCoefValue <= error) return;
         // the activity is summed up in extended precision, so it is exact if
         // the sides and the coefficients are
-        const double rowError =
-            std::max(rowMagnitude[row] == 0.0 ? 0.0 : sideError(row),
-                     rowTermError);
-        if (maxAbsCoefValue <= error) return;
+        double rowError = std::max(
+            rowMagnitude[row] == 0.0 ? 0.0 : sideError(row), rowTermError);
+        if (rowError != 0.0 && isExactRow(row)) rowError = 0.0;
         // a coefficient that is larger by the error is valid, so with that room
         // it is as good as an exact one
         const bool addError =
@@ -6257,11 +6320,13 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
   const double scaleError =
       substitutionError(substcol, staycol, offset, scale, row);
   double offsetMagnitude = 0.0;
+  bool offsetRounded = false;
   if (row != -1) {
     // the offset is the side of the row divided by a coefficient
     const HighsInt substpos = findNonzero(row, substcol);
     assert(substpos != -1);
     offsetMagnitude = rowMagnitude[row] / std::abs(Avalue[substpos]);
+    offsetRounded = rowRounded[row];
     removeRow(row);
   }
 
@@ -6295,7 +6360,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     // adjust the sides
     addToRowLower(colrow, -static_cast<HighsCDouble>(colval) * offset);
     addToRowUpper(colrow, -static_cast<HighsCDouble>(colval) * offset);
-    increaseRowMagnitude(colrow, colval * offsetMagnitude);
+    increaseRowMagnitude(colrow, colval * offsetMagnitude, offsetRounded);
 
     addToMatrix(colrow, staycol, scale * colval, error);
     // printf("after substitution: ");

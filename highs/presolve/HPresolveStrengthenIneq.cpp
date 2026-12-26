@@ -284,6 +284,15 @@ HPresolve::Result HPresolve::strengthenInequalities(
                      ? 0.0
                      : kHighsTiny * std::max(1.0, magnitude),
                  rowTermError);
+    // the room matters only if a coefficient is larger than without it
+    if (rowError != 0.0 &&
+        std::any_of(indices.begin(), indices.end(),
+                    [&](HighsInt i) {
+                      return static_cast<size_t>(i) < positions.size() &&
+                             reducedcost[i] > maxviolation + primal_feastol;
+                    }) &&
+        isExactRow(row))
+      rowError = 0.0;
     if (std::any_of(positions.begin(), positions.end(), [&](HighsInt pos) {
           return !isAccurate(Acol[pos], static_cast<double>(maxviolation),
                              rowError);

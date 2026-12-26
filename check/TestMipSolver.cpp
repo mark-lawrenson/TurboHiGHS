@@ -7451,6 +7451,39 @@ TEST_CASE("bound-from-small-integers", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 80);
 }
 
+TEST_CASE("implied-bound-of-exact-row", "[highs_test_mip_solver]") {
+  // min 2 a + 8 b + 7 c + 5 u + 10 v + 9 w,  a + b + c >= 54,  a <= 1e7 u,
+  // b <= 1e7 v,  c <= 1e7 w  with a <= 20, b <= 7, c <= 30 and u, v, w binary.
+  // Presolve fixes the binaries and a, and moves a to the side of the first
+  // row. No number is rounded there, so the bounds that the row implies need no
+  // room, and presolve solves the model alone
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {2, 10, 8, 5, 7, 9};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {20, 1, 7, 1, 30, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {0, 6.75, 0, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 9};
+  lp.a_matrix_.index_ = {4, 5, 0, 2, 4, 1, 2, 0, 3};
+  lp.a_matrix_.value_ = {-0.0625, 625000, 0.125, 0.125, 0.125,
+                         5e6,     -0.5,   8,     -8e7};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.presolve() == HighsStatus::kOk);
+  REQUIRE(highs.getModelPresolveStatus() ==
+          HighsPresolveStatus::kReducedToEmpty);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.getInfo().objective_function_value == Approx(306));
+}
+
 TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
   // min x,  1000 x + y = 1000 + 5e-14,  z = 1e8 y,  z >= 4e-6 with x binary and
   // y <= 1. So x = 1 and y = 5e-14. The side is stored as 1000. Taken as exact,
