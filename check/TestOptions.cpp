@@ -545,16 +545,20 @@ TEST_CASE("default-options", "[highs_options]") {
   REQUIRE(h.passOptions(options) == HighsStatus::kOk);
 }
 
-TEST_CASE("mip-root-sepa-rounds-default", "[highs_options]") {
-  // Both the value a new Highs uses and the one it documents as the default
+TEST_CASE("mip-sepa-effort-defaults", "[highs_options]") {
+  // Both the values a new Highs uses and those it documents as the defaults
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  double value = -1, default_value = -1;
-  REQUIRE(h.getDoubleOptionValues("mip_root_sepa_rounds_factor", &value,
-                                  nullptr, nullptr,
-                                  &default_value) == HighsStatus::kOk);
-  REQUIRE(value == 1.0);
-  REQUIRE(default_value == 1.0);
+  const std::pair<std::string, double> options[] = {
+      {"mip_root_sepa_rounds_factor", 1.0},
+      {"mip_node_sepa_progress_factor", 1.1}};
+  for (const auto& option : options) {
+    double value = -1, default_value = -1;
+    REQUIRE(h.getDoubleOptionValues(option.first, &value, nullptr, nullptr,
+                                    &default_value) == HighsStatus::kOk);
+    REQUIRE(value == option.second);
+    REQUIRE(default_value == option.second);
+  }
 }
 
 TEST_CASE("options-copy-move", "[highs_options]") {

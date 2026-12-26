@@ -763,7 +763,7 @@ struct HighsOptionsStruct {
         mip_root_sepa_rounds_factor(1.0),
         mip_root_sepa_stall_rounds(3),
         mip_node_sepa_max_rounds(kHighsIInf),
-        mip_node_sepa_progress_factor(1.01),
+        mip_node_sepa_progress_factor(1.1),
         mip_restart_root_fixing_rate(10.0),
         mip_restart_end_root_fixing_rate(2.5),
         mip_restart_end_root_any_fixing(true),
@@ -1478,7 +1478,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_node_sepa_progress_factor",
         "Node separation continues while the bound gain over the node's first "
         "LP exceeds this factor times that of the previous round",
-        advanced, &mip_node_sepa_progress_factor, 1.0, 1.01, kHighsInf);
+        advanced, &mip_node_sepa_progress_factor, 1.0, 1.1, kHighsInf);
     records.push_back(record_double);
 
     record_double = new OptionRecordDouble(
