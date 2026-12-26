@@ -7883,6 +7883,66 @@ TEST_CASE("mip-row-missed-by-the-tolerance", "[highs_test_mip_solver]") {
   checkSolution({1, 0, 1});
 }
 
+TEST_CASE("mip-objective-with-large-terms", "[highs_test_mip_solver]") {
+  // The rows give x2 = side - 13 x1, and x3 to x5 from it. The terms of the
+  // objective are 3e4 times the side and cancel, all but 1.33e-11 times it:
+  //   min -5 x0 - 4 x1 + 31081.7000000000133 x2 + 262 x3 - 684 x4 + 158.5 x5
+  // With a side of -5e12 doubles are 32 apart at the largest term, and presolve
+  // had the optimum at -1060. HiGHS returned -1117.94 as optimal, but the
+  // optimum is -1126.5
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {-5, -4, 31081.7000000000133, 262, -684, 158.5};
+  lp.col_lower_ = {0, 0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {1, 2, kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, 0, 2, 2, -5e6};
+  lp.row_upper_ = {9, 0, 2, 2, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 2, 4, 3, 5, 1, 2};
+  lp.a_matrix_.value_ = {2, 6, 13, 1, -1.3, 1, -13, 1, 13, 1};
+  // An error of 1e-4 doesn't matter with the default gap
+  checkOptimumOfPresolve(lp, -1060.0000665, false, 1e-3);
+
+  // The rounding error may be 1.4 here, but the solution meets the rows. The
+  // search without presolve finds no proof
+  lp.row_lower_[4] = -5e10;
+  checkOptimum(lp, kHighsOnString, -1060.665, false, 0.1);
+
+  lp.row_lower_[4] = -5e12;
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kWarning);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+    REQUIRE(h.getInfo().mip_dual_bound < -1126.5);
+    h.resetThreadScheduler(true);
+  }
+
+  // An optimum of 0 is no reason for doubt, however large the terms are, if the
+  // solution meets the rows:
+  //   min cost (x0 - x1),  x0 >= x1,  x0 + x1 >= 2,  x integer
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {3, 3};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {0, 2};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {1, -1, 1, 1};
+  for (const double cost : {1e3, 1e6, 1e10}) {
+    lp.col_cost_ = {cost, -cost};
+    checkOptimumOfPresolve(lp, 0);
+  }
+}
+
 TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
           "[highs_test_mip_solver]") {
   // If the terms of a row are large, then a solution can miss the row by more

@@ -187,6 +187,9 @@ class HighsMipSolver {
   void cleanupSolve();
   // Whether there is a solution, and it does not violate the model
   bool haveFeasibleSolution() const;
+  // Whether the solution meets a row only with the room that the check of a
+  // solution leaves for the rounding errors of large terms
+  bool solutionNeedsRoom() const;
   // The status of a model whose LP relaxation has a ray that improves the
   // objective
   HighsModelStatus statusWithRay() const;
