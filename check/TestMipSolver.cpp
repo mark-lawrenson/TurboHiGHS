@@ -14208,6 +14208,72 @@ TEST_CASE("node-lp-kernel-shifted-costs", "[highs_test_mip_solver]") {
   REQUIRE(num_basic_slack > 100);
 }
 
+TEST_CASE("node-lp-kernel-ray-without-limit", "[highs_test_mip_solver]") {
+  // min -1e-8 x + y, x + y >= 0, 0 <= y <= 1. The dual value of x is within the
+  // tolerance. A second try lets x grow, and the only row it changes has no
+  // upper bound. The node LP kernel once moved x to infinity then, and gave a
+  // free x a side that its next ratio test can't look up
+  for (const double lower : {-kHighsInf, 0.0}) {
+    const std::vector<double> col_lower = {lower, 0.0};
+    const std::vector<double> col_upper = {kHighsInf, 1.0};
+    nodelp::HighsNodeLp kernel;
+    kernel.load(2, 1, {0, 1, 2}, {0, 0}, {1.0, 1.0}, {-1e-8, 1.0}, col_lower,
+                col_upper, {0.0}, {kHighsInf}, 0.0);
+    const uint8_t status[] = {0, 0, 1};
+    REQUIRE(kernel.cold(status, col_lower.data(), col_upper.data()));
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    const int side = kernel.mv[0];
+    REQUIRE(kernel.sharpen(1e-9, 1e-7, 1e-12, 100) == nodelp::kIter);
+    REQUIRE(kernel.mv[0] == side);
+    REQUIRE(std::fabs(kernel.x[0]) < kHighsInf);
+  }
+}
+
+TEST_CASE("node-lp-kernel-infinite-infeasibility", "[highs_test_mip_solver]") {
+  // x_0 = 1, x_i = 1e10 x_{i-1} in 32 rows and 1e-9 x_{i-1} in 20 more. The
+  // last x is 1e140, but the chain passes infinity in doubles. That x is at
+  // most 100, and its row also has a free f and 0 <= g <= 50. In the ratio test
+  // the slope is NaN after f. The node LP kernel once went on to g then, and
+  // gave f a side that its next ratio test can't look up
+  const HighsInt num_up = 33, num_row = 53, f = num_row, g = num_row + 1;
+  for (const double alpha : {-1.0, 1.0}) {
+    std::vector<HighsInt> start = {0}, index;
+    std::vector<double> value;
+    for (HighsInt i = 0; i < num_row; i++) {
+      index.push_back(i);
+      value.push_back(1.0);
+      if (i + 1 < num_row) {
+        index.push_back(i + 1);
+        value.push_back(i + 1 < num_up ? -1e10 : -1e-9);
+      }
+      start.push_back(index.size());
+    }
+    for (const double v : {alpha, 1.0}) {
+      index.push_back(num_row - 1);
+      value.push_back(v);
+      start.push_back(index.size());
+    }
+    std::vector<double> cost(g + 1, 0.0), col_lower(g + 1, -kHighsInf),
+        col_upper(g + 1, kHighsInf), rhs(num_row, 0.0);
+    cost[g] = 1e15;
+    col_upper[num_row - 1] = 100.0;
+    col_lower[g] = 0.0;
+    col_upper[g] = 50.0;
+    rhs[0] = 1.0;
+    nodelp::HighsNodeLp kernel;
+    kernel.load(g + 1, num_row, start, index, value, cost, col_lower, col_upper,
+                rhs, rhs, 0.0);
+    std::vector<uint8_t> status(g + 1 + num_row, 0);
+    for (HighsInt i = 0; i < num_row; i++) status[i] = 1;
+    REQUIRE(kernel.cold(status.data(), col_lower.data(), col_upper.data()));
+    REQUIRE(!(kernel.xb[kernel.pos[num_row - 1]] < kHighsInf));
+    // The LP has a solution, and the kernel can't find it
+    REQUIRE(kernel.solve() == nodelp::kFail);
+    REQUIRE(kernel.mv[f] != -2);
+    REQUIRE(std::fabs(kernel.x[g]) <= 50.0);
+  }
+}
+
 TEST_CASE("node-lp-kernel-wrong-signs", "[highs_test_mip_solver]") {
   // The root LP of a sub-MIP or a restart starts from a basis that has gone
   // through presolve and can have large dual values of the wrong sign. The node

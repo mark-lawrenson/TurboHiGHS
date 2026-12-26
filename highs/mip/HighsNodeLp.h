@@ -3168,13 +3168,14 @@ class HighsNodeLp {
         nc += al > Ta;
       }
       // Group by group, those within the largest step that keeps the dual
-      // values of all that are left above -dtol
+      // values of all that are left above -dtol. If delta is infinite, slope is
+      // NaN after a candidate without a bound: that one can't be passed either
       Cand* C = cand.data();
       int *grp = grpv.data(), *hit = at.data();
       double slope = std::fabs(delta);
       int cn = 0, ng = 0, from = 0;  // hit[from..cn): where the last group was
       grp[0] = 0;                    // a step can pass any number of groups
-      for (int pass = 0; cn < nc && !(slope < 0); pass++) {
+      for (int pass = 0; cn < nc && slope >= 0; pass++) {
         double step = INF;
         int kn = -1, num = cn;
         for (int k = from; k < nc; k++) {
@@ -3435,7 +3436,7 @@ class HighsNodeLp {
           tm = std::min(tm, (lb[p] - xb[p] - ptb[p]) / rt);
       }
       int r = -1;
-      double ba = 0, step = 0, alpha = 0;
+      double ba = 0, step = INF, alpha = 0;
       bool low = false;
       for (int k = 0; k < aq.nz; k++) {
         const int p = aq.ix[k];
@@ -3456,11 +3457,11 @@ class HighsNodeLp {
         }
       }
       const double range = up[q] - lo[q];
-      if (r < 0 && range == INF) {
+      if (step == INF && !(range < INF)) {  // a ray, even if it meets a row
         aq.clear();
         return -1;
       }
-      if (r < 0 || step >= range) {  // bound to bound
+      if (step >= range) {  // bound to bound
         for (int k = 0; k < aq.nz; k++) {
           const int p = aq.ix[k];
           xb[p] -= dir * range * aq.at(k);
