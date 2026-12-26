@@ -883,6 +883,40 @@ TEST_CASE("primal-phase-1-large-leaving-value", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("dual-simplex-no-entering-column", "[highs_lp_solver]") {
+  // Rows 3 and 4 are nearly multiples of each other, so the dual simplex gets
+  // to a basis that is singular but for rounding. The pivot of the entering
+  // column is too small then, and the more accurate row has no entries. The
+  // iteration went on with column -1, and wrote before the start of the basis
+  // arrays.
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 1, 0};
+  lp.col_lower_ = {2, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {2, 34795485002, 9325189982, 24618501549, 1, 1, 1855759200};
+  lp.row_lower_ = {0, 0, 0, 504214794115.6, 6050577529387.2};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 8, 10, 12, 14};
+  lp.a_matrix_.index_ = {0, 0, 1, 1, 2, 2, 3, 4, 3, 4, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {-6959097000, 0.8,      -0.67,     2.5,
+                         -3.3,        1.25,     41,        492,
+                         2310159,     27721908, 927879600, 11134555200.000002,
+                         -1,          -12};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
   // At a limit the simplex solver reports its basic point. Its row values
   // say x0 + x1 >= 1 holds, but x gives A*x = 0.99999, as error in the solves
