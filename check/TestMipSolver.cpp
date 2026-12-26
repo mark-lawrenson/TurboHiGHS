@@ -13803,6 +13803,45 @@ TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
+  // The point (90000000000089, -50, 16, 1, 270000000000269, 810000000000798) is
+  // feasible with objective 32. At an integer bound as large as that of x4 the
+  // tolerance is lost in rounding. Then the conflict of x4 <= 270000000000269
+  // had x4 >= 270000000000269 in place of x4 >= 270000000000270, and it closed
+  // the node with this point
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 2, 2, 100, 0, 0};
+  lp.col_lower_ = {0, -50, -50, 0, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 100, 1, kHighsInf, kHighsInf};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_[0] = HighsVarType::kContinuous;
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-2.016, 8.9, 90000000000089, 810000000000802, -kHighsInf};
+  lp.row_upper_ = {-2.016, 8.9, kHighsInf, 810000000000802, 161};
+  lp.a_matrix_.start_ = {0, 2, 3, 5, 8, 10, 12};
+  lp.a_matrix_.index_ = {0, 2, 4, 0, 4, 1, 3, 4, 0, 1, 1, 3};
+  lp.a_matrix_.value_ = {3, 1, 8, -0.001, 4, -0.1, 4, 1, -1, 3, -1, 1};
+  for (const char* presolve : {"on", "off"}) {
+    for (HighsInt seed = 0; seed < 10; ++seed) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("presolve", presolve);
+      highs.setOptionValue("random_seed", seed);
+      highs.setOptionValue("mip_node_lp_kernel", false);
+      highs.setOptionValue("mip_root_sepa_rounds_factor", 2.0);
+      highs.setOptionValue("mip_rel_gap", 0.0);
+      highs.setOptionValue("mip_abs_gap", 0.0);
+      highs.setOptionValue("time_limit", 10.0);
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.run() != HighsStatus::kError);
+      // The terms are too large for a proof of 32
+      REQUIRE(highs.getInfo().mip_dual_bound <= 32 + 1e-3);
+    }
+  }
+}
+
 TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   // Each model has a free column without part in the reason why an LP is
   // infeasible. If the search has no proof of that, then it can split this

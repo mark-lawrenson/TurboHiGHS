@@ -3405,19 +3405,22 @@ bool HighsDomain::isFixing(const HighsDomainChange& domchg) const {
 }
 
 HighsDomainChange HighsDomain::flip(const HighsDomainChange& domchg) const {
+  // The tolerance is lost in the rounding of a large bound. The flipped bound
+  // must exclude the bound all the same: otherwise a conflict that has it holds
+  // at each point where the bound does
+  const double bound = domchg.boundval;
   if (domchg.boundtype == HighsBoundType::kLower) {
-    HighsDomainChange flipped{domchg.boundval - feastol(), domchg.column,
-                              HighsBoundType::kUpper};
+    double flipped = bound - feastol();
     if (mipsolver->isColIntegral(domchg.column))
-      flipped.boundval = std::floor(flipped.boundval);
-    return flipped;
-  } else {
-    HighsDomainChange flipped{domchg.boundval + feastol(), domchg.column,
-                              HighsBoundType::kLower};
-    if (mipsolver->isColIntegral(domchg.column))
-      flipped.boundval = std::ceil(flipped.boundval);
-    return flipped;
+      flipped = std::ceil(flipped) - 1.0;
+    return {std::min(flipped, std::nextafter(bound, -kHighsInf)), domchg.column,
+            HighsBoundType::kUpper};
   }
+  double flipped = bound + feastol();
+  if (mipsolver->isColIntegral(domchg.column))
+    flipped = std::floor(flipped) + 1.0;
+  return {std::max(flipped, std::nextafter(bound, kHighsInf)), domchg.column,
+          HighsBoundType::kLower};
 }
 
 double HighsDomain::feastol() const { return mipsolver->mipdata_->feastol; }
