@@ -138,6 +138,9 @@ struct HighsMipSolverData {
   // it computed. Only the doubt about an infeasible model reads it: the search
   // takes such a coefficient like one of the model
   std::vector<double> rowRounding;
+  // Whether presolve has scaled a column without a bound, so that a step of it
+  // is another one in the model that was read
+  bool scaledUnboundedCol = false;
   // Whether presolve has found the model infeasible while it had a row like
   // that
   bool infeasibleByRounding = false;
@@ -173,6 +176,20 @@ struct HighsMipSolverData {
   std::vector<HighsInt> downlocks;
   std::vector<HighsInt> integer_cols;
   std::vector<HighsInt> implint_cols;
+  /// a column of a free step, turned such that a step increases it
+  struct FreeShiftColumn {
+    HighsInt col;
+    double step;
+    /// the global bound that ends the steps back, or -infinity. It is the one
+    /// from before the search, as the solution that is kept depends on it
+    double end;
+    /// how many steps the column can be ahead of the first column of the step
+    /// in a solution of the rows, at least and at most
+    double minAhead;
+    double maxAhead;
+  };
+  /// integral steps d with A d = 0 and c d = 0, over disjoint sets of columns
+  std::vector<std::vector<FreeShiftColumn>> freeShifts;
   std::vector<HighsInt> integral_cols;
   std::vector<HighsInt> continuous_cols;
 
@@ -323,6 +340,10 @@ struct HighsMipSolverData {
   // Whether the heuristics have effort left, and whether they run: the same,
   // unless a policy decides otherwise
   bool heuristicsWithinEffort() const;
+  /// the simplex iterations that one LP may take in the cut loop of the root
+  HighsInt rootLpIterationLimit() const {
+    return std::max(10000, int(10 * avgrootlpiters));
+  }
   bool moreHeuristicsAllowed(const HighsMipWorker& worker) const;
   // Brings the telemetry up to date, on the main thread and between rounds
   void updateTelemetry();
@@ -338,6 +359,20 @@ struct HighsMipSolverData {
   void saveReportMipSolution(const double new_upper_limit);
   void checkAddSolution(const bool from_cleanup_solve = false);
   void runSetup();
+  /// find integer columns without a bound that can move together by whole steps
+  /// without a change of any row or of the objective
+  void findFreeShifts();
+  /// whether the columns that presolve has removed can move along with a step
+  /// such that no row and no cost of the model that was read changes. Each pair
+  /// is a column and its step. It is false if the work passes its limit
+  bool isStepOfFile(const std::vector<std::pair<HighsInt, int64_t>>& step,
+                    const int64_t maxWork, int64_t& work) const;
+  /// bound how far the columns of a free step can be apart, counted in steps
+  void boundFreeShifts();
+  /// whether every solution within the bounds of a node is a free shift away
+  /// from an equally good one that is nearer to the end of the steps, or to
+  /// zero if they have none
+  bool shiftable(const HighsDomain& localdom) const;
   // Looks for a feasible solution of the original model with the same values in
   // the integer columns. If solution is feasible already, then for one that is
   // not worse, and that meets the rows within the tolerance or misses them by

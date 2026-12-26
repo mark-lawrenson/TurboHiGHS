@@ -2974,6 +2974,9 @@ HPresolve::Result HPresolve::transformColumn(
     std::swap(colLowerSource[col], colUpperSource[col]);
   }
 
+  if (mipsolver != nullptr && scale != 1.0 && !hasBothBounds(col))
+    mipsolver->mipdata_->scaledUnboundedCol = true;
+
   model->offset_ += model->col_cost_[col] * constant;
   const bool exactCost =
       scale == std::floor(scale) &&

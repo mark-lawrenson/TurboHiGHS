@@ -557,6 +557,12 @@ class HPresolve {
   bool silentLog() const;
 
  public:
+  /// the entries that a search through a matrix may look at, in proportion to
+  /// the number of its nonzeros
+  static int64_t baseWorkLimit(int64_t numNonzeros) {
+    return std::max(int64_t{10} * numNonzeros, int64_t{10000000});
+  }
+
   // for LP presolve
   void setInput(HighsLp& model_, const HighsOptions& options_,
                 const HighsInt presolve_reduction_limit,

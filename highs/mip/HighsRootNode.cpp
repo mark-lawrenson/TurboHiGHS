@@ -191,8 +191,7 @@ HighsRootNode::Next HighsRootNode::addEarlierCuts() {
 
 HighsRootNode::Next HighsRootNode::roundFirstLp() {
   HighsPrimalHeuristics& heuristics = mipdata_->heuristics;
-  mipdata_->getLp().setIterationLimit(
-      std::max(10000, int(10 * mipdata_->avgrootlpiters)));
+  mipdata_->getLp().setIterationLimit(mipdata_->rootLpIterationLimit());
 
   // make sure first line after solving root LP is printed
   mipdata_->last_disptime = -kHighsInf;
@@ -285,7 +284,7 @@ HighsRootNode::Next HighsRootNode::separate() {
     measureProgress();
 
     mipdata_->rootlpsolobj = lp.getObjective();
-    lp.setIterationLimit(std::max(10000, int(10 * mipdata_->avgrootlpiters)));
+    lp.setIterationLimit(mipdata_->rootLpIterationLimit());
     if (ncuts == 0) break;
 
     queryExternalSolution(kExternalMipSolutionQueryOriginEvaluateRootNode1);
@@ -303,7 +302,7 @@ HighsRootNode::Next HighsRootNode::separate() {
 
   mipdata_->rootlpsol = lp.getLpSolver().getSolution().col_value;
   mipdata_->rootlpsolobj = lp.getObjective();
-  lp.setIterationLimit(std::max(10000, int(10 * mipdata_->avgrootlpiters)));
+  lp.setIterationLimit(mipdata_->rootLpIterationLimit());
   return Next::kStep;
 }
 

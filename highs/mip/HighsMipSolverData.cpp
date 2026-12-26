@@ -1368,6 +1368,535 @@ void HighsMipSolverData::createLp() {
   if (mipsolver.profiling_) lps[0].setProfiling(mipsolver.profiling_);
 }
 
+/// whether the terms val * step sum up to zero exactly. The values are scaled
+/// by one power of two to integers, which are added up in two halves. It is
+/// false if that takes integers that don't fit
+static bool cancelExactly(
+    const std::vector<std::pair<double, int64_t>>& terms) {
+  int shift = -1074;
+  for (const auto& term : terms) {
+    if (!std::isfinite(term.first)) return false;
+    // the lowest bit that is set in the value
+    int exponent;
+    int64_t mantissa = static_cast<int64_t>(
+        std::ldexp(std::fabs(std::frexp(term.first, &exponent)), 53));
+    if (mantissa == 0) continue;
+    exponent -= 53;
+    while (mantissa % 2 == 0) {
+      mantissa /= 2;
+      ++exponent;
+    }
+    shift = std::max(shift, -exponent);
+  }
+  constexpr int64_t kHalf = int64_t{1} << 27;
+  // half of what fits, as these sizes are rounded
+  constexpr double kMaxSum =
+      static_cast<double>(std::numeric_limits<int64_t>::max() / 2);
+  int64_t high = 0;
+  int64_t low = 0;
+  double highSize = 0;
+  double lowSize = 0;
+  for (const auto& term : terms) {
+    // an integer of any size, as the shift only moves the bits of the value
+    const double scaled = std::ldexp(term.first, shift);
+    if (std::fabs(scaled) > kMaxSum) return false;
+    const int64_t value = static_cast<int64_t>(scaled);
+    const double size = std::fabs(static_cast<double>(term.second));
+    highSize += std::fabs(static_cast<double>(value / kHalf)) * size;
+    lowSize += std::fabs(static_cast<double>(value % kHalf)) * size;
+    if (highSize > kMaxSum || lowSize > kMaxSum) return false;
+    high += value / kHalf * term.second;
+    low += value % kHalf * term.second;
+  }
+  return low % kHalf == 0 && high + low / kHalf == 0;
+}
+
+void HighsMipSolverData::findFreeShifts() {
+  freeShifts.clear();
+  // A step has a column without a bound. If the reader has rounded one of its
+  // coefficients, then the terms may cancel for the doubles alone, and a
+  // solution of the file can lie so far along the step that the difference
+  // counts
+  const HighsMipSolverData& read =
+      mipsolver.whole_ ? mipsolver.whole_->mipdata : *this;
+  if (!read.proofsCountReadingErrors()) return;
+  const HighsDomain& domain = getDomain();
+  std::vector<HighsInt> cols;
+  for (HighsInt col : integral_cols)
+    if (domain.col_lower_[col] == -kHighsInf ||
+        domain.col_upper_[col] == kHighsInf)
+      cols.push_back(col);
+  if (cols.size() < 2) return;
+  const HighsSparseMatrix& matrix = mipsolver.model_->a_matrix_;
+  const HighsInt costRow = mipsolver.numRow();
+  std::vector<bool> candidate(mipsolver.numCol());
+  std::vector<HighsInt> rowCount(costRow + 1);
+  std::vector<std::vector<HighsInt>> rowCols(costRow + 1);
+  auto forEachRow = [&](HighsInt col, const std::function<void(HighsInt)>& f) {
+    for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el)
+      f(matrix.index_[el]);
+    if (mipsolver.colCost(col) != 0) f(costRow);
+  };
+  for (HighsInt col : cols) {
+    candidate[col] = true;
+    forEachRow(col, [&](HighsInt row) {
+      ++rowCount[row];
+      rowCols[row].push_back(col);
+    });
+  }
+
+  // a column that is the only one left in a row can't move, as nothing cancels
+  // its change
+  std::vector<HighsInt> singletons;
+  for (HighsInt row = 0; row <= costRow; ++row)
+    if (rowCount[row] == 1) singletons.push_back(row);
+  while (!singletons.empty()) {
+    const HighsInt row = singletons.back();
+    singletons.pop_back();
+    if (rowCount[row] != 1) continue;
+    for (HighsInt col : rowCols[row]) {
+      if (!candidate[col]) continue;
+      candidate[col] = false;
+      forEachRow(col, [&](HighsInt other) {
+        if (--rowCount[other] == 1) singletons.push_back(other);
+      });
+      break;
+    }
+  }
+  cols.erase(std::remove_if(cols.begin(), cols.end(),
+                            [&](HighsInt col) { return !candidate[col]; }),
+             cols.end());
+  if (cols.size() < 2) return;
+
+  // eliminate the rows of these columns, and the objective, to a basis of the
+  // steps that change none of them. The entries that this looks at are limited
+  // as those of the search for dominated columns in presolve
+  const size_t n = cols.size();
+  const int64_t maxWork =
+      presolve::HPresolve::baseWorkLimit(mipsolver.numNonzero());
+  int64_t work = 0;
+  for (HighsInt count : rowCount)
+    if (count != 0) work += n;
+  if (work > maxWork) return;
+  std::map<HighsInt, std::vector<double>> rows;
+  for (size_t j = 0; j != n; ++j) {
+    for (HighsInt el = matrix.start_[cols[j]]; el != matrix.start_[cols[j] + 1];
+         ++el) {
+      auto& row = rows[matrix.index_[el]];
+      row.resize(n);
+      row[j] = matrix.value_[el];
+    }
+    if (mipsolver.colCost(cols[j]) != 0) {
+      auto& row = rows[costRow];
+      row.resize(n);
+      row[j] = mipsolver.colCost(cols[j]);
+    }
+  }
+  std::vector<std::vector<double>> tab;
+  for (auto& row : rows) tab.push_back(std::move(row.second));
+  // the column that each of the first rows of the table is solved for
+  std::vector<size_t> pivotCol;
+  size_t rank = 0;
+  for (size_t j = 0; j != n && rank != tab.size(); ++j) {
+    work += tab.size() - rank;
+    if (work > maxWork) return;
+    size_t best = rank;
+    for (size_t i = rank; i != tab.size(); ++i)
+      if (std::fabs(tab[i][j]) > std::fabs(tab[best][j])) best = i;
+    if (std::fabs(tab[best][j]) <= epsilon) continue;
+    std::swap(tab[rank], tab[best]);
+    const double pivot = tab[rank][j];
+    for (double& val : tab[rank]) val /= pivot;
+    for (size_t i = 0; i != tab.size(); ++i) {
+      const double factor = tab[i][j];
+      if (i == rank || factor == 0) continue;
+      work += n;
+      if (work > maxWork) return;
+      for (size_t k = 0; k != n; ++k) {
+        tab[i][k] -= factor * tab[rank][k];
+        if (std::fabs(tab[i][k]) <= epsilon) tab[i][k] = 0;
+      }
+    }
+    pivotCol.push_back(j);
+    ++rank;
+  }
+
+  std::vector<bool> used(n);
+  size_t numPivot = 0;
+  for (size_t j = 0; j != n; ++j) {
+    if (numPivot != rank && pivotCol[numPivot] == j) {
+      ++numPivot;
+      continue;
+    }
+    std::vector<size_t> support{j};
+    std::vector<double> step{1.0};
+    for (size_t i = 0; i != rank; ++i)
+      if (tab[i][j] != 0) {
+        support.push_back(pivotCol[i]);
+        step.push_back(-tab[i][j]);
+      }
+    const double scale = HighsIntegers::integralScale(step, epsilon, epsilon);
+    if (scale == 0) continue;
+    bool ok = true;
+    // the elimination has rounding errors, so the rounded step is checked
+    // exactly
+    std::map<HighsInt, std::vector<std::pair<double, int64_t>>> terms;
+    for (size_t k = 0; k != support.size(); ++k) {
+      step[k] = std::round(step[k] * scale);
+      const HighsInt col = cols[support[k]];
+      // beyond this size a double doesn't tell integers apart
+      ok = !used[support[k]] && step[k] != 0 &&
+           std::fabs(step[k]) < 9007199254740992.0;
+      if (!ok) break;
+      const int64_t intstep = static_cast<int64_t>(step[k]);
+      terms[costRow].emplace_back(mipsolver.colCost(col), intstep);
+      for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el)
+        terms[matrix.index_[el]].emplace_back(matrix.value_[el], intstep);
+    }
+    for (const auto& row : terms) ok = ok && cancelExactly(row.second);
+    if (!ok) continue;
+
+    // Not both directions may end at a bound: dual fixing in probing can have
+    // put a column at the other end
+    bool endsAlong = false;
+    bool endsAgainst = false;
+    for (size_t k = 0; k != support.size(); ++k) {
+      const HighsInt col = cols[support[k]];
+      const bool hasLower = domain.col_lower_[col] != -kHighsInf;
+      const bool hasUpper = domain.col_upper_[col] != kHighsInf;
+      endsAgainst |= step[k] > 0 ? hasLower : hasUpper;
+      endsAlong |= step[k] > 0 ? hasUpper : hasLower;
+    }
+    if (endsAlong && endsAgainst) continue;
+    std::vector<std::pair<HighsInt, int64_t>> moves;
+    for (size_t k = 0; k != support.size(); ++k)
+      moves.emplace_back(cols[support[k]], static_cast<int64_t>(step[k]));
+    if (!isStepOfFile(moves, maxWork, work)) continue;
+    const double sign = endsAlong ? -1 : 1;
+    freeShifts.emplace_back();
+    for (size_t k = 0; k != support.size(); ++k) {
+      const HighsInt col = cols[support[k]];
+      const double end = sign * step[k] > 0 ? domain.col_lower_[col]
+                                            : -domain.col_upper_[col];
+      freeShifts.back().push_back(
+          {col, sign * step[k], std::ceil(end), -kHighsInf, kHighsInf});
+      used[support[k]] = true;
+    }
+  }
+  if (!freeShifts.empty()) boundFreeShifts();
+}
+
+bool HighsMipSolverData::isStepOfFile(
+    const std::vector<std::pair<HighsInt, int64_t>>& step,
+    const int64_t maxWork, int64_t& work) const {
+  // Presolve rounds the coefficients that it computes, so a step may cancel in
+  // the rows of the reduced model alone. The model that was read has the exact
+  // ones
+  const HighsMipSolver::Whole* const whole = mipsolver.whole_;
+  const HighsMipSolverData& read = whole ? whole->mipdata : *this;
+  if (scaledUnboundedCol || read.scaledUnboundedCol) return false;
+  const HighsLp& lp = *read.mipsolver.orig_model_;
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  work += matrix.start_[lp.num_col_];
+  if (work > maxWork) return false;
+  auto colRead = [&](HighsInt col) {
+    col = postSolveStack.getOrigColIndex(col);
+    // a column that presolve has added is none of the part or of the model
+    if (whole == nullptr || col >= mipsolver.orig_model_->num_col_)
+      return whole == nullptr ? col : lp.num_col_;
+    return read.postSolveStack.getOrigColIndex(
+        whole->parts.col(whole->part, col));
+  };
+  // the columns that are left stay where they are, but for those of the step
+  std::vector<bool> settled(lp.num_col_);
+  auto settle = [&](const HighsInt col) {
+    if (col < lp.num_col_) settled[col] = true;
+  };
+  for (HighsInt col = 0; col != mipsolver.numCol(); ++col) settle(colRead(col));
+  if (whole)
+    for (HighsInt col = 0; col != read.mipsolver.numCol(); ++col)
+      if (whole->parts.colInPart(whole->part, col) == -1)
+        settle(read.postSolveStack.getOrigColIndex(col));
+
+  std::vector<HighsInt> rowStart;
+  std::vector<HighsInt> rowCol;
+  std::vector<double> rowValue;
+  highsSparseTranspose(lp.num_row_, lp.num_col_, matrix.start_, matrix.index_,
+                       matrix.value_, rowStart, rowCol, rowValue);
+  std::vector<int64_t> move(lp.num_col_);
+  std::vector<HighsInt> moved;
+  std::vector<HighsInt> changed;
+  auto setMove = [&](HighsInt col, int64_t val) {
+    settled[col] = true;
+    move[col] = val;
+    moved.push_back(col);
+    for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el)
+      changed.push_back(matrix.index_[el]);
+  };
+  // The step has to be possible again and again. So a bound may only end it if
+  // the reduced model has a bound there too
+  const HighsDomain& domain = getDomain();
+  for (const auto& entry : step) {
+    const HighsInt col = colRead(entry.first);
+    if (col >= lp.num_col_ ||
+        (lp.col_lower_[col] != -kHighsInf &&
+         domain.col_lower_[entry.first] == -kHighsInf) ||
+        (lp.col_upper_[col] != kHighsInf &&
+         domain.col_upper_[entry.first] == kHighsInf))
+      return false;
+    setMove(col, entry.second);
+  }
+  // A row that changes tells the move of a removed column if it has only one
+  // that isn't settled. A row with more of them waits for the others
+  std::vector<HighsInt> waiting;
+  std::vector<std::pair<double, int64_t>> terms;
+  while (!changed.empty()) {
+    const HighsInt row = changed.back();
+    changed.pop_back();
+    work += rowStart[row + 1] - rowStart[row];
+    if (work > maxWork) return false;
+    terms.clear();
+    HighsCDouble sum = 0.0;
+    HighsInt numOpen = 0;
+    HighsInt open = -1;
+    for (HighsInt el = rowStart[row]; el != rowStart[row + 1]; ++el) {
+      const HighsInt col = rowCol[el];
+      if (move[col] != 0) {
+        terms.emplace_back(rowValue[el], move[col]);
+        sum += HighsCDouble(rowValue[el]) * static_cast<double>(move[col]);
+      } else if (!settled[col] && rowValue[el] != 0.0) {
+        ++numOpen;
+        open = el;
+      }
+    }
+    if (cancelExactly(terms)) continue;
+    if (numOpen == 0) return false;
+    if (numOpen != 1) {
+      waiting.push_back(row);
+      continue;
+    }
+    const double val = std::round(static_cast<double>(-sum / rowValue[open]));
+    // beyond this size a double doesn't tell integers apart
+    if (val == 0.0 || !(std::fabs(val) < 9007199254740992.0)) return false;
+    terms.emplace_back(rowValue[open], static_cast<int64_t>(val));
+    // An equation says that the column has to move along. An inequality only
+    // allows it to, and presolve can have given the column a value of its own
+    const HighsInt col = rowCol[open];
+    if (lp.row_lower_[row] != lp.row_upper_[row] ||
+        lp.col_lower_[col] != -kHighsInf || lp.col_upper_[col] != kHighsInf ||
+        !cancelExactly(terms))
+      return false;
+    setMove(col, static_cast<int64_t>(val));
+  }
+  for (const HighsInt row : waiting) {
+    terms.clear();
+    for (HighsInt el = rowStart[row]; el != rowStart[row + 1]; ++el)
+      if (move[rowCol[el]] != 0)
+        terms.emplace_back(rowValue[el], move[rowCol[el]]);
+    if (!cancelExactly(terms)) return false;
+  }
+
+  // Not all readers tell which costs they have rounded
+  if (lp.has_rounded_numbers_ && lp.reading_remainders_.empty() &&
+      !lp.has_reading_remainders_)
+    for (const HighsInt col : moved)
+      if (lp.has_rounded_integer_ ||
+          lp.col_cost_[col] != std::round(lp.col_cost_[col]))
+        return false;
+  for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_)
+    if (entry.row == HighsLp::kObjectiveRow && entry.remainder != 0.0 &&
+        entry.col < lp.num_col_ && move[entry.col] != 0)
+      return false;
+  terms.clear();
+  for (const HighsInt col : moved)
+    terms.emplace_back(lp.col_cost_[col], move[col]);
+  return cancelExactly(terms);
+}
+
+void HighsMipSolverData::boundFreeShifts() {
+  // Branching on some columns of a step can go on without end while the bounds
+  // of another column stay where they are, if no single row ties it to them.
+  // The rows together do: a column can only be so many steps ahead of another.
+  // The LP relaxation tells how many. What isn't proven stays infinite: a bound
+  // that is too tight drops the node of the solution that has to be kept. All
+  // these LPs together get the iterations that one LP of the root may take
+  const HighsInt maxIterations = rootLpIterationLimit();
+  HighsLp lp = *mipsolver.model_;
+  lp.col_lower_ = getDomain().col_lower_;
+  lp.col_upper_ = getDomain().col_upper_;
+  lp.col_cost_.assign(lp.num_col_, 0.0);
+  lp.offset_ = 0;
+  lp.sense_ = ObjSense::kMinimize;
+  lp.integrality_.clear();
+  Highs solver;
+  solver.setProfiling(mipsolver.profiling_);
+  solver.setOptionValue("output_flag", false);
+  solver.setOptionValue("solver", kSimplexString);
+  solver.setOptionValue("presolve", kHighsOffString);
+  if (!passLp(lp, solver, false)) return;
+  // How far a solution of the MIP can miss the sides and the bounds
+  std::vector<double> rowMove(lp.num_row_);
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    rowMove[i] = feastol + 1.1e-15 * rowMagnitude[i];
+  std::vector<double> colMove(lp.num_col_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (const double bound : {lp.col_lower_[i], lp.col_upper_[i]})
+      if (std::fabs(bound) != kHighsInf)
+        colMove[i] =
+            std::max(colMove[i], feastol + 1.1e-15 * std::fabs(bound));
+  // The least objective that the duals of the last LP prove for a solution. Its
+  // status and objective allow for reduced costs of the wrong sign within a
+  // tolerance, but a column without a bound can make any of them count
+  auto provenObjective = [&]() {
+    const HighsSolution& solution = solver.getSolution();
+    std::vector<double> size(lp.num_col_, 0.0);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      if (lp.col_lower_[i] == -kHighsInf || lp.col_upper_[i] == kHighsInf)
+        size[i] = proofSize(lp.col_lower_[i], lp.col_upper_[i],
+                            solution.col_value[i]);
+    // The repair can put values in the place of missing bounds. The proof is
+    // for the bounds of the model, so it fails then
+    std::vector<double> lower = lp.col_lower_;
+    std::vector<double> upper = lp.col_upper_;
+    std::vector<double> rowValues;
+    std::vector<double> multipliers = solution.row_dual;
+    std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
+        mipsolver, solver, lower, upper, std::numeric_limits<double>::max(),
+        false, multipliers, rowValues);
+    const HighsLpProof proof = proveLp<HighsCDouble>(
+        lp, std::move(multipliers), lp.col_cost_.data(), rowMove.data(),
+        {lp.col_lower_.data(), lp.col_upper_.data(), colMove.data(),
+         colMove.data(), size.data()},
+        std::move(rest));
+    return proof.bound - proof.charge;
+  };
+  auto setCost = [&](const HighsInt col, const double cost) {
+    lp.col_cost_[col] = cost;
+    solver.changeColCost(col, cost);
+  };
+  // an LP without an iteration costs the work of its matrix all the same
+  const int64_t maxWork =
+      presolve::HPresolve::baseWorkLimit(mipsolver.numNonzero());
+  int64_t work = 0;
+  HighsInt iterations = 0;
+  for (auto& shift : freeShifts) {
+    const FreeShiftColumn& first = shift.front();
+    shift.front().minAhead = shift.front().maxAhead = 0;
+    for (size_t k = 1; k != shift.size(); ++k) {
+      for (const double sign : {1.0, -1.0}) {
+        const double timeLeft =
+            mipsolver.options_mip_->time_limit - mipsolver.timer_.read();
+        work += mipsolver.numNonzero();
+        if (iterations >= maxIterations || work > maxWork || timeLeft <= 0)
+          return;
+        solver.setOptionValue("simplex_iteration_limit",
+                              maxIterations - iterations);
+        solver.setOptionValue("time_limit", solver.getRunTime() + timeLeft);
+        // x / step - first / first.step, times both steps. So the costs are
+        // integers, and a step changes the objective by exactly zero. A power
+        // of two brings the smaller one to 1 or more, but below 2
+        const double size = std::fabs(shift[k].step);
+        const double firstSize = std::fabs(first.step);
+        const int exponent = -std::ilogb(std::min(size, firstSize));
+        setCost(shift[k].col,
+                std::ldexp(std::copysign(firstSize, sign * shift[k].step),
+                           exponent));
+        setCost(first.col,
+                std::ldexp(std::copysign(size, -sign * first.step), exponent));
+        solver.optimizeLp();
+        const HighsInt used =
+            std::max(solver.getInfo().simplex_iteration_count, HighsInt{0});
+        iterations += used;
+        total_lp_iterations += used;
+        if (solver.getModelStatus() != HighsModelStatus::kOptimal) continue;
+        const double objective = provenObjective();
+        if (objective == -kHighsInf) continue;
+        // A step more or less only makes the search drop a node a step later
+        const double steps =
+            std::ldexp(objective, -exponent) / size / firstSize;
+        const double safe = steps - 1e-15 * std::fabs(steps) - 1;
+        if (sign > 0)
+          shift[k].minAhead = safe;
+        else
+          shift[k].maxAhead = -safe;
+      }
+      setCost(shift[k].col, 0);
+    }
+    setCost(first.col, 0);
+  }
+}
+
+bool HighsMipSolverData::shiftable(const HighsDomain& localdom) const {
+  // Among equally good solutions that differ by steps, the last one before a
+  // global bound is never dropped: a further step would leave the bounds. These
+  // are the bounds from before the search. Those of now move along with it when
+  // nothing better is left behind. If no bound ends the steps, the solution
+  // with the first column in [0, step) is the one that is kept.
+  // Implied integers count as integers here: a step moves them by whole numbers
+  // too, and one of the best solutions has whole values in all of them.
+  // This only holds because every other reduction of the search keeps all
+  // solutions that are better than the incumbent. One that keeps just some of
+  // the equally good ones could drop the solution that this rule relies on, and
+  // must not be used beside it.
+  // Symmetry handling keeps solutions by a rule of its own
+  if (symmetries.numGenerators != 0) return false;
+  for (const auto& shift : freeShifts) {
+    // the bounds of a node, turned such that a step increases every column. The
+    // nearest integers are at or beyond every value that the node allows within
+    // the tolerance
+    auto lower = [&](const FreeShiftColumn& c) {
+      return std::ceil((c.step > 0 ? localdom.col_lower_[c.col]
+                                   : -localdom.col_upper_[c.col]) -
+                       feastol);
+    };
+    auto upper = [&](const FreeShiftColumn& c) {
+      return std::floor((c.step > 0 ? localdom.col_upper_[c.col]
+                                    : -localdom.col_lower_[c.col]) +
+                        feastol);
+    };
+    // the steps that the first column has moved at least and at most, as each
+    // column tells. In quad precision the rounding errors are far below the
+    // tolerance
+    bool hasLeast = false;
+    bool hasMost = false;
+    HighsCDouble least = 0;
+    HighsCDouble most = 0;
+    for (const auto& c : shift) {
+      const double size = std::fabs(c.step);
+      if (lower(c) != -kHighsInf && c.maxAhead != kHighsInf) {
+        const HighsCDouble moved = HighsCDouble(lower(c)) / size - c.maxAhead;
+        if (!hasLeast || moved > least) least = moved;
+        hasLeast = true;
+      }
+      if (upper(c) != kHighsInf && c.minAhead != -kHighsInf) {
+        const HighsCDouble moved = HighsCDouble(upper(c)) / size - c.minAhead;
+        if (!hasMost || moved < most) most = moved;
+        hasMost = true;
+      }
+    }
+    bool ends = false;
+    bool inside = true;
+    for (const auto& c : shift) {
+      if (c.end == -kHighsInf) continue;
+      ends = true;
+      const double size = std::fabs(c.step);
+      double local = lower(c);
+      if (hasLeast && c.minAhead != -kHighsInf)
+        local = std::max(
+            local, double(ceil((least + c.minAhead) * size - feastol)));
+      inside = inside && local != -kHighsInf &&
+               HighsCDouble(local) - size >= c.end;
+    }
+    if (!ends) {
+      const double size = std::fabs(shift.front().step);
+      inside = (hasLeast && ceil(least * size - feastol) >= size) ||
+               (hasMost && floor(most * size + feastol) < 0.0);
+    }
+    if (inside) return true;
+  }
+  return false;
+}
+
 void HighsMipSolverData::runSetup() {
   const HighsLp& model = *mipsolver.model_;
 
@@ -1781,6 +2310,7 @@ void HighsMipSolverData::runSetup() {
   innerDuals = HighsInnerDuals();
 
   symmetries.clear();
+  findFreeShifts();
 
   if (numRestarts != 0)
     highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,

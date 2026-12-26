@@ -73,12 +73,10 @@ HPresolve::Result HPresolve::dominatedColumns(
   const size_t checkTimeFrequency = 100;
 
   // work limit: the work (candidates scanned, positions collected and
-  // nonzeros looked up) may not exceed a base, which is proportional to the
-  // number of nonzeros, plus a bonus for each reduction
+  // nonzeros looked up) may not exceed a base plus a bonus for each reduction
   const int64_t numNonzeros =
       static_cast<int64_t>(Avalue.size() - freeslots.size());
-  const int64_t workLimitBase =
-      std::max(int64_t{10} * numNonzeros, int64_t{10000000});
+  const int64_t workLimitBase = baseWorkLimit(numNonzeros);
   const int64_t workBonusPerReduction = 10000;
   int64_t work = 0;
   auto currentWorkLimit = [&]() {

@@ -594,7 +594,14 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
 
   NodeResult result = NodeResult::kOpen;
 
-  if (localdom.infeasible()) {
+  const bool shiftable = !inheuristic && !localdom.infeasible() &&
+                         mipsolver.mipdata_->shiftable(localdom);
+  if (shiftable) {
+    // an equally good solution lies outside this node, nearer to where the free
+    // steps end. There is nothing to learn for a conflict
+    result = NodeResult::kDomainInfeasible;
+    localdom.clearChangedCols();
+  } else if (localdom.infeasible()) {
     result = NodeResult::kDomainInfeasible;
     localdom.clearChangedCols();
     if (parent != nullptr && parent->lp_objective != -kHighsInf &&
@@ -777,7 +784,10 @@ HighsSearch::NodeResult HighsSearch::evaluateNode() {
   }
 
   if (result != NodeResult::kOpen) {
-    mipsolver.mipdata_->debugSolution.nodePruned(localdom, getCutoffBound());
+    // A free step may drop the node of the debug solution, as it keeps another
+    // one that is as good
+    if (!shiftable)
+      mipsolver.mipdata_->debugSolution.nodePruned(localdom, getCutoffBound());
     treeweight += std::ldexp(1.0, 1 - getCurrentDepth());
     currnode.opensubtrees = 0;
   } else if (!inheuristic) {
