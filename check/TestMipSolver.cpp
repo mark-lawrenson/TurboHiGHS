@@ -16962,6 +16962,63 @@ TEST_CASE("mip-presolve-time-limit", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-path-separator-time-limit", "[highs_test_mip_solver]") {
+  // Lot sizing with a stock after each period, and an equation of all stocks
+  // and many other columns. A path of rows from almost any period reaches it,
+  // and to go over its entries for each path takes much longer than the limit
+  const HighsInt num_period = 2000;
+  const HighsInt num_other = 100000;
+  const HighsInt long_row = 2 * num_period;
+  HighsLp lp;
+  lp.num_col_ = 3 * num_period + num_other + 2;
+  lp.num_row_ = 2 * num_period + 1;
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  auto add = [&](const double cost, const std::vector<HighsInt>& index,
+                 const std::vector<double>& value) {
+    lp.col_cost_.push_back(cost);
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), index.begin(),
+                               index.end());
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), value.begin(),
+                               value.end());
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  };
+  // Production, which is cheap in every tenth period, and the setups for it
+  for (HighsInt i = 0; i != num_period; ++i)
+    add(i % 10 == 0 ? 1 : 5, {i, num_period + i}, {1, 1});
+  for (HighsInt i = 0; i != num_period; ++i) {
+    lp.integrality_[lp.col_cost_.size()] = HighsVarType::kInteger;
+    lp.col_upper_[lp.col_cost_.size()] = 1;
+    add(50 + 7 * i % 31, {num_period + i}, {-100});
+    lp.row_lower_.push_back(5 + 13 * i % 7);
+  }
+  for (HighsInt i = 0; i + 1 != num_period; ++i)
+    add(0.01, {i, i + 1, long_row}, {-1, 1, 1});
+  add(0.01, {num_period - 1, long_row}, {-1, 1});
+  for (HighsInt i = 0; i != num_other; ++i) {
+    lp.col_upper_[lp.col_cost_.size()] = 1;
+    add(1, {long_row}, {1});
+  }
+  // The sum of the others. With two such columns the row propagates nothing
+  add(0, {long_row}, {-1});
+  add(0, {long_row}, {-1});
+  lp.row_upper_ = lp.row_lower_;
+  lp.row_lower_.resize(long_row, -kHighsInf);
+  lp.row_lower_.push_back(0);
+  lp.row_upper_.resize(lp.num_row_, 0);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("time_limit", 2.0);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kWarning);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
+  REQUIRE(highs.getRunTime() < 7);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-lanes-time-limit", "[highs_test_mip_solver]") {
   // The LP of any box leaves room for a better point than the incumbent, but
   // there is none, so a lane has work for long
