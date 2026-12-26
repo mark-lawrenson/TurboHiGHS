@@ -1831,8 +1831,10 @@ void HighsLpRelaxation::coverRowMoves() const {
 bool HighsLpRelaxation::rayProven() {
   const HighsLp& lp = lpsolver.getLp();
   // Without nonzeros no simplex runs, and there is no ray to ask for. Then any
-  // column without a bound on the side of its cost is one
-  if (lp.num_row_ == 0 || lp.numNz() == 0) return true;
+  // column without a bound on the side of its cost is one, unless the LP solver
+  // has dropped the coefficients of the MIP
+  if (lp.num_row_ == 0 || lp.numNz() == 0)
+    return mipsolver.model_->a_matrix_.numNz() == 0;
   std::vector<double> ray(lp.num_col_);
   std::vector<HighsInt> basic_variables(lp.num_row_);
   bool has_ray = false;
@@ -1842,17 +1844,19 @@ bool HighsLpRelaxation::rayProven() {
     return false;
   std::vector<HighsCDouble> activity(lp.num_row_);
   std::vector<double> activity_size(lp.num_row_);
+  // The ray has to keep to the rows of the MIP. Where the LP solver has dropped
+  // a coefficient, the row of the LP can lack a side, see passLp()
   auto computeActivity = [&]() {
     std::fill(activity.begin(), activity.end(), 0.0);
     std::fill(activity_size.begin(), activity_size.end(), 0.0);
-    for (HighsInt i = 0; i != lp.num_col_; ++i) {
-      if (ray[i] == 0) continue;
-      for (HighsInt el = lp.a_matrix_.start_[i];
-           el != lp.a_matrix_.start_[i + 1]; ++el) {
-        const HighsInt row = lp.a_matrix_.index_[el];
-        const double value = lp.a_matrix_.value_[el];
-        activity[row] += HighsCDouble(value) * ray[i];
-        activity_size[row] += std::fabs(value * ray[i]);
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      getRow(i, len, inds, vals);
+      for (HighsInt j = 0; j != len; ++j) {
+        activity[i] += HighsCDouble(vals[j]) * ray[inds[j]];
+        activity_size[i] += std::fabs(vals[j] * ray[inds[j]]);
       }
     }
   };
@@ -1878,8 +1882,8 @@ bool HighsLpRelaxation::rayProven() {
           std::fabs(ray[i]) * mipsolver.mipdata_->costRoundingError(i);
     }
     for (HighsInt i = 0; i != lp.num_row_; ++i)
-      if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
-                 static_cast<double>(activity[i]), rounding * activity_size[i]))
+      if (!keeps(rowLower(i), rowUpper(i), static_cast<double>(activity[i]),
+                 rounding * activity_size[i]))
         return false;
     return static_cast<double>(objective) <
            -(rounding * objective_size + objective_error);

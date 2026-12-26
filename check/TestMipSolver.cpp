@@ -18551,3 +18551,53 @@ TEST_CASE("mip-implied-integer-misses-row", "[highs_test_mip_solver]") {
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("mip-ray-along-dropped-value", "[highs_test_mip_solver]") {
+  // Presolve substitutes x0 and leaves the first row a value of -1.2e-23 for
+  // x2, which has no upper bound. The LP solver drops it, so the LP lacks a side
+  // of that row, and along it the LP is unbounded. The MIP is not: the row
+  // limits x1, and that limits x2. HiGHS returned unbounded
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 8, -4000, 0, 0, -8, 0};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0, 0, -kHighsInf, 0};
+  lp.col_upper_.assign(7, kHighsInf);
+  lp.col_upper_[5] = 4e9;
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.integrality_[3] = HighsVarType::kInteger;
+  lp.row_lower_ = {-3199999920, 8.25, -7959999998};
+  lp.row_upper_ = {-3199999920, 8.25, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 10, 17};
+  lp.a_matrix_.index_ = {0, 1, 3, 5, 6, 0, 1, 2, 3, 6, 0, 1, 2, 3, 4, 5, 6};
+  lp.a_matrix_.value_ = {6e-12, 1,  3,  -8, 8,  5,  6e-11, 1e-11, -5,
+                         1,     -6e-12, 8, -4, -3, -9, 1,     9e-10};
+  auto test = [&](const HighsModelStatus status) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      for (HighsInt seed = 0; seed < 10; ++seed) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("random_seed", seed);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        // Presolve doesn't tell the two apart
+        if (h.getModelStatus() != HighsModelStatus::kUnboundedOrInfeasible ||
+            status == HighsModelStatus::kOptimal)
+          REQUIRE(h.getModelStatus() == status);
+        if (status == HighsModelStatus::kOptimal)
+          REQUIRE(std::fabs(h.getInfo().objective_function_value /
+                                -242161600635362 -
+                            1) < 1e-6);
+        h.resetThreadScheduler(true);
+      }
+    }
+  };
+  test(HighsModelStatus::kOptimal);
+
+  // Without the bound of x5 nothing limits x1
+  lp.col_upper_[5] = kHighsInf;
+  test(HighsModelStatus::kUnbounded);
+}
