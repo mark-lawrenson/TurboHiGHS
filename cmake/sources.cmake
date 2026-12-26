@@ -403,6 +403,7 @@ set(highs_sources
     mip/HighsSearch.cpp
     mip/HighsSeparation.cpp
     mip/HighsSeparator.cpp
+    mip/HighsSubtourSeparator.cpp
     mip/HighsTableauSeparator.cpp
     mip/HighsTransformedLp.cpp
     mip/HighsTreeSearch.cpp
@@ -552,6 +553,7 @@ set(highs_headers
     mip/HighsMipSolverData.h
     mip/HighsMipWorker.h
     mip/HighsModkSeparator.h
+    mip/HighsMaxFlow.h
     mip/HighsNetworkCutSeparator.h
     mip/HighsLpProof.h
     mip/HighsNodeLp.h
@@ -570,6 +572,7 @@ set(highs_headers
     mip/HighsSearchControl.h
     mip/HighsSeparation.h
     mip/HighsSeparator.h
+    mip/HighsSubtourSeparator.h
     mip/HighsTableauSeparator.h
     mip/HighsTransformedLp.h
     mip/HighsTreeSearch.h

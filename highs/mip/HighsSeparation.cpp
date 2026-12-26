@@ -22,6 +22,7 @@
 #include "mip/HighsNetworkCutSeparator.h"
 #include "mip/HighsPathSeparator.h"
 #include "mip/HighsRoundEnd.h"
+#include "mip/HighsSubtourSeparator.h"
 #include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
 #include "mip/HighsWorkClock.h"
@@ -45,7 +46,11 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
   modkSeparator = separators.back().get();
   separators.emplace_back(new HighsMachineSchedSeparator(mipsolver));
   separators.emplace_back(new HighsNetworkCutSeparator(mipsolver));
+  if (mipsolver.options_mip_->mip_subtour_cuts)
+    subtourSeparator.reset(new HighsSubtourSeparator());
 }
+
+HighsSeparation::~HighsSeparation() = default;
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
                                           HighsLpRelaxation::Status& status) {
@@ -132,6 +137,59 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   else
     ncuts += numboundchgs;
 
+  // Adds violated cuts of the pools to the LP and solves it again. False if a
+  // bound change makes the problem infeasible or the LP can't be solved
+  auto addPoolCuts = [&]() {
+    const HighsInt changes = propagateAndResolve();
+    if (changes == -1) return false;
+    ncuts += changes;
+
+    // The violated cuts of the global pool compete with those of the worker's
+    std::vector<HighsCutCandidate> candidates;
+    if (&mipworker_.getCutPool() != &mipdata.getCutPool()) {
+      mipdata.getCutPool().separate(sol.col_value, propdomain, cutset,
+                                    mipdata.feastol, mipdata.cutpools,
+                                    candidates, lp);
+    }
+    mipworker_.getCutPool().separate(sol.col_value, propdomain, cutset,
+                                     mipdata.feastol, mipdata.cutpools,
+                                     candidates);
+
+    if (cutset.numCuts() > 0) {
+      ncuts += cutset.numCuts();
+      lp->addCuts(cutset);
+      status = lp->resolveLp(&propdomain);
+      lp->performAging(true);
+
+      // only for the master domain.
+      if (&propdomain == &mipdata.getDomain() &&
+          lp->unscaledDualFeasible(status)) {
+        mipdata.redcostfixing.addRootRedcost(mipdata.mipsolver,
+                                             lp->getSolution().col_dual,
+                                             lp->getObjectiveBound());
+        if (mipdata.upper_limit != kHighsInf)
+          mipdata.redcostfixing.propagateRootRedcost(mipdata.mipsolver);
+      }
+    }
+    return true;
+  };
+
+  // Subtour rows say things about the whole tour that no row of the LP does,
+  // and one LP solution shows few of them. So all of them come first, and the
+  // other separators work on an LP that has them
+  if (subtourSeparator) {
+    const HighsInt maxRounds = 100;
+    for (HighsInt round = 0; round < maxRounds; ++round) {
+      if (!subtourSeparator->separate(*lp, mipworker_.getCutPool())) break;
+      HighsRoundEnd::publishWorkClock();
+      const HighsInt before = ncuts;
+      if (!addPoolCuts()) return 0;
+      if (!lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
+        return ncuts;
+      if (ncuts == before) break;
+    }
+  }
+
   if (&propdomain != &mipworker_.getGlobalDomain())
     lp->computeBasicDegenerateDuals(
         mipdata.feastol, propdomain, mipworker_.getGlobalDomain(),
@@ -162,39 +220,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     }
   }
 
-  numboundchgs = propagateAndResolve();
-  if (numboundchgs == -1)
-    return 0;
-  else
-    ncuts += numboundchgs;
-
-  // The violated cuts of the global pool compete with those of the worker's
-  std::vector<HighsCutCandidate> candidates;
-  if (&mipworker_.getCutPool() != &mipdata.getCutPool()) {
-    mipdata.getCutPool().separate(sol.col_value, propdomain, cutset,
-                                  mipdata.feastol, mipdata.cutpools, candidates,
-                                  lp);
-  }
-  mipworker_.getCutPool().separate(sol.col_value, propdomain, cutset,
-                                   mipdata.feastol, mipdata.cutpools,
-                                   candidates);
-
-  if (cutset.numCuts() > 0) {
-    ncuts += cutset.numCuts();
-    lp->addCuts(cutset);
-    status = lp->resolveLp(&propdomain);
-    lp->performAging(true);
-
-    // only for the master domain.
-    if (&propdomain == &mipdata.getDomain() &&
-        lp->unscaledDualFeasible(status)) {
-      mipdata.redcostfixing.addRootRedcost(mipdata.mipsolver,
-                                           lp->getSolution().col_dual,
-                                           lp->getObjectiveBound());
-      if (mipdata.upper_limit != kHighsInf)
-        mipdata.redcostfixing.propagateRootRedcost(mipdata.mipsolver);
-    }
-  }
+  if (!addPoolCuts()) return 0;
 
   return ncuts;
 }

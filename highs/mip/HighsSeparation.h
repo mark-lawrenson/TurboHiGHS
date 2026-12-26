@@ -19,6 +19,7 @@ class HighsMipSolver;
 class HighsMipWorker;
 class HighsImplications;
 class HighsCliqueTable;
+class HighsSubtourSeparator;
 
 class HighsSeparation {
  public:
@@ -31,12 +32,15 @@ class HighsSeparation {
 
   HighsSeparation(HighsMipWorker& mipworker);
 
+  ~HighsSeparation();
+
  private:
   HighsMipWorker& mipworker_;
   HighsInt implBoundClock;
   HighsInt cliqueClock;
   std::vector<std::unique_ptr<HighsSeparator>> separators;
   HighsSeparator* modkSeparator = nullptr;
+  std::unique_ptr<HighsSubtourSeparator> subtourSeparator;
   HighsCutSet cutset;
   HighsLpRelaxation* lp;
 };

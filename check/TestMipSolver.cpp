@@ -20349,3 +20349,135 @@ TEST_CASE("mip-limit-in-solve-without-small-terms", "[highs_test_mip_solver]") {
     }
   }
 }
+
+// Places in an order that times keep: y_ij = 1 puts place i before place j
+// through t_j - t_i >= 1 - n (1 - y_ij). Each vehicle has its own y and t
+struct OrderedPlaces {
+  HighsLp lp;
+  HighsInt n;
+  HighsInt vehicles;
+
+  OrderedPlaces(HighsInt n_, HighsInt vehicles_, ObjSense sense)
+      : n(n_), vehicles(vehicles_) {
+    const HighsInt size = n * n * vehicles;
+    lp.sense_ = sense;
+    lp.num_col_ = 2 * size;
+    lp.num_row_ = 0;
+    lp.col_cost_.assign(lp.num_col_, 0);
+    lp.col_lower_.assign(lp.num_col_, 0);
+    lp.col_upper_.assign(lp.num_col_, 0);
+    lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0};
+    for (HighsInt k = 0; k < vehicles; ++k)
+      for (HighsInt i = 0; i < n; ++i) {
+        lp.col_upper_[time(k, i)] = n - 1;
+        lp.integrality_[time(k, i)] = HighsVarType::kContinuous;
+        for (HighsInt j = 0; j < n; ++j)
+          if (i != j) lp.col_upper_[arc(k, i, j)] = 1;
+      }
+  }
+  HighsInt arc(HighsInt k, HighsInt i, HighsInt j) const {
+    return (k * n + i) * n + j;
+  }
+  HighsInt time(HighsInt k, HighsInt i) const {
+    return (vehicles + k) * n * n + i;
+  }
+  void add(const std::vector<std::pair<HighsInt, double>>& entries,
+           double lower, double upper) {
+    for (const auto& entry : entries) {
+      lp.a_matrix_.index_.push_back(entry.first);
+      lp.a_matrix_.value_.push_back(entry.second);
+    }
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    lp.row_lower_.push_back(lower);
+    lp.row_upper_.push_back(upper);
+    ++lp.num_row_;
+  }
+  // Orders the places from `first` on
+  void order(HighsInt first) {
+    for (HighsInt k = 0; k < vehicles; ++k)
+      for (HighsInt i = first; i < n; ++i)
+        for (HighsInt j = first; j < n; ++j)
+          if (i != j)
+            add({{time(k, j), 1}, {time(k, i), -1}, {arc(k, i, j), -double(n)}},
+                1 - n, kHighsInf);
+  }
+  void solve(Highs& h, bool subtour_cuts, HighsInt max_nodes) const {
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_subtour_cuts", subtour_cuts);
+    h.setOptionValue("mip_max_nodes", max_nodes);
+    h.setOptionValue("mip_rel_gap", 0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+  }
+};
+
+TEST_CASE("mip-subtour-cuts", "[highs_test_mip_solver]") {
+  // Four groups of three places, 100 apart. The first place is the depot. A
+  // tour goes from one group to another at least four times, but without the
+  // subtour rows the LP serves each group by a round of its own, at a cost of 1
+  // for each arc
+  const HighsInt n = 12;
+  for (const HighsInt vehicles : {1, 2}) {
+    OrderedPlaces model(n, vehicles, ObjSense::kMinimize);
+    for (HighsInt k = 0; k < vehicles; ++k) {
+      for (HighsInt i = 0; i < n; ++i)
+        for (HighsInt j = 0; j < n; ++j)
+          if (i != j)
+            model.lp.col_cost_[model.arc(k, i, j)] = i / 3 == j / 3 ? 1 : 100;
+      for (HighsInt i = 0; i < n; ++i) {
+        // what comes in goes out
+        std::vector<std::pair<HighsInt, double>> entries;
+        for (HighsInt j = 0; j < n; ++j)
+          if (i != j) {
+            entries.emplace_back(model.arc(k, i, j), -1);
+            entries.emplace_back(model.arc(k, j, i), 1);
+          }
+        model.add(entries, 0, 0);
+      }
+    }
+    for (HighsInt i = 1; i < n; ++i) {
+      std::vector<std::pair<HighsInt, double>> entries;
+      for (HighsInt k = 0; k < vehicles; ++k)
+        for (HighsInt j = 0; j < n; ++j)
+          if (i != j) entries.emplace_back(model.arc(k, j, i), 1);
+      model.add(entries, 1, 1);
+    }
+    model.order(1);
+    Highs h;
+    model.solve(h, true, 1);
+    REQUIRE(h.getInfo().mip_dual_bound >= 400);
+    h.resetThreadScheduler(true);
+  }
+
+  // At most one arc enters each of the places 0 to 2 and at most one leaves
+  // each of the places 3 to 5. With 0 to 2 first, all nine arcs from there to 3
+  // to 5 can be chosen, and two inside each half. No set of all six places may
+  // be held to five arcs, although each arc is in a row that allows one arc
+  // between two places. Without heuristics, since a row that is wrong does no
+  // harm once the optimum is known
+  OrderedPlaces model(6, 1, ObjSense::kMaximize);
+  for (HighsInt i = 0; i < 6; ++i) {
+    std::vector<std::pair<HighsInt, double>> entries;
+    for (HighsInt j = 0; j < 6; ++j) {
+      if (i == j) continue;
+      model.lp.col_cost_[model.arc(0, i, j)] = 1;
+      entries.emplace_back(i < 3 ? model.arc(0, j, i) : model.arc(0, i, j), 1);
+    }
+    model.add(entries, -kHighsInf, 1);
+    for (HighsInt j = 0; j < i; ++j)
+      model.add({{model.arc(0, i, j), 1}, {model.arc(0, j, i), 1}}, -kHighsInf,
+                1);
+  }
+  model.order(0);
+  for (const bool subtour_cuts : {false, true}) {
+    Highs h;
+    h.setOptionValue("mip_heuristic_effort", 0.0);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    model.solve(h, subtour_cuts, kHighsIInf);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 13) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}

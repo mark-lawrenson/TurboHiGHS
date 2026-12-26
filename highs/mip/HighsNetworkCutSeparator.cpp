@@ -14,97 +14,13 @@
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
 #include "mip/HighsLpRelaxation.h"
+#include "mip/HighsMaxFlow.h"
 #include "mip/HighsMipSolverData.h"
 
 namespace {
 
 constexpr HighsInt kOutside = -2;
-constexpr double kFlowEps = 1e-9;
 constexpr double kInfCap = 1e30;
-
-// Dinic's maximum flow with double capacities, stopped once the flow reaches
-// a limit.
-struct MaxFlow {
-  std::vector<HighsInt> first, next, to;
-  std::vector<double> cap;
-  std::vector<HighsInt> level, iter, queue, stack;
-
-  void reset(HighsInt n) {
-    first.assign(n, -1);
-    next.clear();
-    to.clear();
-    cap.clear();
-  }
-  HighsInt addEdge(HighsInt u, HighsInt v, double c) {
-    HighsInt e = to.size();
-    to.push_back(v);
-    cap.push_back(c);
-    next.push_back(first[u]);
-    first[u] = e;
-    to.push_back(u);
-    cap.push_back(0.0);
-    next.push_back(first[v]);
-    first[v] = e + 1;
-    return e;
-  }
-  bool bfs(HighsInt s, HighsInt t) {
-    level.assign(first.size(), -1);
-    queue.clear();
-    queue.push_back(s);
-    level[s] = 0;
-    for (size_t k = 0; k < queue.size(); ++k) {
-      HighsInt u = queue[k];
-      for (HighsInt e = first[u]; e != -1; e = next[e])
-        if (cap[e] > kFlowEps && level[to[e]] < 0) {
-          level[to[e]] = level[u] + 1;
-          queue.push_back(to[e]);
-        }
-    }
-    return level[t] >= 0;
-  }
-  double run(HighsInt s, HighsInt t, double limit) {
-    double flow = 0.0;
-    while (flow < limit - kFlowEps && bfs(s, t)) {
-      iter = first;
-      // iterative depth-first search; stack holds the edges of the path
-      stack.clear();
-      HighsInt u = s;
-      while (flow < limit - kFlowEps) {
-        if (u == t) {
-          double push = limit - flow;
-          for (HighsInt e : stack) push = std::min(push, cap[e]);
-          for (HighsInt e : stack) {
-            cap[e] -= push;
-            cap[e ^ 1] += push;
-          }
-          flow += push;
-          // restart from the first saturated edge
-          size_t k = 0;
-          while (k < stack.size() && cap[stack[k]] > kFlowEps) ++k;
-          stack.resize(k);
-          u = k == 0 ? s : to[stack[k - 1]];
-          continue;
-        }
-        HighsInt& e = iter[u];
-        while (e != -1 && !(cap[e] > kFlowEps && level[to[e]] == level[u] + 1))
-          e = next[e];
-        if (e != -1) {
-          stack.push_back(e);
-          u = to[e];
-          continue;
-        }
-        // dead end
-        level[u] = -1;
-        if (stack.empty()) break;
-        HighsInt back = stack.back();
-        stack.pop_back();
-        u = to[back ^ 1];
-        iter[u] = next[iter[u]];
-      }
-    }
-    return flow;
-  }
-};
 
 }  // namespace
 
@@ -489,7 +405,7 @@ void HighsNetworkCutSeparator::separateLpSolution(
       10, std::min<HighsInt>(
               300, HighsInt(2e7 / std::max<HighsInt>(1, numArcs + numNodes))));
 
-  MaxFlow mf;
+  HighsMaxFlow mf;
   std::vector<Cut> cuts;
   HighsInt numTargets = 0;
   HighsInt numShort = 0;
@@ -558,7 +474,7 @@ void HighsNetworkCutSeparator::separateLpSolution(
           for (HighsInt e = mf.first[u]; e != -1; e = mf.next[e]) {
             HighsInt w = mf.to[e];
             double residual = side == 0 ? mf.cap[e] : mf.cap[e ^ 1];
-            if (residual > kFlowEps && !mark[w]) {
+            if (residual > HighsMaxFlow::kEps && !mark[w]) {
               mark[w] = 1;
               qu.push_back(w);
             }
