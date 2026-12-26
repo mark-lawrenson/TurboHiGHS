@@ -15338,6 +15338,72 @@ TEST_CASE("node-lp-ratio-test-groups", "[highs_test_mip_solver]") {
   REQUIRE(num_all > 1000);
 }
 
+TEST_CASE("node-lp-misplaced-variables", "[highs_test_mip_solver]") {
+  // After a refactorisation the node LP kernel looks only at the nonbasic
+  // variables that it lists as misplaced. side() has to leave all others as
+  // they are, to the sign of a zero, and to change those that are listed
+  typedef nodelp::HighsNodeLp Kernel;
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  const int num_var = 40000;
+  Kernel kernel;
+  kernel.load(0, num_var, {0}, {}, {}, {}, {}, {},
+              std::vector<double>(num_var, 0.0),
+              std::vector<double>(num_var, 0.0), 0.0);
+  const double duals[] = {0.0,     1e-7,   1.0000001e-7, 0.9999999e-7,
+                          2.5e-15, 0.3125, 1e30,         kHighsInf};
+  const double bounds[] = {0.0, -0.0, 1.0, -3.0, 1e-300};
+  for (int j = 0; j < num_var; j++) {
+    double lower = below(3) ? bounds[below(5)] : -kHighsInf;
+    double upper = below(3) ? bounds[below(5)] : kHighsInf;
+    if (lower > upper) std::swap(lower, upper);
+    kernel.lo[j] = lower;
+    kernel.up[j] = upper;
+    kernel.d[j] = (below(2) ? 1 : -1) * duals[below(8)];
+    if (below(50) == 0) kernel.d[j] = std::nan("");
+    // as after an earlier look at the variable, or with another zero
+    const bool at_upper =
+        upper < kHighsInf && (lower == -kHighsInf || below(2));
+    kernel.mv[j] = lower == upper                              ? 0
+                   : lower == -kHighsInf && upper == kHighsInf ? 2
+                   : at_upper                                  ? -1
+                                                               : 1;
+    kernel.x[j] = kernel.mv[j] == 2 ? 0.0 : kernel.mv[j] < 0 ? upper : lower;
+    if (kernel.x[j] == 0 && below(4) == 0) kernel.x[j] = -kernel.x[j];
+    if (below(20) == 0 && (lower == -kHighsInf) != (upper == kHighsInf)) {
+      // a step from bound to bound over an infinite range
+      kernel.mv[j] = lower == -kHighsInf ? 1 : -1;
+      kernel.x[j] = lower == -kHighsInf ? lower : upper;
+    }
+    if (below(10) == 0) kernel.pos[j] = 0;  // basic
+  }
+  std::vector<int> list(num_var + 1);
+  list.resize(kernel.listMisplaced(list.data()));
+  std::vector<bool> listed(num_var, false);
+  for (int j : list) listed[j] = true;
+  REQUIRE(std::is_sorted(list.begin(), list.end()));
+  auto same = [](double a, double b) {
+    return !std::memcmp(&a, &b, sizeof(double));
+  };
+  bool all = true;
+  HighsInt num_moved = 0;
+  for (int j = 0; j < num_var; j++) {
+    const double x = kernel.x[j], d = kernel.d[j], c = kernel.c[j];
+    const int move = kernel.mv[j];
+    if (kernel.pos[j] != kernel.Z) {
+      all = all && !listed[j];
+      continue;
+    }
+    const double value = kernel.side(j);
+    const bool moved = !same(value, x) || kernel.mv[j] != move ||
+                       !same(kernel.d[j], d) || !same(kernel.c[j], c);
+    all = all && listed[j] == (moved || move == 2);
+    num_moved += moved;
+  }
+  REQUIRE(all);
+  REQUIRE(num_moved > 5000);
+}
+
 TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
   // a fixed-charge network of five node pairs a, b. a column x runs from b to a
   // with coefficient 1 at a and -0.9999999991 at b, and has a bound of 1e9.

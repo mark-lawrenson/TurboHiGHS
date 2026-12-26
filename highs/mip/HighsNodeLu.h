@@ -348,7 +348,7 @@ inline bool NodeLu::kernel(const int* start, const int* index,
   int nl = num_l, nu = num_u, ns = num_s;
 
   // Number the open rows in increasing order
-  Row* R = r_.need(nk);
+  Row* R = r_.need(nk + 1);
   Col* C = c_.need(nk);
   int* row_head = row_head_.need(nk + 1);
   int* col_head = col_head_.need(nk + 1);
@@ -376,6 +376,8 @@ inline bool NodeLu::kernel(const int* start, const int* index,
       link(row_head, R, q, num);
       at[i] = ~(int)q++;
     }
+  R[nk].begin = r_top;
+  R[nk].num = 0;
   int* ri = ri_.need(r_top + 4);
 
   int c_top = 0;
@@ -390,11 +392,16 @@ inline bool NodeLu::kernel(const int* start, const int* index,
     const int j = cols[todo[c]];
     int p = c_top;
     for (int e = start[j]; e < start[j + 1]; e++) {
+      // No branch on whether the row is open, which can't be foreseen. An entry
+      // of another row goes to the empty row at the end
       const int i = at[index[e]];
-      if (i >= 0) continue;
+      const bool is = i < 0;
+      Row& X = R[is ? ~i : nk];
       ci[p] = ~i;
-      cv[p++] = value[e];
-      ri[R[~i].begin + R[~i].num++] = c;
+      cv[p] = value[e];
+      ri[X.begin + X.num] = c;
+      X.num += is;
+      p += is;
     }
     C[c].begin = c_top;
     C[c].num = p - c_top;
@@ -531,22 +538,22 @@ inline bool NodeLu::kernel(const int* start, const int* index,
     out.s_start[k] = ns;
     const int j = cols[todo[pc]];
     const int above = P.end - P.out + start[j + 1] - start[j];
-    ui = this->ui.need(nu + above, nu);
-    uv = this->uv.need(nu + above, nu);
+    ui = this->ui.need(nu + above + 1, nu);
+    uv = this->uv.need(nu + above + 1, nu);
     for (int e = P.out; e < P.end; e++) {
       ui[nu] = ci[e];
       uv[nu++] = cv[e];
     }
     for (int e = start[j + 1] - 1; e >= start[j]; e--) {
+      // to both, and only the right one keeps it, as in build()
       const int p = at[index[e]];
-      if (p < 0) continue;
-      if (p >= slack) {
-        si[ns] = p;
-        sv[ns++] = value[e];
-      } else {
-        ui[nu] = p;
-        uv[nu++] = value[e];
-      }
+      const double v = value[e];
+      si[ns] = p;
+      sv[ns] = v;
+      ui[nu] = p;
+      uv[nu] = v;
+      ns += p >= slack;
+      nu += (unsigned)p < (unsigned)slack;
     }
 
     // Eliminate from the other columns of the pivot row

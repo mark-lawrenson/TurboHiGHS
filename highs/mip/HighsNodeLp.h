@@ -947,13 +947,38 @@ class HighsNodeLp {
   bool refactorNow() {
     if (!refactorBasis()) return false;
     computeDuals();
-    for (int j = 0; j < N; j++)
-      if (pos[j] == Z) {
-        x[j] = side(j);
-        setActive(j);
-      }
+    int* list = tj.data();
+    const int num = listMisplaced(list);
+    for (int k = 0; k < num; k++) {
+      const int j = list[k];
+      x[j] = side(j);
+      setActive(j);
+    }
     computePrimal();
     return true;
+  }
+  // Lists the nonbasic variables that side() would move, and the free ones, and
+  // returns how many. mv has the side of each variable and is zero for a fixed
+  // one, so a variable stays unless its dual value got the wrong sign, or
+  // primal() has moved it to a bound at infinity. That is rare but can't be
+  // foreseen for the others, hence no branch
+  int listMisplaced(int* list) const {
+    const double dir[4] = {-1, 0, 1, 0};
+    const double *dual = d.data(), *value = x.data(), *l = lo.data(),
+                 *u = up.data();
+    const int8_t* move = mv.data();
+    const int *at = pos.data(), none = Z, end = N;
+    size_t num = 0;
+    for (int j = 0; j < end; j++) {
+      const int64_t mj = move[j];
+      uint64_t bound, is;  // the bits, since a zero can have another sign
+      std::memcpy(&bound, (mj < 0 ? u : l) + j, 8);
+      std::memcpy(&is, value + j, 8);
+      list[num] = j;
+      num += (at[j] == none) & ((is != bound) | (std::fabs(value[j]) == INF) |
+                                (dual[j] * dir[mj + 1] < -dtol));
+    }
+    return (int)num;
   }
 
   // solve with the factor and the updates; right-hand side by position in v,
@@ -2174,7 +2199,10 @@ class HighsNodeLp {
     aq.nz = (int)num;
     double dn = 1;
     ftran(aq, dn);
-    slackRows(aq);
+    if (plainSums)
+      slackSums(aq, false);  // nobody needs the list of the rows
+    else
+      slackRows(aq);
     for (int k = 0; k < nil; k++) inl[il[k]] = 0;
     nil = 0;
     std::copy_n(a, na, xb.data());
