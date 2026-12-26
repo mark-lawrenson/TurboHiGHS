@@ -11407,6 +11407,61 @@ TEST_CASE("node-lp-kernel-rounded-objective", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-undecided-proof", "[highs_test_mip_solver]") {
+  // At the optimum the row duals reach 1e10. Neither the bound of the node LP
+  // kernel nor the better one of the proof of HiGHS reaches the objective then.
+  // With the better one all integer columns were fixed, so that there was
+  // nothing left to branch on and the node was given up. It has to be split
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  const HighsInt num_col = 8;
+  const std::vector<double> cost = {-6, 20, -9, 13, 13, -1, 0, 0};
+  const std::vector<double> upper = {4, 100, 100, 1000, 1, 1000, 60, 60};
+  const std::vector<bool> integer = {false, false, false, true,
+                                     true,  false, true,  true};
+  for (HighsInt col = 0; col < num_col; col++) {
+    h.addVar(0, upper[col]);
+    h.changeColCost(col, cost[col]);
+    if (integer[col]) h.changeColIntegrality(col, HighsVarType::kInteger);
+  }
+  const std::vector<double> lower_side = {
+      60436.7087, 966987.3382105, -kHighsInf, -27090021.37436, -kHighsInf};
+  const std::vector<double> upper_side = {60436.7087, kHighsInf, -9030007.1,
+                                          kHighsInf, -253892070.9999};
+  const std::vector<std::vector<double>> rows = {
+      {-2, 3, -37.91, 46, 89, 54.909, 22.6, 37.9},
+      {-31.999997, 48, -606.56, 736, 1424, 878.544, 361.6, 606.4},
+      {0, -12000.1, 0, 0, 1600, -11000, 0, 0},
+      {0, -36000.3, 0, 0, 4800, -33000.0001, 0, 0},
+      {0, -120001, 0, 0, 16000.0001, -330000, 0, 0}};
+  for (size_t row = 0; row < rows.size(); row++) {
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+    for (HighsInt col = 0; col < num_col; col++) {
+      if (rows[row][col] == 0) continue;
+      index.push_back(col);
+      value.push_back(rows[row][col]);
+    }
+    h.addRow(lower_side[row], upper_side[row],
+             static_cast<HighsInt>(index.size()), index.data(), value.data());
+  }
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_node_lp_kernel", true);
+  // The exact optimum is 1932477307 / 379100 = 5097.5397, and a point within
+  // the tolerances is better by 1.2e-3
+  const double optimum = 1932477307.0 / 379100.0;
+  for (HighsInt seed = 0; seed < 3; seed++) {
+    h.setOptionValue("random_seed", seed);
+    h.clearSolver();
+    h.run();
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 5e-3);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
   // min 1e-4 x + 9.5e-7 y + 97 b,  100 x + y + z >= 1e8,  x + 100 y <= 2e10,
   // z <= 2e8 b,  x, y and z >= 0,  b binary

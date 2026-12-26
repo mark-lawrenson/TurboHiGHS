@@ -2399,8 +2399,8 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
       (bound == -kHighsInf || proof.rounding > tolerance))
     bound = proveAgain(multipliers, false, row_values).lowerBound(negligible);
   const bool reached = bound >= lp_objective - tolerance;
-  // A bound goes with its duals
-  if (nodeLpSolved && !reached && !(bound > known)) return known;
+  // A bound that decides nothing stays that of the kernel, with its duals
+  if (nodeLpSolved && !reached && !(bound > objective_limit)) return known;
   setRowDuals(multipliers, row_values);
   return reached ? lp_objective : bound;
 }
