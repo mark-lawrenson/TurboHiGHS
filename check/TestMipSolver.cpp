@@ -11706,6 +11706,10 @@ TEST_CASE("node-lp-kernel-rounded-objective", "[highs_test_mip_solver]") {
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
+  // The test sets the cut rounds of the root itself. With fewer of them one
+  // thread needs over 10,000 nodes whatever the bound, and with these the root
+  // closes the model if the bound does
+  h.setOptionValue("mip_root_sepa_rounds_factor", 2.0);
   h.setOptionValue("mip_max_nodes", 1000);
   h.setOptionValue("mip_node_lp_kernel", true);
   for (HighsInt seed = 0; seed < 3; seed++) {
