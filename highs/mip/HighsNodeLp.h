@@ -461,6 +461,21 @@ class HighsNodeLp {
     return (rng >> 11) * (1.0 / 9007199254740992.0);
   }
 
+  // exp2(round(log2(v))). The limit between two powers of two is a mantissa of
+  // sqrt(2), so that adding what is missing from there to 2 leaves the exponent
+  // of the right one. Next to the limit the rounding error of log2 decides, and
+  // zero, denormal, negative and infinite numbers and NaN are left to log2 too
+  static double nearestPower(double v) {
+    const uint64_t one = uint64_t{1} << 52, root = 0x6A09E667F3BCD;
+    const uint64_t near = uint64_t{1} << 20;
+    uint64_t bits;
+    std::memcpy(&bits, &v, 8);
+    if ((bits & (one - 1)) - root + near < 2 * near || bits - one >= 2046 * one)
+      return std::exp2(std::round(std::log2(v)));
+    bits = (bits + (one - root)) & ~(one - 1);
+    std::memcpy(&v, &bits, 8);
+    return v;
+  }
   // Geometric scaling by powers of two, only when the entries are spread as
   // HiGHS's test has it
   template <class Int>
@@ -500,13 +515,12 @@ class HighsNodeLp {
         scol[j] = b > 0 ? 1.0 / std::sqrt(a * b) : 1.0;
       }
     }
-    for (int i = 0; i < m; i++)
-      srow[i] = std::exp2(std::round(std::log2(srow[i])));
+    for (int i = 0; i < m; i++) srow[i] = nearestPower(srow[i]);
     for (int j = 0; j < n; j++) {
       double b = 0;
       for (Int k = st[j]; k < st[j + 1]; k++)
         b = std::max(b, std::fabs(val[k]) * srow[idx[k]]);
-      scol[j] = b > 0 ? std::exp2(std::round(std::log2(1.0 / b))) : 1.0;
+      scol[j] = b > 0 ? nearestPower(1.0 / b) : 1.0;
     }
   }
   template <class Int = int>

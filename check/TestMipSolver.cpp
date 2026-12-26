@@ -15226,6 +15226,40 @@ TEST_CASE("node-lp-not-tiny", "[highs_test_mip_solver]") {
   REQUIRE(all);
 }
 
+TEST_CASE("node-lp-nearest-power", "[highs_test_mip_solver]") {
+  // The scales of the node LP kernel are powers of two, found from the bits of
+  // a number. They have to be those of the library functions, also next to the
+  // limit between two powers
+  std::mt19937_64 random(1);
+  const uint64_t root = 0x6A09E667F3BCD;  // the mantissa of sqrt(2)
+  auto check = [](uint64_t bits) {
+    double v;
+    std::memcpy(&v, &bits, sizeof(double));
+    const double power = nodelp::HighsNodeLp::nearestPower(v);
+    const double expected = std::exp2(std::round(std::log2(v)));
+    return power == expected || (std::isnan(power) && std::isnan(expected));
+  };
+  // zero, denormal, infinite and negative numbers, and NaN
+  const uint64_t sign = uint64_t{1} << 63, inf = uint64_t{2047} << 52;
+  bool all = true;
+  for (uint64_t bits : {uint64_t{0}, uint64_t{1}, root, inf, inf + 1,
+                        inf + root, inf + (uint64_t{1} << 51)})
+    all = check(bits) && check(sign + bits) && all;
+  all = check(sign + (uint64_t{1023} << 52)) && all;
+  for (uint64_t exponent = 1; exponent < 2047; exponent++) {
+    const uint64_t power = exponent << 52;
+    all = check(power) && check(power + (uint64_t{1} << 52) - 1) && all;
+    for (int shift = 0; shift < 51; shift++) {
+      const uint64_t off = uint64_t{1} << shift;
+      for (uint64_t mantissa : {root - off - 1, root - off, root - off + 1,
+                                root + off - 1, root + off, root + off + 1})
+        if (mantissa < uint64_t{1} << 52) all = check(power + mantissa) && all;
+    }
+    for (int k = 0; k < 50; k++) all = check(power + (random() >> 12)) && all;
+  }
+  REQUIRE(all);
+}
+
 TEST_CASE("node-lp-ratio-test-groups", "[highs_test_mip_solver]") {
   // The ratio test of the node LP kernel moves its candidates lazily, and lists
   // only a few if it can. The search path stays the same only if the groups and
