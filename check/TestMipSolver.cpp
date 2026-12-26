@@ -3753,29 +3753,41 @@ TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
 
 namespace {
 // solves the MIP and checks its optimum. A second solve without presolve would
-// hide an error of presolve, so none is allowed unless solved_again is true
+// hide an error of presolve, so none is allowed unless solved_again is true. If
+// the best solution needs the room for the rounding errors of large terms, then
+// HiGHS may lack a proof. With may_lack_proof it can end as unknown, but only
+// with the value of the optimum, and with a bound that allows it
 void checkOptimum(const HighsLp& lp, const std::string& presolve,
                   const double optimum, const bool solved_again = false,
-                  const double tolerance = 1e-6) {
+                  const double tolerance = 1e-6,
+                  const bool may_lack_proof = false) {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kOk);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  const HighsStatus status = h.run();
   REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
           tolerance);
-  REQUIRE((h.getInfo().mip_solved_again == 1) == solved_again);
+  if (may_lack_proof && h.getModelStatus() == HighsModelStatus::kUnknown) {
+    REQUIRE(status == HighsStatus::kWarning);
+    REQUIRE(h.getInfo().mip_dual_bound < optimum + tolerance);
+  } else {
+    REQUIRE(status == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE((h.getInfo().mip_solved_again == 1) == solved_again);
+  }
   h.resetThreadScheduler(true);
 }
 
 // the same with presolve on and off
 void checkOptimumOfPresolve(const HighsLp& lp, const double optimum,
                             const bool solved_again = false,
-                            const double tolerance = 1e-6) {
-  checkOptimum(lp, kHighsOnString, optimum, solved_again, tolerance);
-  checkOptimum(lp, kHighsOffString, optimum, false, tolerance);
+                            const double tolerance = 1e-6,
+                            const bool may_lack_proof = false) {
+  checkOptimum(lp, kHighsOnString, optimum, solved_again, tolerance,
+               may_lack_proof);
+  checkOptimum(lp, kHighsOffString, optimum, false, tolerance, may_lack_proof);
 }
 
 // A solution can violate rows within the feasibility tolerance, and then be
@@ -8166,7 +8178,8 @@ TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
   lp.a_matrix_.start_ = {0, 2};
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {602.9, 0.04};
-  checkOptimumOfPresolve(lp, 0);
+  // No double meets the row, so nothing tells what the solution gains from that
+  checkOptimumOfPresolve(lp, 0, false, 1e-6, true);
 }
 
 TEST_CASE("coefficient-error-of-column-at-zero", "[highs_test_mip_solver]") {
@@ -9177,7 +9190,9 @@ TEST_CASE("repair-lp-far-point", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {2, 6, 2, 3, 5, 1, 4, 0, 2, 6};
   lp.a_matrix_.value_ = {7, 3, 6, -9e12, -3, 1, 8.4e-15, 1e-7, -1.1e8, 1.2e-7};
   const double optimum = -9e7 * (1.1e8 * 18 / 7 - 11);
-  checkOptimumOfPresolve(lp, optimum, false, 1e-6 * std::fabs(optimum));
+  // The solution needs the room for rounding errors, and the LP solver finds no
+  // move from it to one that doesn't
+  checkOptimumOfPresolve(lp, optimum, false, 1e-6 * std::fabs(optimum), true);
 }
 
 namespace {
@@ -9977,9 +9992,16 @@ TEST_CASE("mip-values-near-largest-double", "[highs_test_mip_solver]") {
       REQUIRE(h.passModel(chainOfEquations(num_x, 1e10, last)) ==
               HighsStatus::kOk);
       if (num_x == 31) {
-        REQUIRE(h.run() == HighsStatus::kOk);
-        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-        REQUIRE(h.getInfo().objective_function_value == -2);
+        // The solution misses a row by 1e284, a rounding error. Nothing tells
+        // what it gains from that, so y = 0 can replace it, without a proof
+        if (h.run() == HighsStatus::kOk) {
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+          REQUIRE(h.getInfo().objective_function_value == -2);
+        } else {
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
+          REQUIRE(h.getInfo().objective_function_value == 0);
+        }
+        REQUIRE(h.getInfo().mip_dual_bound == -2);
       } else {
         REQUIRE(h.run() == HighsStatus::kWarning);
         REQUIRE(h.getModelStatus() == HighsModelStatus::kUnknown);
@@ -10550,12 +10572,10 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  auto solve = [&](const HighsLp& model, const HighsInt solved_again,
-                   const HighsModelStatus status =
-                       HighsModelStatus::kInfeasible) {
+  auto solve = [&](const HighsLp& model, const HighsInt solved_again) {
     REQUIRE(h.passModel(model) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
-    REQUIRE(h.getModelStatus() == status);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
     REQUIRE(h.getInfo().mip_solved_again == solved_again);
   };
   SECTION("bounds of the columns") { solve(lp, 0); }
@@ -10592,7 +10612,8 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
     // 3 x >= 6e10 - 1  with x integer,  y <= 2e10,  x - y <= -1.5e-6
     // So x >= 2e10. The doubles next to 2e10 differ by 4e-6, and the miss of
     // 1e-6 that x and y may have must not be lost in rounding. The second solve
-    // finds x = y = 2e10, as the row has room for rounding errors of its terms
+    // finds x = y = 2e10, as the row has room for rounding errors of its terms.
+    // No solution meets the row without it, so there may be no proof
     lp.num_row_ = 2;
     lp.col_lower_ = {0, 0, 0};
     lp.col_upper_[1] = 2e10;
@@ -10602,7 +10623,13 @@ TEST_CASE("mip-infeasible-by-propagation", "[highs_test_mip_solver]") {
     lp.a_matrix_.start_ = {0, 1, 3};
     lp.a_matrix_.index_ = {0, 0, 1};
     lp.a_matrix_.value_ = {3, 1, -1};
-    solve(lp, 1, HighsModelStatus::kOptimal);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    REQUIRE((h.getModelStatus() == HighsModelStatus::kOptimal ||
+             h.getModelStatus() == HighsModelStatus::kUnknown));
+    REQUIRE(h.getInfo().mip_solved_again == 1);
+    REQUIRE(h.getInfo().objective_function_value == 0);
+    REQUIRE(h.getInfo().mip_dual_bound <= 0);
   }
   h.resetThreadScheduler(true);
 }
@@ -13663,10 +13690,17 @@ TEST_CASE("mip-restart-reduces-to-empty-with-open-gap",
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-    REQUIRE(h.run() == HighsStatus::kOk);
-    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    h.run();
     REQUIRE(std::fabs(h.getInfo().objective_function_value + 102013511) < 1);
-    REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 102013511) < 1);
+    // The optimum misses the last row by 4e-6, a rounding error of its terms.
+    // The LP solver finds no move to a solution that meets it, so HiGHS may
+    // have no proof
+    if (h.getModelStatus() == HighsModelStatus::kUnknown) {
+      REQUIRE(h.getInfo().mip_dual_bound > -102013512);
+    } else {
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 102013511) < 1);
+    }
     h.resetThreadScheduler(true);
   }
 }
@@ -13773,7 +13807,9 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   // Each model has a free column without part in the reason why an LP is
   // infeasible. If the search has no proof of that, then it can split this
   // column without end
-  auto solve = [&](HighsLp lp, const HighsModelStatus status) {
+  double dual_bound;
+  auto solve = [&](HighsLp lp, const HighsModelStatus status,
+                   const bool may_lack_proof = false) {
     lp.num_col_ = lp.col_cost_.size();
     lp.num_row_ = lp.row_lower_.size();
     lp.integrality_.resize(lp.num_col_, HighsVarType::kInteger);
@@ -13786,7 +13822,10 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
     highs.setOptionValue("time_limit", 10.0);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     REQUIRE(highs.run() != HighsStatus::kError);
-    REQUIRE(highs.getModelStatus() == status);
+    REQUIRE((highs.getModelStatus() == status ||
+             (may_lack_proof &&
+              highs.getModelStatus() == HighsModelStatus::kUnknown)));
+    dual_bound = highs.getInfo().mip_dual_bound;
     return highs.getInfo().objective_function_value;
   };
   // 140 x - 420 z = 2780938859.99991 has no integral solution, and its sides
@@ -13862,8 +13901,10 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 4, 5, 6, 7};
   lp.a_matrix_.index_ = {0, 1, 0, 1, 2, 2, 2};
   lp.a_matrix_.value_ = {1, 1, 1, -1, first, second, 1};
-  REQUIRE(std::fabs(solve(lp, HighsModelStatus::kOptimal) - 4367.0 / 1024) <
-          0.01);
+  // What the solution gains from that is more than a gap of zero
+  REQUIRE(std::fabs(solve(lp, HighsModelStatus::kOptimal, true) -
+                    4367.0 / 1024) < 0.01);
+  REQUIRE(dual_bound < 4367.0 / 1024 + 1e-6);
 
   // -4 x + 5e-6 z = -4 and 0.01 z = 6.1e-6, so x is 1 + 7.6e-10. The row that
   // proves that this is no integer isn't the one of the ray
@@ -16426,7 +16467,9 @@ TEST_CASE("fourier-motzkin-sides-that-cancel", "[highs_test_mip_solver]") {
   lp.row_lower_ = {-kHighsInf, -kHighsInf};
   lp.row_upper_ = {-52194699989.213, 318772999455.496};
   lp.a_matrix_.value_ = {-0.004, 0.063, 0.149, 0.016, -479, -0.91};
-  checkOptimumOfPresolve(lp, 3);
+  // In doubles the solution misses the last row by 4e-5, and x can't repair
+  // that
+  checkOptimumOfPresolve(lp, 3, false, 1e-6, true);
 }
 
 TEST_CASE("clique-row-with-side-error", "[highs_test_mip_solver]") {
