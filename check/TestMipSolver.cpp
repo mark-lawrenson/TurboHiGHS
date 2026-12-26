@@ -4605,6 +4605,43 @@ TEST_CASE("fixed-at-bound-with-larger-error", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("fixed-by-equation-at-exact-bound", "[highs_test_mip_solver]") {
+  // min y - v,  1.4 x0 >= 455177.8,  0.1 x0 - 0.8888888888 z = 32512.7
+  // x0 + 0.01 x1 - q = 325127.0099999999913,  700000 x1 + y <= 699999.9996955
+  // y + v <= 1,  q + v <= 1.5,  and v = 1, y = 0 gives the optimum of -1
+  // x0 is fixed. The equation that is left gives x1 a lower bound that is a
+  // rounding error above its upper bound of 1. That bound is exact, and x1 was
+  // fixed there without an error. The fourth row multiplied the miss, and
+  // presolve called the feasible model infeasible
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 6;
+  // z, y, v, x0, x1, q
+  lp.col_cost_ = {0, 1, -1, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 305127, 0, 0};
+  lp.col_upper_ = {1, 1, 1, 325132, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger,    HighsVarType::kInteger,
+                     HighsVarType::kInteger,    HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  lp.row_lower_ = {455177.8,   32512.7,    325127.0099999999913,
+                   -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf,      32512.7, 325127.0099999999913,
+                   699999.9996955, 1,       1.5};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 6, 8, 10, 12};
+  lp.a_matrix_.index_ = {3, 0, 3, 3, 4, 5, 1, 4, 1, 2, 2, 5};
+  lp.a_matrix_.value_ = {1.4, -0.8888888888, 0.1, 1, 0.01, -1,
+                         1,   700000,        1,   1, 1,    1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 1) < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cover-of-row-with-side-error", "[highs_test_mip_solver]") {
   // min 18 z,  -5 a + 4 b + 3 c + 66520.66 f + 43009.43 g = 109530.09
   // -7.2e-6 y + 152.59 a - 122.072 b - 91.554 c - 0.192 z <= -5.0464152

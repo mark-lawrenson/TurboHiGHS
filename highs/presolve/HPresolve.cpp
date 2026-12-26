@@ -3297,8 +3297,7 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     } else {
       passOnSideError(row, substcol, substcoef);
       passOnError(substcol,
-                  std::abs(staycoef / substcoef) *
-                      std::min(errorAtLower(staycol), errorAtUpper(staycol)));
+                  std::abs(staycoef / substcoef) * largerBoundError(staycol));
     }
     scale = 0.0;
   }
@@ -3392,12 +3391,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   postsolve_stack.singletonRow(row, col, val, lowerTightened, upperTightened);
 
   // just update bounds (and row activities). a new bound comes with the
-  // rounding error of the row. but if it meets the other bound of the column,
-  // it can have been moved there. the right value is then off by the error of
-  // either
-  if (ub == lb && lowerTightened != upperTightened)
-    boundError = std::max(
-        boundError, lowerTightened ? errorAtUpper(col) : errorAtLower(col));
+  // rounding error of the row
   if (lowerTightened)
     HPRESOLVE_CHECKED_CALL(changeColLower(col, lb, boundError));
   // update bounds, or remove as fixed column directly
@@ -3852,9 +3846,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             // the column gets the values of its bounds, but the row can ask
             // for values that differ from them by the miss
             if (model->integrality_[col] == HighsVarType::kContinuous)
-              passOnError(
-                  col, miss / std::abs(Avalue[rowiter]) +
-                           std::max(errorAtLower(col), errorAtUpper(col)));
+              passOnError(col, miss / std::abs(Avalue[rowiter]) +
+                                   largerBoundError(col));
 
             auto remDoubletonEq = [&](HighsInt col, HighsInt binCol,
                                       HighsInt direction, double lower,
@@ -6344,10 +6337,9 @@ void HPresolve::removeRow(HighsInt row) {
 HPresolve::Result HPresolve::removeFixedCol(HighsInt col) {
   const bool logging_on = analysis_.logging_on_;
   if (logging_on) analysis_.startPresolveRuleLog(kPresolveRuleFixedCol);
-  // the value is as good as the better one of the two bounds
+  // the bounds meet, but singletonRow has not set the new one
   const Result result =
-      removeFixedCol(col, model->col_lower_[col],
-                     std::min(errorAtLower(col), errorAtUpper(col)));
+      removeFixedCol(col, model->col_lower_[col], largerBoundError(col));
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleFixedCol);
   return result;

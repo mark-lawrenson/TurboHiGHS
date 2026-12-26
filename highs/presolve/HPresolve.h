@@ -686,12 +686,25 @@ class HPresolve {
   // implied bound that is tighter has room for its error already
   double usedBoundError(HighsInt col) const;
 
-  // error of the value that a column has if it is fixed at the bound
+  // error of the value that a column has if it is fixed at the bound. if the
+  // bounds meet, one of them can have been moved to the other, or have met it
+  // by its own error. the right value can then be off by the error of either
   double errorAtLower(HighsInt col) const {
-    return std::max(colLowerError[col], colLowerValueError[col]);
+    return boundsMeet(col)
+               ? largerBoundError(col)
+               : std::max(colLowerError[col], colLowerValueError[col]);
   }
   double errorAtUpper(HighsInt col) const {
-    return std::max(colUpperError[col], colUpperValueError[col]);
+    return boundsMeet(col)
+               ? largerBoundError(col)
+               : std::max(colUpperError[col], colUpperValueError[col]);
+  }
+  bool boundsMeet(HighsInt col) const {
+    return model->col_lower_[col] >= model->col_upper_[col];
+  }
+  double largerBoundError(HighsInt col) const {
+    return std::max({colLowerError[col], colLowerValueError[col],
+                     colUpperError[col], colUpperValueError[col]});
   }
 
   // how far a bound that the row implies for the column can be off as a value.
