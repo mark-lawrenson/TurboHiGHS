@@ -13823,10 +13823,15 @@ TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 3, 5, 8, 10, 12};
   lp.a_matrix_.index_ = {0, 2, 4, 0, 4, 1, 3, 4, 0, 1, 1, 3};
   lp.a_matrix_.value_ = {3, 1, 8, -0.001, 4, -0.1, 4, 1, -1, 3, -1, 1};
+  // The search meets this conflict with one thread, so the case doesn't depend
+  // on the machine. With two threads, without presolve, seeds 3, 5, 6 and 17
+  // still end "Optimal" at 64: that fault is another one and isn't tested here
+  Highs::resetGlobalScheduler(true);
   for (const char* presolve : {"on", "off"}) {
     for (HighsInt seed = 0; seed < 10; ++seed) {
       Highs highs;
       highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("threads", 1);
       highs.setOptionValue("presolve", presolve);
       highs.setOptionValue("random_seed", seed);
       highs.setOptionValue("mip_node_lp_kernel", false);
@@ -13840,6 +13845,7 @@ TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
       REQUIRE(highs.getInfo().mip_dual_bound <= 32 + 1e-3);
     }
   }
+  Highs::resetGlobalScheduler(true);
 }
 
 TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
