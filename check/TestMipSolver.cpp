@@ -13851,6 +13851,42 @@ TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
   Highs::resetGlobalScheduler(true);
 }
 
+TEST_CASE("mip-explanation-of-large-integer-bound", "[highs_test_mip_solver]") {
+  // The optimum is 147 at (20000000000009, 25, 22, 0, 140000000000061). A row
+  // was infeasible with x4 <= 140000000000060, and its explanation was relaxed
+  // to x4 <= 140000000000061, where the row is met. The conflict closed the
+  // node with the optimum, and the search ended "Optimal" at 148
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 5, 1, -1, 0};
+  lp.col_lower_ = {-1e16, -kHighsInf, -kHighsInf, 0, -kHighsInf};
+  lp.col_upper_ = {1e16, 100, 100, 1, kHighsInf};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-26, 20000000000009, -kHighsInf, 116};
+  lp.row_upper_ = {-26, kHighsInf, 140000000000062, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 10};
+  lp.a_matrix_.index_ = {0, 1, 0, 3, 0, 3, 2, 3, 0, 2};
+  lp.a_matrix_.value_ = {7, 1, -2, 2, 1, 3, 2, 1, -1, 1};
+  Highs::resetGlobalScheduler(true);
+  for (const bool kernel : {false, true}) {
+    for (HighsInt seed = 0; seed < 5; ++seed) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("threads", 1);
+      highs.setOptionValue("random_seed", seed);
+      highs.setOptionValue("mip_node_lp_kernel", kernel);
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getInfo().objective_function_value - 147) <=
+              1e-3);
+    }
+  }
+  Highs::resetGlobalScheduler(true);
+}
+
 TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   // Each model has a free column without part in the reason why an LP is
   // infeasible. If the search has no proof of that, then it can split this

@@ -3566,6 +3566,15 @@ bool HighsDomain::ConflictSet::explainBoundChangeGeq(
     allReasonsRoom = 2 * activityError;
   }
   Mupper -= slack;
+  // only the difference of M and Mupper counts, so M takes a rounding error of
+  // Mupper that is larger than the tolerance
+  HighsCDouble exactBound = domchg.domchg.boundval;
+  if (!isContinuous)
+    exactBound += (domchg.domchg.boundtype == HighsBoundType::kLower ? -1 : 1) *
+                  (1.0 - 10 * localdom.feastol());
+  const HighsCDouble roundingError =
+      Mupper - (rhs - exactBound * domchgVal - slack);
+  if (abs(roundingError) > localdom.feastol()) M += roundingError;
 
   // M is the current residual activity initially
   if (domchgVal < 0)
@@ -3711,6 +3720,15 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
   // left out
   if (!std::isfinite(slack)) return false;
   Mlower += slack;
+  // only the difference of M and Mlower counts, so M takes a rounding error of
+  // Mlower that is larger than the tolerance
+  HighsCDouble exactBound = domchg.domchg.boundval;
+  if (!isContinuous)
+    exactBound += (domchg.domchg.boundtype == HighsBoundType::kLower ? -1 : 1) *
+                  (1.0 - 10 * localdom.feastol());
+  const HighsCDouble roundingError =
+      Mlower - (rhs - exactBound * domchgVal + slack);
+  if (abs(roundingError) > localdom.feastol()) M += roundingError;
 
   // M is the global residual activity initially
   if (domchgVal < 0)
@@ -3731,6 +3749,27 @@ bool HighsDomain::ConflictSet::explainBoundChangeLeq(
 static bool neededNearBase(double distance, const HighsCDouble& missed,
                            double feastol) {
   return missed > 0.0 && distance <= feastol;
+}
+
+// The bound that a relaxed reason needs, as a double, and as an integer if its
+// column is integral. For a large bound the rounding to a double can lose more
+// than the tolerance. A bound just below a large integer becomes that integer,
+// and the explanation would hold where the row is met. Then the bound moves on
+static double relaxedBound(const HighsCDouble& needed,
+                           const HighsBoundType boundtype,
+                           const bool isContinuous, const double feastol) {
+  const double step = isContinuous ? 0.0 : 1.0;
+  double bound = static_cast<double>(needed);
+  if (boundtype == HighsBoundType::kLower) {
+    if (!isContinuous) bound = std::ceil(bound);
+    if (needed - bound > feastol)
+      bound = std::max(bound + step, std::nextafter(bound, kHighsInf));
+  } else {
+    if (!isContinuous) bound = std::floor(bound);
+    if (bound - needed > feastol)
+      bound = std::min(bound - step, std::nextafter(bound, -kHighsInf));
+  }
+  return bound;
 }
 
 bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
@@ -3769,10 +3808,10 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
         if (locdomchg.domchg.boundtype == HighsBoundType::kLower) {
           double lb = locdomchg.domchg.boundval;
           double glb = reasonDomchg.baseBound;
-          double relaxLb = static_cast<double>(
-              ((Mupper - (M - reasonDomchg.delta)) / vals[i]) + glb);
-          if (!localdom.mipsolver->isColContinuous(col))
-            relaxLb = std::ceil(relaxLb);
+          const double relaxLb = relaxedBound(
+              ((Mupper - (M - reasonDomchg.delta)) / vals[i]) + glb,
+              HighsBoundType::kLower, localdom.mipsolver->isColContinuous(col),
+              localdom.feastol());
 
           if (relaxLb - lb >= -localdom.feastol()) continue;
           if (localdom.mipsolver->isColContinuous(col) &&
@@ -3807,10 +3846,10 @@ bool HighsDomain::ConflictSet::resolveLinearGeq(HighsCDouble M, double Mupper,
         } else {
           double ub = locdomchg.domchg.boundval;
           double gub = reasonDomchg.baseBound;
-          double relaxUb = static_cast<double>(
-              ((Mupper - (M - reasonDomchg.delta)) / vals[i]) + gub);
-          if (!localdom.mipsolver->isColContinuous(col))
-            relaxUb = std::floor(relaxUb);
+          const double relaxUb = relaxedBound(
+              ((Mupper - (M - reasonDomchg.delta)) / vals[i]) + gub,
+              HighsBoundType::kUpper, localdom.mipsolver->isColContinuous(col),
+              localdom.feastol());
 
           if (relaxUb - ub <= localdom.feastol()) continue;
           if (localdom.mipsolver->isColContinuous(col) &&
@@ -3898,10 +3937,10 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
         if (locdomchg.domchg.boundtype == HighsBoundType::kLower) {
           double lb = locdomchg.domchg.boundval;
           double glb = reasonDomchg.baseBound;
-          double relaxLb = static_cast<double>(
-              ((Mlower - (M - reasonDomchg.delta)) / vals[i]) + glb);
-          if (!localdom.mipsolver->isColContinuous(col))
-            relaxLb = std::ceil(relaxLb);
+          const double relaxLb = relaxedBound(
+              ((Mlower - (M - reasonDomchg.delta)) / vals[i]) + glb,
+              HighsBoundType::kLower, localdom.mipsolver->isColContinuous(col),
+              localdom.feastol());
 
           if (relaxLb - lb >= -localdom.feastol()) continue;
           if (localdom.mipsolver->isColContinuous(col) &&
@@ -3936,10 +3975,10 @@ bool HighsDomain::ConflictSet::resolveLinearLeq(HighsCDouble M, double Mlower,
         } else {
           double ub = locdomchg.domchg.boundval;
           double gub = reasonDomchg.baseBound;
-          double relaxUb = static_cast<double>(
-              ((Mlower - (M - reasonDomchg.delta)) / vals[i]) + gub);
-          if (!localdom.mipsolver->isColContinuous(col))
-            relaxUb = std::floor(relaxUb);
+          const double relaxUb = relaxedBound(
+              ((Mlower - (M - reasonDomchg.delta)) / vals[i]) + gub,
+              HighsBoundType::kUpper, localdom.mipsolver->isColContinuous(col),
+              localdom.feastol());
 
           if (relaxUb - ub <= localdom.feastol()) continue;
           if (localdom.mipsolver->isColContinuous(col) &&
