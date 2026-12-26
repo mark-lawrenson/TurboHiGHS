@@ -16831,6 +16831,66 @@ TEST_CASE("mip-point-of-lp-of-model-is-no-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-lp-of-model-keeps-small-terms", "[highs_test_mip_solver]") {
+  // min 100 x_2 + 2 y + 3 z
+  // -5e7 x_1 - 7e7 x_2 + 2^-44 y - 2^-38 z = -5e7 - 3461 / 2^27
+  // 7 x_1 + 3 / 2^43 y + 5 / 2^37 z <= 7 + 1135455871 / 2^42
+  // Only x_1 = 1 and x_2 = 0 keep to the equation. Then z is y / 64 + 7088128,
+  // and the optimum is 795634 at y = -1e7. Without presolve, the LP of the
+  // model itself had no y in the rows, because its coefficients are below
+  // 1e-12. Its bound was too high, and HiGHS returned 797440 as optimal
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 100, 2, 3};
+  lp.col_lower_ = {0, 0, -1e7, 0};
+  lp.col_upper_ = {5, 1, 1e7, 1e7};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous};
+  const double side = -5e7 - std::ldexp(3461.0, -27);
+  lp.row_lower_ = {side, -kHighsInf};
+  lp.row_upper_ = {side, 7 + std::ldexp(1135455871.0, -42)};
+  lp.a_matrix_.start_ = {0, 2, 3, 5, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-5e7,
+                         7,
+                         -7e7,
+                         std::ldexp(1.0, -44),
+                         std::ldexp(3.0, -43),
+                         -std::ldexp(1.0, -38),
+                         std::ldexp(5.0, -37)};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  highs.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() != HighsStatus::kError);
+  REQUIRE(highs.getInfo().mip_dual_bound <= 795634 * (1 + 1e-5));
+
+  // min x_2 + y + z
+  // -5e5 x_1 - 7e5 x_2 + 2^-41 y - 2^-36 z = -5e5 + 263469 / 2^33
+  // Only x_1 = 1 and x_2 = 0 keep to it. Then y is 67448064 + 32 z. The duals
+  // of an LP without the term of y prove less than that, and the result was
+  // "Unknown"
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 1, 1, 1};
+  lp.col_lower_ = {0, 0, -1e8, 0};
+  lp.col_upper_ = {5, 1, 1e8, 1e8};
+  lp.row_lower_ = {-5e5 + std::ldexp(263469.0, -33)};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 0, 0, 0};
+  lp.a_matrix_.value_ = {-5e5, -7e5, std::ldexp(1.0, -41),
+                         -std::ldexp(1.0, -36)};
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.getInfo().objective_function_value == Approx(67448064));
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
   // max 18 x - 0.0002 y
   // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,

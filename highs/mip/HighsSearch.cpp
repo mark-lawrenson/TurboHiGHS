@@ -1528,10 +1528,48 @@ double HighsSearch::boundOfOwnModel() {
     if (node_lp.col_lower_[i] != -kHighsInf) lower[i] = node_lp.col_lower_[i];
     if (node_lp.col_upper_[i] != kHighsInf) upper[i] = node_lp.col_upper_[i];
   }
+  // The solver drops coefficients of up to 1e-12. With a large column such a
+  // term can be more than all errors. So a power of two scales a continuous
+  // column with one, which makes no error. It stops where the other values of
+  // the column would get large
+  assert(node_lp.a_matrix_.isColwise());
+  const int min_exponent =
+      std::ilogb(smallMatrixValue(*mipsolver.options_mip_, true)) + 1;
+  const int max_exponent = 20;
+  std::vector<double> col_scale(node_lp.num_col_, 1.0);
+  for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
+    if (mipsolver.isColIntegral(i)) continue;
+    const HighsInt start = node_lp.a_matrix_.start_[i];
+    const HighsInt end = node_lp.a_matrix_.start_[i + 1];
+    int smallest = min_exponent;
+    int largest = min_exponent;
+    if (node_lp.col_cost_[i] != 0.0)
+      largest = std::max(largest, std::ilogb(node_lp.col_cost_[i]));
+    for (HighsInt el = start; el != end; ++el) {
+      if (node_lp.a_matrix_.value_[el] == 0.0) continue;
+      const int exponent = std::ilogb(node_lp.a_matrix_.value_[el]);
+      smallest = std::min(smallest, exponent);
+      largest = std::max(largest, exponent);
+    }
+    const int shift = std::min(min_exponent - smallest, max_exponent - largest);
+    if (shift <= 0) continue;
+    col_scale[i] = std::ldexp(1.0, shift);
+    for (HighsInt el = start; el != end; ++el)
+      node_lp.a_matrix_.value_[el] *= col_scale[i];
+    node_lp.col_cost_[i] *= col_scale[i];
+    for (double* bound :
+         {&node_lp.col_lower_[i], &node_lp.col_upper_[i], &lower[i], &upper[i]})
+      *bound /= col_scale[i];
+  }
   Highs solver;
-  lpiterations += mipdata.solveLpOfModel(std::move(node_lp), solver);
+  lpiterations += mipdata.solveLpOfModel(node_lp, solver);
 
-  const HighsLp& lp = solver.getLp();
+  // It still drops such a coefficient of an integer column. So the proofs are
+  // about the model with all of them
+  const HighsLp& lp = node_lp;
+  const HighsLp& solved_lp = solver.getLp();
+  const bool has_all_terms =
+      solved_lp.a_matrix_.numNz() == lp.a_matrix_.numNz();
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   if (!solver.getSolution().value_valid) return -kHighsInf;
 
@@ -1611,7 +1649,7 @@ double HighsSearch::boundOfOwnModel() {
     // A value stands in for an infinite bound if nothing in the LP stops the
     // variable. That says nothing about the model if the LP is not the model
     // itself. Scaled up, a side can be infinite for the solver
-    const bool is_model = &solver.getLp() == &lp;
+    const bool is_model = has_all_terms && &solver.getLp() == &solved_lp;
     if (!is_model) row_values.clear();
     const HighsLpProofColumns new_columns{col_lower.data(), col_upper.data(),
                                           zeros.data(), zeros.data(),
@@ -1706,6 +1744,7 @@ double HighsSearch::boundOfOwnModel() {
     // errors counts, or the search could go on without end
     if (!has_point && miss > 0.0) return attained;
     std::vector<double> solution = point;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) solution[i] *= col_scale[i];
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       if (!mipsolver.isColIntegral(i)) continue;
       if (fractionality(solution[i]) > tolerance) return attained;
