@@ -8,6 +8,8 @@
 #ifndef MIP_HIGHS_MIP_SOLVER_H_
 #define MIP_HIGHS_MIP_SOLVER_H_
 
+#include <limits>
+
 #include "Highs.h"
 #include "lp_data/HighsCallback.h"
 #include "lp_data/HighsOptions.h"
@@ -20,6 +22,7 @@ struct HighsPseudocostInitialization;
 class HighsCliqueTable;
 class HighsImplications;
 class HighsSearchPolicy;
+class HighsTreeSearch;
 
 struct HighsTerminator {
   HighsInt num_instance;
@@ -95,6 +98,7 @@ class HighsMipSolver {
   const HighsSearchPolicy* search_policy;
 
   std::unique_ptr<HighsMipSolverData> mipdata_;
+  std::unique_ptr<HighsTreeSearch> tree_search_;
 
   HighsModelStatus termination_status_;
   HighsTerminator terminator_;
@@ -104,6 +108,19 @@ class HighsMipSolver {
   // give up after 100 nodes, or as many as it took if that is more, without a
   // better solution. The model status is then kUnknown
   void run(const bool again = false);
+
+  // The parts of run() after presolve. solveRoot() returns false if the solve
+  // ends there
+  bool solveRoot();
+  void searchTree();
+
+  // Once a solve has taken this many LP iterations, it stops before the next
+  // round of its tree search, and run() or resume() returns without a result.
+  // resume() goes on from there as if nothing had been in between
+  int64_t pause_at_ = std::numeric_limits<int64_t>::max();
+  bool paused_ = false;
+  bool isTimeToPause() const;
+  void resume();
 
   // Sets the data to return to HiGHS after an exception ended run(), and frees
   // the memory of the solve. Allocates nothing

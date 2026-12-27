@@ -228,14 +228,17 @@ void HighsMipSolver::run(const bool again) {
       &mipdata_->getCutPool(), &mipdata_->getConflictPool(),
       &mipdata_->getPseudoCost());
 
+  if (solveRoot()) searchTree();
+}
+
+bool HighsMipSolver::solveRoot() {
   HighsMipWorker& master_worker = mipdata_->workers[0];
 
-restart:
   if (modelstatus_ == HighsModelStatus::kNotset) {
     // Check limits have not been reached before evaluating root node
     if (mipdata_->checkLimits()) {
       cleanupSolve();
-      return;
+      return false;
     }
     // The user can solve another MIP to find a solution, and that needs a
     // scheduler without open tasks
@@ -256,7 +259,7 @@ restart:
       // trivialHeuristics can spot trivial infeasibility, so act on it
       modelstatus_ = returned_model_status;
       cleanupSolve();
-      return;
+      return false;
     }
     // Apply the feasibility jump heuristic (if enabled)
     if (options_mip_->mip_heuristic_run_feasibility_jump) {
@@ -268,7 +271,7 @@ restart:
         // feasibilityJump can spot trivial infeasibility, so act on it
         modelstatus_ = returned_model_status;
         cleanupSolve();
-        return;
+        return false;
       }
     }
     // End of pre-root-node heuristics. The parallel search only gives its tasks
@@ -287,7 +290,7 @@ restart:
     if (this->terminate()) {
       modelstatus_ = this->terminationStatus();
       cleanupSolve();
-      return;
+      return false;
     }
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
@@ -305,16 +308,42 @@ restart:
   }
   if (mipdata_->nodequeue.empty() || mipdata_->checkLimits()) {
     cleanupSolve();
-    return;
+    return false;
   }
 
   mipdata_->updateLowerBound(mipdata_->nodequeue.getBestLowerBound());
   mipdata_->printDisplayLine();
+  return true;
+}
 
-  HighsTreeSearch search(*this);
-  if (search.run() == HighsTreeSearch::Outcome::kRestart) goto restart;
+void HighsMipSolver::searchTree() {
+  do {
+    if (!tree_search_) tree_search_.reset(new HighsTreeSearch(*this));
+    const HighsTreeSearch::Outcome outcome = tree_search_->run();
+    if (outcome == HighsTreeSearch::Outcome::kPause) {
+      paused_ = true;
+      profiling_->stop(kSolveTime);
+      timer_.stop();
+      return;
+    }
+    tree_search_.reset();
+    if (outcome == HighsTreeSearch::Outcome::kFinished) {
+      cleanupSolve();
+      return;
+    }
+  } while (solveRoot());
+}
 
-  cleanupSolve();
+void HighsMipSolver::resume() {
+  assert(paused_);
+  paused_ = false;
+  timer_.start();
+  profiling_->start(kSolveTime, true);
+  searchTree();
+}
+
+bool HighsMipSolver::isTimeToPause() const {
+  return mipdata_->total_lp_iterations >= pause_at_;
 }
 
 bool HighsMipSolver::haveFeasibleSolution() const {
@@ -893,6 +922,7 @@ void HighsMipSolver::returnAfterException() {
 
   // Waits for the search beside presolve, and drops its solution
   early_search_.reset();
+  tree_search_.reset();
   // Returning the solution allocates
   mipdata_.reset();
 }
