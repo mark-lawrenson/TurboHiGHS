@@ -105,7 +105,7 @@ pub fn factor_highs_reorder_rcm(
     FH.reorder_rcm(n, nz, rows, ptr, perm, false)
 }
 pub fn factor_highs_set_regularisation(FH: &mut FHsolver, reg_p: f64, reg_d: f64) {
-    FH.set_regularisation(reg_p, reg_d);
+    FH.set_regularisation(reg_p, reg_d, 0.0);
 }
 pub fn factor_highs_get_regularisation(FH: &mut FHsolver, reg: &mut [f64]) {
     FH.get_regularisation(reg);

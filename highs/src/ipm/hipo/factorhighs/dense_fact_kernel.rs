@@ -46,9 +46,9 @@ fn static_reg(pivot: &mut f64, mut sign: Int, options: &FHoptions, totalreg: &mu
         sign = if *pivot > 0.0 { 1 } else { -1 };
     }
     if sign > 0 {
-        *pivot += options.reg_p;
+        *pivot += options.reg_d;
     } else {
-        *pivot -= options.reg_d;
+        *pivot -= options.reg_p;
     }
     *totalreg = *pivot - old_pivot;
 }
@@ -102,8 +102,9 @@ fn block_bunch_kaufman(
     } else {
         -1
     };
+    let reg_d_test = if options.reg_d < options.reg_d_test { options.reg_d_test } else { options.reg_d };
     let Ajj = if sign_j > 0 {
-        at!(A, j + lda * j) + options.reg_d
+        at!(A, j + lda * j) + reg_d_test
     } else {
         at!(A, j + lda * j) - options.reg_p
     };
@@ -142,9 +143,9 @@ fn block_bunch_kaufman(
             -1
         };
         let Arr = if sign_r > 0 {
-            at!(A, r + lda * r) + options.reg_p
+            at!(A, r + lda * r) + options.reg_d
         } else {
-            at!(A, r + lda * r) - options.reg_d
+            at!(A, r + lda * r) - options.reg_p
         };
 
         if Ajj.abs() >= kAlphaBK * gamma_j || Ajj.abs() * gamma_r >= kAlphaBK * gamma_j * gamma_j {
@@ -156,33 +157,25 @@ fn block_bunch_kaufman(
         } else if Arr.abs() >= kAlphaBK * gamma_r {
             // Use pivot r
             swap_cols(b'U', n, A, lda, j, r, swaps, sign, data);
-            static_reg(&mut at!(A, j + lda * j), sign_j, options, &mut at!(totalreg, j));
-            if sjf * at!(A, j + lda * j) < 0.0 {
+            static_reg(&mut at!(A, j + lda * j), sign_r, options, &mut at!(totalreg, j));
+            if sign_r as f64 * at!(A, j + lda * j) < 0.0 {
                 data.set_wrong_sign(at!(A, j + lda * j));
             }
         } else {
             // Use 2x2 pivot (j,r)
-            let sj1 = at!(sign, j + 1);
-            let sign_jp1: Int = if sj1 != 0 {
-                sj1
-            } else if at!(A, j + 1 + lda * (j + 1)) > 0.0 {
-                1
-            } else {
-                -1
-            };
             swap_cols(b'U', n, A, lda, j + 1, r, swaps, sign, data);
             flag_2x2 = true;
             static_reg(&mut at!(A, j + lda * j), sign_j, options, &mut at!(totalreg, j));
             static_reg(
                 &mut at!(A, j + 1 + lda * (j + 1)),
-                sign_jp1,
+                sign_r,
                 options,
                 &mut at!(totalreg, j + 1),
             );
             if sjf * at!(A, j + lda * j) < 0.0 {
                 data.set_wrong_sign(at!(A, j + lda * j));
             }
-            if sign_jp1 as f64 * at!(A, j + 1 + lda * (j + 1)) < 0.0 {
+            if sign_r as f64 * at!(A, j + 1 + lda * (j + 1)) < 0.0 {
                 data.set_wrong_sign(at!(A, j + 1 + lda * (j + 1)));
             }
         }
@@ -251,8 +244,7 @@ pub fn dense_fact_k(
                 return kRetInvalidPivot;
             }
 
-            // add regularisation
-            static_reg(&mut Ajj, at!(pivot_sign, j), options, &mut at!(totalreg, j));
+            // with pivoting, block_bunch_kaufman has regularised the pivot already
             if !options.pivoting {
                 // add static regularisation
                 static_reg(&mut Ajj, at!(pivot_sign, j), options, &mut at!(totalreg, j));

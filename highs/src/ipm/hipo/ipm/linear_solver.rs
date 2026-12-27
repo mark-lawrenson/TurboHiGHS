@@ -3,6 +3,7 @@ use super::super::auxiliary::{
     auxiliary::{Clock, permute_vector},
     int_config::Int,
 };
+use super::super::factorhighs::return_values::{kRetInvalidPivot, kRetOk};
 use super::{
     control::Control, factor_highs_solver::FactorHighsSolver, info::*, ipm_data::IpmData,
     kkt_matrix::KktMatrix, model::Model, options::Options, parameters::*, status::*,
@@ -116,13 +117,31 @@ impl LinearSolver {
         let status = match &mut self.factor_ {
             Factor::Multifrontal(fh) => {
                 let (p, r, v) = k.matrix();
-                fh.fh_.set_regularisation(regul.primal, regul.dual);
-                fh.with_control(control, |f| f.fh_.factorise(&k.s, k.n(), k.nz(), r, p, v))
+                if k.is_ne() {
+                    // Every pivot is positive here and would take the dual
+                    // regularisation, which is too much for the normal
+                    // equations. The test for a pivot that is too small still
+                    // counts the dual one: the row multipliers of an LP that is
+                    // infeasible by little grow by the violation divided by the
+                    // pivot, and a raised pivot can hold them back until HiPO
+                    // stops
+                    fh.fh_.set_regularisation(regul.primal, regul.primal, regul.dual);
+                } else {
+                    fh.fh_.set_regularisation(regul.primal, regul.dual, 0.0);
+                }
+                // FactorHighs rejects a pivot only if it is nan. The values of the
+                // Newton system cause that, as they cause a direction that is nan.
+                // Any other failure comes from the time limit or from a wrong call
+                match fh.with_control(control, |f| f.fh_.factorise(&k.s, k.n(), k.nz(), r, p, v)) {
+                    kRetOk => kOk,
+                    kRetInvalidPivot => kErrorNan,
+                    _ => kErrorFactorise,
+                }
             }
             Factor::UpLooking(up) => up.factor(k, regul, control),
         };
         if status != 0 {
-            return kErrorFactorise;
+            return status;
         }
         info.times[kFactoriseTime] += clock.stop();
         info.factor_number += 1;

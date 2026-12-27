@@ -97,8 +97,7 @@ impl FHsolver {
     }
 
     /// Perform factorise phase of matrix given by rows, ptr, vals, and store
-    /// numerical factorisation in this solver. See ReturnValues for errors
-    /// (the C++ returns the bool of Factorise::run as Int).
+    /// numerical factorisation in this solver. See ReturnValues for errors.
     pub fn factorise(&mut self, S: &Arc<Symbolic>, n: Int, nz: Int, rows: &[Int], ptr: &[Int], vals: &[f64]) -> Int {
         let logger = self.logger_.as_ref();
         let mut fact_obj = Factorise::new(
@@ -115,7 +114,7 @@ impl FHsolver {
             Some(&mut self.serial_stack_),
             &mut self.pattern_,
         );
-        fact_obj.run(&mut self.N_) as Int
+        fact_obj.run(&mut self.N_)
     }
 
     /// Perform solve phase with rhs given by x, which is overwritten with the
@@ -158,9 +157,16 @@ impl FHsolver {
         self.options_.should_stop = should_stop;
     }
 
-    pub fn set_regularisation(&mut self, reg_p: f64, reg_d: f64) {
+    /// Set values for static regularisation to be added when a pivot is
+    /// selected: -reg_p to pivots with negative expected sign, +reg_d to those
+    /// with positive expected sign. A pivot is tested for its size with its
+    /// static regularisation. If reg_d_test is larger than reg_d, pivots with
+    /// positive expected sign are tested with +reg_d_test instead, so that
+    /// fewer of them count as too small.
+    pub fn set_regularisation(&mut self, reg_p: f64, reg_d: f64, reg_d_test: f64) {
         self.options_.reg_p = reg_p;
         self.options_.reg_d = reg_d;
+        self.options_.reg_d_test = reg_d_test;
     }
 
     pub fn set_block_size(&mut self, nb: Int) {

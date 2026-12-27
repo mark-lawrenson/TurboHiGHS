@@ -5,6 +5,14 @@ use crate::ipm::hipo::auxiliary::int_config::{Int, Int64};
 pub const kMaxIterDefault: Int = 200;
 pub const kIpmTolDefault: f64 = 1e-8;
 pub const kMaxBadIter: Int = 5;
+// iterations without a better point after which HiPO crosses over from a point
+// that is already optimal
+pub const kMaxStallOptimal: Int = 3;
+// iterations in a row whose step is at least kFrozenMinStep and changes the
+// objectives and residuals by at most kFrozenTol of their size
+pub const kMaxFrozenIter: Int = 3;
+pub const kFrozenMinStep: f64 = 0.5;
+pub const kFrozenTol: f64 = 1e-3;
 pub const kDivergeTol: f64 = 1e3;
 pub const kRayResidualTol: f64 = 1e-6;
 

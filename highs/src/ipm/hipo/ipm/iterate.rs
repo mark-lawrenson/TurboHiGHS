@@ -4,6 +4,13 @@ use super::{
     info::Info, ipm_data::IpmData, model::Model, parameters::*, pre_process::PreprocessorPoint,
 };
 use std::f64::INFINITY as INF;
+
+/// std::max of C++: the first argument unless the second is larger, so a NaN
+/// first argument is kept.
+fn max_cpp(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
 pub type NewtonDir = PreprocessorPoint;
 impl NewtonDir {
     pub fn new(m: usize, n: usize) -> Self {
@@ -86,6 +93,9 @@ pub struct Iterate {
     pub total_reg: Vec<f64>,
     pub ires: Residuals,
     pub bad_iter_: Int,
+    // full steps in a row that changed none of the measures below
+    pub frozen_iter_: Int,
+    pub last_measures_: [f64; 5],
     pub largest_dx_x_: f64,
     pub largest_dy_y_: f64,
     // the same, measured on the step taken, alpha * dx / x and alpha * dy / y,
@@ -97,6 +107,8 @@ pub struct Iterate {
     pub best_pinf_: f64,
     pub best_dinf_: f64,
     pub best_violation: f64,
+    // max(pinf, dinf) / feas_tol of the best iterate
+    pub best_infeasibility: f64,
     pub best_iter: Int,
     pub best: PreprocessorPoint,
     // scratch for residuals6x6: |A| * |dx|, and the 4th denominators for QPs
@@ -119,6 +131,7 @@ impl Iterate {
             best_pinf_: INF,
             best_dinf_: INF,
             best_violation: INF,
+            best_infeasibility: INF,
             best_iter: -1,
             ..Default::default()
         }
@@ -517,13 +530,15 @@ impl Iterate {
         }
         self.point.add(&self.delta, ap, ad);
     }
-    pub fn save_best(&mut self, m: &mut Model, feas_tol: f64, opt_tol: f64, iter: Int) {
-        let violation = (self.pinf / feas_tol)
-            .max(self.dinf / feas_tol)
-            .max(self.pdgap / opt_tol);
-        if violation < self.best_violation {
+    /// Keep the iterate if its violation is the smallest so far. With
+    /// keep_feasibility, also only if it is no less feasible than the best.
+    pub fn save_best(&mut self, m: &mut Model, feas_tol: f64, opt_tol: f64, iter: Int, keep_feasibility: bool) {
+        let infeasibility = max_cpp(self.pinf / feas_tol, self.dinf / feas_tol);
+        let violation = max_cpp(infeasibility, self.pdgap / opt_tol);
+        if violation < self.best_violation && (!keep_feasibility || infeasibility <= self.best_infeasibility) {
             self.best.clone_from(&self.point);
             self.best_violation = violation;
+            self.best_infeasibility = infeasibility;
             self.best_iter = iter;
             m.save_bounds();
         }
@@ -541,6 +556,7 @@ impl Iterate {
     }
     pub fn reset_stagnation(&mut self) {
         self.bad_iter_ = 0;
+        self.frozen_iter_ = 0;
         self.best_pinf_ = f64::INFINITY;
         self.best_dinf_ = f64::INFINITY;
         self.largest_dx_x_ = 0.;
@@ -552,6 +568,20 @@ impl Iterate {
         // too many iterations in a row with small stepsize
         let mut stagnation = self.bad_iter_ >= kMaxBadIter;
         self.only_direction_stagnated_ = false;
+        // Long steps that leave the objectives and residuals as they were: the
+        // same iterate gives the same system and direction again, so nothing
+        // will change
+        let measures = [self.pobj, self.dobj, self.pinf, self.dinf, self.pdgap];
+        let unchanged = alpha_primal.min(alpha_dual) >= kFrozenMinStep
+            && measures
+                .iter()
+                .zip(&self.last_measures_)
+                .all(|(new, last)| (new - last).abs() <= kFrozenTol * max_cpp(new.abs(), last.abs()));
+        self.frozen_iter_ = if unchanged { self.frozen_iter_ + 1 } else { 0 };
+        self.last_measures_ = measures;
+        if self.frozen_iter_ >= kMaxFrozenIter {
+            stagnation = true;
+        }
         // dx / x or dy / y becoming way too small
         let thresh = 1e-30;
         let mut dx = self.delta.x.clone();
@@ -583,6 +613,14 @@ impl Iterate {
             self.best_dinf_ = self.best_dinf_.min(self.dinf);
         }
         if self.pinf > 1e12 * self.best_pinf_ || self.dinf > 1e12 * self.best_dinf_ {
+            stagnation = true;
+            self.only_direction_stagnated_ = false;
+        }
+        // The scaling z / x of a bound has overflowed, so the Newton system has
+        // lost that bound. By then mu is far too small to matter for any
+        // tolerance, yet the steps may stay full and the infeasibilities may
+        // jump by less than the threshold above, and HiPO would go on without end
+        if self.data.back().min_theta == 0. {
             stagnation = true;
             self.only_direction_stagnated_ = false;
         }

@@ -109,6 +109,16 @@ pub struct Solver<'a> {
     /// again from a new starting point
     augmented_from_violation_: f64,
     restarted_on_augmented_: bool,
+    /// HiPO gave up improving a point that is already optimal
+    stopped_at_optimal_: bool,
+}
+/// Why a direction could not be computed
+enum DirectionFailure {
+    /// HiPO has switched to another linear solver, so the directions of this
+    /// iteration have to be computed again
+    Switched,
+    /// HiPO has to stop
+    Stop,
 }
 impl<'a> Solver<'a> {
     pub fn new(lp: &'a HighsLp, h: &'a HighsOptions, model: Model, control: Control<'a>) -> Self {
@@ -167,6 +177,7 @@ impl<'a> Solver<'a> {
             solving_auxiliary_: false,
             augmented_from_violation_: -1.,
             restarted_on_augmented_: false,
+            stopped_at_optimal_: false,
         }
     }
     fn choose_allowed_parallelism(o: &mut Options, h: &HighsOptions) {
@@ -341,6 +352,14 @@ impl<'a> Solver<'a> {
             }
             it.total_reg.resize(ls.kkt_.n() as usize, 0.);
             ls.get_reg(&mut it.total_reg);
+            // The solver reports what it added to each pivot. The primal block
+            // of the augmented system is -(Theta^-1 + Q + Rp), so Rp is what was
+            // subtracted
+            if !ne {
+                for reg in &mut it.total_reg[..self.n_] {
+                    *reg = -*reg;
+                }
+            }
         }
         info.error = ls.solve(&res7, rhs_y, &mut d.x, &mut d.y, info, &mut it.data);
         if info.error != 0 {
@@ -456,41 +475,36 @@ impl<'a> Solver<'a> {
         self.status_phase1 = kStatusNotSet;
         true
     }
-    fn solve_newton_system(&mut self) -> Option<NewtonDir> {
-        loop {
-            let mut d = NewtonDir::new(self.m_, self.n_);
-            self.solve6x6(&mut d, false);
-            if self.info_.error == 0 {
-                self.refine(&mut d);
-                if !d
-                    .vectors()
-                    .into_iter()
-                    .any(|x| is_nan_vector(x) || is_inf_vector(x))
-                {
-                    return Some(d);
-                }
-                self.info_.error = kErrorNan;
+    fn solve_newton_system(&mut self) -> Result<NewtonDir, DirectionFailure> {
+        let mut d = NewtonDir::new(self.m_, self.n_);
+        self.solve6x6(&mut d, false);
+        if self.info_.error == 0 {
+            self.refine(&mut d);
+            if !d
+                .vectors()
+                .into_iter()
+                .any(|x| is_nan_vector(x) || is_inf_vector(x))
+            {
+                return Ok(d);
             }
-            if self.control_.time_limit_reached() {
-                return None;
-            }
-            // FactorHighs first, then the augmented system if the normal
-            // equations lost the direction with every factorisation
-            if !(self.switch_to_multifrontal() || self.switch_to_augmented()) {
-                if self.info_.error == kErrorNan {
-                    // Every linear solver lost the direction, which happens
-                    // when the Newton system is close to singular. The best
-                    // iterate is still good, so stop at it as when HiPO
-                    // stagnates, instead of failing.
-                    self.info_.error = kOk;
-                    self.stop_at_best_iter(self.iter_ - 1);
-                }
-                return None;
-            }
-            self.it_.data.back().factorisation_used = self.ls_.solver_type();
-            self.it_.reset_best(&mut self.model_, self.iter_ - 1);
-            self.it_.data.back().omega = 0.;
+            self.info_.error = kErrorNan;
         }
+        // If the time limit is reached, the failure may be due to the
+        // factorisation being interrupted, so don't try again with another
+        // factorisation. FactorHighs first, then the augmented system if the
+        // normal equations lost the direction with every factorisation. After a
+        // switch, directions() starts the iteration again.
+        if !self.control_.time_limit_reached() && (self.switch_to_multifrontal() || self.switch_to_augmented()) {
+            return Err(DirectionFailure::Switched);
+        }
+        if self.info_.error == kErrorNan {
+            // Every linear solver lost the direction, which happens when the
+            // Newton system is close to singular. The best iterate is still
+            // good, so stop at it as when HiPO stagnates, instead of failing.
+            self.info_.error = kOk;
+            self.stop_at_best_iter(self.iter_ - 1);
+        }
+        Err(DirectionFailure::Stop)
     }
 
     fn step_to_boundary(
@@ -626,7 +640,7 @@ impl<'a> Solver<'a> {
         }
         (wp, wd, ap, ad)
     }
-    fn centrality_correctors(&mut self) -> bool {
+    fn centrality_correctors(&mut self) -> Result<(), DirectionFailure> {
         let a = self.alpha_primal_.min(self.alpha_dual_);
         let sigma = if a > 0.5 || self.iter_ == 1 {
             0.01
@@ -644,9 +658,7 @@ impl<'a> Solver<'a> {
         let mut cor = 0;
         while cor < self.info_.correctors {
             self.residuals_mcc(sigma);
-            let Some(c) = self.solve_newton_system() else {
-                return true;
-            };
+            let c = self.solve_newton_system()?;
             let (wp, wd, ap, ad) = self.best_weight(&c, old_p * old_d);
             let increase = kMccIncreaseAlpha * kMccIncreaseMin;
             if ap < old_p + increase && ad < old_d + increase {
@@ -671,7 +683,7 @@ impl<'a> Solver<'a> {
             }
         }
         self.it_.data.back().correctors = cor;
-        false
+        Ok(())
     }
 
     fn set_status(&mut self, status: Status) {
@@ -723,6 +735,12 @@ impl<'a> Solver<'a> {
         false
     }
     fn check_bad_iter(&mut self) -> bool {
+        // HiPO goes on from an optimal point only to make it good enough for
+        // crossover. Once that fails, more iterations cost time and gain nothing
+        if self.status_phase1 == kStatusOptimal && self.iter_ - self.it_.best_iter >= kMaxStallOptimal {
+            self.stop_at_best_iter(self.iter_);
+            return true;
+        }
         let it = &mut self.it_;
         let stagnation = self.iter_ > 0 && it.stagnation(self.alpha_primal_, self.alpha_dual_);
         let large = it.best_mu > 0. && it.mu > it.best_mu * kDivergeTol;
@@ -789,6 +807,7 @@ impl<'a> Solver<'a> {
             debug_assert!(self.crossover_is_on());
             self.status_phase2 = kStatusNoProgress;
             self.it_.reset_best(&mut self.model_, iter);
+            self.stopped_at_optimal_ = true;
         } else {
             // The last steps may have made the iterate worse, so judge and
             // return the best one. HiPO did not converge to it, so accept it
@@ -974,11 +993,16 @@ impl<'a> Solver<'a> {
         false
     }
     fn prepare_iter(&mut self) -> bool {
+        // HiPO switches to the augmented system to reach the feasibility
+        // tolerances the normal equations missed. An iterate of it that trades
+        // feasibility for a smaller gap is not that progress, and IPX may not
+        // recover from it where it recovers from the best of the normal equations
         self.it_.save_best(
             &mut self.model_,
             self.options_.feasibility_tol,
             self.options_.optimality_tol,
             self.iter_,
+            self.augmented_from_violation_ >= 0.,
         );
         // An iterate that passes the optimality check is the answer, even when
         // the step that reached it looks like stagnation. Judged the other way
@@ -1036,22 +1060,53 @@ impl<'a> Solver<'a> {
             return;
         }
         while self.iter_ < self.options_.max_iter {
-            if self.prepare_iter() || self.check_interrupt() {
-                break;
-            }
-            self.it_.data.back().sigma_aff = kSigmaAffine;
-            self.it_.residual56(&self.model_, kSigmaAffine);
-            let Some(delta) = self.solve_newton_system() else {
-                break;
-            };
-            self.it_.delta = delta;
-            if self.check_interrupt() || self.centrality_correctors() {
+            if self.prepare_iter() || self.directions() {
                 break;
             }
             self.step_sizes();
             self.it_.make_step(self.alpha_primal_, self.alpha_dual_);
             self.update_indicators();
         }
+    }
+    /// Compute the directions of this iteration, true on failure. A direction
+    /// that fails makes HiPO switch to another linear solver, once to each. The
+    /// system that failed can't be solved again on its own: the right-hand side
+    /// of a corrector is built from the predictor, and a predictor that is finite
+    /// but broken makes it nan, so that every solver would fail on it. So compute
+    /// the directions again from the predictor
+    fn directions(&mut self) -> bool {
+        loop {
+            match self.predictor().and_then(|()| self.correctors()) {
+                Ok(()) => return false,
+                Err(DirectionFailure::Stop) => return true,
+                Err(DirectionFailure::Switched) => {}
+            }
+            // The best iterate may be an earlier one, with other residuals and
+            // scaling
+            self.it_.reset_best(&mut self.model_, self.iter_ - 1);
+            let p = &mut self.it_.point;
+            self.model_.adjust_free_vars(&p.x, &mut p.xl, &mut p.xu);
+            self.it_.residual1234(&self.model_);
+            self.it_.compute_scaling(&self.model_);
+            self.it_.delta = NewtonDir::new(self.m_, self.n_);
+            self.it_.data.back().factorisation_used = self.ls_.solver_type();
+            self.it_.data.back().omega = 0.;
+        }
+    }
+    fn predictor(&mut self) -> Result<(), DirectionFailure> {
+        if self.check_interrupt() {
+            return Err(DirectionFailure::Stop);
+        }
+        self.it_.data.back().sigma_aff = kSigmaAffine;
+        self.it_.residual56(&self.model_, kSigmaAffine);
+        self.it_.delta = self.solve_newton_system()?;
+        Ok(())
+    }
+    fn correctors(&mut self) -> Result<(), DirectionFailure> {
+        if self.check_interrupt() {
+            return Err(DirectionFailure::Stop);
+        }
+        self.centrality_correctors()
     }
     pub fn get_interior_solution(&self) -> NewtonDir {
         let m = &self.model_;
@@ -1110,9 +1165,10 @@ impl<'a> Solver<'a> {
             self.status_phase1 = kStatusImprecise;
         }
     }
-    fn ipx_solve(&mut self, refine: bool, feasibility_tol: f64) {
+    /// Pass the parameters and the model to IPX, true on failure
+    fn prepare_ipx(&mut self, feasibility_tol: f64) -> bool {
         let o = &self.options_;
-        let param = Parameters {
+        let mut param = Parameters {
             display: o.display as Int,
             highs_logging: true,
             log_options: self.highs_options.log_options.clone(),
@@ -1130,8 +1186,26 @@ impl<'a> Solver<'a> {
             ipm_maxiter: o.max_iter - self.iter_,
             ..Default::default()
         };
+        // HiPO stopped at an optimal point that it could not bring within the
+        // crossover tolerance. Where IPX can, it does so in a few good iterations.
+        // If the first of them is bad so are the rest, and crossover may as well
+        // start
+        if self.stopped_at_optimal_ {
+            param.ipm_max_bad_iter = 1;
+        }
         self.ipx_lps_.set_parameters(param);
-        if Model::load_into_ipx(self.lp, &mut self.ipx_lps_) != 0 {
+        Model::load_into_ipx(self.lp, &mut self.ipx_lps_) != 0
+    }
+    fn solve_ipx(&mut self) {
+        if let Some(callback) = self.control_.callback_.as_deref_mut() {
+            self.ipx_lps_.with_callback(callback, LpSolver::solve);
+        } else {
+            self.ipx_lps_.solve();
+        }
+        self.info_.ipx_info = self.ipx_lps_.get_info();
+    }
+    fn ipx_solve(&mut self, refine: bool, feasibility_tol: f64) {
+        if self.prepare_ipx(feasibility_tol) {
             return;
         }
         let p = self.get_interior_solution();
@@ -1142,12 +1216,22 @@ impl<'a> Solver<'a> {
         {
             return;
         }
-        if let Some(callback) = self.control_.callback_.as_deref_mut() {
-            self.ipx_lps_.with_callback(callback, LpSolver::solve);
-        } else {
-            self.ipx_lps_.solve();
+        self.solve_ipx();
+        // IPX that stops without an iteration can do nothing from HiPO's point,
+        // which may be one HiPO's own directions broke down at. Loading the model
+        // again clears the point, so IPX then starts from its own
+        if refine
+            && self.info_.ipx_info.iter == 0
+            && matches!(
+                self.info_.ipx_info.status_ipm,
+                IPX_STATUS_imprecise | IPX_STATUS_no_progress | IPX_STATUS_failed
+            )
+        {
+            if self.prepare_ipx(feasibility_tol) {
+                return;
+            }
+            self.solve_ipx();
         }
-        self.info_.ipx_info = self.ipx_lps_.get_info();
         let usable = |s| s != IPX_STATUS_not_run && s != IPX_STATUS_failed;
         let (status_ipm, status_crossover) = (self.info_.ipx_info.status_ipm, self.info_.ipx_info.status_crossover);
         if usable(status_ipm) && self.ipx_claim_stands() {

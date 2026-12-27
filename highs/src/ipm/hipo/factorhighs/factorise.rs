@@ -38,7 +38,8 @@ struct Node {
     reg: Vec<f64>,
     swaps: Vec<Int>,
     pivots: Vec<f64>,
-    failed: bool,
+    // reason to stop the computation, or kRetOk
+    flag: Int,
 }
 
 pub struct Factorise<'a> {
@@ -58,7 +59,8 @@ pub struct Factorise<'a> {
     min_diag_: f64,
     M_norm1_: f64,
     total_reg_: Vec<f64>,
-    flag_stop_: bool,
+    // reason to stop the computation, or kRetOk. See return_values.rs
+    flag_stop_: Int,
     logger_: Option<&'a Logger>,
     data_: &'a DataCollector,
     FH_opt_: &'a FHoptions,
@@ -98,7 +100,7 @@ impl<'a> Factorise<'a> {
             min_diag_: 0.0,
             M_norm1_: 0.0,
             total_reg_: Vec::new(),
-            flag_stop_: false,
+            flag_stop_: kRetOk,
             logger_: logger,
             data_: data,
             FH_opt_: FH_opt,
@@ -223,9 +225,9 @@ impl<'a> Factorise<'a> {
         })
     }
 
-    fn factor_node(&self, sn: usize, node: &mut Node, stack: Option<(&[f64], &mut [f64])>) -> bool {
+    fn factor_node(&self, sn: usize, node: &mut Node, stack: Option<(&[f64], &mut [f64])>) -> Int {
         if self.FH_opt_.stop_requested() {
-            return true;
+            return kRetGeneric;
         }
         let s = self.S_;
         let (mut children, clique) = stack.unwrap_or_else(|| {
@@ -258,11 +260,11 @@ impl<'a> Factorise<'a> {
                     logger.print_info("DenseFact: invalid pivot\n");
                 }
             }
-            return true;
+            return flag;
         }
         fh.extreme_entries();
         (node.reg, node.swaps, node.pivots) = fh.terminate();
-        false
+        kRetOk
     }
 
     fn store(&mut self, sn: usize, node: Node) {
@@ -276,7 +278,7 @@ impl<'a> Factorise<'a> {
 
     fn process_tree_serial(&mut self) {
         let Some(stack) = self.stack_.take() else {
-            self.flag_stop_ = true;
+            self.flag_stop_ = kRetGeneric;
             return;
         };
         stack.init(self.S_.max_stack_size());
@@ -290,8 +292,9 @@ impl<'a> Factorise<'a> {
             if reallocated && let Some(logger) = self.logger_ {
                 logger.print_info("Reallocation of CliqueStack\n");
             }
-            if self.factor_node(sn, &mut node, Some(work)) {
-                self.flag_stop_ = true;
+            let flag = self.factor_node(sn, &mut node, Some(work));
+            if flag != kRetOk {
+                self.flag_stop_ = flag;
                 break;
             }
             stack.push_work(sn as Int, self.children(sn).count());
@@ -312,12 +315,12 @@ impl<'a> Factorise<'a> {
             let matrix = &*self;
             TaskGroup::scope(|group| {
                 for (&sn, node) in level.iter().zip(&mut nodes) {
-                    group.spawn(move || node.failed = matrix.factor_node(sn, node, None));
+                    group.spawn(move || node.flag = matrix.factor_node(sn, node, None));
                 }
             });
             for (sn, node) in level.into_iter().zip(nodes) {
-                if node.failed {
-                    self.flag_stop_ = true;
+                if node.flag != kRetOk {
+                    self.flag_stop_ = node.flag;
                     return;
                 }
                 self.store(sn, node);
@@ -330,8 +333,8 @@ impl<'a> Factorise<'a> {
         }
     }
 
-    /// Returns true on failure, as the C++.
-    pub fn run(&mut self, num: &mut Numeric) -> bool {
+    /// Returns kRetOk, or the reason of the failure.
+    pub fn run(&mut self, num: &mut Numeric) -> Int {
         let S = self.S_;
         let nsn = S.sn() as usize;
         self.total_reg_ = vec![0.0; self.n_ as usize];
@@ -346,8 +349,8 @@ impl<'a> Factorise<'a> {
             self.process_tree_serial();
         }
 
-        if self.flag_stop_ {
-            return true;
+        if self.flag_stop_ != kRetOk {
+            return self.flag_stop_;
         }
 
         // move factorisation to numerical object
@@ -356,9 +359,6 @@ impl<'a> Factorise<'a> {
         num.total_reg_ = std::mem::take(&mut self.total_reg_);
         num.swaps_ = std::mem::take(&mut self.swaps_);
         num.pivot_2x2_ = std::mem::take(&mut self.pivot_2x2_);
-        if num.prepare(self.FH_opt_) != 0 {
-            return true;
-        }
-        false
+        num.prepare(self.FH_opt_)
     }
 }
