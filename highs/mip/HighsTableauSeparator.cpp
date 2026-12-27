@@ -209,11 +209,12 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   std::vector<double> sums;
   // Whether a row of the tableau is certain to be too long. Most are if the LP
   // has long rows, and their first columns show it for a fraction of the work.
-  // It isn't worth trying if that can take more than a quarter of the columns
+  // It isn't worth trying if that takes more than a quarter of the columns at
+  // best, nor going on with more than half of them
   const double mostNonzeros = 1000.0 + 0.1 * mip.numCol();
-  const double mostCols = 0.25 * numCol;
+  const double mostCols = 0.5 * numCol;
   auto isSurelyTooLong = [&](const FractionalInteger& fracvar) {
-    if (mostNonzeros > mostCols) return false;
+    if (mostNonzeros > 0.25 * numCol) return false;
     double work = 0.0;
     double maxTerm = 0.0;
     for (const auto& rowWeight : fracvar.row_ep) {
