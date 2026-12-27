@@ -372,7 +372,7 @@ impl Highs {
             return HighsStatus::kError;
         }
         // Check validity of the LP, normalising its values
-        let call_status = crate::lp_data::highs_lp_utils::assess_lp(&mut self.model_.lp_, &self.options_);
+        let call_status = crate::lp_data::highs_lp_utils::assess_lp(&mut self.model_.lp_, &self.options_, false);
         return_status = interpret_call_status(&log_options, call_status, return_status, "assessLp");
         if return_status == HighsStatus::kError {
             self.clear_model();
@@ -3397,7 +3397,7 @@ impl Highs {
             // Assess the matrix rows
             return_status = interpret_call_status(
                 &options.log_options,
-                local_a_matrix.assess_with_log_options(&options.log_options, options.small_matrix_value, options.large_matrix_value, sum_duplicates, None, None),
+                local_a_matrix.assess_with_log_options(&options.log_options, crate::lp_data::highs_lp_utils::loaded_zero_value(options, !self.model_.lp_.integrality_.is_empty()), options.large_matrix_value, sum_duplicates, None, None),
                 return_status,
                 "local_a_matrix.assess",
             );
@@ -3538,7 +3538,7 @@ impl Highs {
             let sum_duplicates = false;
             return_status = interpret_call_status(
                 &options.log_options,
-                local_ar_matrix.assess_with_log_options(&options.log_options, options.small_matrix_value, options.large_matrix_value, sum_duplicates, None, None),
+                local_ar_matrix.assess_with_log_options(&options.log_options, crate::lp_data::highs_lp_utils::loaded_zero_value(options, !self.model_.lp_.integrality_.is_empty()), options.large_matrix_value, sum_duplicates, None, None),
                 return_status,
                 "local_ar_matrix.assess",
             );
@@ -3922,7 +3922,7 @@ impl Highs {
         debug_assert!(ext_new_value.abs() < self.options_.large_matrix_value);
 
         let return_status =
-            change_lp_matrix_coeff(&self.options_.log_options, lp, ext_row, ext_col, ext_new_value, self.options_.small_matrix_value);
+            change_lp_matrix_coeff(&self.options_.log_options, lp, ext_row, ext_col, ext_new_value, crate::lp_data::highs_lp_utils::loaded_zero_value(&self.options_, !lp.integrality_.is_empty()));
         debug_assert!(return_status != HighsStatus::kError);
         // Deduce the consequences of a changed element
         //
@@ -5942,7 +5942,7 @@ impl Highs {
         lp.origin_name_ = "Reduced LP".to_string();
         lp.set_matrix_dimensions();
         if kAllowDeveloperAssert {
-            debug_assert!(crate::lp_data::highs_lp_utils::assess_lp(lp, &self.options_) == HighsStatus::kOk);
+            debug_assert!(lp.assess(&self.options_) == HighsStatus::kOk);
         } else {
             lp.a_matrix_.assess_extreme_values("of presolved problem ", &self.options_);
         }

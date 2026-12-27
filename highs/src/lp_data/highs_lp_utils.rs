@@ -54,7 +54,31 @@ fn pow2(n: HighsInt) -> f64 {
     f64::powf(2.0, n as f64)
 }
 
-pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
+/// Matrix values up to this are treated as zero when they are loaded
+pub fn loaded_zero_value(options: &HighsOptions, is_mip: bool) -> f64 {
+    // If a small value is dropped, its row misses by the value times the column.
+    // An LP can take that. In a MIP, presolve divides the miss by another small
+    // coefficient and rounds the bound of an integer column past an integer, or
+    // scales the row up
+    if is_mip && options.small_matrix_value == kDefaultSmallMatrixValue {
+        kHighsZero
+    } else {
+        options.small_matrix_value
+    }
+}
+
+/// Matrix values up to this are treated as zero by an LP, or by MIP presolve
+pub fn small_matrix_value(options: &HighsOptions, is_mip: bool) -> f64 {
+    if is_mip && options.small_matrix_value == kDefaultSmallMatrixValue {
+        kDefaultMipSmallMatrixValue
+    } else {
+        options.small_matrix_value
+    }
+}
+
+/// If the LP has been loaded, then it may be a MIP whose integrality has been
+/// removed since
+pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions, loaded: bool) -> HighsStatus {
     let log_options = &options.log_options;
     if !lp.legal_dimensions("assessLp", log_options) {
         return HighsStatus::kError;
@@ -136,9 +160,10 @@ pub fn assess_lp(lp: &mut HighsLp, options: &HighsOptions) -> HighsStatus {
 
     // Assess the LP matrix - even if there are no rows!
     let sum_duplicates = false;
+    let zero_value = loaded_zero_value(options, loaded || lp.is_mip());
     call_status = lp.a_matrix_.assess_with_log_options(
         log_options,
-        options.small_matrix_value,
+        zero_value,
         options.large_matrix_value,
         sum_duplicates,
         col_names,
@@ -2574,6 +2599,7 @@ pub fn assess_lp_primal_solution(
         return return_status;
     }
     let have_row_names = lp.row_names_.len() >= lp.num_row_ as usize;
+    let mut rounding_errors: Vec<f64> = Vec::new();
     for i_row in 0..lp.num_row_ as usize {
         let primal = solution.row_value[i_row];
         let lower = lp.row_lower_[i_row];
@@ -2585,6 +2611,11 @@ pub fn assess_lp_primal_solution(
             row_infeasibility = lower - primal;
         } else if primal > upper + kPrimalFeasibilityTolerance {
             row_infeasibility = primal - upper;
+        }
+        if assess_as_mip
+            && mip_row_feasible_in_lp(lp, &solution.col_value, i_row as HighsInt, primal, kPrimalFeasibilityTolerance, &mut rounding_errors)
+        {
+            row_infeasibility = 0.0;
         }
         if row_infeasibility > 0.0 {
             if row_infeasibility > kPrimalFeasibilityTolerance {
@@ -2711,6 +2742,60 @@ pub fn calculate_row_values_quad(
 pub fn calculate_row_values_quad_solution(lp: &HighsLp, solution: &mut HighsSolution, report_row: HighsInt) -> HighsStatus {
     let HighsSolution { col_value, row_value, .. } = solution;
     calculate_row_values_quad(lp, col_value, row_value, report_row)
+}
+
+/// The room for rounding errors in a row, relative to the sum of its absolute
+/// terms. The matrix value, the value of the column, the side and the activity
+/// are each rounded to doubles, with a relative error of at most half the
+/// machine precision
+pub const kRowRoundingError: f64 = 2.0 * kHighsMacheps;
+
+/// `mipRowFeasible(lower, value, upper, tolerance, rounding_error = 0)`:
+/// whether the activity of a row of a MIP is feasible. A solution of a MIP can
+/// miss a side by exactly the feasibility tolerance and, as the matrix values
+/// and sides are rounded to doubles, then seem to miss it by more. So the
+/// tolerance has room for rounding errors
+pub fn mip_row_feasible(lower: f64, value: f64, upper: f64, tolerance: f64, rounding_error: f64) -> bool {
+    let with_room =
+        |side: f64| tolerance + cpp_max(cpp_min(1e-13 * cpp_max(1.0, side.abs()), tolerance), rounding_error);
+    value >= lower - with_room(lower) && value <= upper + with_room(upper)
+}
+
+/// The room for rounding errors in each row of lp at a solution
+pub fn row_rounding_errors(lp: &HighsLp, col_value: &[f64]) -> Vec<f64> {
+    let m = &lp.a_matrix_;
+    debug_assert!(m.is_colwise());
+    let mut rounding_errors = vec![0.0; lp.num_row_ as usize];
+    for i_col in 0..lp.num_col_ as usize {
+        for i_el in m.start_[i_col] as usize..m.start_[i_col + 1] as usize {
+            rounding_errors[m.index_[i_el] as usize] += kRowRoundingError * (m.value_[i_el] * col_value[i_col]).abs();
+        }
+    }
+    rounding_errors
+}
+
+/// `mipRowFeasible(lp, col_value, iRow, value, tolerance, rounding_errors)`: as
+/// above for row i_row of lp. If the terms of a row are large, then the
+/// solution can miss it by more than the tolerance only because it is rounded
+/// to doubles. rounding_errors has the room for that in each row. It must be
+/// empty for the first row of a solution, and is filled when a row needs it
+pub fn mip_row_feasible_in_lp(
+    lp: &HighsLp,
+    col_value: &[f64],
+    i_row: HighsInt,
+    value: f64,
+    tolerance: f64,
+    rounding_errors: &mut Vec<f64>,
+) -> bool {
+    let lower = lp.row_lower_[i_row as usize];
+    let upper = lp.row_upper_[i_row as usize];
+    if mip_row_feasible(lower, value, upper, tolerance, 0.0) {
+        return true;
+    }
+    if rounding_errors.is_empty() {
+        *rounding_errors = row_rounding_errors(lp, col_value);
+    }
+    mip_row_feasible(lower, value, upper, tolerance, rounding_errors[i_row as usize])
 }
 
 pub fn calculate_col_duals_quad(model: &HighsModel, solution: &mut HighsSolution) -> HighsStatus {

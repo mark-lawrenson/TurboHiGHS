@@ -131,7 +131,7 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
     highs_log_user(&options.log_options, HighsLogType::kInfo, &format!("{}\n", message));
     // Check that the model isn't empty
     if options.highs_debug_level > kHighsDebugLevelMin {
-        call_status = assess_lp(solver_object.lp_, options);
+        call_status = solver_object.lp_.assess(options);
         debug_assert!(call_status == HighsStatus::kOk);
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "assessLp");
         if return_status == HighsStatus::kError {

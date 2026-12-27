@@ -776,7 +776,7 @@ impl HighsLp {
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
         // Just in case it's not yet been done
         self.set_matrix_dimensions();
-        crate::lp_data::highs_lp_utils::assess_lp(self, options)
+        crate::lp_data::highs_lp_utils::assess_lp(self, options, true)
     }
 
     pub fn clear(&mut self) {
