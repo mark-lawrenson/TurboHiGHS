@@ -18798,6 +18798,41 @@ TEST_CASE("mip-implied-integer-misses-row", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-pump-without-integer-columns", "[highs_test_mip_solver]") {
+  // The root fixes every integer column and keeps an implied integer whose LP
+  // value is fractional. The pump took its second round for a cycle and flipped
+  // a column of the empty list, which ended in a segmentation fault. The best
+  // point misses the third row by 2.7e-6, less than a double can tell at 4e10,
+  // so the test asks only that the solve ends
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-15, -15, 0, 13, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, -99022000843.0, 396006263467.0};
+  lp.col_upper_ = {1, 1, 1, 1, 1, -98978000843.0, 396006263505.0};
+  lp.integrality_.assign(7, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.integrality_[6] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-297000002529.0, -15840250539600.0, 626011.4000027005};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9};
+  lp.a_matrix_.index_ = {0, 2, 5, 1, 3, 6, 4, 5, 6};
+  lp.a_matrix_.value_ = {-6, -27, 3, 80, -160, -40, -0.7, 0.4, 0.1};
+  for (HighsInt seed = 0; seed < 5; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_node_lp_kernel", true);
+    h.setOptionValue("mip_root_sepa_rounds_factor", 1.0);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-ray-along-dropped-value", "[highs_test_mip_solver]") {
   // Presolve substitutes x0 and leaves the first row a value of -1.2e-23 for
   // x2, which has no upper bound. The LP solver drops it, so the LP lacks a side

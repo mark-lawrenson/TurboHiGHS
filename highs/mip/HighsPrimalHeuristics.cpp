@@ -1703,7 +1703,9 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
     }
 
     bool havecycle = !referencepoints.emplace(referencepoint).second;
-    for (HighsInt k = 0; havecycle && k < 2; ++k) {
+    // Without an integer column left there is nothing to flip: the columns that
+    // are still fractional are implied integers
+    for (HighsInt k = 0; havecycle && !referencepoint.empty() && k < 2; ++k) {
       for (HighsInt i = 0; i != 10; ++i) {
         HighsInt flippos =
             randgen.integer(mipsolver.mipdata_->integer_cols.size());
