@@ -1062,7 +1062,7 @@ void HighsSearch::stashOpenNodes() {
 
   if (nodestack.back().opensubtrees == 0) backtrack(false);
 
-  while (!nodestack.empty()) {
+  while (!nodestack.empty() && !outOfTime()) {
     auto oldchangedcols = localdom.getChangedCols().size();
     bool prune = nodestack.back().lower_bound > getCutoffBound();
     if (!prune) {
@@ -1083,6 +1083,30 @@ void HighsSearch::stashOpenNodes() {
     }
     nodestack.back().opensubtrees = 0;
     backtrack(false);
+  }
+
+  if (!nodestack.empty()) {
+    // The time is up, and to propagate each open node of a deep dive can take
+    // much longer than the dive did. The search ends here and needs only a
+    // bound for what is left. So one node stands in for all of these: the whole
+    // model, with the least of their bounds
+    double lb = kHighsInf;
+    double estimate = nodestack.back().estimate;
+    for (const NodeData& node : nodestack) {
+      if (node.opensubtrees == 0) continue;
+      lb = std::min(lb, node.opensubtrees == 1
+                            ? std::max(node.lower_bound, node.other_child_lb)
+                            : node.lower_bound);
+      estimate = std::min(estimate, node.estimate);
+    }
+    nodestack.clear();
+    localdom.backtrackToGlobal();
+    if (lb < kHighsInf && lb <= getCutoffBound())
+      mipworker.processedNodes.emplace_back(
+          std::piecewise_construct,
+          std::forward_as_tuple(std::vector<HighsDomainChange>(),
+                                std::vector<HighsInt>(), lb, estimate, 1),
+          std::forward_as_tuple(false));
   }
 
   stashedBasis = nullptr;
@@ -2446,6 +2470,7 @@ bool HighsSearch::backtrack(bool recoverBasis) {
   assert(nodestack.back().opensubtrees == 0);
   while (true) {
     while (nodestack.back().opensubtrees == 0) {
+      if (!recoverBasis && outOfTime()) return true;
       countTreeWeight = true;
       depthoffset += nodestack.back().skipDepthCount;
       if (nodestack.size() == 1) {
@@ -2840,6 +2865,10 @@ bool HighsSearch::checkLocalLimits() const {
   }
 
   return false;
+}
+
+bool HighsSearch::outOfTime() const {
+  return mipsolver.timer_.read() >= mipsolver.options_mip_->time_limit;
 }
 
 HighsSymmetries& HighsSearch::getSymmetries() const {

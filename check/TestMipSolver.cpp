@@ -17623,6 +17623,64 @@ TEST_CASE("reduced-costs-of-the-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-open-nodes-time-limit", "[highs_test_mip_solver]") {
+  // At the end of a dive every open node is propagated and goes to the queue.
+  // For a deep dive that can take minutes. After the time limit no open node is
+  // looked at, and one node stands in for all of them
+  const HighsInt num_col = 6;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(num_col, 1);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 1);
+  lp.integrality_.assign(num_col, HighsVarType::kInteger);
+  // x_0 = 1 needs x_i = 1 for all i
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_.resize(num_col + 1);
+  std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+  lp.a_matrix_.index_.assign(num_col, 0);
+  lp.a_matrix_.value_.assign(num_col, 1);
+  lp.a_matrix_.value_[0] = 1 - num_col;
+
+  for (const bool late : {false, true}) {
+    // The clock of this MIP stands at zero
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("time_limit", late ? 0.0 : kHighsInf);
+    highs.passModel(lp);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.setupDomainPropagation();
+    mipdata.getPseudoCost() = HighsPseudocost(mipsolver);
+    mipdata.rowintegral = {1};
+    mipdata.getLp().loadModel();
+    HighsMipWorker worker(mipsolver, &mipdata.getLp(), &mipdata.getDomain(),
+                          &mipdata.getCutPool(), &mipdata.getConflictPool(),
+                          &mipdata.getPseudoCost());
+    HighsSearch& search = *worker.search_ptr_;
+    search.installNode(HighsNodeQueue::OpenNode({}, {}, 2.0, 3.0, 1));
+    for (HighsInt col = 0; col < num_col; col++)
+      search.branchUpwards(col, 1, 0.5);
+    search.cutoffNode();
+    search.stashOpenNodes();
+    REQUIRE(!search.hasNode());
+    REQUIRE(search.getLocalDomain().getDomainChangeStack().empty());
+    // Of the other children, all but that of x_0 are infeasible
+    REQUIRE(worker.processedNodes.size() == 1);
+    const HighsNodeQueue::OpenNode& node = worker.processedNodes[0].first;
+    REQUIRE(node.lower_bound == 2);
+    REQUIRE(node.domchgstack.size() == (late ? 0 : 1));
+    REQUIRE((search.treeweight == 0.0) == late);
+  }
+}
+
 TEST_CASE("mip-presolve-time-limit", "[highs_test_mip_solver]") {
   // The limit is reached in presolve, so the search must not be set up, which
   // takes long for a large model
