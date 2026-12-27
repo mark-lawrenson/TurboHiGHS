@@ -493,16 +493,16 @@ void HighsCliqueTable::collectCliques(const std::vector<CliqueVar>& clique) {
 
 bool HighsCliqueTable::collectCliquesForSubsumption(
     const std::vector<CliqueVar>& clique) {
-  // With at least three members no size-two clique holds the set. One is a
-  // subset if its members in the set are its members not fixed to zero; with
-  // none fixed to zero that is both members. collectCliques meets it first
-  // at the member that comes first in the set, after the larger cliques of
-  // that member. So a member's size-two subsets that it meets first are the
+  // A size-two clique is a subset if its members in the set are its members
+  // not fixed to zero; with none fixed to zero that is both members, and it
+  // is the set itself if that has two. collectCliques meets it first at the
+  // member that comes first in the set, after the larger cliques of that
+  // member. So a member's size-two subsets that it meets first are the
   // cliques on its edges to later members, and edge lookups find them
   // without walking its cliques. Where they are two or more, their order is
   // that of the walk
   const HighsInt numVars = static_cast<HighsInt>(clique.size());
-  if (numVars < 3 || numSizeTwoZeroFixed != 0) return false;
+  if (numVars < 2 || numSizeTwoZeroFixed != 0) return false;
   if (subsetPos.size() < invertedHashList.size())
     subsetPos.resize(invertedHashList.size(), -1);
   HighsInt numSet = 0;
