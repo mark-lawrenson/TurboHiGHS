@@ -4999,6 +4999,32 @@ TEST_CASE("side-error-of-substitution-in-objective",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("rounded-value-of-substitution-in-objective",
+          "[highs_test_mip_solver]") {
+  // min y,  0.000001 x - 1.5e-12 y = 0.1,  0.000001 x + 1e-9 y <= 0.6
+  // x <= 100000,  y <= 1, and four binary columns
+  // The optimum is 0 with x = 100000. Presolve substituted y with the equation,
+  // which gave x a cost of 666667. The bound x >= 0.1 / 0.000001 is rounded to
+  // the next double above 100000, and HiGHS ended at 3e-6
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 2;
+  // a, b, c, d, x, y
+  lp.col_cost_ = {0, 0, 0, 0, 0, 1};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {1, 1, 1, 1, 100000, 1};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0.1, -kHighsInf};
+  lp.row_upper_ = {0.1, 0.6};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {4, 5, 4, 5};
+  lp.a_matrix_.value_ = {0.000001, -1.5e-12, 0.000001, 1e-9};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("implied-bound-with-side-error-before-probing",
           "[highs_test_mip_solver]") {
   // min 8 w,  -9 a + 60 w + 10 y = 23110,  -0.008 w + 9 y <= 86.848

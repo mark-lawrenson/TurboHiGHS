@@ -815,9 +815,20 @@ class HPresolve {
   // whether the rounding error of a row stays within the tolerance of the other
   // rows of column col, and in a MIP of the objective, if the row is used to
   // substitute the column there. val is the coefficient of the column in the
-  // row. sides that presolve has not changed are exact
+  // row. sides that presolve has not changed are exact, but the values of the
+  // other columns are rounded. if val is small, the objective can multiply that
+  // beyond the tolerance
   bool rowErrorFits(HighsInt row, HighsInt col, double val) const {
-    if (rowMagnitude[row] == 0.0) return true;
+    if (rowMagnitude[row] == 0.0) {
+      if (mipsolver == nullptr || model->col_cost_[col] == 0.0) return true;
+      const double rounding =
+          std::numeric_limits<double>::epsilon() *
+          std::max(sideMagnitude(row),
+                   termErrors(row).coefficients / kCoefficientError) /
+          std::abs(val);
+      return rounding <= primal_feastol ||
+             std::abs(model->col_cost_[col]) * rounding <= primal_feastol;
+    }
     const double error = sideError(row) / std::abs(val);
     if (mipsolver != nullptr && error > primal_feastol &&
         std::abs(model->col_cost_[col]) * error > primal_feastol)

@@ -3600,6 +3600,7 @@ HPresolve::Result HPresolve::singletonCol(HighsPostsolveStack& postsolve_stack,
                              kPresolveClockSingletonColDualImpliedFree, timing);
     if (isDualImpliedFree(row) && isImpliedFree(col) &&
         !isTinyInRow(row, colCoef) &&
+        rowErrorFits(row, col, colCoef) &&
         this->allow_rule_[kPresolveRuleFreeColSubstitution]) {
       if (model->integrality_[col] == HighsVarType::kInteger) {
         StatusResult impliedIntegral = isImpliedIntegral(col);
