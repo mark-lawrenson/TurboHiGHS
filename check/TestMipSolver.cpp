@@ -3569,6 +3569,44 @@ TEST_CASE("domination-small-coefficient-difference",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("root-repair-within-gap", "[highs_test_mip_solver]") {
+  // The optimum is -4558.3956. It takes x10 = x16 = 5e8: only there does the
+  // coefficient of 1.9999999996 count. The solution of the root LP misses a row
+  // of the model, and the repaired one is 0.33 worse. That is within the
+  // relative gap, so it is optimal, but the dual bound is that of the LP. It
+  // used to be the value of the repaired solution.
+  // x0, x1, x2, x4, x5, x6, x10, x11, x12, x16, x17
+  HighsLp lp;
+  lp.num_col_ = 11;
+  lp.num_row_ = 8;
+  lp.col_cost_ = {0, 0, 7, 25, 0, 5, 29, 29, -7, -29, 0};
+  lp.col_lower_ = {0, 0, 0, -179, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, 1, kHighsInf, 436, 1,        1,
+                   kHighsInf, 1, kHighsInf, 5e8, kHighsInf};
+  lp.integrality_.assign(11, HighsVarType::kContinuous);
+  for (HighsInt col : {1, 4, 5, 7})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, -535, 0,          -kHighsInf,
+                   12,         -159, -kHighsInf, -2315};
+  lp.row_upper_ = {1507, kHighsInf, kHighsInf, 0, 12, kHighsInf, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 8, 13, 19, 23, 26, 29};
+  lp.a_matrix_.index_ = {8, 10, 3, 6,  9, 2, 4, 8,  0, 1, 2, 5, 8, 1, 2,
+                         4, 6,  9, 10, 3, 6, 9, 10, 6, 8, 9, 0, 3, 7};
+  lp.a_matrix_.value_ = {
+      -113, 343,           3,    2,   -2,  22,   3,   -6, 2,   1,
+      -2,   -0.1,          0.03, 0.5, 2,   -0.1, -1,  1,  0.2, 1,
+      2,    -1.9999999996, 2,    -22, -18, 22,   0.1, 13, 17};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_dual_bound < -4558.35);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cut-scaled-with-large-side", "[highs_test_mip_solver]") {
   // min x0 - 5 x1 + 5 x2 + 600000000000508
   // -2 x0 + 7 x1 - x2 <= 900000000000769,  -5 x0 + x1 >= 600000000000523,

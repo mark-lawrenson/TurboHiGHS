@@ -3057,8 +3057,15 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
           addIncumbent(getLp().getLpSolver().getSolution().col_value,
                        getLp().getObjective(), kSolutionSourceEvaluateNode) &&
           !clearlyBetter(getLp().getObjective(), upper_bound)) {
+        // the incumbent can still be worse than the LP by up to the gap
+        const double room =
+            feastol *
+            std::max(std::fabs(upper_bound + mipsolver.model_->offset_), 1.0);
         mipsolver.modelstatus_ = HighsModelStatus::kOptimal;
-        updateLowerBound(upper_bound);
+        updateLowerBound(
+            getLp().getObjective() < upper_bound - room
+                ? std::max(getLp().getObjectiveBound(), lower_bound)
+                : upper_bound);
         pruned_treeweight = 1.0;
         num_nodes += 1;
         num_leaves += 1;
