@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <set>
 #include <tuple>
 
 #include "lp_data/HConst.h"
@@ -154,40 +153,25 @@ void HighsNodeQueue::unlink_suboptimal(int64_t node) {
 
 void HighsNodeQueue::link_domchgs(int64_t node) {
   assert(node != -1);
-  if (static_cast<int64_t>(linkIds.size()) <= node) linkIds.resize(node + 1);
-  linkIds[node] = numLinked++;
+  if (static_cast<int64_t>(isLinked.size()) <= node) isLinked.resize(node + 1);
+  isLinked[node] = true;
 
   for (const HighsDomainChange& domchg : nodes[node].domchgstack) {
-    const bool isLower = domchg.boundtype == HighsBoundType::kLower;
-    BoundNodes& boundNodes =
-        isLower ? colLowerNodes[domchg.column] : colUpperNodes[domchg.column];
-    std::vector<BoundNodes::Entry>& entries = boundNodes.entries;
-    // Make room by dropping the entries of closed nodes if they are half
-    if (entries.size() == entries.capacity() &&
-        2 * boundNodes.numNodes <= static_cast<int64_t>(entries.size()))
-      entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                   [&](const BoundNodes::Entry& entry) {
-                                     return !isOpen(entry);
-                                   }),
-                    entries.end());
-    entries.push_back({domchg.boundval, node, linkIds[node]});
-    ++boundNodes.numNodes;
-    boundNodes.tightest = isLower
-                              ? std::max(boundNodes.tightest, domchg.boundval)
-                              : std::min(boundNodes.tightest, domchg.boundval);
+    BoundNodes& nodesOfBound = boundNodes(domchg);
+    ++nodesOfBound.numNodes;
+    nodesOfBound.tightest =
+        domchg.boundtype == HighsBoundType::kLower
+            ? std::max(nodesOfBound.tightest, domchg.boundval)
+            : std::min(nodesOfBound.tightest, domchg.boundval);
   }
 }
 
 void HighsNodeQueue::unlink_domchgs(int64_t node) {
   assert(node != -1);
-  linkIds[node] = -1;
+  isLinked[node] = false;
 
-  for (const HighsDomainChange& domchg : nodes[node].domchgstack) {
-    if (domchg.boundtype == HighsBoundType::kLower)
-      --colLowerNodes[domchg.column].numNodes;
-    else
-      --colUpperNodes[domchg.column].numNodes;
-  }
+  for (const HighsDomainChange& domchg : nodes[node].domchgstack)
+    --boundNodes(domchg).numNodes;
 }
 
 double HighsNodeQueue::link(int64_t node) {
@@ -223,63 +207,152 @@ void HighsNodeQueue::setNumCol(HighsInt numCol) {
   colUpperNodes.assign(numCol, BoundNodes(kHighsInf));
 }
 
-void HighsNodeQueue::checkGlobalBounds(HighsInt col, double lb, double ub,
-                                       double feastol,
-                                       HighsCDouble& treeweight) {
+void HighsNodeQueue::pruneNodesBeyond(const HighsDomain& globaldomain,
+                                      double feastol,
+                                      HighsCDouble& treeweight) {
   // The tolerance is lost in the rounding of a large bound. A node whose bound
   // is only equal to the global one is not infeasible
-  const double maxLower = std::max(ub + feastol, std::nextafter(ub, kHighsInf));
-  const double minUpper =
-      std::min(lb - feastol, std::nextafter(lb, -kHighsInf));
-  BoundNodes& lowerNodes = colLowerNodes[col];
-  BoundNodes& upperNodes = colUpperNodes[col];
-  const bool checkLower = lowerNodes.tightest >= maxLower;
-  const bool checkUpper = upperNodes.tightest <= minUpper;
-  if (!checkLower && !checkUpper) return;
+  auto isBeyond = [&](HighsBoundType type, HighsInt col, double boundval) {
+    if (type == HighsBoundType::kLower) {
+      const double ub = globaldomain.col_upper_[col];
+      return boundval >=
+             std::max(ub + feastol, std::nextafter(ub, kHighsInf));
+    }
+    const double lb = globaldomain.col_lower_[col];
+    return boundval <= std::min(lb - feastol, std::nextafter(lb, -kHighsInf));
+  };
 
-  std::set<int64_t> delnodes;
-
-  if (checkLower) {
-    lowerNodes.tightest = -kHighsInf;
-    for (const BoundNodes::Entry& entry : lowerNodes.entries) {
-      if (!isOpen(entry)) continue;
-      if (entry.boundval >= maxLower)
-        delnodes.insert(entry.node);
-      else
-        lowerNodes.tightest = std::max(lowerNodes.tightest, entry.boundval);
+  bool anyBeyond = false;
+  for (HighsInt i = 0; i < numCol; ++i) {
+    for (const HighsBoundType type :
+         {HighsBoundType::kLower, HighsBoundType::kUpper}) {
+      BoundNodes& nodesOfBound = boundNodes(type, i);
+      nodesOfBound.check = isBeyond(type, i, nodesOfBound.tightest);
+      if (!nodesOfBound.check) continue;
+      nodesOfBound.tightest = loosestBound(type);
+      anyBeyond = true;
     }
   }
+  if (!anyBeyond) return;
 
-  if (checkUpper) {
-    upperNodes.tightest = kHighsInf;
-    for (const BoundNodes::Entry& entry : upperNodes.entries) {
-      if (!isOpen(entry)) continue;
-      if (entry.boundval <= minUpper)
-        delnodes.insert(entry.node);
+  // The nodes to prune, each with the first column that it is pruned for
+  std::vector<std::pair<HighsInt, int64_t>> delnodes;
+  for (int64_t node = 0; node != static_cast<int64_t>(nodes.size()); ++node) {
+    if (!isLinked[node]) continue;
+    HighsInt firstCol = kHighsIInf;
+    for (const HighsDomainChange& domchg : nodes[node].domchgstack) {
+      BoundNodes& nodesOfBound = boundNodes(domchg);
+      if (!nodesOfBound.check) continue;
+      if (isBeyond(domchg.boundtype, domchg.column, domchg.boundval))
+        firstCol = std::min(firstCol, domchg.column);
       else
-        upperNodes.tightest = std::min(upperNodes.tightest, entry.boundval);
+        nodesOfBound.tightest =
+            domchg.boundtype == HighsBoundType::kLower
+                ? std::max(nodesOfBound.tightest, domchg.boundval)
+                : std::min(nodesOfBound.tightest, domchg.boundval);
     }
+    if (firstCol != kHighsIInf) delnodes.emplace_back(firstCol, node);
   }
 
-  for (int64_t delnode : delnodes) {
-    if (nodes[delnode].estimate != kHighsInf)
-      treeweight += std::ldexp(1.0, 1 - nodes[delnode].depth);
-    unlink(delnode);
-  }
+  std::sort(delnodes.begin(), delnodes.end());
+  for (const std::pair<HighsInt, int64_t>& delnode : delnodes)
+    treeweight += pruneNode(delnode.second);
 }
 
-// Whether each of the numOpen open nodes has a bound that isTighter. The first
-// bound found that is not moves to the front, to be found at once next time.
-template <class F>
-bool HighsNodeQueue::allTighten(BoundNodes& boundNodes, int64_t numOpen,
-                                F&& isTighter) {
-  if (boundNodes.numNodes != numOpen) return false;
-  for (BoundNodes::Entry& entry : boundNodes.entries) {
-    if (!isOpen(entry) || isTighter(entry.boundval)) continue;
-    std::swap(entry, boundNodes.entries.front());
-    return false;
+void HighsNodeQueue::findLoosestBounds(const HighsDomain& globaldomain) {
+  auto isTighter = [&](const HighsDomainChange& domchg) {
+    return domchg.boundtype == HighsBoundType::kLower
+               ? domchg.boundval > globaldomain.col_lower_[domchg.column]
+               : domchg.boundval < globaldomain.col_upper_[domchg.column];
+  };
+  // Mostly the change that was found last time is still there, and still no
+  // tighter than the global bound
+  auto lastStillAnswers = [&](const BoundNodes& nodesOfBound,
+                              HighsBoundType type, HighsInt col) {
+    const int64_t node = nodesOfBound.loosestNode;
+    if (node >= static_cast<int64_t>(nodes.size()) || !isLinked[node])
+      return false;
+    const std::vector<HighsDomainChange>& domchgs = nodes[node].domchgstack;
+    if (nodesOfBound.loosestPos >= static_cast<HighsInt>(domchgs.size()))
+      return false;
+    const HighsDomainChange& domchg = domchgs[nodesOfBound.loosestPos];
+    return domchg.column == col && domchg.boundtype == type &&
+           !isTighter(domchg);
+  };
+
+  // The bounds to look for, each with the node at which its search starts. That
+  // is where the last answer was: the nodes before it had none, and a search
+  // from the first node would read them again
+  std::vector<std::pair<int64_t, BoundNodes*>> searches;
+  const int64_t numOpen = numNodes();
+  const int64_t numSlots = static_cast<int64_t>(nodes.size());
+  for (HighsInt i = 0; i < numCol; ++i) {
+    for (const HighsBoundType type :
+         {HighsBoundType::kLower, HighsBoundType::kUpper}) {
+      BoundNodes& nodesOfBound = boundNodes(type, i);
+      nodesOfBound.check = false;
+      if (nodesOfBound.numNodes != numOpen ||
+          lastStillAnswers(nodesOfBound, type, i))
+        continue;
+      nodesOfBound.loosest = -loosestBound(type);
+      searches.emplace_back(
+          nodesOfBound.loosestNode < numSlots ? nodesOfBound.loosestNode : 0,
+          &nodesOfBound);
+    }
   }
-  return true;
+  std::sort(searches.begin(), searches.end(),
+            [](const std::pair<int64_t, BoundNodes*>& a,
+               const std::pair<int64_t, BoundNodes*>& b) {
+              return a.first < b.first;
+            });
+
+  int64_t numChecks = 0;
+  auto readNode = [&](int64_t node) {
+    if (!isLinked[node]) return;
+    const std::vector<HighsDomainChange>& domchgs = nodes[node].domchgstack;
+    for (size_t pos = 0; pos != domchgs.size(); ++pos) {
+      const HighsDomainChange& domchg = domchgs[pos];
+      BoundNodes& nodesOfBound = boundNodes(domchg);
+      if (!nodesOfBound.check) continue;
+      const bool tighter = isTighter(domchg);
+      if (tighter && (domchg.boundtype == HighsBoundType::kLower
+                          ? domchg.boundval >= nodesOfBound.loosest
+                          : domchg.boundval <= nodesOfBound.loosest))
+        continue;
+      // If all nodes have a tighter bound, then the loosest becomes the global
+      // one, and this change answers the next time
+      nodesOfBound.loosest = domchg.boundval;
+      nodesOfBound.loosestNode = node;
+      nodesOfBound.loosestPos = static_cast<HighsInt>(pos);
+      if (tighter) continue;
+      nodesOfBound.check = false;
+      --numChecks;
+    }
+  };
+
+  auto next = searches.begin();
+  for (int64_t node = 0; node != numSlots; ++node) {
+    if (numChecks == 0) {
+      if (next == searches.end()) return;
+      node = next->first;
+    }
+    for (; next != searches.end() && next->first == node; ++next) {
+      next->second->check = true;
+      ++numChecks;
+    }
+    readNode(node);
+  }
+
+  // A bound without an answer can have one before the node where its search
+  // started
+  int64_t end = 0;
+  numChecks = 0;
+  for (const std::pair<int64_t, BoundNodes*>& search : searches) {
+    if (!search.second->check || search.first == 0) continue;
+    end = search.first;
+    ++numChecks;
+  }
+  for (int64_t node = 0; node != end && numChecks != 0; ++node) readNode(node);
 }
 
 double HighsNodeQueue::pruneInfeasibleNodes(HighsDomain& globaldomain,
@@ -295,31 +368,26 @@ double HighsNodeQueue::pruneInfeasibleNodes(HighsDomain& globaldomain,
 
     assert(numCol == (HighsInt)globaldomain.col_lower_.size());
 
-    for (HighsInt i = 0; i < numCol; ++i) {
-      checkGlobalBounds(i, globaldomain.col_lower_[i],
-                        globaldomain.col_upper_[i], feastol, treeweight);
-    }
+    pruneNodesBeyond(globaldomain, feastol, treeweight);
 
-    const int64_t numopennodes = numNodes();
-    if (numopennodes == 0) break;
+    if (numNodes() == 0) break;
 
+    findLoosestBounds(globaldomain);
+    // A change can fix other columns through their cliques, so that what was
+    // found for them is no longer tighter
     for (HighsInt i = 0; i < numCol; ++i) {
-      double globallb = kHighsInf;
-      if (allTighten(colLowerNodes[i], numopennodes, [&](double boundval) {
-            globallb = std::min(globallb, boundval);
-            return boundval > globaldomain.col_lower_[i];
-          })) {
-        globaldomain.changeBound(HighsBoundType::kLower, i, globallb,
+      if (colLowerNodes[i].check &&
+          colLowerNodes[i].loosest > globaldomain.col_lower_[i]) {
+        globaldomain.changeBound(HighsBoundType::kLower, i,
+                                 colLowerNodes[i].loosest,
                                  HighsDomain::Reason::unspecified());
         if (globaldomain.infeasible()) break;
       }
 
-      double globalub = -kHighsInf;
-      if (allTighten(colUpperNodes[i], numopennodes, [&](double boundval) {
-            globalub = std::max(globalub, boundval);
-            return boundval < globaldomain.col_upper_[i];
-          })) {
-        globaldomain.changeBound(HighsBoundType::kUpper, i, globalub,
+      if (colUpperNodes[i].check &&
+          colUpperNodes[i].loosest < globaldomain.col_upper_[i]) {
+        globaldomain.changeBound(HighsBoundType::kUpper, i,
+                                 colUpperNodes[i].loosest,
                                  HighsDomain::Reason::unspecified());
         if (globaldomain.infeasible()) break;
       }
@@ -468,8 +536,7 @@ void HighsNodeQueue::clear() {
     (*this).nodes = std::move(nodequeue.nodes);
     (*this).colLowerNodes = std::move(nodequeue.colLowerNodes);
     (*this).colUpperNodes = std::move(nodequeue.colUpperNodes);
-    (*this).linkIds = std::move(nodequeue.linkIds);
-    (*this).numLinked = nodequeue.numLinked;
+    (*this).isLinked = std::move(nodequeue.isLinked);
     (*this).freeslots = std::move(nodequeue.freeslots);
     (*this).lowerRoot = nodequeue.lowerRoot;
     (*this).lowerMin = nodequeue.lowerMin;
