@@ -129,7 +129,9 @@ class HighsNodeLp {
   int nnb = 0;
   double offset = 0, cutoff = INF, z = 0, dtol = 1e-7;
   bool perturbed = false;
-  std::function<bool()> outOfTime;  // asked at every INVERT: a solve then fails
+  // asked at every INVERT, and before every few of the weights that a start
+  // computes. The solve or the start then fails
+  std::function<bool()> outOfTime;
   // read at every pivot: a solve ends with kStopped, and restore() can follow
   const std::atomic<bool>* stop = nullptr;
   // basis by position
@@ -2471,8 +2473,9 @@ class HighsNodeLp {
     for (const WeightRow& r : todo) todo2[count[r.place[by]]++] = r;
     todo.swap(todo2);
   }
-  // squared row norms of B^{-1} right after a refactorisation
-  void freshWeights() {
+  // squared row norms of B^{-1} right after a refactorisation. In a large LP
+  // they take seconds, so this returns false once the time is up
+  bool freshWeights() {
     // Rows that end in the same pivot of U have the way through L in common.
     // Among them, those from the same part of U are next to each other
     last.resize(CAP);
@@ -2530,13 +2533,16 @@ class HighsNodeLp {
     fillL = ls;
     terms.resize(urs[k0] + lrs[k0] + 1);
     stops.resize(2 * k0 + 1);
-    for (size_t k = 0; k < todo.size(); k += kGroup)
+    for (size_t k = 0; k < todo.size(); k += kGroup) {
+      if (outOfTime && outOfTime()) return false;
       weightGroup(&todo[k], (int)std::min<size_t>(kGroup, todo.size() - k));
+    }
     // slack rows with one basic column need no solve
     for (const WeightRow& r : ones) {
       const Term& e = rhs[r.begin];
       w[r.p] = 1 + e.v * e.v * w[e.at];
     }
+    return true;
   }
 
   // ---------------------------------------------------------------- starts
@@ -2585,8 +2591,7 @@ class HighsNodeLp {
       if (pos[j] == Z) x[j] = side(j);
     for (int j = 0; j < n; j++) setActive(j);
     computePrimal();
-    freshWeights();
-    const int status = solve(itlim);
+    const int status = freshWeights() ? solve(itlim) : (int)kFail;
 
     lo = lower;
     up = upper;
@@ -2603,6 +2608,7 @@ class HighsNodeLp {
   // activity
   bool cold(const uint8_t* stat, const double* cl, const double* cu,
             int itlim = 100000) {
+    if (outOfTime && outOfTime()) return false;
     keep();
     for (int j = 0; j < n; j++) {
       // bits, since a zero can change its sign
@@ -2655,9 +2661,7 @@ class HighsNodeLp {
     for (int j = 0; j < n; j++) setActive(j);
     computePrimal();
 
-    if (!wrongSigns) freshWeights();
-
-    return true;
+    return wrongSigns || freshWeights();
   }
   void hot(int nc, const int* idx, const double* nl, const double* nu) {
     bf.nz = 0;

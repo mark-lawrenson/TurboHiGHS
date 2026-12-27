@@ -14726,6 +14726,52 @@ TEST_CASE("node-lp-kernel-time-limit", "[highs_test_mip_solver]") {
   REQUIRE(num_long > 10);
 }
 
+TEST_CASE("node-lp-kernel-start-time-limit", "[highs_test_mip_solver]") {
+  // A start computes a weight for each row, which can take the node LP kernel
+  // seconds in a large LP. It used to go on to the last one after the time was
+  // up. If the basis has dual values of the wrong sign, a phase 1 follows
+  std::mt19937_64 random(1);
+  int num_among = 0;
+  int num_wrong = 0;
+  for (int trial = 0; trial < 20; trial++) {
+    const CoveringLp lp(random);
+    const std::vector<double> upper(lp.num_col, kHighsInf);
+    nodelp::HighsNodeLp kernel;
+    REQUIRE(lp.load(kernel, lp.cost, upper, lp.slack_basis));
+    REQUIRE(kernel.solve() == nodelp::kOpt);
+    std::vector<uint8_t> basis(lp.num_col + lp.num_row);
+    kernel.status(basis.data());
+    std::vector<double> other;
+    for (int j = 0; j < lp.num_col; j++)
+      other.push_back(1 + static_cast<int>(random() % 20));
+
+    for (const std::vector<double>& cost : {lp.cost, other}) {
+      nodelp::HighsNodeLp start;
+      REQUIRE(lp.load(start, cost, upper, basis));
+      num_wrong += start.its > 0;
+      // The time is up before the start, before the first weights, or before
+      // some of the others
+      for (int num_left = 0; num_left < 3; num_left++) {
+        nodelp::HighsNodeLp late;
+        int num_asked = 0;
+        late.outOfTime = [&]() { return num_asked++ >= num_left; };
+        const bool started = lp.load(late, cost, upper, basis);
+        REQUIRE(started == (num_asked <= num_left));
+        if (num_left < 2) REQUIRE(!started);
+        if (started) continue;
+        REQUIRE(num_asked == num_left + 1);
+        num_among += num_left == 2 && late.its == 0;
+        // Nothing of it stays
+        late.outOfTime = nullptr;
+        REQUIRE(lp.load(late, cost, upper, basis));
+        REQUIRE(late.solve() == nodelp::kOpt);
+      }
+    }
+  }
+  REQUIRE(num_among > 10);
+  REQUIRE(num_wrong > 10);
+}
+
 TEST_CASE("node-lp-fixed-start-same-bits", "[highs_test_mip_solver]") {
   // A trial of strong branching starts from a snapshot alone. So it ends with
   // the same bits, and is counted as the same work, whatever the kernel has
