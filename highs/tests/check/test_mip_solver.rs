@@ -3212,7 +3212,8 @@ fn conflict_pool_sync_empty_conflict() {
     worker_pool.add_conflict_from_other_pool(&[]);
     assert!(worker_pool.get_num_conflicts() == 2);
 
-    worker_pool.sync_conflict_pool(&mut global_pool);
+    worker_pool.copy_conflicts_to(&mut global_pool);
+    worker_pool.clear();
     assert!(worker_pool.get_num_conflicts() == 0);
     assert!(global_pool.get_num_conflicts() == 2);
 

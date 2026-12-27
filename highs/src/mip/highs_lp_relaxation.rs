@@ -208,11 +208,14 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
     global.insert_cut(&lp, &debug, None, &mut [0], &mut [1.], 1., false, false, false);
     local.insert_cut(&lp, &debug, Some(&global), &mut [1], &mut [1.], 2., false, false, false);
     let mut cuts = HighsCutSet::default();
-    local.separate(&[3., 3.], &domain, &mut cuts, 1e-6);
-    global.separate_global(&[3., 3.], &domain, &mut cuts, 1e-6, &local);
+    let mut candidates = Vec::new();
+    let worker_lp = HighsLpRelaxation::new(solver.options());
+    global.find_candidates(&[3., 3.], &domain, 1e-6, &worker_lp, &mut candidates);
+    local.separate(&[3., 3.], &domain, &mut cuts, 1e-6, Some(&global), candidates);
+    // the global cut is violated by 2 and comes before the local one, by 1
     assert_eq!(cuts.cutindices, [0, 0]);
-    assert_eq!(cuts.cutpools, [2, 0]);
-    assert_eq!(cuts.upper_, [2., 1.]);
+    assert_eq!(cuts.cutpools, [0, 2]);
+    assert_eq!(cuts.upper_, [1., 2.]);
     assert_eq!(global.best_observed_score, 0.);
     assert_eq!(global.ages_, [5]);
     let search = ParallelSearch {
@@ -1174,6 +1177,53 @@ impl HighsLpRelaxation {
 
     pub fn num_nonzeros(&self) -> HighsInt {
         self.lpsolver.get_num_nz()
+    }
+
+    /// Ids for `n` LP rows, unique in the process. The first one is returned.
+    pub fn take_row_ids(n: u64) -> u64 {
+        static NEXT_LP_ROW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT_LP_ROW_ID.fetch_add(n, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Marks the cuts of a pool that are rows of this LP
+    pub fn mark_cuts(&self, cutpoolindex: HighsInt, in_lp: &mut [u8]) {
+        for row in &self.lprows {
+            if row.origin == kCutPool && row.cutpoolindex == cutpoolindex {
+                in_lp[row.index as usize] = 1;
+            }
+        }
+    }
+
+    pub fn is_model_row(&self, row: HighsInt) -> bool {
+        self.lprows[row as usize].origin == kModel
+    }
+
+    // The sides that go with get_row(). PORT-LATER: C++ rowLower and rowUpper
+    // are these, since an LP row can have wider sides than its model row
+    pub(super) fn mip_row_lower(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
+        if row < ms.num_row() { ms.model().row_lower_[row as usize] } else { self.row_lower(row) }
+    }
+
+    pub(super) fn mip_row_upper(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
+        if row < ms.num_row() { ms.model().row_upper_[row as usize] } else { self.row_upper(row) }
+    }
+
+    // PORT-LATER: the node LP kernel (HighsNodeLpHook.h). Without it no node LP
+    // has an inverse, and the four functions below are never called
+    pub fn has_node_lp_inverse(&self) -> bool {
+        false
+    }
+    pub fn node_lp_basic_variables(&self) -> &[HighsInt] {
+        unreachable!("no node LP kernel")
+    }
+    pub fn node_lp_edge_weights(&self) -> &[f64] {
+        unreachable!("no node LP kernel")
+    }
+    pub fn start_node_lp_inverse_rows(&mut self, _vars: &[HighsInt]) {
+        unreachable!("no node LP kernel")
+    }
+    pub fn next_node_lp_inverse_row(&mut self, _row_ep: &mut HVector) {
+        unreachable!("no node LP kernel")
     }
 
     pub fn add_cuts(&mut self, cutset: &mut HighsCutSet) {

@@ -2455,6 +2455,7 @@ impl HighsDomain {
 
         let mut frontier = std::mem::take(&mut conflict_set.reconvergence_frontier);
         conflict_set.resolve_depth(&mut frontier, depth, 0, pseudocost, 0, false);
+        // PORT-LATER: C++ HighsDomain uses whether the pool took the conflict
         conflictPool.add_reconvergence_cut(self, &frontier, domchg);
     }
 
@@ -3205,30 +3206,34 @@ impl CutActivity {
     /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. A lower
     /// bound moves the activity of the positive entries and the threshold of
     /// the negative ones; an upper bound the other way round.
-    fn update_activity(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
-        let m = &pool.matrix;
-        let c = col as usize;
-        // (head, next) of the entries whose threshold moves and of those whose
-        // activity moves
-        let (thr_head, thr_next, act_head, act_next) = if lower {
-            (m.ahead_neg_[c], &m.anext_neg_, m.ahead_pos_[c], &m.anext_pos_)
+    fn update_activity(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, oldbound: f64, newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
+        if lower {
+            self.update_activity_side::<true>(dom, pool, col, oldbound, newbound, undo)
         } else {
-            (m.ahead_pos_[c], &m.anext_pos_, m.ahead_neg_[c], &m.anext_neg_)
-        };
+            self.update_activity_side::<false>(dom, pool, col, oldbound, newbound, undo)
+        }
+    }
+
+    // PORT-LATER: updateActivity of C++ 4ccd2d4f4, which computes the step once
+    fn update_activity_side<const LOWER: bool>(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, mut oldbound: f64, mut newbound: f64, undo: bool) -> Option<HighsInt> {
+        let m = &pool.matrix;
+        let lower = LOWER;
         let inf = if lower { -kHighsInf } else { kHighsInf };
 
         if !undo && (if lower { newbound < oldbound } else { newbound > oldbound }) {
-            let mut iter = thr_head;
-            while iter != -1 {
-                let iu = iter as usize;
-                let row = m.ar_rowindex_[iu] as usize;
-                let val = m.ar_value_[iu];
+            let thresholds = &mut self.capacity_threshold_;
+            let threshold_change = |row: HighsInt, val: f64| {
                 if lower {
-                    dom.update_threshold_lb_change(col, newbound, val, &mut self.capacity_threshold_[row]);
+                    dom.update_threshold_lb_change(col, newbound, val, &mut thresholds[row as usize]);
                 } else {
-                    dom.update_threshold_ub_change(col, newbound, val, &mut self.capacity_threshold_[row]);
+                    dom.update_threshold_ub_change(col, newbound, val, &mut thresholds[row as usize]);
                 }
-                iter = thr_next[iu];
+                true
+            };
+            if lower {
+                m.for_each_column_entry::<false, _>(col, threshold_change);
+            } else {
+                m.for_each_column_entry::<true, _>(col, threshold_change);
             }
         }
 
@@ -3238,12 +3243,8 @@ impl CutActivity {
 
         let mut failed = None;
         if !undo {
-            let mut iter = act_head;
-            while iter != -1 {
-                let iu = iter as usize;
-                let row = m.ar_rowindex_[iu];
+            m.for_each_column_entry::<LOWER, _>(col, |row, val| {
                 let r = row as usize;
-                let val = m.ar_value_[iu];
                 debug_assert!((val > 0.0) == lower);
                 let deltamin = compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
                 self.activitycuts_[r] += deltamin;
@@ -3254,34 +3255,26 @@ impl CutActivity {
                     } else {
                         dom.update_threshold_ub_change(col, newbound, val, &mut self.capacity_threshold_[r]);
                     }
-                    iter = act_next[iu];
-                    continue;
+                    return true;
                 }
 
                 if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - pool.rhs[r] > dom.feastol() {
                     failed = Some(row);
-                    break;
+                    return false;
                 }
 
                 self.mark_propagate_cut(row, pool.rhs[r]);
-                iter = act_next[iu];
-            }
+                true
+            });
         }
 
         if undo || failed.is_some() {
             std::mem::swap(&mut oldbound, &mut newbound);
-            let mut iter = act_head;
-            while iter != -1 {
-                let iu = iter as usize;
-                let row = m.ar_rowindex_[iu];
+            m.for_each_column_entry::<LOWER, _>(col, |row, val| {
                 let r = row as usize;
-                let val = m.ar_value_[iu];
                 self.activitycuts_[r] += compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
-                if failed == Some(row) {
-                    break;
-                }
-                iter = act_next[iu];
-            }
+                failed != Some(row)
+            });
         }
         failed
     }

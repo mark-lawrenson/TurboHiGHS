@@ -776,6 +776,7 @@ impl<'a> HPresolve<'a> {
                 options.mip_pool_soft_limit,
                 0,
             );
+            data.cutpools[0].warm_install = options.mip_warm_install;
             *data.conflictpools[0] =
                 HighsConflictPool::new(5 * options.mip_pool_age_limit, options.mip_pool_soft_limit);
             data.debug_solution.shrink(&cols);

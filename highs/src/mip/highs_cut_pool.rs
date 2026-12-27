@@ -1,24 +1,27 @@
 //! Port of `mip/HighsCutPool.h` and `mip/HighsCutPool.cpp`.
 #![forbid(unsafe_code)]
 use crate::ext::pdqsort::pdqsort::{pdqsort_branchless_by, pdqsort_by};
-use crate::lp_data::h_const::kHighsInf;
+use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_debug_sol::HighsDebugSol;
 use crate::util::highs_c_double::HighsCDouble;
-use crate::util::highs_hash::HighsHashHelpers;
+use crate::util::highs_hash::{HighsHashHelpers, HighsHashTable};
+use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_domain::{HighsDomain, Registrations};
 use crate::mip::highs_dynamic_row_matrix::HighsDynamicRowMatrix;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::util::highs_int::HighsInt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI16, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 // The LP borrows slices directly from the pool. Domains share a separate
 // column index, updated in the same order, without borrowing the LP's rows.
 pub(super) struct CutRows {
     pub matrix: HighsDynamicRowMatrix,
     pub rhs: Vec<f64>,
+    /// `cutIsConflict`, for propagation and the explanation of a bound change
+    pub is_conflict: Vec<u8>,
     pub resets: Mutex<Vec<(HighsInt, bool)>>,
 }
 
@@ -68,6 +71,82 @@ impl HighsCutSet {
     }
 }
 
+/// A cut copied out of its pool, which can outlive it there
+#[derive(Clone, Debug, Default)]
+pub struct HighsCutCopy {
+    pub index: Vec<HighsInt>,
+    pub value: Vec<f64>,
+    pub rhs: f64,
+    pub integral: bool,
+    pub conflict: bool,
+}
+
+/// A violated cut, for the choice among the cuts of several pools
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HighsCutCandidate {
+    pub score: f64,
+    pub pool: HighsInt,
+    pub cut: HighsInt,
+}
+
+/// The cuts that separate() has chosen, by column. Most of them share no column
+/// with a candidate, and going through its columns finds those that do
+struct ChosenCuts {
+    /// For each column, the numbers of the chosen cuts and their coefficients
+    entries: Vec<Vec<(HighsInt, f64)>>,
+    normalization: Vec<f64>,
+    /// Zero for all cuts between two calls of any_parallel()
+    product: Vec<f64>,
+    met: Vec<HighsInt>,
+}
+
+impl ChosenCuts {
+    fn new(num_col: HighsInt) -> Self {
+        ChosenCuts { entries: vec![Vec::new(); num_col as usize], normalization: Vec::new(), product: Vec::new(), met: Vec::new() }
+    }
+
+    fn add(&mut self, pool: &HighsCutPool, cut: HighsInt) {
+        let (index, value) = pool.get_cut(cut);
+        let number = self.product.len() as HighsInt;
+        for (&col, &val) in index.iter().zip(value) {
+            self.entries[col as usize].push((number, val));
+        }
+        self.normalization.push(pool.get_row_normalization(cut));
+        self.product.push(0.0);
+    }
+
+    /// The number of entries that the chosen cuts have in the columns of a cut
+    fn num_shared(&self, pool: &HighsCutPool, cut: HighsInt) -> i64 {
+        pool.get_cut(cut).0.iter().map(|&col| self.entries[col as usize].len() as i64).sum()
+    }
+
+    /// Whether get_parallelism() of a chosen cut and this one is above the
+    /// limit. The products are summed up in the same order as there
+    fn any_parallel(&mut self, pool: &HighsCutPool, cut: HighsInt, limit: f64) -> bool {
+        let (index, value) = pool.get_cut(cut);
+        for (&col, &val) in index.iter().zip(value) {
+            for &(number, coef) in &self.entries[col as usize] {
+                let product = &mut self.product[number as usize];
+                if *product == 0.0 {
+                    self.met.push(number);
+                }
+                *product += coef * val;
+            }
+        }
+        let normalization = pool.get_row_normalization(cut);
+        let mut parallel = false;
+        for &number in &self.met {
+            let n = number as usize;
+            if self.product[n] * self.normalization[n] * normalization > limit {
+                parallel = true;
+            }
+            self.product[n] = 0.0;
+        }
+        self.met.clear();
+        parallel
+    }
+}
+
 pub struct HighsCutPool {
     pub matrix_: HighsDynamicRowMatrix,
     pub rhs_: Vec<f64>,
@@ -81,13 +160,36 @@ pub struct HighsCutPool {
     pub rownormalization_: Vec<f64>,
     pub maxabscoef_: Vec<f64>,
     pub rowintegral: Vec<u8>,
+    /// Was the cut derived from a conflict?
+    pub is_conflict_: Vec<u8>,
+    /// Id of the cut in a slot, from `HighsLpRelaxation::take_row_ids`: an LP
+    /// row added from the slot carries it, and a reused slot gets a new one
+    pub ids_: Vec<u64>,
+    /// The copy that `copy_cut` has given out of the cut in a slot
+    copies_: Vec<OnceLock<Arc<HighsCutCopy>>>,
+    /// `options.mip_warm_install`, set for the global pool alone. Only with it
+    /// are slot_of_id_ and aliases_ filled (`mapIds` in the C++)
+    pub warm_install: bool,
+    /// The slot holding the cut of an id, which is the slot's own id or that of
+    /// a worker pool's cut synced into it, with the slot's id when the entry was
+    /// made to detect reuse
+    slot_of_id_: HighsHashTable<u64, (HighsInt, u64)>,
+    aliases_: Vec<Vec<u64>>,
     /// `std::unordered_multimap<uint64_t, HighsInt>`. Only looked up by key
     /// (`equal_range`) and erased by (key, cut), so its iteration order never
-    /// reaches the result; each key keeps its cuts in insertion order.
+    /// reaches the result; each key keeps its cuts in the order in
+    /// which libstdc++ visits them: the last inserted first.
     pub hash_to_cut_map: HashMap<u64, Vec<HighsInt>>,
     pub(super) propagation_domains: Arc<Registrations<CutEvent>>,
     pub(super) rows: Arc<RwLock<CutRows>>,
+    /// The linked rows in the order in which they lose propagation: the oldest
+    /// first, and of equal age the higher slot. A row's key is the time at which
+    /// its age was 0, so that aging every row moves none of them.
     pub prop_rows: BTreeSet<(HighsInt, HighsInt)>,
+    /// passes that aged the pool
+    age_clock_: HighsInt,
+    /// key of the cut in hash_to_cut_map
+    hash_: Vec<u64>,
 
     pub best_observed_score: f64,
     pub min_score_factor: f64,
@@ -100,6 +202,9 @@ pub struct HighsCutPool {
     pub num_prop_rows: HighsInt,
     pub age_distribution: Vec<HighsInt>,
     pub sort_buffer: Vec<(HighsInt, f64)>,
+
+    /// the cuts that this sync has added
+    synced_cuts_: Vec<HighsInt>,
 
     pub index_: HighsInt,
 }
@@ -116,14 +221,23 @@ impl HighsCutPool {
             rownormalization_: Vec::new(),
             maxabscoef_: Vec::new(),
             rowintegral: Vec::new(),
+            is_conflict_: Vec::new(),
+            ids_: Vec::new(),
+            copies_: Vec::new(),
+            warm_install: false,
+            slot_of_id_: HighsHashTable::default(),
+            aliases_: Vec::new(),
             hash_to_cut_map: HashMap::new(),
             propagation_domains: Registrations::new(),
             rows: Arc::new(RwLock::new(CutRows {
                 matrix: HighsDynamicRowMatrix::new(ncols),
                 rhs: Vec::new(),
+                is_conflict: Vec::new(),
                 resets: Mutex::default(),
             })),
             prop_rows: BTreeSet::new(),
+            age_clock_: 0,
+            hash_: Vec::new(),
             best_observed_score: 0.0,
             min_score_factor: 0.9,
             min_density_lim: 0.1 * ncols as f64,
@@ -134,6 +248,7 @@ impl HighsCutPool {
             num_prop_rows: 0,
             age_distribution: vec![0; agelim.max(1) as usize + 1],
             sort_buffer: Vec::new(),
+            synced_cuts_: Vec::new(),
             index_: index,
         }
     }
@@ -146,10 +261,66 @@ impl HighsCutPool {
         &self.rhs_
     }
 
-    pub fn is_duplicate(&self, hash: u64, norm: f64, Rindex: &[HighsInt], Rvalue: &[f64], _rhs: f64) -> bool {
-        let Some(range) = self.hash_to_cut_map.get(&hash) else {
-            return false;
-        };
+    pub fn get_cut_id(&self, cut: HighsInt) -> u64 {
+        self.ids_[cut as usize]
+    }
+
+    /// Whether the slot holds the cut with this id
+    pub fn holds_cut(&self, cut: HighsInt, id: u64) -> bool {
+        (cut as usize) < self.ids_.len() && self.ids_[cut as usize] == id && self.rhs_[cut as usize] != kHighsInf
+    }
+
+    /// With mip_warm_install, in the global pool: the slot holding the cut with
+    /// this id, its own or a worker pool's synced into it, or -1
+    pub fn find_cut(&self, id: u64) -> HighsInt {
+        match self.slot_of_id_.find(&id) {
+            Some(&(cut, slot_id)) if self.holds_cut(cut, slot_id) => cut,
+            _ => -1,
+        }
+    }
+
+    /// Rows in an LP, of age -1, come last
+    fn prop_key(&self, cut: HighsInt, age: HighsInt) -> (HighsInt, HighsInt) {
+        (if age < 0 { kHighsIInf } else { self.age_clock_ - age }, -cut)
+    }
+
+    fn move_prop_row(&mut self, cut: HighsInt, old_age: HighsInt, new_age: HighsInt) {
+        if !self.matrix_.columns_linked(cut) {
+            return;
+        }
+        let (old, new) = (self.prop_key(cut, old_age), self.prop_key(cut, new_age));
+        self.prop_rows.remove(&old);
+        self.prop_rows.insert(new);
+    }
+
+    fn age(&self, cut: HighsInt) -> HighsInt {
+        self.ages_[cut as usize] as HighsInt
+    }
+
+    /// Book a cut added to an LP outside separate(). Workers book the cuts of
+    /// the shared pool with [`Self::share_lp_cut`] instead.
+    pub fn cut_added_to_lp(&mut self, cut: HighsInt) {
+        self.apply_age_resets();
+        self.share_lp_cut(cut);
+        let age = self.age(cut);
+        if age < 0 {
+            return;
+        }
+        self.age_distribution[age as usize] -= 1;
+        self.num_lp_cuts += 1;
+        self.move_prop_row(cut, age, -1);
+        self.ages_[cut as usize] = -1;
+    }
+
+    /// `cutAddedToLp(cut, thread_safe = true)`: the cut gets its age at the
+    /// next sync.
+    pub(super) fn share_lp_cut(&self, cut: HighsInt) {
+        self.num_lps_[cut as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `isDuplicate`: the slot of the cut that this one is parallel to.
+    pub fn find_duplicate(&self, hash: u64, norm: f64, Rindex: &[HighsInt], Rvalue: &[f64]) -> Option<HighsInt> {
+        let range = self.hash_to_cut_map.get(&hash)?;
         let arvalue = self.matrix_.get_ar_value();
         let arindex = self.matrix_.get_ar_index();
         let rlen = Rindex.len();
@@ -166,11 +337,11 @@ impl HighsCutPool {
                 }
                 let parallelism = dotprod * self.rownormalization_[rowindex as usize] * norm;
                 if parallelism >= 1.0 - 1e-6 {
-                    return true;
+                    return Some(rowindex);
                 }
             }
         }
-        false
+        None
     }
 
     // Propagation only borrows the pool. Apply serial requests before the
@@ -190,10 +361,7 @@ impl HighsCutPool {
                 self.age_reset_while_locked_[c].store(1, Ordering::Relaxed);
                 return;
             }
-            if self.matrix_.columns_linked(cut) {
-                self.prop_rows.remove(&(self.ages_[c] as HighsInt, cut));
-                self.prop_rows.insert((0, cut));
-            }
+            self.move_prop_row(cut, self.age(cut), 0);
             self.age_distribution[self.ages_[c] as usize] -= 1;
             self.age_distribution[0] += 1;
             self.ages_[c] = 0;
@@ -203,9 +371,7 @@ impl HighsCutPool {
 
     /// `getParallelism(row1, row2)`.
     pub fn get_parallelism(&self, row1: HighsInt, row2: HighsInt) -> f64 {
-        let (i1, v1) = self.get_cut(row1);
-        let (i2, v2) = self.get_cut(row2);
-        sparse_dot(i1, v1, i2, v2) * self.rownormalization_[row1 as usize] * self.rownormalization_[row2 as usize]
+        self.get_parallelism_pool(row1, row2, self)
     }
 
     /// `getParallelism(row1, row2, pool2)`.
@@ -233,19 +399,13 @@ impl HighsCutPool {
             if num_lps > 0 && self.ages_[iu] >= 0 {
                 // Cut has been added to the LP, but age changes haven't been made
                 self.age_distribution[self.ages_[iu] as usize] -= 1;
-                if self.matrix_.columns_linked(i) {
-                    self.prop_rows.remove(&(self.ages_[iu] as HighsInt, i));
-                    self.prop_rows.insert((-1, i));
-                }
+                self.move_prop_row(i, self.age(i), -1);
                 self.ages_[iu] = -1;
                 self.num_lp_cuts += 1;
                 self.age_reset_while_locked_[iu].store(0, Ordering::Relaxed);
             } else if num_lps == 0 && self.ages_[iu] == -1 && self.rhs_[iu] != kHighsInf {
                 // Cut was removed from the LP, but age changes haven't been made
-                if self.matrix_.columns_linked(i) {
-                    self.prop_rows.remove(&(self.ages_[iu] as HighsInt, i));
-                    self.prop_rows.insert((1, i));
-                }
+                self.move_prop_row(i, -1, 0); // of age 1 once the clock steps below
                 self.ages_[iu] = 1;
                 self.num_lp_cuts -= 1;
                 self.age_distribution[1] += 1;
@@ -259,30 +419,27 @@ impl HighsCutPool {
                 continue;
             }
 
-            let is_propagated = self.matrix_.columns_linked(i);
-            if is_propagated {
-                self.prop_rows.remove(&(self.ages_[iu] as HighsInt, i));
-            }
             self.age_distribution[self.ages_[iu] as usize] -= 1;
             self.ages_[iu] += 1;
 
             if self.ages_[iu] as HighsInt > agelim {
                 self.notify_cut_deleted(i, false);
-                if is_propagated {
+                if self.matrix_.columns_linked(i) {
+                    let key = self.prop_key(i, self.age(i) - 1);
+                    self.prop_rows.remove(&key);
                     self.num_prop_rows -= 1;
                     self.num_prop_nzs -= self.get_row_length(i);
                 }
+                debug_assert!(num_lps == 0);
                 self.matrix_.remove_row(i);
                 self.ages_[iu] = -1;
                 self.rhs_[iu] = kHighsInf;
                 self.has_synced_[iu] = 0;
             } else {
-                if is_propagated {
-                    self.prop_rows.insert((self.ages_[iu] as HighsInt, i));
-                }
                 self.age_distribution[self.ages_[iu] as usize] += 1;
             }
         }
+        self.age_clock_ += 1;
 
         debug_assert!(self.prop_rows.len() as HighsInt == self.num_prop_rows);
     }
@@ -298,10 +455,7 @@ impl HighsCutPool {
             return;
         }
         self.apply_age_resets();
-        if self.matrix_.columns_linked(cut) {
-            self.prop_rows.remove(&(self.ages_[c] as HighsInt, cut));
-            self.prop_rows.insert((1, cut));
-        }
+        self.move_prop_row(cut, self.age(cut), 1);
         self.ages_[c] = 1;
         self.num_lp_cuts -= 1;
         self.age_distribution[1] += 1;
@@ -345,30 +499,42 @@ impl HighsCutPool {
         Some(viol / (num_active_nzs as f64 * f64::from(rownorm).sqrt()))
     }
 
-    /// Workers share the global rows and thresholds. Only LP counts are atomic.
-    pub(super) fn separate_global(
-        &self, sol: &[f64], domprop: &HighsDomain, cutset: &mut HighsCutSet, feastol: f64, worker_pool: &HighsCutPool,
+    /// `separate` for a pool that other workers read at the same time, with the
+    /// LP that the cuts are for: the pool is left as it is, only the cuts in that
+    /// LP are skipped, and the violated cuts are added to the candidates.
+    pub(super) fn find_candidates(
+        &self, sol: &[f64], domprop: &HighsDomain, feastol: f64, worker_lp: &HighsLpRelaxation, candidates: &mut Vec<HighsCutCandidate>,
     ) {
-        let mut cuts = Vec::new();
-        for i in 0..self.matrix_.get_num_rows() {
-            if self.ages_[i as usize] >= 0 && let Some(score) = self.score(i, sol, domprop, feastol) {
-                cuts.push((score, i));
+        let nrows = self.matrix_.get_num_rows();
+        let mut in_worker_lp = vec![0u8; nrows as usize];
+        worker_lp.mark_cuts(self.index_, &mut in_worker_lp);
+        for i in 0..nrows {
+            // An age of -1 only says that the cut was in some LP at the last
+            // sync, so the rows of this worker's LP are asked instead
+            if in_worker_lp[i as usize] != 0 || self.rhs_[i as usize] == kHighsInf {
+                continue;
+            }
+            if let Some(score) = self.score(i, sol, domprop, feastol) {
+                candidates.push(HighsCutCandidate { score, pool: self.index_, cut: i });
             }
         }
-        self.select_cuts(cuts, cutset, Some(worker_pool));
     }
 
+    /// Ages the pool, adds its violated cuts to the candidates and chooses the
+    /// cuts for the LP among all of them. `candidates` holds those that
+    /// [`Self::find_candidates`] found in the pool `global`, which the workers
+    /// share, and is `Vec::new()` with one worker.
     pub fn separate(
         &mut self,
         sol: &[f64],
         domprop: &HighsDomain,
         cutset: &mut HighsCutSet,
         feastol: f64,
+        global: Option<&HighsCutPool>,
+        mut candidates: Vec<HighsCutCandidate>,
     ) {
         self.apply_age_resets();
         let nrows = self.matrix_.get_num_rows();
-
-        let mut efficacious_cuts: Vec<(f64, HighsInt)> = Vec::new();
 
         let mut agelim = self.agelim_;
         let mut num_cuts = self.get_num_cuts() - self.num_lp_cuts;
@@ -376,36 +542,33 @@ impl HighsCutPool {
             num_cuts -= self.age_distribution[agelim as usize];
             agelim -= 1;
         }
+        self.age_clock_ += 1;
 
         for i in 0..nrows {
             let iu = i as usize;
-            // cuts with an age of -1 are already in the LP and are therefore skipped
+            // cuts that are already in the LP, with an age of -1, are skipped
             if self.ages_[iu] < 0 {
                 continue;
             }
 
             // if the cut is not violated more than feasibility tolerance
             // we skip it and increase its age, otherwise we reset its age
-            let is_propagated = self.matrix_.columns_linked(i);
             self.age_distribution[self.ages_[iu] as usize] -= 1;
-            if is_propagated {
-                self.prop_rows.remove(&(self.ages_[iu] as HighsInt, i));
-            }
             let Some(score) = self.score(i, sol, domprop, feastol) else {
                 self.ages_[iu] += 1;
-                if self.ages_[iu] as HighsInt >= agelim {
-                    let h = {
-                        let (indices, values) = self.get_cut(i);
-                        compute_cut_hash(indices, values, self.maxabscoef_[iu])
-                    };
+                if self.age(i) >= agelim {
+                    let h = self.hash_[iu];
 
                     self.notify_cut_deleted(i, false);
 
-                    if is_propagated {
+                    if self.matrix_.columns_linked(i) {
+                        let key = self.prop_key(i, self.age(i));
+                        self.prop_rows.remove(&key);
                         self.num_prop_rows -= 1;
                         self.num_prop_nzs -= self.get_row_length(i);
                     }
 
+                    debug_assert!(self.num_lps_[iu].load(Ordering::Relaxed) == 0);
                     self.matrix_.remove_row(i);
                     self.ages_[iu] = -1;
                     self.rhs_[iu] = kHighsInf;
@@ -420,133 +583,143 @@ impl HighsCutPool {
                         }
                     }
                 } else {
-                    if is_propagated {
-                        self.prop_rows.insert((self.ages_[iu] as HighsInt, i));
-                    }
                     self.age_distribution[self.ages_[iu] as usize] += 1;
                 }
                 continue;
             };
+            self.move_prop_row(i, self.age(i) + 1, 0);
             self.ages_[iu] = 0;
             self.age_distribution[0] += 1;
-            if is_propagated {
-                self.prop_rows.insert((0, i));
-            }
-            efficacious_cuts.push((score, i));
+            candidates.push(HighsCutCandidate { score, pool: self.index_, cut: i });
         }
         debug_assert!(self.prop_rows.len() as HighsInt == self.num_prop_rows);
-        let first = cutset.cutindices.len();
-        (self.best_observed_score, self.min_score_factor) = self.select_cuts(efficacious_cuts, cutset, None);
-        for &cut in &cutset.cutindices[first..] {
-            let c = cut as usize;
-            self.age_distribution[self.ages_[c] as usize] -= 1;
-            self.num_lp_cuts += 1;
-            if self.matrix_.columns_linked(cut) {
-                self.prop_rows.remove(&(self.ages_[c] as HighsInt, cut));
-                self.prop_rows.insert((-1, cut));
-            }
-            self.ages_[c] = -1;
+        if !candidates.is_empty() {
+            self.select_cuts(candidates, domprop.col_lower_.len() as HighsInt, cutset, global);
         }
     }
 
-    fn select_cuts(
-        &self, mut efficacious_cuts: Vec<(f64, HighsInt)>, cutset: &mut HighsCutSet, worker_pool: Option<&HighsCutPool>,
-    ) -> (f64, f64) {
-        if efficacious_cuts.is_empty() {
-            return (self.best_observed_score, self.min_score_factor);
+    /// `cutpools[index]` in separate(): this pool or the one all workers share.
+    fn pool_at<'a>(&'a self, index: HighsInt, global: Option<&'a HighsCutPool>) -> &'a HighsCutPool {
+        if index == self.index_ {
+            return self;
         }
+        let pool = global.expect("only workers choose from the global pool");
+        debug_assert_eq!(index, pool.index_);
+        pool
+    }
 
-        let n = efficacious_cuts.len() as u64;
-        pdqsort_by(&mut efficacious_cuts, |a, b| {
-            if a.0 > b.0 {
+    /// The choice among the candidates at the end of `separate`.
+    fn select_cuts(&mut self, mut candidates: Vec<HighsCutCandidate>, num_col: HighsInt, cutset: &mut HighsCutSet, global: Option<&HighsCutPool>) {
+        let n = candidates.len() as u64;
+        pdqsort_by(&mut candidates, |a, b| {
+            if a.score > b.score {
                 return true;
             }
-            if a.0 < b.0 {
+            if a.score < b.score {
                 return false;
             }
-            let ha: u64 = ((a.1 as u64) << 32).wrapping_add(n);
-            let hb: u64 = ((b.1 as u64) << 32).wrapping_add(n);
-            (HighsHashHelpers::hash(&ha), a.1) > (HighsHashHelpers::hash(&hb), b.1)
+            let ha: u64 = ((a.cut as u64) << 32).wrapping_add(n);
+            let hb: u64 = ((b.cut as u64) << 32).wrapping_add(n);
+            (HighsHashHelpers::hash(&ha), a.cut, a.pool) > (HighsHashHelpers::hash(&hb), b.cut, b.pool)
         });
 
-        let mut factor = self.min_score_factor;
         // std::max(a, b): `a` unless `a < b`
-        let b = self.best_observed_score;
-        let best = if efficacious_cuts[0].0 < b { b } else { efficacious_cuts[0].0 };
-        let min_score = factor * best;
+        if !(candidates[0].score < self.best_observed_score) {
+            self.best_observed_score = candidates[0].score;
+        }
+        let min_score = self.min_score_factor * self.best_observed_score;
 
-        // std::upper_bound with `mscore > c.first`: the first c with c.first < minScore
-        let mut numefficacious = efficacious_cuts.partition_point(|c| !(min_score > c.0)) as HighsInt;
+        // std::upper_bound with `mscore > c.score`: the first c with c.score < minScore
+        let mut numefficacious = candidates.partition_point(|c| !(min_score > c.score)) as HighsInt;
 
-        let lower_threshold = (efficacious_cuts.len() / 20) as HighsInt;
-        let upper_threshold = efficacious_cuts.len() as HighsInt - 1;
+        let lower_threshold = (candidates.len() / 20) as HighsInt;
+        let upper_threshold = candidates.len() as HighsInt - 1;
 
         if numefficacious <= lower_threshold {
-            numefficacious = (efficacious_cuts.len() / 2).max(1) as HighsInt;
-            factor = efficacious_cuts[numefficacious as usize - 1].0 / best;
+            numefficacious = (candidates.len() / 2).max(1) as HighsInt;
+            self.min_score_factor = candidates[numefficacious as usize - 1].score / self.best_observed_score;
         } else if numefficacious > upper_threshold {
-            factor = efficacious_cuts[upper_threshold as usize].0 / best;
+            self.min_score_factor = candidates[upper_threshold as usize].score / self.best_observed_score;
         }
 
-        efficacious_cuts.truncate(numefficacious as usize);
+        candidates.truncate(numefficacious as usize);
 
-        let orignumcuts = cutset.num_cuts();
+        let orignumcuts = cutset.num_cuts() as usize;
         let origselectednnz = cutset.ar_index_.len() as HighsInt;
         let mut selectednnz = origselectednnz;
 
-        for p in &efficacious_cuts {
-            let mut discard = false;
-            let maxpar = 0.1;
-            for i in 0..cutset.cutindices.len() {
-                if cutset.cutpools[i] == self.index_ {
-                    if self.get_parallelism(cutset.cutindices[i], p.1) > maxpar {
-                        discard = true;
-                        break;
-                    }
-                } else {
-                    let pool = worker_pool.expect("worker cuts precede global cuts");
-                    debug_assert_eq!(cutset.cutpools[i], pool.index_);
-                    if self.get_parallelism_pool(p.1, cutset.cutindices[i], pool) > maxpar {
-                        discard = true;
-                        break;
-                    }
+        // To compare each candidate with every cut chosen before it can take half
+        // a minute if there are 200,000 of them. So once that has gone over more
+        // entries than it takes to sort the chosen cuts by column, a candidate is
+        // only compared with those that share a column, wherever that is less work
+        let mut chosen: Option<ChosenCuts> = None;
+        let mut num_compared: i64 = 0;
+
+        for c in &candidates {
+            let pool = self.pool_at(c.pool, global);
+            let num_chosen = cutset.cutindices.len();
+            if chosen.is_none() && num_compared > 4 * (num_col as i64 + selectednnz as i64) {
+                let mut cuts = ChosenCuts::new(num_col);
+                for (&cut, &index) in cutset.cutindices.iter().zip(&cutset.cutpools) {
+                    cuts.add(self.pool_at(index, global), cut);
                 }
+                chosen = Some(cuts);
+            }
+            // The entries of the candidate and of an average chosen cut
+            let num_entries = (pool.get_row_length(c.cut) + selectednnz / (num_chosen as HighsInt).max(1)) as i64;
+            // The candidate can be parallel to one of the first, so go through as
+            // many cuts one by one as take the work of the columns
+            let mut num_first = num_chosen;
+            if let Some(chosen) = &chosen {
+                num_first = (num_chosen as i64).min(1 + chosen.num_shared(pool, c.cut) / num_entries) as usize;
+            }
+            let mut discard = false;
+            const MAXPAR: f64 = 0.1;
+            let mut i = 0;
+            while i != num_first && !discard {
+                discard = self.pool_at(cutset.cutpools[i], global).get_parallelism_pool(cutset.cutindices[i], c.cut, pool) > MAXPAR;
+                i += 1;
+            }
+            num_compared += i as i64 * num_entries;
+            if !discard && i != num_chosen {
+                discard = chosen.as_mut().unwrap().any_parallel(pool, c.cut, MAXPAR);
             }
 
             if discard {
                 continue;
             }
 
-            let pu = p.1 as usize;
-            self.num_lps_[pu].fetch_add(1, Ordering::Relaxed);
-            cutset.cutindices.push(p.1);
-            cutset.cutpools.push(self.index_);
-            selectednnz += self.get_row_length(p.1);
+            cutset.cutindices.push(c.cut);
+            cutset.cutpools.push(c.pool);
+            selectednnz += pool.get_row_length(c.cut);
+            if let Some(chosen) = &mut chosen {
+                chosen.add(pool, c.cut);
+            }
+            // a cut of the shared pool gets its age at the next sync
+            if c.pool == self.index_ {
+                self.cut_added_to_lp(c.cut);
+            } else {
+                pool.share_lp_cut(c.cut);
+            }
         }
 
         cutset.resize(selectednnz);
 
-        let arindex = self.matrix_.get_ar_index();
-        let arvalue = self.matrix_.get_ar_value();
         let mut offset = origselectednnz as usize;
-        for i in orignumcuts..cutset.num_cuts() {
-            let iu = i as usize;
-            cutset.ar_start_[iu] = offset as HighsInt;
-            let cut = cutset.cutindices[iu];
-            let start = self.matrix_.get_row_start(cut) as usize;
-            let end = self.matrix_.get_row_end(cut) as usize;
-            cutset.upper_[iu] = self.rhs_[cut as usize];
-            for j in start..end {
-                cutset.ar_value_[offset] = arvalue[j];
-                cutset.ar_index_[offset] = arindex[j];
-                offset += 1;
-            }
+        for i in orignumcuts..cutset.cutindices.len() {
+            let pool = self.pool_at(cutset.cutpools[i], global);
+            let cut = cutset.cutindices[i];
+            let (inds, vals) = pool.get_cut(cut);
+            cutset.ar_start_[i] = offset as HighsInt;
+            cutset.upper_[i] = pool.rhs_[cut as usize];
+            cutset.ar_index_[offset..offset + inds.len()].copy_from_slice(inds);
+            cutset.ar_value_[offset..offset + vals.len()].copy_from_slice(vals);
+            offset += inds.len();
         }
 
         debug_assert!(self.prop_rows.len() as HighsInt == self.num_prop_rows);
         let nc = cutset.num_cuts() as usize;
         cutset.ar_start_[nc] = offset as HighsInt;
-        (best, factor)
     }
 
     pub fn separate_lp_cuts_after_restart(&mut self, cutset: &mut HighsCutSet) {
@@ -567,10 +740,7 @@ impl HighsCutPool {
             let iu = i as usize;
             self.age_distribution[self.ages_[iu] as usize] -= 1;
             self.num_lp_cuts += 1;
-            if self.matrix_.columns_linked(i) {
-                self.prop_rows.remove(&(self.ages_[iu] as HighsInt, i));
-                self.prop_rows.insert((-1, i));
-            }
+            self.move_prop_row(i, self.age(i), -1);
             self.num_lps_[iu].store(1, Ordering::Relaxed);
             self.ages_[iu] = -1;
             cutset.ar_start_[iu] = offset as HighsInt;
@@ -594,6 +764,15 @@ impl HighsCutPool {
 
     pub fn cut_is_integral(&self, cut: HighsInt) -> bool {
         self.rowintegral[cut as usize] != 0
+    }
+
+    pub fn cut_is_conflict(&self, cut: HighsInt) -> bool {
+        self.is_conflict_[cut as usize] != 0
+    }
+
+    pub fn set_cut_is_conflict(&mut self, cut: HighsInt, is_conflict: bool) {
+        self.is_conflict_[cut as usize] = is_conflict as u8;
+        self.rows.write().unwrap().is_conflict[cut as usize] = is_conflict as u8;
     }
 
     pub fn get_num_cuts(&self) -> HighsInt {
@@ -643,9 +822,27 @@ impl HighsCutPool {
         Rvalue: &mut [f64],
         rhs: f64,
         integral: bool,
-        mut propagate: bool,
+        propagate: bool,
         isConflict: bool,
     ) -> HighsInt {
+        self.insert_cut_or_duplicate(model, debug_solution, global, Rindex, Rvalue, rhs, integral, propagate, isConflict)
+            .unwrap_or(-1)
+    }
+
+    /// `addCut` with `duplicate`: the slot of the new cut, or the pool and the
+    /// slot of the cut that it duplicates.
+    pub(crate) fn insert_cut_or_duplicate(
+        &mut self,
+        model: &HighsLp,
+        debug_solution: &HighsDebugSol,
+        global: Option<&HighsCutPool>,
+        Rindex: &mut [HighsInt],
+        Rvalue: &mut [f64],
+        rhs: f64,
+        integral: bool,
+        mut propagate: bool,
+        isConflict: bool,
+    ) -> Result<HighsInt, (HighsInt, HighsInt)> {
         self.apply_age_resets();
         debug_solution.check_cut(Rindex, Rvalue, rhs);
 
@@ -671,11 +868,11 @@ impl HighsCutPool {
         let h = compute_cut_hash(Rindex, Rvalue, maxabscoef);
         let normalization = 1.0 / norm.sqrt();
 
-        if global.is_some_and(|pool| pool.is_duplicate(h, normalization, Rindex, Rvalue, rhs)) {
-            return -1;
+        if let Some(slot) = global.and_then(|pool| pool.find_duplicate(h, normalization, Rindex, Rvalue)) {
+            return Err((0, slot));
         }
-        if self.is_duplicate(h, normalization, Rindex, Rvalue, rhs) {
-            return -1;
+        if let Some(slot) = self.find_duplicate(h, normalization, Rindex, Rvalue) {
+            return Err((self.index_, slot));
         }
 
         if propagate {
@@ -712,17 +909,18 @@ impl HighsCutPool {
         let mut prop_row_excess_nzs = self.num_prop_nzs - 2 * model.a_matrix_.num_nz();
         if prop_row_excess_nzs > 0 {
             let mut removed: Vec<(HighsInt, HighsInt)> = Vec::new();
-            for &e in self.prop_rows.iter().rev() {
+            for &e in &self.prop_rows {
                 if prop_row_excess_nzs <= 0 {
                     break;
                 }
-                let len = self.get_row_length(e.1);
+                let len = self.get_row_length(-e.1);
                 prop_row_excess_nzs -= len;
                 self.num_prop_nzs -= len;
                 self.num_prop_rows -= 1;
                 removed.push(e);
             }
-            for &(_, row) in &removed {
+            for &(_, neg_row) in &removed {
+                let row = -neg_row;
                 self.matrix_.unlink_columns(row);
                 self.notify_cut_deleted(row, true);
             }
@@ -733,7 +931,7 @@ impl HighsCutPool {
 
         // if no such cut exists we append the new cut
         let rowindex = self.matrix_.add_row(Rindex, Rvalue, rlen as HighsInt, propagate);
-        self.hash_to_cut_map.entry(h).or_default().push(rowindex);
+        self.hash_to_cut_map.entry(h).or_default().insert(0, rowindex);
 
         let ru = rowindex as usize;
         if ru == self.rhs_.len() {
@@ -746,6 +944,17 @@ impl HighsCutPool {
             self.rownormalization_.resize(n, 0.0);
             self.maxabscoef_.resize(n, 0.0);
             self.rowintegral.resize(n, 0);
+            self.is_conflict_.resize(n, 0);
+            self.hash_.resize(n, 0);
+            self.ids_.resize(n, 0);
+            self.copies_.resize_with(n, OnceLock::new);
+        }
+        // the slot's earlier cut, if any, can no longer be found by its ids
+        if self.warm_install && ru < self.aliases_.len() {
+            self.slot_of_id_.erase(&self.ids_[ru]);
+            for id in self.aliases_[ru].drain(..) {
+                self.slot_of_id_.erase(&id);
+            }
         }
 
         // set the right hand side and reset the age
@@ -753,11 +962,19 @@ impl HighsCutPool {
         self.ages_[ru] = (self.agelim_ - 5).max(0) as i16;
         self.age_distribution[self.ages_[ru] as usize] += 1;
         self.rowintegral[ru] = integral as u8;
+        self.is_conflict_[ru] = isConflict as u8;
+        self.hash_[ru] = h;
+        self.ids_[ru] = HighsLpRelaxation::take_row_ids(1);
+        self.copies_[ru] = OnceLock::new();
+        if self.warm_install {
+            self.slot_of_id_.insert(self.ids_[ru], (rowindex, self.ids_[ru]));
+        }
         self.num_lps_[ru].store(0, Ordering::Relaxed);
         self.age_reset_while_locked_[ru].store(0, Ordering::Relaxed);
         self.has_synced_[ru] = 0;
         if propagate {
-            self.prop_rows.insert((self.ages_[ru] as HighsInt, rowindex));
+            let key = self.prop_key(rowindex, self.age(rowindex));
+            self.prop_rows.insert(key);
         }
         debug_assert!(self.prop_rows.len() as HighsInt == self.num_prop_rows);
 
@@ -770,6 +987,8 @@ impl HighsCutPool {
             assert_eq!(index, rowindex);
             rows.rhs.resize(self.rhs_.len(), 0.0);
             rows.rhs[ru] = rhs;
+            rows.is_conflict.resize(self.rhs_.len(), 0);
+            rows.is_conflict[ru] = isConflict as u8;
         }
         self.propagation_domains.notify(CutEvent::Added {
             cut: rowindex,
@@ -779,7 +998,76 @@ impl HighsCutPool {
             rhs,
         });
 
-        rowindex
+        Ok(rowindex)
+    }
+
+    /// A copy of the cut in a slot. Every caller gets the same one, so the open
+    /// nodes that keep a cut share its copy. Workers may call this on one pool at
+    /// the same time
+    pub fn copy_cut(&self, cut: HighsInt) -> Arc<HighsCutCopy> {
+        self.copies_[cut as usize]
+            .get_or_init(|| {
+                let (index, value) = self.get_cut(cut);
+                Arc::new(HighsCutCopy {
+                    index: index.to_vec(),
+                    value: value.to_vec(),
+                    rhs: self.rhs_[cut as usize],
+                    integral: self.cut_is_integral(cut),
+                    conflict: self.cut_is_conflict(cut),
+                })
+            })
+            .clone()
+    }
+
+    /// Give a cut an age, -1 for one that is in an LP
+    fn set_age(&mut self, cut: HighsInt, age: HighsInt) {
+        let old_age = self.age(cut);
+        if old_age == age {
+            return;
+        }
+        self.move_prop_row(cut, old_age, age);
+        if old_age < 0 {
+            self.num_lp_cuts -= 1;
+        } else {
+            self.age_distribution[old_age as usize] -= 1;
+        }
+        if age < 0 {
+            self.num_lp_cuts += 1;
+        } else {
+            self.age_distribution[age as usize] += 1;
+        }
+        self.ages_[cut as usize] = age as i16;
+    }
+
+    /// Called on the global pool before the workers' cuts are added
+    pub fn begin_sync(&mut self) {
+        self.apply_age_resets();
+        // Adding a cut can take the oldest ones out of propagation, so the ages
+        // have to show first what the workers did with the cuts since the last
+        // sync
+        for i in 0..self.matrix_.get_num_rows() {
+            let iu = i as usize;
+            if self.rhs_[iu] == kHighsInf {
+                continue;
+            }
+            if self.num_lps_[iu].load(Ordering::Relaxed) > 0 {
+                self.set_age(i, -1);
+            } else if self.ages_[iu] < 0 || self.age_reset_while_locked_[iu].load(Ordering::Relaxed) == 1 {
+                self.set_age(i, 0);
+            }
+            self.age_reset_while_locked_[iu].store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Called on the global pool after the workers' cuts were added
+    pub fn end_sync(&mut self) {
+        self.apply_age_resets();
+        // a cut that has propagated since it was added has the age 0 and keeps it
+        for cut in std::mem::take(&mut self.synced_cuts_) {
+            if self.ages_[cut as usize] == 1 {
+                self.set_age(cut, (self.agelim_ - 5).max(0));
+            }
+        }
     }
 
     pub fn get_row_length(&self, row: HighsInt) -> HighsInt {
@@ -807,7 +1095,13 @@ impl HighsDynamicRowMatrix {
 }
 
 impl HighsCutPool {
-    pub(super) fn sync_cut_pool(&mut self, mut insert: impl FnMut(&mut [HighsInt], &mut [f64], f64, bool)) {
+    /// Copies the cuts that were used to the global pool. `added` is called for
+    /// each new cut there, sorted by column, where the C++ `addCut` extracts its
+    /// cliques.
+    pub(super) fn sync_cut_pool(
+        &mut self, model: &HighsLp, debug_solution: &HighsDebugSol, syncpool: &mut HighsCutPool,
+        mut added: impl FnMut(&[HighsInt], &[f64], f64),
+    ) {
         self.apply_age_resets();
         let cut_index_end = self.matrix_.get_num_rows();
         let mut idxs: Vec<HighsInt> = Vec::new();
@@ -824,7 +1118,41 @@ impl HighsCutPool {
                 idxs.extend_from_slice(rindex);
                 vals.clear();
                 vals.extend_from_slice(rvalue);
-                insert(&mut idxs, &mut vals, self.rhs_[iu], self.rowintegral[iu] != 0);
+                let integral = self.rowintegral[iu] != 0;
+                let synced = match syncpool.insert_cut_or_duplicate(
+                    model, debug_solution, None, &mut idxs, &mut vals, self.rhs_[iu], integral, true, false,
+                ) {
+                    Ok(synced) => {
+                        added(&idxs, &vals, self.rhs_[iu]);
+                        // Its cliques can change bounds, and the cut can have
+                        // propagated then
+                        syncpool.apply_age_resets();
+                        // The copy of a conflict cut needs the same slack in
+                        // propagation. It is marked here and not on insertion,
+                        // which would also let denser cuts propagate. A cut that
+                        // syncpool already has keeps its own mark
+                        syncpool.set_cut_is_conflict(synced, self.is_conflict_[iu] != 0);
+                        // The usual age of a new cut is high. Until the sync ends
+                        // the cut is young, so that the next ones don't take it
+                        // out of propagation
+                        if syncpool.ages_[synced as usize] > 0 {
+                            syncpool.set_age(synced, 1);
+                        }
+                        syncpool.synced_cuts_.push(synced);
+                        synced
+                    }
+                    Err((_, slot)) => slot,
+                };
+                // a node stashed with this worker's cut finds the global copy by
+                // its id
+                if syncpool.warm_install {
+                    let s = synced as usize;
+                    if syncpool.aliases_.len() <= s {
+                        syncpool.aliases_.resize(s + 1, Vec::new());
+                    }
+                    syncpool.aliases_[s].push(self.ids_[iu]);
+                    syncpool.slot_of_id_.insert(self.ids_[iu], (synced, syncpool.ids_[s]));
+                }
                 self.has_synced_[iu] = 1;
             }
         }

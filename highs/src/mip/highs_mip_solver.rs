@@ -1734,11 +1734,14 @@ impl RunState {
             nodequeue: &mut md.nodequeue,
             pruned_treeweight: &mut md.pruned_treeweight,
         };
+        // PORT-LATER: the sync of HighsTreeSearch.cpp, which clears the workers'
+        // pools in their own tasks
+        cuts.begin_sync();
         for &i in indices {
-            worker_conflicts[i as usize].sync_conflict_pool(conflicts);
-            worker_cuts[i as usize].sync_cut_pool(|inds, vals, rhs, integral| {
-                let row = cuts.insert_cut(model, &md.debug_solution, None, inds, vals, rhs, integral, true, false);
-                if row >= 0 && inds.len() <= 100 {
+            worker_conflicts[i as usize].copy_conflicts_to(conflicts);
+            worker_conflicts[i as usize].clear();
+            worker_cuts[i as usize].sync_cut_pool(model, &md.debug_solution, cuts, |inds, vals, rhs| {
+                if inds.len() <= 100 {
                     md.cliquetable.extract_cliques_from_cut(
                         &mut updates, &mut md.implications, &mut md.domains[0], md.progress.feastol,
                         md.num_clique_entries_after_presolve, inds, vals, rhs,
@@ -1746,7 +1749,9 @@ impl RunState {
                 }
             });
         }
+        cuts.end_sync();
         cuts.perform_aging();
+        // PORT-LATER: perform_aging(true), which applies the buffered age resets
         conflicts.perform_aging(false);
     }
 

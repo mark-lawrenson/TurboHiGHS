@@ -157,6 +157,9 @@ pub struct HighsMipSolverData {
     pub ar_index_: Vec<HighsInt>,
     pub ar_value_: Vec<f64>,
     pub max_abs_row_coef: Vec<f64>,
+    /// For each row of the model, the size of what its sides are the rest of
+    /// PORT-LATER: presolve fills it, until then it is zero
+    pub row_magnitude: Vec<f64>,
     pub rowintegral: Vec<u8>,
     pub uplocks: Vec<HighsInt>,
     pub downlocks: Vec<HighsInt>,
@@ -218,6 +221,7 @@ pub(super) struct SearchPlan<'a> {
     pub ar_value_: &'a [f64],
     pub rowintegral: &'a [u8],
     pub max_abs_row_coef: &'a [f64],
+    pub row_magnitude: &'a [f64],
     pub uplocks: &'a [HighsInt],
     pub downlocks: &'a [HighsInt],
     pub continuous_cols: &'a [HighsInt],
@@ -257,7 +261,7 @@ macro_rules! search_plan {
             firstlpsol: &$md.firstlpsol, analytic_center: &$md.analytic_center, avgrootlpiters: &$md.avgrootlpiters,
             worker_lp_iterations_stop: &$md.worker_lp_iterations_stop, unbounded_node_found: &$md.unbounded_node_found,
             ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
-            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef,
+            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude,
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
             firstrootbasis: &$md.firstrootbasis, firstrootlpiters: $md.firstrootlpiters,
@@ -506,6 +510,7 @@ impl HighsMipSolverData {
             ar_index_: Vec::new(),
             ar_value_: Vec::new(),
             max_abs_row_coef: Vec::new(),
+            row_magnitude: Vec::new(),
             rowintegral: Vec::new(),
             uplocks: Vec::new(),
             downlocks: Vec::new(),
@@ -544,6 +549,7 @@ impl HighsMipSolverData {
         let opts = ms.options();
         d.conflictpools.push(Box::new(HighsConflictPool::new(5 * opts.mip_pool_age_limit, opts.mip_pool_soft_limit)));
         d.cutpools.push(Box::new(HighsCutPool::new(ms.num_col(), opts.mip_pool_age_limit, opts.mip_pool_soft_limit, 0)));
+        d.cutpools[0].warm_install = opts.mip_warm_install;
         {
             let dd = &mut *d;
             let cutpool: &mut HighsCutPool = &mut dd.cutpools[0];
@@ -1234,6 +1240,7 @@ impl HighsMipSolverData {
         // compute the maximal absolute coefficients to filter propagation
         let nrow = model.num_row_;
         self.max_abs_row_coef.resize(nrow as usize, 0.0);
+        self.row_magnitude.resize(nrow as usize, 0.0);
         for i in 0..nrow as usize {
             let mut maxabsval = 0.0f64;
 
@@ -1600,6 +1607,7 @@ impl HighsMipSolverData {
 
         // compute the maximal absolute coefficients to filter propagation
         self.max_abs_row_coef.resize(ms.num_row() as usize, 0.0);
+        self.row_magnitude.resize(ms.num_row() as usize, 0.0);
         for i in 0..ms.num_row() as usize {
             let mut maxabsval = 0.0f64;
 

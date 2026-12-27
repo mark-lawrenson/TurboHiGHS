@@ -72,6 +72,13 @@ impl HighsMipSolverData {
                 upper = (upper + self.progress.feastol).floor();
             }
 
+            // presolve and domain propagation accept bounds that cross by up to
+            // feastol, since rounding errors in an implied bound can make them
+            // cross: then the column is fixed, and the MIP need not be infeasible
+            if lower > upper && lower - upper <= self.progress.feastol {
+                upper = lower;
+            }
+
             let legal_bounds =
                 lower <= upper && lower < kHighsInf && upper > -kHighsInf && !lower.is_nan() && !upper.is_nan();
             if !legal_bounds {
