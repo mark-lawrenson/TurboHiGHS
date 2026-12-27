@@ -657,6 +657,10 @@ void HighsMipSolver::cleanupSolve() {
   // limited by its objective. If it needs the room for rounding errors, then
   // its true objective can be worse by the price of that
   const int sense = static_cast<int>(orig_model_->sense_);
+  denies_start_solution_ = start_solution_.exists() &&
+                           solution_objective_ == kHighsInf &&
+                           (modelstatus_ == HighsModelStatus::kNotset ||
+                            modelstatus_ == HighsModelStatus::kInfeasible);
   if (isBetter(start_solution_) &&
       (solution_objective_ == kHighsInf ||
        sense * start_solution_.objective +

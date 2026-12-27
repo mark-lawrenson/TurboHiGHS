@@ -1220,9 +1220,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // The first solve leaves out the small matrix values of columns without
         // a bound, so a second one has to have them. It is a solve like any
         // other, but the solution of the first is returned if it is better.
-        // That can use the tolerances, so it raises no doubt if the model is
-        // infeasible with the values
-        bool within_tolerances = false;
+        // If the second claims that there is none, one of them is wrong
         // The values can also leave the reduced model a ray that the model does
         // not have. Only a solve without presolve checks a ray against the rows
         // of the model, so one that denies an optimal solution needs that solve
@@ -1232,7 +1230,6 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
           optimal_without_values =
               solver.modelstatus_ == HighsModelStatus::kOptimal &&
               options.presolve != kHighsOffString;
-          within_tolerances = solver.haveFeasibleSolution();
           highsLogUser(options.log_options, HighsLogType::kInfo,
                        "MIP solver ended with \"%s\" without small matrix "
                        "values that can matter. Solving the MIP again with "
@@ -1244,7 +1241,8 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         }
         const HighsModelStatus status = solver.modelstatus_;
         const bool infeasible_in_doubt =
-            !within_tolerances && solver.infeasibleInDoubt();
+            solver.denies_start_solution_ ? options.presolve != kHighsOffString
+                                          : solver.infeasibleInDoubt();
         const bool ray_in_doubt =
             optimal_without_values &&
             (status == HighsModelStatus::kUnbounded ||
@@ -1264,6 +1262,8 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
             utilModelStatusToString(status).c_str(),
             status == HighsModelStatus::kPresolveError ? "an error in presolve"
             : ray_in_doubt ? "an optimal solve without small matrix values"
+            : solver.denies_start_solution_
+                ? "it denied the solution that it started with"
             : infeasible_in_doubt ? "presolve, which is in doubt"
             : denied ? "the search beside presolve found a better solution"
             : status == HighsModelStatus::kUnknown

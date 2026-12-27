@@ -16218,6 +16218,50 @@ TEST_CASE("solve-again-drops-gain-from-tolerance", "[highs_test_mip_solver]") {
   Highs::resetGlobalScheduler(true);
 }
 
+TEST_CASE("solve-again-denies-solution", "[highs_test_mip_solver]") {
+  // u + 1e-10 z = 1,  v = 10 u >= 10,  z - w = 9000
+  // Without the small value u = 1 is a solution, and it misses the first row by
+  // 9e-7. With the value, v is 9e-6 below its bound, so presolve of the second
+  // solve finds the MIP infeasible. One of the two has to be wrong, and only a
+  // solve without presolve can tell. The solution stands in either case
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 1, 1, -1, 0, 0};
+  lp.col_lower_ = {0, 10, 0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 5, 5, kHighsInf, 100};
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[2] = lp.integrality_[3] = HighsVarType::kInteger;
+  lp.row_lower_ = {1, 0, 9000, -kHighsInf};
+  lp.row_upper_ = {1, 0, 9000, 3};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8};
+  lp.a_matrix_.index_ = {0, 4, 0, 1, 4, 5, 2, 3};
+  lp.a_matrix_.value_ = {1, 1e-10, -10, 1, 1, -1, 1, 1};
+  HighsInt num_denied = 0;
+  auto log_callback = [](int, const std::string& message,
+                         const HighsCallbackOutput*, HighsCallbackInput*,
+                         void* data) {
+    if (message.find("after it denied the solution") != std::string::npos)
+      ++*static_cast<HighsInt*>(data);
+  };
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    num_denied = 0;
+    Highs h;
+    // The logging callback is only called when output_flag is true
+    h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setCallback(log_callback, &num_denied);
+    h.startCallback(kCallbackLogging);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(num_denied == (presolve == kHighsOnString ? 1 : 0));
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 7) < 1e-4);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("solve-again-has-no-cutoff", "[highs_test_mip_solver]") {
   // min 1 - s,  1e-13 t + p - r = 0,  p = q,  q = s,  r = s,  s <= 0  with an
   // integer column that is in no row. The optimum is 1, and s = 1e-6 is within
