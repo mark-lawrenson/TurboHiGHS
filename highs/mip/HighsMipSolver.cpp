@@ -660,8 +660,10 @@ void HighsMipSolver::cleanupSolve() {
     mipdata_->lower_bound = -kHighsInf;
   }
 
-  // A limit has stopped the search before it had a better solution
-  if (isBetter(early_solution_) &&
+  // A limit has stopped the search before it had a better solution. An unknown
+  // result is no limit: after it the MIP is solved again, and must not start
+  // from what the early search has found in its time
+  if (isBetter(early_solution_) && modelstatus_ != HighsModelStatus::kUnknown &&
       (modelstatus_ == HighsModelStatus::kObjectiveTarget ||
        highsStatusFromHighsModelStatus(modelstatus_) ==
            HighsStatus::kWarning)) {

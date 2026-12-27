@@ -18699,6 +18699,27 @@ TEST_CASE("mip-early-solution", "[highs_test_mip_solver]") {
     }
   }
 
+  SECTION("is returned at a limit, but not after an unknown result") {
+    // Then the MIP is solved again, and must not start from it. An objective
+    // below the optimum of 1 is better than any that the search can find
+    options.presolve_reduction_limit = 0;
+    for (const bool limit : {false, true}) {
+      options.mip_max_nodes = limit ? 0 : kHighsIInf;
+      HighsMipSolver mipsolver(callback, options, lp, HighsSolution());
+      HighsProfiling profiling;
+      profiling.multi_threaded = false;
+      profiling.initialize(mipsolver.timer_, true);
+      mipsolver.setProfiling(&profiling);
+      mipsolver.early_solution_ = early(0.5);
+      if (!limit) mipsolver.node_budget_ = 0;
+      mipsolver.run();
+      REQUIRE(mipsolver.modelstatus_ == (limit
+                                             ? HighsModelStatus::kSolutionLimit
+                                             : HighsModelStatus::kUnknown));
+      REQUIRE((mipsolver.solution_objective_ == 0.5) == limit);
+    }
+  }
+
   SECTION("leaves the result open if it denies that of the last solve") {
     // A solution below the optimum of 1 stands for a solve that went wrong
     options.presolve = kHighsOffString;
