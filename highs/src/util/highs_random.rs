@@ -1,5 +1,7 @@
 //! Port of `highs/util/HighsRandom.h`.
 
+use std::sync::LazyLock;
+
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::{HighsInt, HighsUInt};
 
@@ -78,9 +80,15 @@ impl HighsRandom {
 
     #[inline(always)]
     pub fn advance(&mut self) {
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
+        self.state = Self::advanced(self.state);
+    }
+
+    #[inline(always)]
+    fn advanced(mut from: u64) -> u64 {
+        from ^= from >> 12;
+        from ^= from << 25;
+        from ^= from >> 27;
+        from
     }
 
     /// `integer()`: a random integer between 0 and 2147483647
@@ -163,5 +171,101 @@ impl HighsRandom {
             data.swap(pos as usize, (i - 1) as usize);
             i -= 1;
         }
+    }
+
+    /// leave the generator as `shuffle` of an array of size `n` would
+    pub fn skip_shuffle(&mut self, n: HighsInt) {
+        let mut i = n;
+        while i > 1 {
+            // The draws that need the same number of bits as this one
+            let nbits = HighsHashHelpers::log2i((i - 1) as u64) + 1;
+            let end: HighsInt = 1 << (nbits - 1);
+            if nbits > 32 {
+                while i > end {
+                    self.integer_sup(i);
+                    i -= 1;
+                }
+                continue;
+            }
+            // An output is in [0, i) if its hash is less than i shifted to the top
+            // nbits bits, a limit that is zero if i is 2^nbits, when all are
+            let step = 1u64 << (64 - nbits);
+            if i as u64 == 1u64 << nbits {
+                self.advance();
+                i -= 1;
+            }
+            let mut limit = (i as u64) << (64 - nbits);
+            let mut current = self.state;
+            while i > end {
+                // A draw advances the state once, unless every output of the new
+                // state is out of range. Test some of the outputs that
+                // draw_uniform tries without branching on each, and draw if they
+                // are all out
+                let next = Self::advanced(current);
+                let lo = next as u32;
+                let hi = (next >> 32) as u32;
+                let in_range = (HighsHashHelpers::pair_hash(0, lo, hi) < limit)
+                    | (HighsHashHelpers::pair_hash(1, lo, hi) < limit)
+                    | (HighsHashHelpers::pair_hash(2, lo, hi) < limit)
+                    | (HighsHashHelpers::pair_hash(3, lo, hi) < limit);
+                if in_range {
+                    current = next;
+                } else {
+                    self.state = current;
+                    self.integer_sup(i);
+                    current = self.state;
+                }
+                i -= 1;
+                limit -= step;
+            }
+            self.state = current;
+        }
+    }
+
+    /// leave the generator as `n` calls of `fraction` would
+    pub fn skip_fractions(&mut self, n: HighsInt) {
+        // Each call advances the state once. An advance is linear over GF(2), so
+        // 2^k of them are a matrix, held by its action on each bit of the state
+        const NUM_POWERS: usize = HighsInt::BITS as usize;
+        fn apply(matrix: &[u64; 64], from: u64) -> u64 {
+            (0..64).fold(0, |to, bit| to ^ (matrix[bit] & ((from >> bit) & 1).wrapping_neg()))
+        }
+        static POWERS: LazyLock<[[u64; 64]; NUM_POWERS]> = LazyLock::new(|| {
+            let mut image = [[0; 64]; NUM_POWERS];
+            for bit in 0..64 {
+                image[0][bit] = HighsRandom::advanced(1 << bit);
+            }
+            for k in 1..NUM_POWERS {
+                for bit in 0..64 {
+                    image[k][bit] = apply(&image[k - 1], image[k - 1][bit]);
+                }
+            }
+            image
+        });
+        let mut n = n;
+        let mut k = 0;
+        while n > 0 {
+            if n & 1 != 0 {
+                self.state = apply(&POWERS[k], self.state);
+            }
+            k += 1;
+            n >>= 1;
+        }
+    }
+}
+
+#[test]
+fn skips_leave_the_state_of_the_calls_they_replace() {
+    let mut called = HighsRandom::new(3);
+    let mut skipped = called.clone();
+    for n in (-1..70).chain([127, 128, 129, 1000, 4096, 4097, 65536, 100_003]) {
+        called.shuffle(&mut vec![(); n.max(0) as usize], n);
+        skipped.skip_shuffle(n);
+        assert_eq!(called.state, skipped.state, "shuffle of {n}");
+        for _ in 0..n {
+            called.fraction();
+        }
+        skipped.skip_fractions(n);
+        assert_eq!(called.state, skipped.state, "{n} fractions");
     }
 }
