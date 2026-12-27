@@ -18601,3 +18601,120 @@ TEST_CASE("mip-ray-along-dropped-value", "[highs_test_mip_solver]") {
   lp.col_upper_[5] = kHighsInf;
   test(HighsModelStatus::kUnbounded);
 }
+
+TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
+  // The first solve leaves out the small value, and ends with the optimum. The
+  // second keeps it, and errors of presolve then leave the reduced model a ray
+  // that the model does not have. HiGHS returned the status of the second solve
+  //
+  // The last two rows give 3 x1 + 7 x2 = 0 and x5 = x3 + x4, and the first
+  // gives x4 = small_value * x1. So the objective is x0 + x3 if x4 costs -1
+  HighsLp small;
+  small.num_col_ = 6;
+  small.num_row_ = 3;
+  small.sense_ = ObjSense::kMaximize;
+  small.col_cost_ = {1, 3, 7, 0, -1, 1};
+  small.col_lower_.assign(6, -kHighsInf);
+  small.col_lower_[0] = 0;
+  small.col_upper_ = {3, kHighsInf, 0, 5000, kHighsInf, kHighsInf};
+  small.integrality_.assign(6, HighsVarType::kContinuous);
+  small.integrality_[0] = HighsVarType::kInteger;
+  small.row_lower_ = {0, 0, 0};
+  small.row_upper_ = {0, 0, 0};
+  small.a_matrix_.format_ = MatrixFormat::kRowwise;
+  small.a_matrix_.start_ = {0, 2, 5, 7};
+  small.a_matrix_.index_ = {1, 4, 3, 4, 5, 1, 2};
+  small.a_matrix_.value_ = {1e-16, -1, 1, 1, -1, -3, -7};
+
+  struct Log {
+    HighsInt num_ray_in_doubt = 0;
+    double sleep = 0;
+  };
+  auto log_callback = [](int, const std::string& message,
+                         const HighsCallbackOutput*, HighsCallbackInput*,
+                         void* data) {
+    Log& log = *static_cast<Log*>(data);
+    if (message.find("after an optimal solve without small matrix values") !=
+        std::string::npos) {
+      ++log.num_ray_in_doubt;
+    } else if (log.num_ray_in_doubt) {
+      // The last solve is running, and so is the clock of the MIP solver
+      std::this_thread::sleep_for(std::chrono::duration<double>(log.sleep));
+      log.sleep = 0;
+    }
+  };
+  auto solve = [&](const HighsLp& lp, const std::string& presolve,
+                   const HighsInt seed, const HighsModelStatus status,
+                   const double objective,
+                   const double time_limit = kHighsInf) {
+    INFO("presolve " << presolve << " seed " << seed);
+    Log log;
+    if (time_limit < kHighsInf) log.sleep = time_limit;
+    Highs h;
+    // The logging callback is only called when output_flag is true
+    h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("time_limit", time_limit);
+    h.setCallback(log_callback, &log);
+    h.startCallback(kCallbackLogging);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    REQUIRE(h.getModelStatus() == status);
+    // Without presolve the second solve has checked the ray already
+    REQUIRE(log.num_ray_in_doubt == (presolve == kHighsOnString ? 1 : 0));
+    REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+    if (status != HighsModelStatus::kUnbounded)
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - objective) <
+              1e-6);
+    h.resetThreadScheduler(true);
+  };
+
+  // Presolve of the second solve claimed the ray
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    for (HighsInt seed = 0; seed < 10; ++seed)
+      solve(small, presolve, seed, HighsModelStatus::kOptimal, 5003);
+
+  // The time limit holds for all solves together. If it ends the last one, then
+  // the ray is not claimed, and the solution of the first solve is returned
+  solve(small, kHighsOnString, 0, HighsModelStatus::kTimeLimit, 5003, 2);
+
+  // The value can also give the model a ray that the first solve does not see:
+  // the objective is x0 + x3 + 1e-10 x1 here. Then the last solve confirms it
+  HighsLp unbounded = small;
+  unbounded.a_matrix_.value_[0] = 1e-10;
+  unbounded.col_cost_[4] = 0;
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    solve(unbounded, presolve, 0, HighsModelStatus::kUnbounded, 0);
+
+  // The search of the second solve claimed the ray, on a reduced model without
+  // integer columns
+  HighsLp search;
+  search.num_col_ = 9;
+  search.num_row_ = 7;
+  search.col_cost_ = {0, 0, 2, -3, 0, -2, -2, -2, 3};
+  search.col_lower_ = {-5000, 0, -5000,      -kHighsInf, -kHighsInf,
+                       -5000, 0, -kHighsInf, 0};
+  search.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                       kHighsInf, 1,         kHighsInf, kHighsInf};
+  search.integrality_.assign(9, HighsVarType::kContinuous);
+  search.integrality_[6] = HighsVarType::kInteger;
+  search.row_lower_ = {1.13,
+                       176.55,
+                       -7.959999999999766,
+                       -33.56,
+                       -3.6999999999999984,
+                       56.53000000000005,
+                       -12.44};
+  search.row_upper_ = search.row_lower_;
+  search.a_matrix_.format_ = MatrixFormat::kRowwise;
+  search.a_matrix_.start_ = {0, 2, 6, 9, 12, 15, 19, 21};
+  search.a_matrix_.index_ = {3, 8, 3, 4, 7, 8, 1, 2, 4, 2, 3,
+                             7, 0, 4, 5, 0, 1, 4, 7, 5, 8};
+  search.a_matrix_.value_ = {1,  -1,      6,  3,       4,  -3, 1,
+                             -1, 3.9e-14, 1,  -1,      -1, -1, 2.8e-16,
+                             1,  1,       -1, 8.3e-15, 1,  -1, 1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    for (HighsInt seed = 0; seed < 10; ++seed)
+      solve(search, presolve, seed, HighsModelStatus::kOptimal, -95.13);
+}

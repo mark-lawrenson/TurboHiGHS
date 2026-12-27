@@ -1223,8 +1223,15 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // That can use the tolerances, so it raises no doubt if the model is
         // infeasible with the values
         bool within_tolerances = false;
+        // The values can also leave the reduced model a ray that the model does
+        // not have. Only a solve without presolve checks a ray against the rows
+        // of the model, so one that denies an optimal solution needs that solve
+        bool optimal_without_values = false;
         if (solver.droppedTermsCanCount()) {
           solved_again = true;
+          optimal_without_values =
+              solver.modelstatus_ == HighsModelStatus::kOptimal &&
+              options.presolve != kHighsOffString;
           within_tolerances = solver.haveFeasibleSolution();
           highsLogUser(options.log_options, HighsLogType::kInfo,
                        "MIP solver ended with \"%s\" without small matrix "
@@ -1238,26 +1245,30 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         const HighsModelStatus status = solver.modelstatus_;
         const bool infeasible_in_doubt =
             !within_tolerances && solver.infeasibleInDoubt();
+        const bool ray_in_doubt =
+            optimal_without_values &&
+            (status == HighsModelStatus::kUnbounded ||
+             status == HighsModelStatus::kUnboundedOrInfeasible);
         // A solution from the search beside presolve can show that the result
         // is wrong
         const bool denied = solver.earlySolutionDeniesResult();
-        if (!infeasible_in_doubt && !solver.resultInDoubt()) {
+        if (!infeasible_in_doubt && !ray_in_doubt && !solver.resultInDoubt()) {
           warnIfDroppedBetter();
           return HighsStatus::kOk;
         }
         solved_again = true;
-        highsLogUser(options.log_options, HighsLogType::kWarning,
-                     "MIP solver ended with \"%s\" after %s. Solving the MIP "
-                     "again without presolve\n",
-                     utilModelStatusToString(status).c_str(),
-                     status == HighsModelStatus::kPresolveError
-                         ? "an error in presolve"
-                     : infeasible_in_doubt ? "presolve, which is in doubt"
-                     : denied
-                         ? "the search beside presolve found a better solution"
-                     : status == HighsModelStatus::kUnknown
-                         ? "it left a part of the search tree without a proof"
-                         : "it dropped a solution that violates the MIP");
+        highsLogUser(
+            options.log_options, HighsLogType::kWarning,
+            "MIP solver ended with \"%s\" after %s. Solving the MIP "
+            "again without presolve\n",
+            utilModelStatusToString(status).c_str(),
+            status == HighsModelStatus::kPresolveError ? "an error in presolve"
+            : ray_in_doubt ? "an optimal solve without small matrix values"
+            : infeasible_in_doubt ? "presolve, which is in doubt"
+            : denied ? "the search beside presolve found a better solution"
+            : status == HighsModelStatus::kUnknown
+                ? "it left a part of the search tree without a proof"
+                : "it dropped a solution that violates the MIP");
         options_undo.set(options.presolve, kHighsOffString);
         solver.solves_again_ = true;
         solver.run(true);
