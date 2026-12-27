@@ -181,3 +181,13 @@ pub enum BadBasisChangeReason {
 
 pub const kAllowedNumBadDevexWeight: HighsInt = 3;
 pub const kBadDevexWeightFactor: f64 = 3.0;
+
+/// A proof of primal infeasibility must survive moving each row side and
+/// column bound that it uses by this multiple of the primal feasibility
+/// tolerance
+pub const kInfeasibilityProofMargin: f64 = 1e-3;
+
+/// A proof of primal infeasibility must hold for all values of the variables
+/// up to this in absolute value. Doubles beyond it are further apart than the
+/// usual feasibility tolerance
+pub const kInfeasibilityProofLargeValue: f64 = 1e10;

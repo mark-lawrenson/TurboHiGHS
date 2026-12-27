@@ -398,9 +398,10 @@ pub const kPresolveRuleDualFixProbing: i32 = 20;
 pub const kPresolveRuleInitialSweep: i32 = 21;
 pub const kPresolveRuleFourierMotzkin: i32 = 22;
 pub const kPresolveRuleWeaklyDominatedCol: i32 = 23;
-pub const kPresolveRuleMax: i32 = kPresolveRuleWeaklyDominatedCol;
+pub const kPresolveRuleMergeColumns: i32 = 24;
+pub const kPresolveRuleMax: i32 = kPresolveRuleMergeColumns;
 pub const kPresolveRuleLastAllowOff: i32 = kPresolveRuleMax;
-pub const kPresolveRuleCount: i32 = 24;
+pub const kPresolveRuleCount: i32 = 25;
 
 pub type IisStrategy = i32;
 pub const kIisStrategyMin: i32 = 0;
@@ -459,6 +460,12 @@ pub const kDefaultKktTolerance: f64 = 1e-7;
 /// Minimum and default MIP tolerance
 pub const kMinimumMipTolerance: f64 = 1e-10;
 pub const kDefaultMipTolerance: f64 = 1e-6;
+
+/// Default of the option small_matrix_value, and the value that a MIP uses in
+/// its place. When a MIP is loaded, it keeps its smaller values as well, and
+/// presolve drops them, so that it can count what the rows miss without them
+pub const kDefaultSmallMatrixValue: f64 = 1e-9;
+pub const kDefaultMipSmallMatrixValue: f64 = 1e-12;
 
 /// Minimum and default IPM optimality tolerance
 pub const kMinimumIpmTolerance: f64 = 1e-12;
