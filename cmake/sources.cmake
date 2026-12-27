@@ -385,6 +385,7 @@ set(highs_sources
     mip/HighsFeasibilityJump.cpp
     mip/HighsGFkSolve.cpp
     mip/HighsImplications.cpp
+    mip/HighsIndependentParts.cpp
     mip/HighsLpAggregator.cpp
     mip/HighsLpRelaxation.cpp
     mip/HighsMachineSchedSeparator.cpp
@@ -541,6 +542,7 @@ set(highs_headers
     mip/HighsDynamicRowMatrix.h
     mip/HighsGFkSolve.h
     mip/HighsImplications.h
+    mip/HighsIndependentParts.h
     mip/HighsLane.h
     mip/HighsLanes.h
     mip/HighsLpAggregator.h
