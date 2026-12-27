@@ -20268,3 +20268,42 @@ TEST_CASE("MIP-independent-parts-again", "[highs_test_mip_solver]") {
   REQUIRE(num_solves_by_parts == 2);
   REQUIRE(log.find("without presolve") == std::string::npos);
 }
+
+TEST_CASE("mip-limit-in-solve-without-small-terms", "[highs_test_mip_solver]") {
+  // A cover, and a binary column w of cost 1e6 with w + 1e-10 z >= 1. The
+  // integer column z has no upper bound, so z = 1e10 allows w = 0. The first
+  // solve leaves 1e-10 out. If a limit ends it, then its bound has the cost of
+  // w, but it is no bound of the model
+  for (const bool maximize : {false, true}) {
+    for (const bool solve_parts : {false, true}) {
+      ModelOfParts model;
+      const double expected = model.addCover(90);
+      model.addRow(1, kHighsInf);
+      model.addCol(1e6, 1, {1});
+      model.addCol(0, kHighsInf, {1e-10});
+      const int sense = maximize ? -1 : 1;
+      if (maximize) {
+        model.lp.sense_ = ObjSense::kMaximize;
+        for (double& cost : model.lp.col_cost_) cost = -cost;
+      }
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_solve_parts", solve_parts);
+      h.setOptionValue("mip_rel_gap", 0);
+      REQUIRE(h.passModel(model.lp) == HighsStatus::kOk);
+      h.setOptionValue("mip_max_nodes", 1);
+      REQUIRE(h.run() == HighsStatus::kWarning);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+      REQUIRE(sense * h.getInfo().mip_dual_bound <= expected + 1e-6);
+      REQUIRE(h.getInfo().mip_gap == kHighsInf);
+      REQUIRE(h.clearSolver() == HighsStatus::kOk);
+      h.setOptionValue("mip_max_nodes", kHighsIInf);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(sense * h.getInfo().objective_function_value -
+                        expected) < 1e-6);
+      REQUIRE(std::fabs(sense * h.getInfo().mip_dual_bound - expected) < 1e-6);
+      h.resetThreadScheduler(true);
+    }
+  }
+}

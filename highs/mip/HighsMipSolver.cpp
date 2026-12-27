@@ -544,8 +544,11 @@ bool HighsMipSolver::solveParts() {
       if (solver.paused_) {
         unfinished.push_back(part);
         most_iterations = std::max(most_iterations, solve.counted[1]);
-        bound = std::min(solver.mipdata_->lower_bound + solver.model_->offset_,
-                         solver.mipdata_->dropped_objective);
+        bound = solver.boundLacksTerms()
+                    ? -kHighsInf
+                    : std::min(solver.mipdata_->lower_bound +
+                                   solver.model_->offset_,
+                               solver.mipdata_->dropped_objective);
       } else if (solver.terminate()) {
         termination_status_ = solver.termination_status_;
         status = termination_status_;
@@ -803,9 +806,13 @@ static bool propagationProvesInfeasible(const HighsLp& lp,
   return false;
 }
 
+bool HighsMipSolver::boundLacksTerms() const {
+  return mipdata_->numDroppedUnboundedTerms != 0;
+}
+
 bool HighsMipSolver::droppedTermsCanCount() const {
   // A limit of the user ends the solve
-  return mipdata_->numDroppedUnboundedTerms != 0 &&
+  return boundLacksTerms() &&
          (modelstatus_ == HighsModelStatus::kOptimal ||
           modelstatus_ == HighsModelStatus::kInfeasible ||
           modelstatus_ == HighsModelStatus::kUnbounded ||
@@ -1112,6 +1119,11 @@ void HighsMipSolver::cleanupSolve() {
     }
   }
 
+  // A limit has stopped the first solve, so no other follows that has the
+  // values it left out. Its bound may not hold for the model
+  if (!submip && boundLacksTerms() && !droppedTermsCanCount())
+    dual_bound_ = -sense * kHighsInf;
+
   profiling_->stop(kPostsolveTime);
   timer_.stop();
 
@@ -1169,6 +1181,7 @@ void HighsMipSolver::returnAfterException() {
   // that was dropped
   if (mipdata_ && options_mip_->presolve != kHighsOffString)
     dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
+  if (mipdata_ && boundLacksTerms()) dual_bound_ = -kHighsInf;
   if (orig_model_->sense_ == ObjSense::kMaximize) {
     dual_bound_ = -dual_bound_;
     primal_bound_ = -primal_bound_;

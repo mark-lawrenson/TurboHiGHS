@@ -247,6 +247,9 @@ class HighsMipSolver {
   // Whether such a node, or such a solution, leaves the result in doubt. An
   // error is in doubt even if the dropped solution is no better
   bool resultInDoubt() const;
+  // Whether presolve dropped small matrix values of columns without a bound.
+  // The model can have better solutions with them than the bound allows
+  bool boundLacksTerms() const;
   // Whether the result must not stand because presolve dropped small matrix
   // values of columns without a bound. However small such a term is, it can
   // decide the value of an integer column, or move a column whose coefficient
