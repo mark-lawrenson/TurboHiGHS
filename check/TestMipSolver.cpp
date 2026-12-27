@@ -5074,6 +5074,41 @@ TEST_CASE("side-error-of-substitution-in-objective",
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("column-singleton-in-row-with-side-error",
+          "[highs_test_mip_solver]") {
+  // Presolve solves the last row of its second solve for a column that is only
+  // in that row, although the side has a large error: the coefficient 7.9e-16
+  // has bounded another column before. Without the substitution, presolve fixed
+  // the column at a bound with room for the error, the solution violated the
+  // model, and the solve without presolve found no dual bound
+  HighsLp lp;
+  lp.num_col_ = 13;
+  lp.num_row_ = 5;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.offset_ = 2;
+  // a, b, c, d, e, f, g, h, i, j, k, l, m
+  lp.col_cost_ = {1, -28, 4, 28, 5, -12, 5, 0, 0, -1, 6, 15, -3};
+  lp.col_lower_.assign(13, 0);
+  lp.col_lower_[5] = -11;
+  for (const HighsInt col : {6, 7, 8, 10}) lp.col_lower_[col] = -kHighsInf;
+  lp.col_lower_[11] = -5000;
+  lp.col_upper_ = {15,        8,         1,         7,         1,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(13, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 2, 4})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {20.81000000000000474, -21.95, 1.14, 67.06, -31.64};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 6, 9, 14, 16};
+  lp.a_matrix_.index_ = {5,  9, 11, 12, 9, 10, 10, 11,
+                         12, 1, 3,  5,  6, 10, 6,  11};
+  lp.a_matrix_.value_ = {7.9e-16, 1,  -1, 1,  -1, 1, -1, 1,
+                         -1,      -7, 7,  -3, -4, 2, -7, -4};
+  checkOptimum(lp, kHighsOnString, 370.63, true);
+}
+
 TEST_CASE("rounded-value-of-substitution-in-objective",
           "[highs_test_mip_solver]") {
   // min y,  0.000001 x - 1.5e-12 y = 0.1,  0.000001 x + 1e-9 y <= 0.6
