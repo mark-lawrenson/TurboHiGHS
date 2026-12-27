@@ -2123,7 +2123,7 @@ double HighsLpRelaxation::negligibleCharge(const double obj) const {
 }
 
 std::vector<double> HighsLpRelaxation::repairMultipliers(
-    Highs& solver, std::vector<double>& col_lower,
+    const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
     std::vector<double>& multipliers, std::vector<double>& row_values,
     const std::vector<double>& cost_errors) {
@@ -2464,6 +2464,7 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         continue;
       if (std::fabs(d) <= negligible(var)) continue;
       if (static_cast<HighsInt>(entering.size()) == max_exchanges ||
+          mip.timer_.read() >= mip.options_mip_->time_limit ||
           (isCol(var)
                ? solver.getReducedColumn(var, column.data())
                : solver.getBasisInverseCol(var - lp.num_col_, column.data())) !=
@@ -2532,7 +2533,7 @@ HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
   for (size_t i = 0; i != cost_errors.size(); ++i)
     cost_errors[i] = mipsolver.mipdata_->costRoundingError(i);
   std::vector<double> rest =
-      repairMultipliers(lpsolver, proof_col_lower, proof_col_upper,
+      repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
                         std::numeric_limits<double>::max(), ray, multipliers,
                         row_values, cost_errors);
   return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);

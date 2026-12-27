@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -18,10 +19,10 @@
 #include "mip/HighsWorkClock.h"
 #include "util/HighsRandom.h"
 
-// Searches boxes around the best known point, one after another. What it does
-// follows from what begin() gets and from its own work alone, never from time
-// or from when it is paused, so points can be judged by the clock at which they
-// were found.
+// Searches boxes around the best known point, one after another. Until the time
+// is up, what it does follows from what begin() gets and from its own work
+// alone, never from time or from when it is paused, so points can be judged by
+// the clock at which they were found.
 class HighsLane {
  public:
   struct Inputs {
@@ -46,11 +47,13 @@ class HighsLane {
     bool stopped[kNumKinds] = {false, false, false, false};
   };
 
-  // A box may take as much work as boxCap, in picoseconds
-  HighsLane(const HighsBoxModel& model, int64_t boxCap)
+  // A box may take as much work as boxCap, in picoseconds, and fails once
+  // outOfTime() returns true
+  HighsLane(const HighsBoxModel& model, int64_t boxCap,
+            std::function<bool()> outOfTime)
       : model_(model),
         box_(model),
-        search_(model.feastol),
+        search_(model.feastol, std::move(outOfTime)),
         box_cap_(boxCap),
         col_mark_(model.lp.num_col_, 0),
         col_visit_(model.lp.num_col_, 0),

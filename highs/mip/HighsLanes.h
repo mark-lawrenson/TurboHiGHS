@@ -86,8 +86,9 @@ class HighsLanes {
   }
 
   // Runs a lane on this thread, whose worker, if it had one, has finished. It
-  // returns once the round is over and the lane has reached its due or the time
-  // limit has passed, or when it has nothing left to do.
+  // returns once the round is over and the lane has reached its due, or when it
+  // has nothing left to do, or after the time limit, when a new box would only
+  // hold up the end of the solve.
   void run(HighsInt i, HighsRoundEnd& roundEnd) {
     Lane& lane = lanes_[i];
     lane.start = roundEnd.finishOf(i);
@@ -106,7 +107,8 @@ class HighsLanes {
       }
     }
     if (!lane.search)
-      lane.search.reset(new HighsLane(*model_, kSmallestCap << (i % 4)));
+      lane.search.reset(new HighsLane(*model_, kSmallestCap << (i % 4),
+                                      [this]() { return outOfTime(); }));
     const int64_t before = lane.clock;
     if (lane.begin) {
       lane.begin = false;
@@ -123,9 +125,9 @@ class HighsLanes {
     Forecast forecast(roundEnd);
     lane.search->run(
         [&]() -> bool {
+          if (outOfTime()) return true;
           const int64_t longest = roundEnd.longest();
-          if (longest >= 0)
-            return clock() >= target(longest) || searchEnds() || outOfTime();
+          if (longest >= 0) return clock() >= target(longest) || searchEnds();
           const int64_t now = clock();
           // An idle thread takes tasks that workers have spawned
           HighsWorkClock::Scope apart;
@@ -296,7 +298,8 @@ class HighsLanes {
            std::numeric_limits<int64_t>::max();
   }
 
-  // The due is counted work, which can take a lane minutes in a large model
+  // The due is counted work, which can take a lane minutes in a large model. So
+  // can a single start of the kernel
   bool outOfTime() const {
     const double limit = mipsolver_.options_mip_->time_limit;
     return limit < kHighsInf && mipsolver_.timer_.read() >= limit;

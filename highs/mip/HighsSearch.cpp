@@ -1644,8 +1644,8 @@ double HighsSearch::boundOfOwnModel() {
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
     std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        solver, col_lower, col_upper, 0.0, cost == nullptr, multipliers,
-        row_values);
+        mipsolver, solver, col_lower, col_upper, 0.0, cost == nullptr,
+        multipliers, row_values);
     // A value stands in for an infinite bound if nothing in the LP stops the
     // variable. That says nothing about the model if the LP is not the model
     // itself. Scaled up, a side can be infinite for the solver

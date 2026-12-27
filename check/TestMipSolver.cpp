@@ -12871,7 +12871,8 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   basis.useful = true;
   basis.col_status = {at_lower, HighsBasisStatus::kZero, basic, basic};
   basis.row_status = {at_lower, at_lower, basic};
-  auto prove = [&](const HighsLp& lp, const double max_loss) {
+  auto prove = [&](const HighsLp& lp, const double max_loss,
+                   const double time_limit = kHighsInf) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
     highs.setOptionValue("presolve", kHighsOffString);
@@ -12889,9 +12890,15 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     REQUIRE(proveLp<HighsCDouble>(highs.getLp(), multipliers,
                                   lp.col_cost_.data(), zeros.data(), columns)
                 .bound == -kHighsInf);
+    // The clock of this MIP stands at zero
+    highs.setOptionValue("time_limit", time_limit);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    const HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
     std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        highs, lower, upper, max_loss, false, multipliers, row_values);
+        mipsolver, highs, lower, upper, max_loss, false, multipliers,
+        row_values);
     return proveLp<HighsCDouble>(highs.getLp(), multipliers,
                                  lp.col_cost_.data(), zeros.data(), columns,
                                  std::move(rest), row_values)
@@ -12913,6 +12920,9 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
   lp.col_cost_ = {1, -0.3, 1000000.1, -999999.8};
   for (const double loss : {0.0, max_loss})
     REQUIRE(std::fabs(prove(lp, loss) - 1) < 1e-9);
+  // A large LP can need many repairs, and none is made after the time limit
+  for (const double loss : {0.0, max_loss})
+    REQUIRE(prove(lp, loss, 0.0) == -kHighsInf);
   // The same costs with a difference that is no rounding error
   lp.col_cost_[1] = -0.3 + 5e-8;
   for (const double loss : {0.0, max_loss})
@@ -15958,6 +15968,39 @@ TEST_CASE("box-search-reduced-cost", "[highs_test_mip_solver]") {
     REQUIRE(status == HighsBoxSearch::Status::kFinished);
     REQUIRE(std::fabs(best + 2) < 1e-6);
     REQUIRE((num_lps == 2) == tightens);
+  }
+}
+
+TEST_CASE("box-search-time-limit", "[highs_test_mip_solver]") {
+  // A single LP of a box can take a lane minutes in a large model. The search
+  // used to read no clock before the LP was solved
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(2, -1);
+  lp.col_lower_.assign(2, 0);
+  lp.col_upper_.assign(2, 1);
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1.5};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  lp.setMatrixDimensions();
+  HighsBranchingCosts costs;
+  costs.up = costs.down = {1, 1};
+  costs.numUp = costs.numDown = {0, 0};
+  for (const bool late : {false, true}) {
+    HighsBoxSearch search(1e-6, [&]() { return late; });
+    search.model().lp = lp;
+    search.start({0, 1}, costs, 0.0);
+    const HighsBoxSearch::Status status =
+        search.advance([]() { return false; },
+                       [](const std::vector<double>&, double objective) {
+                         return objective - 0.5;
+                       });
+    REQUIRE(status == (late ? HighsBoxSearch::Status::kFailed
+                            : HighsBoxSearch::Status::kFinished));
   }
 }
 

@@ -485,10 +485,14 @@ class HighsLpRelaxation {
   // reduced cost is a rounding error, and not if a later exchange gives the
   // column or the row another one.
   //
+  // There can be many exchanges, and in a large LP one can take a tenth of a
+  // second. So there are none after the time limit of mip. What the multipliers
+  // prove then still holds.
+  //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
   static std::vector<double> repairMultipliers(
-      Highs& solver, std::vector<double>& col_lower,
+      const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
       std::vector<double>& col_upper, double max_loss, bool ray,
       std::vector<double>& multipliers, std::vector<double>& row_values,
       const std::vector<double>& cost_errors = {});

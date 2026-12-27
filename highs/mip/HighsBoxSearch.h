@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -35,7 +36,11 @@ class HighsBoxSearch {
  public:
   enum class Status { kPaused, kFinished, kFailed };
 
-  explicit HighsBoxSearch(double feastol) : model_(feastol), box_(model_) {}
+  // outOfTime() is asked before a start of the kernel, all through it and at
+  // every INVERT. The search fails once it returns true
+  explicit HighsBoxSearch(double feastol,
+                          std::function<bool()> outOfTime = nullptr)
+      : model_(feastol), box_(model_), out_of_time_(std::move(outOfTime)) {}
 
   // The caller writes the next box here with HighsBox::extract and calls start
   HighsBoxModel& model() { return model_; }
@@ -73,6 +78,7 @@ class HighsBoxSearch {
     // from them, and the search has to depend on the box alone
     kernel_.reset(new nodelp::HighsNodeLp());
     kernel_->maxSnaps = 1;
+    kernel_->outOfTime = out_of_time_;
     const HighsSparseMatrix& a = lp.a_matrix_;
     // The kernel counts in int, whatever HighsInt is
     kernel_->load(n, lp.num_row_,
@@ -317,6 +323,7 @@ class HighsBoxSearch {
 
   HighsBoxModel model_;
   HighsBox box_;
+  const std::function<bool()> out_of_time_;
   std::unique_ptr<nodelp::HighsNodeLp> kernel_;
   std::vector<uint8_t> status_;
   std::vector<Cost> up_, down_;
