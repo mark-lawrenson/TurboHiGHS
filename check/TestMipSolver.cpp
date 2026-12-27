@@ -11721,6 +11721,87 @@ TEST_CASE("MIP-warm-install", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-cut-selection-by-column", "[highs_test_mip_solver]") {
+  // A cut is not chosen if it is nearly parallel to one chosen before it. If
+  // there are many, separate() meets only those that share a column with the
+  // candidate, and it has to choose as a comparison with all of them does
+  const HighsInt num_col = 200;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(num_col, 0);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 1);
+  lp.integrality_.assign(num_col, HighsVarType::kInteger);
+  // a redundant row
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {double(num_col)};
+  lp.a_matrix_.num_col_ = num_col;
+  lp.a_matrix_.num_row_ = 1;
+  lp.a_matrix_.start_.resize(num_col + 1);
+  std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+  lp.a_matrix_.index_.assign(num_col, 0);
+  lp.a_matrix_.value_.assign(num_col, 1);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.setupDomainPropagation();
+  mipdata.rowintegral = {1};
+  mipdata.getLp().loadModel();
+  mipdata.cutpools.emplace_back(num_col, 10, 10000, 1);
+
+  // Cuts of 2 to 8 entries in the shared pool and in one of a worker, all of
+  // them violated at the point
+  const std::vector<double> point(num_col, 0.5);
+  HighsRandom random(1);
+  for (HighsInt k = 0; k != 2000; ++k) {
+    const HighsInt first = random.integer(num_col);
+    const HighsInt step = 1 + random.integer(24);
+    std::vector<HighsInt> index(2 + random.integer(7));
+    std::vector<double> value;
+    double side = -random.real(0.5, 5);
+    for (HighsInt i = 0; i != HighsInt(index.size()); ++i) {
+      index[i] = (first + i * step) % num_col;
+      value.push_back(random.real(1, 9) * (random.bit() ? 1 : -1));
+      side += value[i] * point[index[i]];
+    }
+    mipdata.cutpools[k % 2].addCut(mipsolver, index.data(), value.data(),
+                                   index.size(), side, false, false, false);
+  }
+
+  HighsCutSet cutset;
+  std::vector<HighsCutCandidate> candidates;
+  mipdata.cutpools[0].separate(point, mipdata.getDomain(), cutset, 1e-6,
+                               mipdata.cutpools, candidates, &mipdata.getLp());
+  mipdata.cutpools[1].separate(point, mipdata.getDomain(), cutset, 1e-6,
+                               mipdata.cutpools, candidates);
+
+  std::vector<HighsInt> pools;
+  std::vector<HighsInt> cuts;
+  for (const HighsCutCandidate& c : candidates) {
+    bool parallel = false;
+    for (size_t i = 0; i != cuts.size(); ++i)
+      if (mipdata.cutpools[pools[i]].getParallelism(
+              cuts[i], c.cut, mipdata.cutpools[c.pool]) > 0.1)
+        parallel = true;
+    if (parallel) continue;
+    pools.push_back(c.pool);
+    cuts.push_back(c.cut);
+  }
+  REQUIRE(cuts.size() > 50);
+  REQUIRE(cutset.cutpools == pools);
+  REQUIRE(cutset.cutindices == cuts);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-rounding", "[highs_test_mip_solver]") {
   // x1 = 5.4 t and x2 = 2 x1, with 0 <= t <= 1e9. The double nearest to 5.4 is
   // a little larger, so 60 x2 - 648 t is 4.26e-5 at t = 1e9, although the
