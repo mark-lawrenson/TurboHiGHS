@@ -7,11 +7,14 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsMipSolver.h"
 
+#include <numeric>
+
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsCliqueTable.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
+#include "mip/HighsIndependentParts.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsTreeSearch.h"
@@ -222,6 +225,24 @@ void HighsMipSolver::run(const bool again) {
     cleanupSolve();
     return;
   }
+  if (!submip && !again && modelstatus_ == HighsModelStatus::kNotset) {
+    const double lower_bound = mipdata_->lower_bound;
+    const double global_lower_bound = global_lower_bound_;
+    if (solveParts()) {
+      cleanupSolve();
+      return;
+    }
+    // The search counts from here on, and not what the parts took. Their bounds
+    // are in doubt
+    mipdata_->lower_bound = lower_bound;
+    global_lower_bound_ = global_lower_bound;
+    mipdata_->num_nodes_before_run = mipdata_->num_nodes;
+    mipdata_->total_lp_iterations_before_run = mipdata_->total_lp_iterations;
+    mipdata_->heuristic_lp_iterations_before_run =
+        mipdata_->heuristic_lp_iterations;
+    mipdata_->sepa_lp_iterations_before_run = mipdata_->sepa_lp_iterations;
+    mipdata_->sb_lp_iterations_before_run = mipdata_->sb_lp_iterations;
+  }
   // Initialise master worker.
   mipdata_->workers.emplace_back(
       *this, &mipdata_->getLp(), &mipdata_->getDomain(),
@@ -344,6 +365,246 @@ void HighsMipSolver::resume() {
 
 bool HighsMipSolver::isTimeToPause() const {
   return mipdata_->total_lp_iterations >= pause_at_;
+}
+
+bool HighsMipSolver::solveParts() {
+  const HighsOptions& options = *options_mip_;
+  // These limits and callbacks are about the model as a whole
+  if (!options.mip_solve_parts || options.mip_max_nodes != kHighsIInf ||
+      options.mip_max_stall_nodes != kHighsIInf ||
+      options.mip_max_leaves != kHighsIInf ||
+      options.mip_max_improving_sols != kHighsIInf ||
+      options.objective_target > -kHighsInf ||
+      (callback_->user_callback &&
+       (callback_->active[kCallbackMipGetCutPool] ||
+        callback_->active[kCallbackMipDefineLazyConstraints] ||
+        callback_->active[kCallbackMipUserSolution])))
+    return false;
+  const HighsIndependentParts parts(*model_);
+  const HighsInt num_parts = parts.numParts();
+  // Many small parts take longer alone than together
+  if (2 * parts.numCols(0) > numCol() ||
+      numCol() / num_parts < HighsIndependentParts::kMinMeanCols ||
+      parts.numEmptyRows() > 0)
+    return false;
+  highsLogUser(options.log_options, HighsLogType::kInfo,
+               "\nThe model falls into %d independent parts, the largest with "
+               "%d of the %d columns. Solving each alone\n",
+               int(num_parts), int(parts.numCols(0)), int(numCol()));
+  endEarlySearch();
+
+  // Counts of a solver that are also counts of this one
+  static constexpr int64_t HighsMipSolverData::*kCounts[] = {
+      &HighsMipSolverData::num_nodes, &HighsMipSolverData::total_lp_iterations,
+      &HighsMipSolverData::heuristic_lp_iterations,
+      &HighsMipSolverData::sepa_lp_iterations,
+      &HighsMipSolverData::sb_lp_iterations};
+  // The solve of a part, as long as it isn't over
+  struct Solve {
+    Whole whole;
+    HighsLp lp;
+    HighsOptions options;
+    std::unique_ptr<HighsMipSolver> solver;
+    // What this solver has counted already
+    int64_t counted[sizeof(kCounts) / sizeof(kCounts[0])] = {};
+
+    Solve(const HighsMipSolverData& mipdata, const HighsIndependentParts& parts,
+          const HighsInt part, const HighsOptions& part_options)
+        : whole{mipdata, parts, part, parts.rows(part)},
+          lp(parts.extract(part, whole.rows)),
+          options(part_options) {}
+  };
+  const Solve* now = nullptr;
+
+  HighsCallback callback = *callback_;
+  std::fill(callback.active.begin(), callback.active.end(), false);
+  callback.active[kCallbackMipInterrupt] =
+      callback_->active[kCallbackMipInterrupt];
+  // The user sees the model as a whole
+  if (callback_->user_callback)
+    callback.user_callback = [&](int type, const std::string& message,
+                                 const HighsCallbackOutput* part,
+                                 HighsCallbackInput* input, void* user_data) {
+      mipdata_->setCallbackDataOut(solution_objective_);
+      HighsCallbackOutput& data = callback_->data_out;
+      data.mip_node_count += part->mip_node_count - now->counted[0];
+      data.mip_total_lp_iterations +=
+          part->mip_total_lp_iterations - now->counted[1];
+      callback_->user_callback(type, message, &data, input, user_data);
+    };
+  HighsOptions part_options = options;
+  part_options.output_flag = false;
+  part_options.mip_improving_solution_file = "";
+  part_options.mip_heuristic_run_early_search = false;
+  part_options.mip_abs_gap = options.mip_abs_gap / num_parts;
+  std::vector<std::unique_ptr<Solve>> solves(num_parts);
+
+  const std::vector<double> start = mipdata_->incumbent;
+  std::vector<double> solution(numCol());
+  std::vector<double> objective(num_parts, kHighsInf);
+  std::vector<double> dual_bound(num_parts, -kHighsInf);
+  HighsModelStatus status = HighsModelStatus::kNotset;
+
+  auto sum = [](const std::vector<double>& values) {
+    HighsCDouble total = 0;
+    for (const double value : values) {
+      if (std::fabs(value) == kHighsInf) return value;
+      total += value;
+    }
+    return double(total);
+  };
+  // Whether the gap that is left is one that the model as a whole may keep
+  auto gapIsClosed = [&]() {
+    const double total = sum(objective);
+    return total != kHighsInf &&
+           total - sum(dual_bound) <=
+               std::max(
+                   options.mip_abs_gap,
+                   options.mip_rel_gap * std::fabs(total + model_->offset_));
+  };
+  // Makes the solutions of the parts one of the model, once each has one. False
+  // if it violates the model before presolve
+  auto join = [&]() {
+    if (sum(objective) == kHighsInf) return true;
+    HighsCDouble total = 0;
+    for (HighsInt col = 0; col != numCol(); ++col)
+      total += static_cast<HighsCDouble>(colCost(col)) * solution[col];
+    const HighsInt num_dropped = mipdata_->numDroppedSols;
+    const double dropped_objective = mipdata_->dropped_objective;
+    mipdata_->addIncumbent(solution, double(total), kSolutionSourceSubMip);
+    if (mipdata_->numDroppedSols == num_dropped) return true;
+    mipdata_->numDroppedSols = num_dropped;
+    mipdata_->dropped_objective = dropped_objective;
+    if (!haveFeasibleSolution()) {
+      solution_.clear();
+      solution_objective_ = kHighsInf;
+    }
+    return false;
+  };
+
+  // The parts take turns, the smallest first. In the first turn each solves its
+  // root. Then all have a bound and mostly a solution, and a part that is
+  // infeasible need not wait for a hard one. A turn ends after as many LP
+  // iterations of the part as that of any part has taken before, and twice as
+  // many each time after that
+  std::vector<HighsInt> open(num_parts);
+  std::iota(open.rbegin(), open.rend(), 0);
+  int64_t turn_end = 0;
+  while (!open.empty() && status == HighsModelStatus::kNotset) {
+    std::vector<HighsInt> unfinished;
+    int64_t most_iterations = 1;
+    for (const HighsInt part : open) {
+      if (timer_.read() >= options.time_limit) {
+        status = HighsModelStatus::kTimeLimit;
+        break;
+      }
+      if (!solves[part]) {
+        solves[part].reset(new Solve(*mipdata_, parts, part, part_options));
+        Solve& solve = *solves[part];
+        HighsSolution part_start;
+        const std::vector<double>& from =
+            objective[part] == kHighsInf ? start : solution;
+        if (!from.empty()) {
+          for (HighsInt i = 0; i != solve.lp.num_col_; ++i)
+            part_start.col_value.push_back(from[parts.col(part, i)]);
+          calculateRowValuesQuad(solve.lp, part_start.col_value,
+                                 part_start.row_value);
+          part_start.value_valid = true;
+        }
+        solve.solver.reset(
+            new HighsMipSolver(callback, solve.options, solve.lp, part_start));
+        solve.solver->whole_ = &solve.whole;
+        solve.solver->initialiseTerminator(*this);
+        solve.solver->setProfiling(profiling_);
+      }
+      Solve& solve = *solves[part];
+      HighsMipSolver& solver = *solve.solver;
+      now = &solve;
+      solver.pause_at_ = turn_end;
+      solve.options.time_limit =
+          options.time_limit - timer_.read() + solver.timer_.read();
+      profiling_->stop(kSolveTime);
+      if (solver.paused_)
+        solver.resume();
+      else
+        solver.run();
+      profiling_->start(kSolveTime, true);
+
+      for (size_t i = 0; i != sizeof(kCounts) / sizeof(kCounts[0]); ++i) {
+        const int64_t count = (*solver.mipdata_).*kCounts[i];
+        (*mipdata_).*kCounts[i] += count - solve.counted[i];
+        solve.counted[i] = count;
+      }
+      max_submip_level = std::max(max_submip_level, solver.max_submip_level);
+
+      double bound = solver.dual_bound_;
+      if (solver.paused_) {
+        unfinished.push_back(part);
+        most_iterations = std::max(most_iterations, solve.counted[1]);
+        bound = std::min(solver.mipdata_->lower_bound + solver.model_->offset_,
+                         solver.mipdata_->dropped_objective);
+      } else if (solver.terminate()) {
+        termination_status_ = solver.termination_status_;
+        status = termination_status_;
+        break;
+      } else if (solver.droppedTermsCanCount() || solver.infeasibleInDoubt() ||
+                 solver.resultInDoubt()) {
+        return false;
+      } else if (solver.modelstatus_ == HighsModelStatus::kInfeasible) {
+        // This contradicts the incumbent
+        if (!start.empty()) return false;
+        modelstatus_ = HighsModelStatus::kInfeasible;
+        mipdata_->pruned_treeweight = 1.0;
+        mipdata_->updateLowerBound(kHighsInf);
+        return true;
+      } else if (solver.modelstatus_ == HighsModelStatus::kTimeLimit ||
+                 solver.modelstatus_ == HighsModelStatus::kInterrupt) {
+        status = solver.modelstatus_;
+      } else if (solver.modelstatus_ != HighsModelStatus::kOptimal) {
+        return false;
+      }
+
+      dual_bound[part] = std::max(dual_bound[part], bound);
+      if (solver.haveFeasibleSolution() &&
+          solver.solution_objective_ < objective[part]) {
+        objective[part] = solver.solution_objective_;
+        for (HighsInt i = 0; i != solve.lp.num_col_; ++i)
+          solution[parts.col(part, i)] = solver.solution_[i];
+      }
+      if (!solver.paused_) solves[part].reset();
+      mipdata_->updateLowerBound(
+          std::min(sum(dual_bound), mipdata_->upper_bound));
+      mipdata_->printDisplayLine();
+      if (status != HighsModelStatus::kNotset || gapIsClosed()) break;
+    }
+    if (status != HighsModelStatus::kNotset || gapIsClosed()) break;
+    if (!join()) return false;
+    open.swap(unfinished);
+    turn_end = std::max(2 * turn_end, most_iterations);
+    if (open.empty() && part_options.mip_rel_gap != 0) {
+      // Each part ended within a gap of its own, but their objectives cancel.
+      // Solve those that left one without it
+      part_options.mip_rel_gap = 0;
+      for (HighsInt part = num_parts; part-- != 0;)
+        if (objective[part] - dual_bound[part] > part_options.mip_abs_gap)
+          open.push_back(part);
+    }
+  }
+
+  // The search starts as if there had been no solution if that of the parts
+  // violates the model before presolve
+  if (!join() && status == HighsModelStatus::kNotset) return false;
+  const double total_bound = sum(dual_bound);
+  if (total_bound != -kHighsInf) {
+    // The bounds of the parts meet, but their sums need not
+    if (status == HighsModelStatus::kNotset &&
+        mipdata_->clearlyBetter(total_bound, mipdata_->upper_bound))
+      return false;
+    mipdata_->updateLowerBound(std::min(total_bound, mipdata_->upper_bound));
+  }
+  if (status == HighsModelStatus::kNotset) mipdata_->pruned_treeweight = 1.0;
+  modelstatus_ = status;
+  return true;
 }
 
 bool HighsMipSolver::haveFeasibleSolution() const {
@@ -589,6 +850,7 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   options.time_limit -= timer_.read();
   HighsCallback callback(nullptr);
   HighsMipSolver solver(callback, options, *orig_model_, HighsSolution());
+  solver.whole_ = whole_;
   solver.setProfiling(profiling_);
   timer_.start();
   solver.timer_.start();

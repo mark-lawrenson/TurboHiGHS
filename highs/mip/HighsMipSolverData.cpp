@@ -820,6 +820,14 @@ double HighsMipSolverData::limitsToGap(const double use_lower_bound,
   return gap;
 }
 
+double HighsMipSolverData::leastGain() const {
+  if (!mipsolver.whole_) return feastol;
+  // Half of it is left for the tolerances of the parts, which add up too
+  const HighsMipSolver::Whole& whole = *mipsolver.whole_;
+  return std::max(whole.mipdata.leastGain() / (2 * whole.parts.numParts()),
+                  epsilon);
+}
+
 double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
                                                 double mip_rel_gap) const {
   double new_upper_limit;
@@ -858,7 +866,8 @@ double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
     // tolerance
     new_upper_limit += integralObjectiveTolerance();
   } else {
-    new_upper_limit = std::min(ub - feastol, std::nextafter(ub, -kHighsInf));
+    new_upper_limit =
+        std::min(ub - leastGain(), std::nextafter(ub, -kHighsInf));
 
     if (mip_rel_gap != 0.0)
       new_upper_limit =
@@ -976,6 +985,33 @@ void HighsMipSolverData::init() {
   mipsolver.orig_model_ = mipsolver.model_;
   feastol = mipsolver.options_mip_->mip_feasibility_tolerance;
   epsilon = mipsolver.options_mip_->small_matrix_value;
+  if (mipsolver.whole_) {
+    const HighsMipSolver::Whole& whole = *mipsolver.whole_;
+    const HighsMipSolverData& from = whole.mipdata;
+    auto takeRows = [&](const std::vector<double>& all) {
+      std::vector<double> own;
+      if (!all.empty())
+        for (const HighsInt row : whole.rows) own.push_back(all[row]);
+      return own;
+    };
+    auto takeCols = [&](const std::vector<double>& all) {
+      std::vector<double> own;
+      if (!all.empty())
+        for (HighsInt col = 0; col != mipsolver.numCol(); ++col)
+          own.push_back(all[whole.parts.col(whole.part, col)]);
+      return own;
+    };
+    presolveMagnitude = takeRows(from.presolveMagnitude);
+    rowShrinkage = takeRows(from.rowShrinkage);
+    costError = takeCols(from.costError);
+    colLowerError = takeCols(from.colLowerError);
+    colUpperError = takeCols(from.colUpperError);
+    colLowerValueError = takeCols(from.colLowerValueError);
+    colUpperValueError = takeCols(from.colUpperValueError);
+    cliquetable.buildFrom(from.cliquetable, whole.parts, whole.part,
+                          getDomain());
+    implications.buildFrom(from.implications);
+  }
   if (mipsolver.clqtableinit)
     cliquetable.buildFrom(mipsolver.orig_model_, *mipsolver.clqtableinit);
   if (mipsolver.implicinit) implications.buildFrom(*mipsolver.implicinit);

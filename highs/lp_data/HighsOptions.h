@@ -539,6 +539,7 @@ struct HighsOptionsStruct {
   std::string mip_improving_solution_file;
   bool mip_root_presolve_only;
   bool mip_merge_columns;
+  bool mip_solve_parts;
   bool mip_root_lp_handoff;
   double mip_root_lp_handoff_work;
   HighsInt mip_lifting_for_probing;
@@ -745,6 +746,7 @@ struct HighsOptionsStruct {
         mip_improving_solution_file(""),
         mip_root_presolve_only(false),
         mip_merge_columns(true),
+        mip_solve_parts(true),
         mip_root_lp_handoff(true),
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
@@ -1285,6 +1287,13 @@ class HighsOptions : public HighsOptionsStruct {
         "Whether MIP presolve merges each class of interchangeable columns "
         "into one column",
         advanced, &mip_merge_columns, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_solve_parts",
+        "Whether the MIP solver solves each part of a model that shares no row "
+        "with the rest alone, if no part has more than half of the columns",
+        advanced, &mip_solve_parts, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

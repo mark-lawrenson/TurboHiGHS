@@ -8,12 +8,14 @@
 #ifndef MIP_HIGHS_MIP_SOLVER_H_
 #define MIP_HIGHS_MIP_SOLVER_H_
 
+#include <algorithm>
 #include <limits>
 
 #include "Highs.h"
 #include "lp_data/HighsCallback.h"
 #include "lp_data/HighsOptions.h"
 #include "mip/HighsEarlySearch.h"
+#include "mip/HighsIndependentParts.h"
 #include "parallel/HighsParallel.h"
 
 struct HighsMipSolverData;
@@ -96,6 +98,21 @@ class HighsMipSolver {
   const HighsImplications* implicinit;
   // Changes decisions of the search, or nullptr
   const HighsSearchPolicy* search_policy;
+  // The reduced model that this model is a part of, or nullptr: see solveParts
+  struct Whole {
+    const HighsMipSolverData& mipdata;
+    const HighsIndependentParts& parts;
+    HighsInt part;
+    // The rows of the part there
+    std::vector<HighsInt> rows;
+
+    // The row of the part that is this row there, or -1
+    HighsInt rowInPart(const HighsInt row) const {
+      const auto it = std::lower_bound(rows.begin(), rows.end(), row);
+      return it != rows.end() && *it == row ? HighsInt(it - rows.begin()) : -1;
+    }
+  };
+  const Whole* whole_ = nullptr;
 
   std::unique_ptr<HighsMipSolverData> mipdata_;
   std::unique_ptr<HighsTreeSearch> tree_search_;
@@ -212,6 +229,10 @@ class HighsMipSolver {
   void useSolution(const HighsEarlySolution& solution);
 
   void cleanupSolve();
+  // Solves each of the independent parts of the reduced model alone, if none
+  // has more than half of the columns. Returns false if the search has to solve
+  // the model as a whole
+  bool solveParts();
   // Whether there is a solution, and it does not violate the model
   bool haveFeasibleSolution() const;
   // The status of a model whose LP relaxation has a ray that improves the

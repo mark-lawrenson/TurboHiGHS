@@ -15,6 +15,7 @@
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
+#include "mip/HighsIndependentParts.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HighsPostsolveStack.h"
@@ -3032,4 +3033,34 @@ void HighsCliqueTable::buildFrom(const HighsLp* origModel,
   newCliqueTable.colsubstituted = init.colsubstituted;
   newCliqueTable.substitutions = init.substitutions;
   *this = std::move(newCliqueTable);
+}
+
+void HighsCliqueTable::buildFrom(const HighsCliqueTable& init,
+                                 const HighsIndependentParts& parts,
+                                 const HighsInt part,
+                                 const HighsDomain& domain) {
+  std::vector<CliqueVar> clique;
+  // Each clique comes up at each of its literals, and is taken at the first
+  auto take = [&](const HighsInt cliqueid, const CliqueVar v) {
+    const Clique& from = init.cliques[cliqueid];
+    if (!(init.cliqueentries[from.start] == v)) return;
+    clique.clear();
+    for (HighsInt i = from.start; i != from.end; ++i) {
+      const CliqueVar entry = init.cliqueentries[i];
+      const HighsInt col = parts.colInPart(part, entry.col);
+      if (col != -1 && domain.isBinary(col) && !init.colDeleted[entry.col])
+        clique.emplace_back(col, entry.val);
+    }
+    const HighsInt size = static_cast<HighsInt>(clique.size());
+    doAddClique(clique.data(), size, from.equality && size == from.numActive(),
+                from.origin != kHighsIInf ? -1 : kHighsIInf);
+  };
+  for (HighsInt i = 0; i != parts.numCols(part); ++i)
+    for (HighsInt val = 0; val != 2; ++val) {
+      const CliqueVar v(parts.col(part, i), val);
+      init.invertedHashList[v.index()].for_each(
+          [&](HighsInt cliqueid, HighsInt) { take(cliqueid, v); });
+      init.invertedHashListSizeTwo[v.index()].for_each(
+          [&](HighsInt cliqueid, CliqueVar) { take(cliqueid, v); });
+    }
 }

@@ -144,6 +144,16 @@ struct HighsMipSolverData {
   std::vector<double> colUpperError;
   std::vector<double> colLowerValueError;
   std::vector<double> colUpperValueError;
+  // Whether this model is a part of one, and was presolved with the rest of it
+  // but not since
+  bool isPresolvedPart() const {
+    return mipsolver.whole_ != nullptr && numRestarts == 0;
+  }
+  // Whether presolve has worked on the model before. Its numbers have the
+  // rounding errors above then, and its rows may have lost small terms
+  bool presolvedBefore() const {
+    return numRestarts != 0 || mipsolver.whole_ != nullptr;
+  }
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;
@@ -270,6 +280,9 @@ struct HighsMipSolverData {
   double integralObjectiveTolerance() const {
     return feastol * std::max(1.0, 1.0 / objectiveFunction.integralScale());
   }
+  // The least gain that counts in an objective that is not integral. The parts
+  // of a model share it, because what each misses adds up
+  double leastGain() const;
   double computeNewUpperLimit(double upper_bound, double mip_abs_gap,
                               double mip_rel_gap) const;
   // Whether the heuristics have effort left, and whether they run: the same,

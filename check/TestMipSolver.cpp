@@ -19599,3 +19599,192 @@ TEST_CASE("mip-root-cuts-that-move-nothing", "[highs_test_mip_solver]") {
     }
   }
 }
+
+// Models that fall into independent parts, built one part after another
+struct ModelOfParts {
+  HighsLp lp;
+  std::mt19937 rng{1};
+
+  ModelOfParts() {
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_.assign(1, 0);
+  }
+  int draw(int from, int to) { return from + int(rng() % (to - from)); }
+  void addRow(const double lower, const double upper) {
+    lp.row_lower_.push_back(lower);
+    lp.row_upper_.push_back(upper);
+    lp.num_row_ = lp.a_matrix_.num_row_ = HighsInt(lp.row_lower_.size());
+  }
+  // Adds an integer column with these values in the last rows
+  void addCol(const double cost, const double upper,
+              const std::vector<double>& values) {
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(upper);
+    lp.integrality_.push_back(HighsVarType::kInteger);
+    for (size_t k = 0; k != values.size(); ++k) {
+      lp.a_matrix_.index_.push_back(lp.num_row_ - HighsInt(values.size() - k));
+      lp.a_matrix_.value_.push_back(values[k]);
+    }
+    lp.a_matrix_.start_.push_back(HighsInt(lp.a_matrix_.index_.size()));
+    lp.num_col_ = lp.a_matrix_.num_col_ = HighsInt(lp.col_cost_.size());
+  }
+  // Adds a cover: binary columns with these costs, and weights that have to sum
+  // to the side at least. Returns the least cost, from a table over all sums
+  double addCover(const std::vector<int>& weight,
+                  const std::vector<double>& cost, const int side) {
+    addRow(side, kHighsInf);
+    std::vector<double> least(side + 1, kHighsInf);
+    least[0] = 0;
+    for (size_t j = 0; j != weight.size(); ++j) {
+      addCol(cost[j], 1, {double(weight[j])});
+      for (int sum = side; sum >= 0; --sum) {
+        double& to = least[std::min(side, sum + weight[j])];
+        to = std::min(to, least[sum] + cost[j]);
+      }
+    }
+    return least[side];
+  }
+  double addCover(const int num_cols) {
+    std::vector<int> weight;
+    std::vector<double> cost;
+    int sum = 0;
+    for (int j = 0; j != num_cols; ++j) {
+      weight.push_back(draw(100, 1000));
+      cost.push_back(20 * weight.back() + draw(0, 2000));
+      sum += weight.back();
+    }
+    return addCover(weight, cost, sum / 2);
+  }
+  // The status and objective. Requires that each part is solved alone or none
+  std::pair<HighsModelStatus, double> solve(const bool solve_parts,
+                                            const double rel_gap) const {
+    Highs h;
+    std::string log;
+    h.setOptionValue("log_to_console", dev_run);
+    h.setCallback([&](int, const std::string& message,
+                      const HighsCallbackOutput*, HighsCallbackInput*,
+                      void*) { log += message; });
+    h.startCallback(kCallbackLogging);
+    h.setOptionValue("mip_solve_parts", solve_parts);
+    h.setOptionValue("mip_rel_gap", rel_gap);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE((log.find("independent parts") != std::string::npos) ==
+            solve_parts);
+    REQUIRE(log.find("Solving the MIP again") == std::string::npos);
+    return {h.getModelStatus(), h.getInfo().objective_function_value};
+  }
+};
+
+TEST_CASE("MIP-independent-parts", "[highs_test_mip_solver]") {
+  // Covers and a pack at a profit of about the same size, so the objective of
+  // the model is small beside those of its parts
+  ModelOfParts model;
+  double expected = 0;
+  for (const int num_cols : {70, 80}) expected += model.addCover(num_cols);
+  // The pack is the cover of what it leaves out
+  const HighsInt pack_from = model.lp.num_col_;
+  double sum = 0;
+  double sum_cost = 0;
+  const double left_out = model.addCover(120);
+  for (HighsInt col = pack_from; col != model.lp.num_col_; ++col) {
+    double& cost = model.lp.col_cost_[col];
+    sum += model.lp.a_matrix_.value_[col];
+    sum_cost += cost;
+    cost = -cost;
+  }
+  expected += left_out - sum_cost;
+  model.lp.row_upper_.back() = sum - model.lp.row_lower_.back();
+  model.lp.row_lower_.back() = -kHighsInf;
+
+  auto test = [&](const HighsModelStatus status) {
+    for (const bool solve_parts : {true, false})
+      for (const double rel_gap : {0.0, 1e-4}) {
+        const auto result = model.solve(solve_parts, rel_gap);
+        REQUIRE(result.first == status);
+        if (status == HighsModelStatus::kOptimal)
+          REQUIRE(std::fabs(result.second - expected) <=
+                  std::max(1e-6, rel_gap * std::fabs(expected)));
+      }
+  };
+  test(HighsModelStatus::kOptimal);
+
+  // A callback sees the counts of the model as a whole, and an interrupt leaves
+  // a solution and a bound of the model once each part has had a turn
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  int64_t num_nodes = 0;
+  h.setCallback([&](int, const std::string&, const HighsCallbackOutput* output,
+                    HighsCallbackInput* input, void*) {
+    REQUIRE(output->mip_node_count >= num_nodes);
+    num_nodes = output->mip_node_count;
+    input->user_interrupt = num_nodes >= 200;
+  });
+  h.startCallback(kCallbackMipInterrupt);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(model.lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInterrupt);
+  const HighsInfo& info = h.getInfo();
+  REQUIRE(info.mip_node_count >= num_nodes);
+  REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+  REQUIRE(info.objective_function_value >= expected - 1e-6);
+  REQUIRE(info.mip_dual_bound <= expected + 1e-6);
+  REQUIRE(info.mip_dual_bound > -kHighsInf);
+
+  // One part without a solution leaves none for the model: the last one has no
+  // point at a sum near the middle
+  std::vector<int> weight;
+  for (int j = 0; j != 12; ++j) weight.push_back(model.draw(100, 1000));
+  std::vector<bool> sum_exists(12000, false);
+  for (int point = 0; point != 1 << 12; ++point) {
+    int point_sum = 0;
+    for (int j = 0; j != 12; ++j)
+      if (point >> j & 1) point_sum += weight[j];
+    sum_exists[point_sum] = true;
+  }
+  int missing_sum = 3000;
+  while (sum_exists[missing_sum]) ++missing_sum;
+  model.addRow(missing_sum, missing_sum);
+  for (const int value : weight) model.addCol(value % 7, 1, {double(value)});
+  test(HighsModelStatus::kInfeasible);
+}
+
+TEST_CASE("MIP-independent-parts-tolerances", "[highs_test_mip_solver]") {
+  auto objective = [](const ModelOfParts& model) {
+    const auto result = model.solve(true, 0);
+    REQUIRE(result.first == HighsModelStatus::kOptimal);
+    return result.second;
+  };
+
+  // 1820000.000001 x = 2 y + 0.000001 z only has the point 1, 910000, 1 beside
+  // zero. Presolve leaves a rounding error in the small coefficient of the
+  // reduced model, and the solver of a part has to know that
+  ModelOfParts fragile;
+  double expected = 0;
+  for (HighsInt part = 0; part != 2; ++part) {
+    fragile.addRow(0, 0);
+    fragile.addCol(-3, 1, {1820000.000001});
+    fragile.addCol(-1, 910000, {-2});
+    fragile.addCol(-2, 1, {-0.000001});
+    expected += -910005 + fragile.addCover(100);
+  }
+  REQUIRE(std::fabs(objective(fragile) - expected) < 1e-6);
+
+  // Covers whose points of least weight cost the same but for a few 1e-7. The
+  // search may miss the best one by 1e-6 in the model, not in each part
+  ModelOfParts alike;
+  expected = 0;
+  for (HighsInt part = 0; part != 30; ++part) {
+    std::vector<int> weight;
+    std::vector<double> cost;
+    for (HighsInt j = 0; j != 10; ++j) {
+      weight.push_back(alike.draw(3, 9));
+      cost.push_back(weight.back() + 1e-7 * alike.draw(0, 10));
+    }
+    expected += alike.addCover(weight, cost, 27);
+  }
+  for (HighsInt part = 0; part != 4; ++part) expected += alike.addCover(400);
+  REQUIRE(std::fabs(objective(alike) - expected) <= 1.1e-6);
+}

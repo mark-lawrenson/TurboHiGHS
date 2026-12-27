@@ -5476,7 +5476,7 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
     std::vector<double> loss(model->num_row_, 0.0);
     const bool first_presolve = !mipsolver->submip &&
                                 !mipsolver->keeps_small_terms_ &&
-                                mipsolver->mipdata_->numRestarts == 0;
+                                !mipsolver->mipdata_->presolvedBefore();
     HighsInt& num_unbounded = mipsolver->mipdata_->numDroppedUnboundedTerms;
     HighsInt num_bounded = 0;
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
@@ -5495,7 +5495,7 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
           size * (model->col_upper_[col] - model->col_lower_[col]) +
           std::min(sideError(row), 0.1 * primal_feastol);
       if (!isCancelled(Avalue[pos], row, col, 0.0) &&
-          (mipsolver->mipdata_->numRestarts != 0 ||
+          (mipsolver->mipdata_->presolvedBefore() ||
            !isCancelled(Avalue[pos], col, 0.0, kDefaultMipSmallMatrixValue) ||
            loss[row] + miss > primal_feastol))
         continue;
@@ -5521,6 +5521,11 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   analysis_.presolveTimerStart(kPresolveClockSetupSubstitutionOpportunities);
   setupSubstitutionOpportunities();
   analysis_.presolveTimerStop(kPresolveClockSetupSubstitutionOpportunities);
+
+  // another presolve would add rounding errors that the search of the model as
+  // a whole does not have
+  if (mipsolver != nullptr && mipsolver->mipdata_->isPresolvedPart())
+    return Result::kOk;
 
   if (options->presolve != kHighsOffString) {
     auto report = [&]() {
@@ -6232,7 +6237,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   // presolve data structures are not needed any more after that
   const bool allow_merge = mipsolver != nullptr &&
                            mipsolver->mipdata_->mergeColumns &&
-                           mipsolver->mipdata_->numRestarts == 0 &&
+                           !mipsolver->mipdata_->presolvedBefore() &&
                            allow_rule_[kPresolveRuleMergeColumns] &&
                            options->presolve != kHighsOffString &&
                            result == Result::kOk && hasPresolveDataStructures();
@@ -6276,8 +6281,9 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     // by the weight of the row. More room than about a unit in the last place
     // lets in points that don't fit in the original rows. The error of a column
     // bound is no error of the side. The bound has room for it if it is larger
-    // than the tolerance
+    // than the tolerance. The sides of a part have the room already
     for (HighsInt row = 0; row != model->num_row_; ++row) {
+      if (mipsolver->mipdata_->isPresolvedPart()) break;
       const double room = 2.5e-16 * rowMagnitude[row];
       if (room <= primal_feastol) continue;
       model->row_lower_[row] -= room;
