@@ -53,6 +53,10 @@ pub struct HighsLp {
     pub cost_row_location_: HighsInt,
     pub has_infinite_cost_: bool,
     pub fme_obj_col_: HighsInt,
+    /// Whether the file of the model has a number that is no integer but was
+    /// rounded to one, as 1000.00000000000005 is. Otherwise the integers of the
+    /// model are exact
+    pub has_rounded_integer_: bool,
     pub mods_: HighsLpMods,
 }
 
@@ -100,6 +104,7 @@ impl HighsLp {
             cost_row_location_: -1,
             has_infinite_cost_: false,
             fme_obj_col_: -1,
+            has_rounded_integer_: false,
             mods_: HighsLpMods::default(),
         };
         lp.clear();
@@ -295,6 +300,7 @@ impl HighsLp {
         self.cost_row_location_ = moved.cost_row_location_;
         self.has_infinite_cost_ = moved.has_infinite_cost_;
         self.fme_obj_col_ = moved.fme_obj_col_;
+        self.has_rounded_integer_ = moved.has_rounded_integer_;
         moved
     }
     pub fn apply_scale(&mut self) {
@@ -305,20 +311,25 @@ impl HighsLp {
             return;
         }
         // No scaling currently applied
-        self.is_scaled_ = false;
         if self.scale_.has_scaling {
-            for i_col in 0..self.num_col_ as usize {
-                self.col_lower_[i_col] /= self.scale_.col[i_col];
-                self.col_upper_[i_col] /= self.scale_.col[i_col];
-                self.col_cost_[i_col] *= self.scale_.col[i_col];
-            }
-            for i_row in 0..self.num_row_ as usize {
-                self.row_lower_[i_row] *= self.scale_.row[i_row];
-                self.row_upper_[i_row] *= self.scale_.row[i_row];
-            }
+            self.apply_scale_to_costs_and_bounds();
             self.a_matrix_.apply_scale(&self.scale_);
-            self.is_scaled_ = true;
         }
+    }
+    /// `applyScale` for the costs and bounds alone, and the record that the LP
+    /// is scaled. The caller must deal with the matrix
+    pub fn apply_scale_to_costs_and_bounds(&mut self) {
+        debug_assert!(self.scale_.has_scaling && !self.is_scaled_);
+        for i_col in 0..self.num_col_ as usize {
+            self.col_lower_[i_col] /= self.scale_.col[i_col];
+            self.col_upper_[i_col] /= self.scale_.col[i_col];
+            self.col_cost_[i_col] *= self.scale_.col[i_col];
+        }
+        for i_row in 0..self.num_row_ as usize {
+            self.row_lower_[i_row] *= self.scale_.row[i_row];
+            self.row_upper_[i_row] *= self.scale_.row[i_row];
+        }
+        self.is_scaled_ = true;
     }
     pub fn unapply_scale(&mut self) {
         // Ensure that any scaling is not applied
@@ -326,6 +337,13 @@ impl HighsLp {
             return;
         }
         debug_assert!(self.scale_.has_scaling);
+        self.unapply_scale_to_costs_and_bounds();
+        self.a_matrix_.unapply_scale(&self.scale_);
+    }
+    /// `unapplyScale` for the costs and bounds alone, and the record that the
+    /// LP is not scaled. The caller must deal with the matrix
+    pub fn unapply_scale_to_costs_and_bounds(&mut self) {
+        debug_assert!(self.scale_.has_scaling && self.is_scaled_);
         for i_col in 0..self.num_col_ as usize {
             self.col_lower_[i_col] *= self.scale_.col[i_col];
             self.col_upper_[i_col] *= self.scale_.col[i_col];
@@ -335,7 +353,6 @@ impl HighsLp {
             self.row_lower_[i_row] /= self.scale_.row[i_row];
             self.row_upper_[i_row] /= self.scale_.row[i_row];
         }
-        self.a_matrix_.unapply_scale(&self.scale_);
         self.is_scaled_ = false;
     }
     /// `*this = std::move(lp)`: lp is left as a default HighsLp, as the
@@ -799,6 +816,7 @@ impl HighsLp {
         self.cost_row_location_ = -1;
         self.has_infinite_cost_ = false;
         self.fme_obj_col_ = -1;
+        self.has_rounded_integer_ = false;
         self.mods_.clear();
     }
 }

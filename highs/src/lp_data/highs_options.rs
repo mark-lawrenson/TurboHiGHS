@@ -424,6 +424,9 @@ pub struct HighsOptions {
     pub mip_heuristic_run_root_reduced_cost: bool,
     pub mip_heuristic_run_zi_round: bool,
     pub mip_heuristic_run_shifting: bool,
+    pub mip_heuristic_run_lanes: bool,
+    pub mip_heuristic_run_early_search: bool,
+    pub mip_heuristic_run_repair_chains: bool,
     pub mip_find_analytic_centre: bool,
     pub mip_min_logging_interval: f64,
     pub mip_lp_solver: String,
@@ -432,10 +435,34 @@ pub struct HighsOptions {
     pub mip_improving_solution_report_sparse: bool,
     pub mip_improving_solution_file: String,
     pub mip_root_presolve_only: bool,
+    pub mip_merge_columns: bool,
+    pub mip_solve_parts: bool,
+    pub mip_root_lp_handoff: bool,
+    pub mip_root_lp_handoff_work: f64,
     pub mip_lifting_for_probing: HighsInt,
     pub mip_search_simulate_concurrency: bool,
+    pub mip_warm_install: bool,
+    pub mip_node_lp_kernel: bool,
+    pub mip_node_lp_second_try: bool,
+    pub mip_best_first_strong_branching: bool,
     pub mip_opportunistic_search: bool,
+    pub mip_search_prepared_nodes: HighsInt,
+    pub mip_search_early_round_end: bool,
+    pub mip_search_trials_ahead: bool,
     pub mip_allow_cut_separation_at_nodes: bool,
+    pub mip_separation_by_yield: bool,
+    pub mip_root_sepa_rounds_factor: f64,
+    pub mip_root_sepa_stall_rounds: HighsInt,
+    pub mip_node_sepa_max_rounds: HighsInt,
+    pub mip_node_sepa_progress_factor: f64,
+    pub mip_restart_root_fixing_rate: f64,
+    pub mip_restart_end_root_fixing_rate: f64,
+    pub mip_restart_end_root_any_fixing: bool,
+    pub mip_restart_tree_size_factor: f64,
+    pub mip_restart_tree_gap_reduction: f64,
+    pub mip_restart_tree_min_estimates: f64,
+    pub mip_restart_tree_growth: f64,
+    pub mip_restart_tree_incumbent_rule: HighsInt,
     pub log_options: HighsLogOptions,
     pub records: Arc<Vec<OptionRecord>>,
     pub num_user_settable_options_: HighsInt,
@@ -603,6 +630,9 @@ impl HighsOptions {
             mip_heuristic_run_root_reduced_cost: false,
             mip_heuristic_run_zi_round: false,
             mip_heuristic_run_shifting: false,
+            mip_heuristic_run_lanes: false,
+            mip_heuristic_run_early_search: false,
+            mip_heuristic_run_repair_chains: false,
             mip_find_analytic_centre: false,
             mip_min_logging_interval: 0.0 as f64,
             mip_lp_solver: "".to_string(),
@@ -611,10 +641,34 @@ impl HighsOptions {
             mip_improving_solution_report_sparse: false,
             mip_improving_solution_file: "".to_string(),
             mip_root_presolve_only: false,
+            mip_merge_columns: true,
+            mip_solve_parts: true,
+            mip_root_lp_handoff: true,
+            mip_root_lp_handoff_work: 1.25e10,
             mip_lifting_for_probing: -1,
             mip_search_simulate_concurrency: false,
+            mip_warm_install: true,
+            mip_node_lp_kernel: true,
+            mip_node_lp_second_try: true,
+            mip_best_first_strong_branching: true,
             mip_opportunistic_search: false,
+            mip_search_prepared_nodes: 8,
+            mip_search_early_round_end: true,
+            mip_search_trials_ahead: true,
             mip_allow_cut_separation_at_nodes: true,
+            mip_separation_by_yield: true,
+            mip_root_sepa_rounds_factor: 1.0,
+            mip_root_sepa_stall_rounds: 3,
+            mip_node_sepa_max_rounds: kHighsIInf,
+            mip_node_sepa_progress_factor: 1.01,
+            mip_restart_root_fixing_rate: 10.0,
+            mip_restart_end_root_fixing_rate: 2.5,
+            mip_restart_end_root_any_fixing: true,
+            mip_restart_tree_size_factor: 20.0,
+            mip_restart_tree_gap_reduction: 0.05,
+            mip_restart_tree_min_estimates: 10.0,
+            mip_restart_tree_growth: 1.5,
+            mip_restart_tree_incumbent_rule: 0,
             log_options: HighsLogOptions::default(),
             records: Arc::new(Vec::new()),
             num_user_settable_options_: 0,
@@ -637,7 +691,7 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::String(OptionRecordString::new(kRangingString, "Compute cost, bound, RHS and basic solution ranging: \"off\" or \"on\"", false, |o| &o.ranging, |o| &mut o.ranging, kHighsOffString.to_string())));
     records.push(OptionRecord::Double(OptionRecordDouble::new("infinite_cost", "Limit on |cost coefficient|: values greater than or equal to this will be treated as infinite", false, |o| &o.infinite_cost, |o| &mut o.infinite_cost, (1e15) as f64, (1e20) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("infinite_bound", "Limit on |variable/constraint bound|: values greater than or equal to this will be treated as infinite", false, |o| &o.infinite_bound, |o| &mut o.infinite_bound, (1e15) as f64, (1e20) as f64, (kHighsInf) as f64)));
-    records.push(OptionRecord::Double(OptionRecordDouble::new("small_matrix_value", "Lower limit on |matrix entries|: values less than or equal to this will be treated as zero", false, |o| &o.small_matrix_value, |o| &mut o.small_matrix_value, (1e-12) as f64, (1e-9) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("small_matrix_value", "Lower limit on |matrix entries|: values less than or equal to this will be treated as zero. For a MIP, 1e-12 is used in place of the default", false, |o| &o.small_matrix_value, |o| &mut o.small_matrix_value, (1e-12) as f64, (kDefaultSmallMatrixValue) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("large_matrix_value", "Upper limit on |matrix entries|: values greater than or equal to this will be treated as infinite", false, |o| &o.large_matrix_value, |o| &mut o.large_matrix_value, (1e0) as f64, (1e15) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("kkt_tolerance", "If changed from its default value, this tolerance is used for all feasibility and optimality (KKT) measures", false, |o| &o.kkt_tolerance, |o| &mut o.kkt_tolerance, (kMinimumKktTolerance) as f64, (kDefaultKktTolerance) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("primal_feasibility_tolerance", "Primal feasibility tolerance", false, |o| &o.primal_feasibility_tolerance, |o| &mut o.primal_feasibility_tolerance, (kMinimumKktTolerance) as f64, (kDefaultKktTolerance) as f64, (kHighsInf) as f64)));
@@ -699,6 +753,10 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_improving_solution_report_sparse", "Whether improving MIP solutions should be reported in sparse format", false, |o| &o.mip_improving_solution_report_sparse, |o| &mut o.mip_improving_solution_report_sparse, false)));
     records.push(OptionRecord::String(OptionRecordString::new(kMipImprovingSolutionFileString, "File for reporting improving MIP solutions: not reported for an empty string \\\"\\\"", false, |o| &o.mip_improving_solution_file, |o| &mut o.mip_improving_solution_file, kHighsFilenameDefault.to_string())));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_root_presolve_only", "Whether MIP presolve is only applied at the root node", false, |o| &o.mip_root_presolve_only, |o| &mut o.mip_root_presolve_only, false)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_merge_columns", "Whether MIP presolve merges each class of interchangeable columns into one column", false, |o| &o.mip_merge_columns, |o| &mut o.mip_merge_columns, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_solve_parts", "Whether the MIP solver solves each part of a model that shares no row with the rest alone, if no part has more than half of the columns", false, |o| &o.mip_solve_parts, |o| &mut o.mip_solve_parts, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_root_lp_handoff", "Whether the first root LP of a MIP, solved without a basis, moves from simplex to IPM with crossover when it reaches mip_root_lp_handoff_work", false, |o| &o.mip_root_lp_handoff, |o| &mut o.mip_root_lp_handoff, true)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_root_lp_handoff_work", "Simplex work, in synthetic ticks (see simplex_work_limit), the first root LP of a MIP may take before it moves to IPM with crossover: see mip_root_lp_handoff", false, |o| &o.mip_root_lp_handoff_work, |o| &mut o.mip_root_lp_handoff_work, (0) as f64, (1.25e10) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_lifting_for_probing", "Level of lifting for probing that is used", false, |o| &o.mip_lifting_for_probing, |o| &mut o.mip_lifting_for_probing, (-1) as HighsInt, (-1) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_max_leaves", "MIP solver max number of leaf nodes", false, |o| &o.mip_max_leaves, |o| &mut o.mip_max_leaves, (0) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_max_improving_sols", "Limit on the number of improving solutions found to stop the MIP solver prematurely", false, |o| &o.mip_max_improving_sols, |o| &mut o.mip_max_improving_sols, (1) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
@@ -706,7 +764,7 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_pool_age_limit", "Maximal age of rows in the MIP solver cutpool before they are deleted", false, |o| &o.mip_pool_age_limit, |o| &mut o.mip_pool_age_limit, (0) as HighsInt, (30) as HighsInt, (1000) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_pool_soft_limit", "Soft limit on the number of rows in the MIP solver cutpool for dynamic age adjustment", false, |o| &o.mip_pool_soft_limit, |o| &mut o.mip_pool_soft_limit, (1) as HighsInt, (10000) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_pscost_minreliable", "Minimal number of observations before MIP solver pseudo costs are considered reliable", false, |o| &o.mip_pscost_minreliable, |o| &mut o.mip_pscost_minreliable, (0) as HighsInt, (8) as HighsInt, (kHighsIInf) as HighsInt)));
-    records.push(OptionRecord::Int(OptionRecordInt::new("mip_min_cliquetable_entries_for_parallelism", "Minimal number of entries in the MIP solver cliquetable before neighbourhood queries of the conflict graph use parallel processing", false, |o| &o.mip_min_cliquetable_entries_for_parallelism, |o| &mut o.mip_min_cliquetable_entries_for_parallelism, (0) as HighsInt, (100000) as HighsInt, (kHighsIInf) as HighsInt)));
+    records.push(OptionRecord::Int(OptionRecordInt::new("mip_min_cliquetable_entries_for_parallelism", "Deprecated and without effect: neighbourhood queries of the conflict graph run on one thread", false, |o| &o.mip_min_cliquetable_entries_for_parallelism, |o| &mut o.mip_min_cliquetable_entries_for_parallelism, (0) as HighsInt, (100000) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::Int(OptionRecordInt::new("mip_report_level", "MIP solver reporting level", true, |o| &o.mip_report_level, |o| &mut o.mip_report_level, (0) as HighsInt, (1) as HighsInt, (2) as HighsInt)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("mip_feasibility_tolerance", "MIP integrality tolerance", false, |o| &o.mip_feasibility_tolerance, |o| &mut o.mip_feasibility_tolerance, (kMinimumMipTolerance) as f64, (kDefaultMipTolerance) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("mip_heuristic_effort", "Effort spent for MIP heuristics", false, |o| &o.mip_heuristic_effort, |o| &mut o.mip_heuristic_effort, (0.0) as f64, (0.05) as f64, (1.0) as f64)));
@@ -716,8 +774,24 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_root_reduced_cost", "Use the rootReducedCost heuristic", false, |o| &o.mip_heuristic_run_root_reduced_cost, |o| &mut o.mip_heuristic_run_root_reduced_cost, true)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_zi_round", "Use the ZI Round heuristic", false, |o| &o.mip_heuristic_run_zi_round, |o| &mut o.mip_heuristic_run_zi_round, false)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_shifting", "Use the Shifting heuristic", false, |o| &o.mip_heuristic_run_shifting, |o| &mut o.mip_heuristic_run_shifting, false)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_lanes", "Search small neighbourhoods of the incumbent on threads that have no work in the deterministic parallel MIP search, and skip the sub-MIPs at the end of the root node if it has an incumbent by then", false, |o| &o.mip_heuristic_run_lanes, |o| &mut o.mip_heuristic_run_lanes, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_early_search", "Look for solutions of the original model on threads that have no work while it is presolved. They are reported, and returned if a limit stops the MIP search before it has a better one, but the search does not use them", false, |o| &o.mip_heuristic_run_early_search, |o| &mut o.mip_heuristic_run_early_search, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_heuristic_run_repair_chains", "Let the early search improve a solution by moving one column and repairing the rows that this breaks by moving others, as long as that gains more than dives do", false, |o| &o.mip_heuristic_run_repair_chains, |o| &mut o.mip_heuristic_run_repair_chains, true)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_find_analytic_centre", "Compute the analytic centre at the root node. If false, centre-based variable fixing and the central rounding heuristic are not used", false, |o| &o.mip_find_analytic_centre, |o| &mut o.mip_find_analytic_centre, true)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_allow_cut_separation_at_nodes", "Whether cut separation at nodes other than the root node is permitted", false, |o| &o.mip_allow_cut_separation_at_nodes, |o| &mut o.mip_allow_cut_separation_at_nodes, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_separation_by_yield", "Skip at nodes the cut separators whose cuts do not improve node bounds there (mod-k)", false, |o| &o.mip_separation_by_yield, |o| &mut o.mip_separation_by_yield, true)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_root_sepa_rounds_factor", "Before the first restart, the root runs at most this factor times the square root of log2 of the estimated tree size in cut rounds", false, |o| &o.mip_root_sepa_rounds_factor, |o| &mut o.mip_root_sepa_rounds_factor, (0.0) as f64, (1.0) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Int(OptionRecordInt::new("mip_root_sepa_stall_rounds", "Root cut rounds without progress before root separation stops", false, |o| &o.mip_root_sepa_stall_rounds, |o| &mut o.mip_root_sepa_stall_rounds, (1) as HighsInt, (3) as HighsInt, (kHighsIInf) as HighsInt)));
+    records.push(OptionRecord::Int(OptionRecordInt::new("mip_node_sepa_max_rounds", "Maximal number of cut rounds at a node", false, |o| &o.mip_node_sepa_max_rounds, |o| &mut o.mip_node_sepa_max_rounds, (1) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_node_sepa_progress_factor", "Node separation continues while the bound gain over the node's first LP exceeds this factor times that of the previous round", false, |o| &o.mip_node_sepa_progress_factor, |o| &mut o.mip_node_sepa_progress_factor, (1.0) as f64, (1.01) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_root_fixing_rate", "Percentage of inactive integer columns that restarts the root after its first LP or during its cut rounds", false, |o| &o.mip_restart_root_fixing_rate, |o| &mut o.mip_restart_root_fixing_rate, (0.0) as f64, (10.0) as f64, (100.0) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_end_root_fixing_rate", "Percentage of inactive integer columns that restarts at the end of the root", false, |o| &o.mip_restart_end_root_fixing_rate, |o| &mut o.mip_restart_end_root_fixing_rate, (0.0) as f64, (2.5) as f64, (100.0) as f64)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_restart_end_root_any_fixing", "Whether any inactive integer column restarts at the end of the first root", false, |o| &o.mip_restart_end_root_any_fixing, |o| &mut o.mip_restart_end_root_any_fixing, true)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_tree_size_factor", "A tree restart needs an estimated tree this many times the nodes searched, scaled by the squared share of active integers", false, |o| &o.mip_restart_tree_size_factor, |o| &mut o.mip_restart_tree_size_factor, (0.0) as f64, (20.0) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_tree_gap_reduction", "A tree restart needs the gap to have shrunk by less than this fraction, divided by the squared share of active integers, since the last check", false, |o| &o.mip_restart_tree_gap_reduction, |o| &mut o.mip_restart_tree_gap_reduction, (0.0) as f64, (0.05) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_tree_min_estimates", "Huge-tree estimates needed before a tree restart, before scaling", false, |o| &o.mip_restart_tree_min_estimates, |o| &mut o.mip_restart_tree_min_estimates, (0.0) as f64, (10.0) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Double(OptionRecordDouble::new("mip_restart_tree_growth", "Factor by which each tree restart raises the estimates needed for the next", false, |o| &o.mip_restart_tree_growth, |o| &mut o.mip_restart_tree_growth, (1.0) as f64, (1.5) as f64, (kHighsInf) as f64)));
+    records.push(OptionRecord::Int(OptionRecordInt::new("mip_restart_tree_incumbent_rule", "Tree restarts: 0 => with or without an incumbent; 1 => only with an incumbent; 2 => only without one", false, |o| &o.mip_restart_tree_incumbent_rule, |o| &mut o.mip_restart_tree_incumbent_rule, (0) as HighsInt, (0) as HighsInt, (2) as HighsInt)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("mip_rel_gap", "Tolerance on relative gap, |ub-lb|/|ub|, to determine whether optimality has been reached for a MIP instance", false, |o| &o.mip_rel_gap, |o| &mut o.mip_rel_gap, (0.0) as f64, (1e-4) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("mip_abs_gap", "Tolerance on absolute gap of MIP, |ub-lb|, to determine whether optimality has been reached for a MIP instance", false, |o| &o.mip_abs_gap, |o| &mut o.mip_abs_gap, (0.0) as f64, (1e-6) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Double(OptionRecordDouble::new("mip_min_logging_interval", "MIP minimum logging interval", false, |o| &o.mip_min_logging_interval, |o| &mut o.mip_min_logging_interval, (0) as f64, (5) as f64, (kHighsInf) as f64)));
@@ -725,7 +799,14 @@ pub fn init_records() -> Vec<OptionRecord> {
     records.push(OptionRecord::String(OptionRecordString::new(kMipIpmSolverString, "MIP IPM solver: \"choose\", \"ipx\" or \"hipo\"", false, |o| &o.mip_ipm_solver, |o| &mut o.mip_ipm_solver, kHighsChooseString.to_string())));
     records.push(OptionRecord::Double(OptionRecordDouble::new("ipm_optimality_tolerance", "IPM optimality tolerance", false, |o| &o.ipm_optimality_tolerance, |o| &mut o.ipm_optimality_tolerance, (kMinimumIpmTolerance) as f64, (kDefaultIpmTolerance) as f64, (kHighsInf) as f64)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_search_simulate_concurrency", "Simulate MIP search concurrency on a single thread", false, |o| &o.mip_search_simulate_concurrency, |o| &mut o.mip_search_simulate_concurrency, false)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_warm_install", "Start the LP of a node taken from the queue from the basis of its parent, with the parent's cut rows the basis needs", false, |o| &o.mip_warm_install, |o| &mut o.mip_warm_install, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_node_lp_kernel", "Whether warm LPs of the MIP search are solved by the node LP kernel, with every result certified and HiGHS as the fallback", false, |o| &o.mip_node_lp_kernel, |o| &mut o.mip_node_lp_kernel, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_node_lp_second_try", "Whether the node LP kernel goes on from its last basis if its optimum or cutoff can't be certified, before HiGHS solves the LP", false, |o| &o.mip_node_lp_second_try, |o| &mut o.mip_node_lp_second_try, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_best_first_strong_branching", "Whether strong branching tests the candidate with the best expected gain first, and stops once no untested candidate can be expected to beat the best tested one", false, |o| &o.mip_best_first_strong_branching, |o| &mut o.mip_best_first_strong_branching, true)));
     records.push(OptionRecord::Bool(OptionRecordBool::new("mip_opportunistic_search", "Let parallel MIP search rounds end when most workers are done instead of waiting for the slowest; faster with several threads, but node counts and paths are not repeatable between runs", false, |o| &o.mip_opportunistic_search, |o| &mut o.mip_opportunistic_search, false)));
+    records.push(OptionRecord::Int(OptionRecordInt::new("mip_search_prepared_nodes", "Most nodes a worker of the deterministic parallel MIP search is given at each sync, as the queue allows: one whose plunge ends early takes the next instead of waiting, and those it does not reach go back (2 reproduces the earlier search)", false, |o| &o.mip_search_prepared_nodes, |o| &mut o.mip_search_prepared_nodes, (1) as HighsInt, (8) as HighsInt, (8) as HighsInt)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_search_early_round_end", "Whether a worker of the deterministic parallel MIP search stops after a dive once half of the workers, and at least four, had finished their nodes, judged by counted work rather than time. Has no effect with mip_search_simulate_concurrency", false, |o| &o.mip_search_early_round_end, |o| &mut o.mip_search_early_round_end, true)));
+    records.push(OptionRecord::Bool(OptionRecordBool::new("mip_search_trials_ahead", "Whether threads of the deterministic parallel MIP search that have no worker solve strong branching LPs that a worker is likely to need next. The search takes the same path with and without it", false, |o| &o.mip_search_trials_ahead, |o| &mut o.mip_search_trials_ahead, true)));
     records.push(OptionRecord::Int(OptionRecordInt::new("ipm_iteration_limit", "Iteration limit for IPM solver", false, |o| &o.ipm_iteration_limit, |o| &mut o.ipm_iteration_limit, (0) as HighsInt, (kHighsIInf) as HighsInt, (kHighsIInf) as HighsInt)));
     records.push(OptionRecord::String(OptionRecordString::new(kHipoSystemString, "HiPO Newton system: \"choose\", \"augmented\" or \"normaleq\"", false, |o| &o.hipo_system, |o| &mut o.hipo_system, kHighsChooseString.to_string())));
     records.push(OptionRecord::String(OptionRecordString::new(kHipoParallelString, "HiPO parallelism: \"tree\", \"node\", \"both\" or \"choose\"", false, |o| &o.hipo_parallel_type, |o| &mut o.hipo_parallel_type, kHighsChooseString.to_string())));
@@ -844,6 +925,11 @@ impl HighsOptions {
 
     pub fn get_mip_dual_feasibility_tolerance(&self) -> f64 {
         self.mip_feasibility_tolerance * 0.1
+    }
+
+    /// Alias to `highs_debug_level` being positive
+    pub fn diagnostics(&self) -> bool {
+        self.highs_debug_level >= kHighsDebugLevelCheap
     }
 }
 
