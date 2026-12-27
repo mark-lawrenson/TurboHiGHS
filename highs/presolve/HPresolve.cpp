@@ -4519,11 +4519,33 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                               HighsCDouble& roundedRhs) {
             if (!canRoundSides(s)) return false;
             bool accept = false;
-            // round rhs (using feasibility tolerance)
             HighsCDouble scalar = static_cast<HighsCDouble>(s);
+            // round coefficients. one that is a little above an integer is
+            // rounded down, and what it loses counts over the bounds of its
+            // column
+            HighsCDouble lost = 0.0;
+            for (size_t i = 0; i < rowCoefs.size(); ++i) {
+              // coefficient sign has not been flipped for complemented
+              // variables; take absolute value of coefficient.
+              const HighsCDouble scaledCoef = std::abs(rowCoefs[i]) * scalar;
+              roundedRowCoefs[i] =
+                  static_cast<double>(ceil(scaledCoef - kHighsTiny));
+              const HighsCDouble excess = scaledCoef - roundedRowCoefs[i];
+              if (excess <= 0.0) continue;
+              const double range = model->col_upper_[rowIndex[i]] -
+                                   model->col_lower_[rowIndex[i]];
+              if (range != kHighsInf)
+                lost += excess * range;
+              else if (!HighsIntegers::isStorageError(
+                           static_cast<double>(excess),
+                           static_cast<double>(scaledCoef)))
+                return false;
+            }
+            // round rhs (using feasibility tolerance)
             roundedRhs =
-                ceil(rhs * scalar - std::max(roundingTolerance(row, s),
-                                             std::min(0.5, rowTermError * s)));
+                ceil(rhs * scalar - lost -
+                     std::max(roundingTolerance(row, s),
+                              std::min(0.5, rowTermError * s)));
             if (roundedRhs <= primal_feastol) return false;
             HighsCDouble rhsRatio = rhs / roundedRhs;
             // the most that a point of the rounded row can violate the original
@@ -4531,12 +4553,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             HighsCDouble maxViolation = 0.0;
 
             for (size_t i = 0; i < rowCoefs.size(); ++i) {
-              // coefficient sign has not been flipped for complemented
-              // variables; take absolute value of coefficient.
-              double absCoef = std::abs(rowCoefs[i]);
-              // round coefficient
-              roundedRowCoefs[i] =
-                  static_cast<double>(ceil(absCoef * scalar - kHighsTiny));
+              const double absCoef = std::abs(rowCoefs[i]);
               // compare "normalised" coefficients, i.e. coefficients divided by
               // corresponding rhs.
               double threshold =

@@ -3569,6 +3569,36 @@ TEST_CASE("domination-small-coefficient-difference",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("rounded-coefficient-over-large-range", "[highs_test_mip_solver]") {
+  // min -6 x1 + 18 x2 + 5 x3
+  // x2 <= x1,  0.009000875 x1 + 9e-15 x3 <= 0.009000875,  4 x2 + 6e-12 x3 >= 4
+  // x1, x2 binary, x3 integer, 0 <= x3 <= 1e12
+  // The optimum is 12, at x1 = x2 = 1 and x3 = 0. Presolve used to round 9e-15
+  // to zero and the side of the second row as if nothing was lost, although the
+  // term is 0.009 at x3 = 1e12. That left x1 <= 0 and an optimum of 3.3e12.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-6, 18, 5};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {1, 1, 1e12};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 4};
+  lp.row_upper_ = {0, 0.009000875, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 1, 2};
+  lp.a_matrix_.value_ = {-1, 0.009000875, 1, 4, 9e-15, 6e-12};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(h.getInfo().objective_function_value - 12) < 1e-2);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("domination-difference-over-large-range", "[highs_test_mip_solver]") {
   // 2 x1 - 2 x2 = -10002,  -4 x1 + 3.999999999997 x2 >= 20004,  x1 free,
   // 0 <= x2 <= 7e8, and an integer column that is fixed
