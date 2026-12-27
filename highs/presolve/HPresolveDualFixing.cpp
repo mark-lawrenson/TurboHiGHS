@@ -374,7 +374,8 @@ HPresolve::Result HPresolve::dualFixing(HighsPostsolveStack& postsolve_stack,
         HPRESOLVE_CHECKED_CALL(handleSingleEquation(equationRow));
         assert(!rowDeleted[equationRow]);
         singleEquationChecked[equationRow] = true;
-        ++numSingleEquationChecked;
+        for (const auto& nz : getRowVector(equationRow))
+          colInCheckedEquation[nz.index()] = true;
         if (colDeleted[col]) return Result::kOk;
       } else if (mipsolver != nullptr && model->col_lower_[col] != -kHighsInf &&
                  model->col_upper_[col] != kHighsInf) {

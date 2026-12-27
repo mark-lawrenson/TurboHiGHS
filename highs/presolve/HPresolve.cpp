@@ -235,6 +235,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okReserve(changedColIndices, model->num_col_)) return false;
     if (!okReserve(liftingOpportunities, model->num_row_)) return false;
     if (!okResize(singleEquationChecked, model->num_row_)) return false;
+    if (!okResize(colInCheckedEquation, model->num_col_)) return false;
     return true;
   };
 
@@ -247,9 +248,6 @@ bool HPresolve::okSetupPresolveDataStructures() {
   // call to shrinkProblem
   numDeletedCols = 0;
   numDeletedRows = 0;
-  // number of equations checked by the single-equation extension of dual
-  // fixing
-  numSingleEquationChecked = 0;
   // Need to reset current number of deleted rows and columns in logging
   analysis_.resetNumDeleted();
 
@@ -733,7 +731,7 @@ void HPresolve::markChangedRow(HighsInt row) {
     changedRowIndices.push_back(row);
     changedRowFlag[row] = true;
   }
-  resetSingleEquationChecked(row);
+  singleEquationChecked[row] = false;
 }
 
 void HPresolve::markChangedCol(HighsInt col) {
@@ -741,17 +739,10 @@ void HPresolve::markChangedCol(HighsInt col) {
     changedColIndices.push_back(col);
     changedColFlag[col] = true;
   }
+  if (!colInCheckedEquation[col]) return;
   for (const auto& nz : getColumnVector(col))
-    if (!resetSingleEquationChecked(nz.index())) break;
-}
-
-bool HPresolve::resetSingleEquationChecked(HighsInt row) {
-  // clears the flag of the row and returns whether any row is still flagged
-  if (singleEquationChecked[row]) {
-    singleEquationChecked[row] = false;
-    --numSingleEquationChecked;
-  }
-  return numSingleEquationChecked > 0;
+    singleEquationChecked[nz.index()] = false;
+  colInCheckedEquation[col] = false;
 }
 
 double HPresolve::getMaxAbsColVal(HighsInt col) const {
@@ -1625,6 +1616,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         if (have_col_names)
           model->col_names_[newColIndex[i]] = std::move(model->col_names_[i]);
         changedColFlag[newColIndex[i]] = changedColFlag[i];
+        colInCheckedEquation[newColIndex[i]] = colInCheckedEquation[i];
       }
     }
   }
@@ -1644,6 +1636,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   colsize.resize(model->num_col_);
   if (have_col_names) model->col_names_.resize(model->num_col_);
   changedColFlag.resize(model->num_col_);
+  colInCheckedEquation.resize(model->num_col_);
   numDeletedCols = 0;
   // Shrink the row data
   for (HighsInt i = 0; i != oldNumRow; ++i) {
@@ -2182,7 +2175,7 @@ void HPresolve::markRowDeleted(HighsInt row) {
   changedRowFlag[row] = true;
   rowDeleted[row] = true;
   ++numDeletedRows;
-  resetSingleEquationChecked(row);
+  singleEquationChecked[row] = false;
 }
 
 void HPresolve::markColDeleted(HighsInt col) {

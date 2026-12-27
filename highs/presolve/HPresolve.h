@@ -161,6 +161,11 @@ class HPresolve {
   // flags to skip repeated single-equation handling (dual fixing) on unchanged
   // rows
   std::vector<HighsBool> singleEquationChecked;
+  // whether a column may be in a row with that flag. A change of a column
+  // without this mark need not walk the column to clear the flags of its rows.
+  // The mark can be out of date, but is never missing: a row that gets another
+  // column is changed itself, and loses its flag
+  std::vector<HighsBool> colInCheckedEquation;
 
   // HighsHashHelpers::sparse_monomial of each index, computed once for the
   // hashes of parallel row and column detection
@@ -175,10 +180,6 @@ class HPresolve {
   // counters for number of deleted rows and columns
   HighsInt numDeletedRows;
   HighsInt numDeletedCols;
-
-  // number of rows with singleEquationChecked set, so that marking a changed
-  // column can skip clearing the flags of its rows when none is set
-  HighsInt numSingleEquationChecked;
 
   // store old problem sizes to compute percentage reductions in
   // presolve loop
@@ -240,8 +241,6 @@ class HPresolve {
   void markChangedRow(HighsInt row);
 
   void markChangedCol(HighsInt col);
-
-  bool resetSingleEquationChecked(HighsInt row);
 
   double getMaxAbsColVal(HighsInt col) const;
 

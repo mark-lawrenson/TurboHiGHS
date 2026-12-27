@@ -480,6 +480,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     colUpperSource.push_back(-1);
     implRowDualSourceByCol.push_back({});
     changedColFlag.push_back(1);
+    colInCheckedEquation.push_back(false);
     numProbes.push_back(0);
 
     // update implied bound structures (pointers may be invalidated by
