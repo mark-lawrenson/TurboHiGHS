@@ -135,6 +135,9 @@ class HighsMipSolver {
   void searchTree();
   // Runs again from the original model, with the solution and the bound so far
   void startOver();
+  // The heuristics that need no LP. Returns false, with a model status, if they
+  // find the model infeasible
+  bool runStartHeuristics();
 
   // Once a solve has taken this many LP iterations, it stops before the next
   // round of its tree search, and run() or resume() returns without a result.

@@ -32,6 +32,8 @@ class HighsRootNode {
   HighsRootNode(HighsMipSolver& mipsolver, HighsMipWorker& worker);
 
   void run();
+  // Only the first LP, without cuts. It keeps its solution and its basis
+  HighsLpRelaxation::Status runFirstLp();
 
  private:
   // What follows a step: the next one, the first one again, since the model has
@@ -53,6 +55,8 @@ class HighsRootNode {
   Next useNewBounds();
   Next restartAfterCuts();
   Next openTree();
+
+  void loadLp();
 
   HighsMipSolver& mipsolver;
   HighsMipSolverData* const mipdata_;

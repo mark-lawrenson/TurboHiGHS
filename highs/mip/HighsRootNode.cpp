@@ -99,7 +99,17 @@ HighsRootNode::Next HighsRootNode::begin() {
     mipdata_->startAnalyticCenterComputation(tg);
     profiling_->stop(kMipClockStartAnalyticCentreComputation);
   }
+  loadLp();
+  return Next::kStep;
+}
 
+HighsLpRelaxation::Status HighsRootNode::runFirstLp() {
+  loadLp();
+  solveFirstLp();
+  return status;
+}
+
+void HighsRootNode::loadLp() {
   HighsLpRelaxation& lp = mipdata_->getLp();
   lp.setIterationLimit();
   lp.loadModel();
@@ -111,7 +121,6 @@ HighsRootNode::Next HighsRootNode::begin() {
 
   mipdata_->printDisplayLine();
   queryExternalSolution(kExternalMipSolutionQueryOriginEvaluateRootNode0);
-  return Next::kStep;
 }
 
 HighsRootNode::Next HighsRootNode::solveFirstLp() {

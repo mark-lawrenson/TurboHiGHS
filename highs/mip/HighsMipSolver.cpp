@@ -299,6 +299,50 @@ void HighsMipSolver::startOver() {
   run(true);
 }
 
+bool HighsMipSolver::runStartHeuristics() {
+  // The user can solve another MIP to find a solution, and that needs a
+  // scheduler without open tasks
+  if (early_search_ && callback_->user_callback &&
+      callback_->active[kCallbackMipUserSolution])
+    early_search_->stop();
+  // Possibly query existence of an external solution
+  if (!submip)
+    mipdata_->queryExternalSolution(solution_objective_,
+                                    kExternalMipSolutionQueryOriginAfterSetup);
+
+  // Apply the trivial heuristics
+  profiling_->start(kMipClockTrivialHeuristics);
+  HighsModelStatus returned_model_status = mipdata_->trivialHeuristics();
+  profiling_->stop(kMipClockTrivialHeuristics);
+  if (modelstatus_ == HighsModelStatus::kNotset &&
+      returned_model_status == HighsModelStatus::kInfeasible) {
+    // trivialHeuristics can spot trivial infeasibility, so act on it
+    modelstatus_ = returned_model_status;
+    return false;
+  }
+  // Apply the feasibility jump heuristic (if enabled). It knows no cutoff, so
+  // a sub-MIP that has one goes without
+  if (options_mip_->mip_heuristic_run_feasibility_jump &&
+      !(submip && mipdata_->upper_limit != kHighsInf)) {
+    profiling_->start(kMipClockFeasibilityJump);
+    HighsModelStatus returned_model_status = mipdata_->feasibilityJump();
+    profiling_->stop(kMipClockFeasibilityJump);
+    if (modelstatus_ == HighsModelStatus::kNotset &&
+        returned_model_status == HighsModelStatus::kInfeasible) {
+      // feasibilityJump can spot trivial infeasibility, so act on it
+      modelstatus_ = returned_model_status;
+      return false;
+    }
+  }
+  // End of pre-root-node heuristics. The parallel search only gives its tasks
+  // threads of their own if no other task is open: see ownThreads
+  if (early_search_) {
+    early_search_->stop();
+    reportEarlySolution();
+  }
+  return true;
+}
+
 bool HighsMipSolver::solveRoot() {
   HighsMipWorker& master_worker = mipdata_->workers[0];
 
@@ -308,47 +352,9 @@ bool HighsMipSolver::solveRoot() {
       cleanupSolve();
       return false;
     }
-    // The user can solve another MIP to find a solution, and that needs a
-    // scheduler without open tasks
-    if (early_search_ && callback_->user_callback &&
-        callback_->active[kCallbackMipUserSolution])
-      early_search_->stop();
-    // Possibly query existence of an external solution
-    if (!submip)
-      mipdata_->queryExternalSolution(
-          solution_objective_, kExternalMipSolutionQueryOriginAfterSetup);
-
-    // Apply the trivial heuristics
-    profiling_->start(kMipClockTrivialHeuristics);
-    HighsModelStatus returned_model_status = mipdata_->trivialHeuristics();
-    profiling_->stop(kMipClockTrivialHeuristics);
-    if (modelstatus_ == HighsModelStatus::kNotset &&
-        returned_model_status == HighsModelStatus::kInfeasible) {
-      // trivialHeuristics can spot trivial infeasibility, so act on it
-      modelstatus_ = returned_model_status;
+    if (!runStartHeuristics()) {
       cleanupSolve();
       return false;
-    }
-    // Apply the feasibility jump heuristic (if enabled). It knows no cutoff, so
-    // a sub-MIP that has one goes without
-    if (options_mip_->mip_heuristic_run_feasibility_jump &&
-        !(submip && mipdata_->upper_limit != kHighsInf)) {
-      profiling_->start(kMipClockFeasibilityJump);
-      HighsModelStatus returned_model_status = mipdata_->feasibilityJump();
-      profiling_->stop(kMipClockFeasibilityJump);
-      if (modelstatus_ == HighsModelStatus::kNotset &&
-          returned_model_status == HighsModelStatus::kInfeasible) {
-        // feasibilityJump can spot trivial infeasibility, so act on it
-        modelstatus_ = returned_model_status;
-        cleanupSolve();
-        return false;
-      }
-    }
-    // End of pre-root-node heuristics. The parallel search only gives its tasks
-    // threads of their own if no other task is open: see ownThreads
-    if (early_search_) {
-      early_search_->stop();
-      reportEarlySolution();
     }
     if (profiling_->mip_ && !submip)
       highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
