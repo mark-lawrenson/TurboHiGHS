@@ -501,10 +501,16 @@ class HighsLpRelaxation {
     return getObjectiveBound() >= objective - objectiveTolerance(objective);
   }
 
-  // Whether the ray of an unbounded LP improves the objective and keeps to
-  // every row and bound, up to rounding errors. At a basis that is nearly
-  // singular simplex can take a ray that leaves a row slowly
+  // Whether a ray improves the objective and keeps to every row and bound of
+  // the MIP, up to rounding errors: that of the unbounded LP, or else another
   bool rayProven();
+
+  // Whether the ray of the unbounded LP does. At a basis that is nearly
+  // singular simplex can take a ray that leaves a row slowly
+  bool lpRayProven();
+
+  // Whether the MIP itself has such a ray, found by an LP of its own
+  bool mipHasRay() const;
 
   // Whether the objective of the last LP exceeds a limit that the bound which
   // its duals prove does not exceed

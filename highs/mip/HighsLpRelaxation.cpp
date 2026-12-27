@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -1836,6 +1837,12 @@ void HighsLpRelaxation::coverRowMoves() const {
 }
 
 bool HighsLpRelaxation::rayProven() {
+  // Where the LP solver has dropped a value, the ray of the LP can miss a row
+  // of the MIP although the MIP has a ray too
+  return lpRayProven() || mipHasRay();
+}
+
+bool HighsLpRelaxation::lpRayProven() {
   const HighsLp& lp = lpsolver.getLp();
   // Without nonzeros no simplex runs, and there is no ray to ask for. Then any
   // column without a bound on the side of its cost is one, unless the LP solver
@@ -1945,6 +1952,158 @@ bool HighsLpRelaxation::rayProven() {
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       if (basic_variables[i] >= 0) ray[basic_variables[i]] += change[i] / scale;
   }
+}
+
+bool HighsLpRelaxation::mipHasRay() const {
+  const HighsLp& model = *mipsolver.model_;
+  const HighsSparseMatrix& matrix = model.a_matrix_;
+  const HighsInt num_row = model.num_row_;
+  // The LP for the shortest ray that keeps to every row and bound of the MIP
+  // and gains 1. A column can go up or down if it has no bound there, and its
+  // two directions are columns of their own. So no column moves without need.
+  // The last row is the objective
+  std::vector<HighsInt> cols;
+  std::vector<double> directions;
+  for (HighsInt i = 0; i != model.num_col_; ++i)
+    for (const double direction : {1.0, -1.0})
+      if ((direction > 0 ? model.col_upper_[i] : -model.col_lower_[i]) ==
+          kHighsInf) {
+        cols.push_back(i);
+        directions.push_back(direction);
+      }
+  const HighsInt num_col = cols.size();
+  // The LP solver drops small values. Scale them up by powers of two, which
+  // change neither a sign nor a relative error
+  std::vector<int> col_scale(num_col);
+  std::vector<int> row_scale(num_row + 1);
+  auto forEachEntry =
+      [&](const std::function<void(HighsInt, HighsInt, double)>& apply) {
+        for (HighsInt i = 0; i != num_col; ++i) {
+          const HighsInt col = cols[i];
+          for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1];
+               ++el)
+            if (matrix.value_[el] != 0)
+              apply(i, matrix.index_[el], directions[i] * matrix.value_[el]);
+          if (model.col_cost_[col] != 0)
+            apply(i, num_row, directions[i] * model.col_cost_[col]);
+        }
+      };
+  auto fitScale = [&](std::vector<int>& scale, const bool of_rows) {
+    std::vector<int> smallest(scale.size(), std::numeric_limits<int>::max());
+    std::vector<int> largest(scale.size(), std::numeric_limits<int>::min());
+    forEachEntry([&](const HighsInt col, const HighsInt row, double value) {
+      const HighsInt i = of_rows ? row : col;
+      const int size =
+          std::ilogb(value) + (of_rows ? col_scale[col] : row_scale[row]);
+      smallest[i] = std::min(smallest[i], size);
+      largest[i] = std::max(largest[i], size);
+    });
+    for (size_t i = 0; i != scale.size(); ++i)
+      if (smallest[i] <= largest[i]) scale[i] = -(smallest[i] + largest[i]) / 2;
+  };
+  for (int pass = 0; pass != 20; ++pass) {
+    fitScale(row_scale, true);
+    fitScale(col_scale, false);
+  }
+
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_row + 1;
+  lp.col_cost_.assign(num_col, 1.0);
+  lp.col_lower_.assign(num_col, 0.0);
+  lp.col_upper_.assign(num_col, kHighsInf);
+  for (HighsInt i = 0; i != num_row; ++i) {
+    lp.row_lower_.push_back(mipsolver.rowLower(i) == -kHighsInf ? -kHighsInf
+                                                                : 0.0);
+    lp.row_upper_.push_back(mipsolver.rowUpper(i) == kHighsInf ? kHighsInf
+                                                               : 0.0);
+  }
+  lp.row_lower_.push_back(-1.0);
+  lp.row_upper_.push_back(-1.0);
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_.assign(num_col + 1, 0);
+  forEachEntry([&](const HighsInt col, const HighsInt row, double value) {
+    lp.a_matrix_.index_.push_back(row);
+    lp.a_matrix_.value_.push_back(
+        std::ldexp(value, row_scale[row] + col_scale[col]));
+    lp.a_matrix_.start_[col + 1] = lp.a_matrix_.index_.size();
+  });
+  for (HighsInt i = 0; i != num_col; ++i)
+    lp.a_matrix_.start_[i + 1] =
+        std::max(lp.a_matrix_.start_[i], lp.a_matrix_.start_[i + 1]);
+
+  Highs solver;
+  solver.setProfiling(mipsolver.profiling_);
+  solver.setOptionValue("output_flag", false);
+  solver.setOptionValue("presolve", kHighsOffString);
+  solver.setOptionValue("solver", kSimplexString);
+  solver.setOptionValue("primal_feasibility_tolerance", kMinimumKktTolerance);
+  solver.setOptionValue(
+      "time_limit",
+      std::max(mipsolver.options_mip_->time_limit - mipsolver.timer_.read(),
+               0.0));
+  if (!mipsolver.mipdata_->passLp(lp, solver, false)) return false;
+
+  // The ray can be small, or have entries of very different size, so the
+  // tolerance of the LP solver says little. What the ray still misses the rows
+  // and bounds by is scaled up for the next solve, which corrects the ray. It
+  // counts only if it keeps to all of them up to the rounding of its entries
+  std::vector<double> ray(num_col);
+  double scale = 1.0;
+  for (int step = 0; step != 8; ++step) {
+    if (solver.optimizeLp() == HighsStatus::kError ||
+        solver.getModelStatus() != HighsModelStatus::kOptimal)
+      return false;
+    double largest_miss = 0.0;
+    std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+    std::vector<double> activity_size(lp.num_row_, 0.0);
+    double cost_error = 0.0;
+    for (HighsInt i = 0; i != num_col; ++i) {
+      ray[i] += solver.getSolution().col_value[i] / scale;
+      largest_miss = std::max(largest_miss, -ray[i]);
+      cost_error += std::ldexp(
+          std::fabs(ray[i]) * mipsolver.mipdata_->costRoundingError(cols[i]),
+          row_scale[num_row] + col_scale[i]);
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = lp.a_matrix_.index_[el];
+        activity[row] += HighsCDouble(lp.a_matrix_.value_[el]) * ray[i];
+        activity_size[row] += std::fabs(lp.a_matrix_.value_[el] * ray[i]);
+      }
+    }
+    const double rounding = std::numeric_limits<double>::epsilon();
+    if (!(static_cast<double>(activity[num_row]) <
+          -(rounding * activity_size[num_row] + cost_error)))
+      return false;
+    for (HighsInt i = 0; i != num_row; ++i) {
+      const double value = static_cast<double>(activity[i]);
+      if (!std::isfinite(value)) return false;
+      if ((lp.row_lower_[i] == 0 && value < -rounding * activity_size[i]) ||
+          (lp.row_upper_[i] == 0 && value > rounding * activity_size[i]))
+        largest_miss = std::max(largest_miss, std::fabs(value));
+    }
+    if (largest_miss == 0.0) return true;
+    scale = std::exp2(-std::ilogb(largest_miss));
+    if (!std::isfinite(scale)) return false;
+    // A larger bound could count as infinite
+    std::vector<double> lower(num_col);
+    for (HighsInt i = 0; i != num_col; ++i)
+      lower[i] = std::max(-ray[i] * scale, -1e15);
+    std::vector<double> row_lower(lp.row_lower_);
+    std::vector<double> row_upper(lp.row_upper_);
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      for (double* side : {&row_lower[i], &row_upper[i]})
+        if (std::fabs(*side) != kHighsInf)
+          *side = static_cast<double>(*side - activity[i]) * scale;
+    if (solver.changeColsBounds(0, num_col - 1, lower.data(),
+                                lp.col_upper_.data()) == HighsStatus::kError ||
+        solver.changeRowsBounds(0, num_row, row_lower.data(),
+                                row_upper.data()) == HighsStatus::kError)
+      return false;
+  }
+  return false;
 }
 
 double HighsLpRelaxation::objectiveTolerance(const double obj) const {

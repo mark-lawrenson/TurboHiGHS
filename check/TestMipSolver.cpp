@@ -19031,3 +19031,72 @@ TEST_CASE("mip-lp-with-bound-beyond-infinite", "[highs_test_mip_solver]") {
   }
   Highs::resetGlobalScheduler(true);
 }
+
+TEST_CASE("mip-ray-beside-dropped-value", "[highs_test_mip_solver]") {
+  // The LP solver drops the value of -1e-23. Its ray then lacks the small move
+  // of x1 that keeps to the first row, and HiGHS returned unknown
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, -7, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf};
+  lp.col_upper_ = {1, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {45, 0};
+  lp.row_upper_ = {45, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {1, 3, 2, 3};
+  lp.a_matrix_.value_ = {3, -1e-23, -1, 5};
+  auto solve = [&](const std::string& presolve, const HighsInt seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    const HighsModelStatus status = h.getModelStatus();
+    h.resetThreadScheduler(true);
+    return status;
+  };
+  auto isUnbounded = [](const HighsModelStatus status) {
+    return status == HighsModelStatus::kUnbounded ||
+           status == HighsModelStatus::kUnboundedOrInfeasible;
+  };
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    for (HighsInt seed = 0; seed < 5; ++seed)
+      REQUIRE(isUnbounded(solve(presolve, seed)));
+
+  // With this bound x3 is at most 2.55e25. The ray misses the row by as little
+  lp.col_upper_[1] = 100;
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+    for (HighsInt seed = 0; seed < 5; ++seed)
+      REQUIRE(!isUnbounded(solve(presolve, seed)));
+
+  // The LP solver drops no value of this model, but presolve makes values of
+  // -2e-16 and -8e-13
+  lp = HighsLp();
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {4, -3.2e-05, 0, -0.082, 9.7e-06, -7, 0, 7};
+  lp.col_lower_ = {-2,         -kHighsInf, 0,          -kHighsInf,
+                   -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {1,         kHighsInf, 1,         kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(8, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.row_lower_ = {-3.0000000000295, -kHighsInf,   -24,
+                   2699940,          -8.003563973, 359960};
+  lp.row_upper_ = {-3.0000000000295, -3240000.999999162, -24,
+                   2699940,          -8.003563973,       359960};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 8, 10, 13, 15};
+  lp.a_matrix_.index_ = {1, 4, 5, 0, 2, 6, 4, 7, 6, 7, 0, 3, 6, 1, 6};
+  lp.a_matrix_.value_ = {-0.3,    0.3,      -1.1e-09, 8,  -9,
+                         1.1e-09, 4,        -0.4,     6,  1.1e-09,
+                         -8,      -1.1e-09, 1.1e-09,  -8, 0.8};
+  for (HighsInt seed = 0; seed < 5; ++seed)
+    REQUIRE(isUnbounded(solve(kHighsOnString, seed)));
+}
