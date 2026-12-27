@@ -326,6 +326,12 @@ pub struct HighsRayRecord {
 }
 
 impl HighsRayRecord {
+    /// Either there is the index of a row or column with which the ray can be
+    /// computed, and then value is empty until that is done, or only value
+    pub fn known(&self) -> bool {
+        self.index != kNoRayIndex || !self.value.is_empty()
+    }
+
     pub fn get_ray_record(&self) -> HighsRayRecord {
         HighsRayRecord { index: self.index, sign: self.sign, value: self.value.clone() }
     }
