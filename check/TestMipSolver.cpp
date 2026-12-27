@@ -20269,6 +20269,46 @@ TEST_CASE("MIP-independent-parts-again", "[highs_test_mip_solver]") {
   REQUIRE(log.find("without presolve") == std::string::npos);
 }
 
+TEST_CASE("mip-merged-columns-of-huge-range", "[highs_test_mip_solver]") {
+  // y is between -5000 and 0, so by the last row the integer column w is
+  // between -6.8e16 and -1.4e14, and the row before it fixes x at -5.9e-15 w.
+  // The solve with the small values merges an integer and a continuous column.
+  // To split the value again, every integer from the lower bound was tried, and
+  // adding one to -6.8e16 changes nothing: HiGHS never ended and didn't read
+  // the time limit
+  //
+  // The columns are w, x, a, y, p, q, b
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 1, 0, 0, -1, 0, 0};
+  lp.col_lower_ = {-kHighsInf, 0,          -kHighsInf, -5000,
+                   -5000,      -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 0, kHighsInf, 0, 0};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  for (HighsInt col : {0, 5}) lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, 0, 0, 0, -10.520000000001406};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 9, 11};
+  lp.a_matrix_.index_ = {4, 6, 1, 2, 4, 2, 5, 0, 1, 0, 3};
+  lp.a_matrix_.value_ = {-1, 1, -1, -1, 1, 1, -7e-14, 5.9e-15, 1, 7.4e-14, -1};
+
+  for (const HighsInt threads : {1, 4}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", threads);
+    h.setOptionValue("time_limit", 60.0);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    // 10.520000000001406 * 5.9 / 74
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 0.8387567565) <
+            1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-limit-in-solve-without-small-terms", "[highs_test_mip_solver]") {
   // A cover, and a binary column w of cost 1e6 with w + 1e-10 z >= 1. The
   // integer column z has no upper bound, so z = 1e10 allows w = 0. The first
