@@ -1418,7 +1418,7 @@ class HighsOptions : public HighsOptionsStruct {
         "while it is presolved. They are reported, and returned if a limit "
         "stops the MIP search before it has a better one, but the search does "
         "not use them",
-        advanced, &mip_heuristic_run_early_search, false);
+        advanced, &mip_heuristic_run_early_search, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
@@ -1426,7 +1426,7 @@ class HighsOptions : public HighsOptionsStruct {
         "Let the early search improve a solution by moving one column and "
         "repairing the rows that this breaks by moving others, as long as that "
         "gains more than dives do",
-        advanced, &mip_heuristic_run_repair_chains, false);
+        advanced, &mip_heuristic_run_repair_chains, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
