@@ -796,6 +796,23 @@ pub fn term_is_zero(val: f64, lb: f64, ub: f64, epsilon: f64) -> bool {
     abs_val <= epsilon && abs_val * (if l < u { u } else { l }) <= epsilon
 }
 
+/// |val| * max(|lb|, |ub|), where an infinite bound counts nothing
+#[inline]
+pub fn largest_term(val: f64, lb: f64, ub: f64) -> f64 {
+    let l = if lb == -kHighsInf { 0.0 } else { lb.abs() };
+    let u = if ub == kHighsInf { 0.0 } else { ub.abs() };
+    // std::max
+    val.abs() * (if l < u { u } else { l })
+}
+
+/// the size of the products that are rounded when the term val * x with
+/// x in [lb, ub] is shifted to a bound, flipped, flipped back and shifted back
+#[inline]
+pub fn rounded_terms(val: f64, lb: f64, ub: f64) -> f64 {
+    let finite = lb != -kHighsInf && ub != kHighsInf;
+    largest_term(val, lb, ub) + (if finite { 2.0 * val.abs() * (ub - lb) } else { 0.0 })
+}
+
 /// `fractionality(input, intval)`: |input - round(input)|; round is C's,
 /// halfway cases away from zero, as f64::round.
 #[inline]
@@ -930,4 +947,51 @@ pub fn word_is_finite_double(word: &str, value: &mut f64) -> HighsInt {
         return kDoubleStatusInfinite;
     }
     kDoubleStatusIllegal
+}
+
+/// Whether the number in `word` is no integer although `value`, the double
+/// nearest to it, is one. It is an integer if its last nonzero digit does not
+/// come after the decimal point
+pub fn is_rounded_integer(word: &str, value: f64) -> bool {
+    if value != value.floor() {
+        return false;
+    }
+    let word = word.as_bytes();
+    let end = word.iter().position(|c| b"eEdD".contains(c)).unwrap_or(word.len());
+    let Some(last) = word[..end].iter().rposition(|c| (b'1'..=b'9').contains(c)) else {
+        return false;
+    };
+    let point = word.iter().position(|&c| c == b'.').map_or(end, |p| p.min(end));
+    let exponent = if end < word.len() { strtol(&word[end + 1..]) } else { 0 };
+    let digits_after = last as i64 - point as i64 + (last < point) as i64;
+    digits_after > exponent
+}
+
+/// C `strtol(s, nullptr, 10)` with a 64-bit long: 0 without a number, and the
+/// nearest long if the number is out of range
+fn strtol(s: &[u8]) -> i64 {
+    let start = s.iter().position(|c| !matches!(c, b' ' | b'\t'..=b'\r')).unwrap_or(s.len());
+    let (negative, digits) = match s[start..] {
+        [b'-', ref rest @ ..] => (true, rest),
+        [b'+', ref rest @ ..] => (false, rest),
+        ref rest => (false, rest),
+    };
+    let mut value = 0i64;
+    for &c in digits.iter().take_while(|c| c.is_ascii_digit()) {
+        let digit = (c - b'0') as i64;
+        value = value.saturating_mul(10);
+        value = if negative { value.saturating_sub(digit) } else { value.saturating_add(digit) };
+    }
+    value
+}
+
+#[test]
+fn rounded_integers_are_told_from_integers() {
+    let rounded = |word: &str| is_rounded_integer(word, word.replace(['d', 'D'], "e").parse().unwrap());
+    for word in ["1", "-20", "0", "0.0", "3.000", "1.5", "1.25e2", "1500e-2", "1.5D1", "100e-2"] {
+        assert!(!rounded(word), "{word}");
+    }
+    for word in ["0.99999999999999999999", "12345678901234567890.5", "1.00000000000000000001", "1e-400", "10000000000000000000001e-22"] {
+        assert!(rounded(word), "{word}");
+    }
 }

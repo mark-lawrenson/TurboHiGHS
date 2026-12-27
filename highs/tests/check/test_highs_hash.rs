@@ -1,5 +1,9 @@
 //! Port of `check/TestHighsHash.cpp`.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+use highs::util::highs_c_double::{std_frexp, std_ldexp};
 use highs::util::highs_hash::HighsHashHelpers;
 use highs::util::highs_hash_tree::HighsHashTree;
 
@@ -16,6 +20,38 @@ fn highs_log2i() {
     y = 1099511627776;
     assert_eq!(HighsHashHelpers::log2i_u32(x), 13);
     assert_eq!(HighsHashHelpers::log2i(y), 40);
+}
+
+#[test]
+fn highs_double_hash_code() {
+    let code = HighsHashHelpers::double_hash_code;
+    // the upper 16 bits are the exponent, the lower ones the leading 15 bits of
+    // the mantissa with the sign, of the value divided by the golden ratio
+    assert_eq!(code(1.0), 0x00004f1b);
+    assert_eq!(code(0.5), 0xffff4f1b);
+    assert_eq!(code(-2.0), 0x0001b0e5);
+    assert_eq!(code(0.0), 0);
+    assert_eq!(code(-0.0), 0);
+    // the smallest subnormal number
+    assert_eq!(code(std_ldexp(1.0, -1074)), 0xfbcf4000);
+
+    // the exponent changes where the value is the golden ratio times a power of
+    // two
+    let ratio = 1.6180339887498949;
+    let mut num_different = 0;
+    for exponent in -1074..=1023 {
+        for mantissa in [1.0, 1.25, ratio - 1e-15, ratio, ratio + 1e-15, 2.0 - 1e-15] {
+            for sign in [-1.0, 1.0] {
+                let val = sign * std_ldexp(mantissa, exponent);
+                let (m, e) = std_frexp(val * 0.61803398874989484);
+                let expected = ((e as u16 as u32) << 16) | (std_ldexp(m, 15) as i16 as u16 as u32);
+                if code(val) != expected {
+                    num_different += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(num_different, 0);
 }
 
 #[test]
@@ -116,6 +152,87 @@ fn highs_hash_tree() {
         if let (Some(a), Some(b)) = (a, b) {
             assert_eq!(*a, *b);
         }
+    }
+}
+
+thread_local! {
+    static NUM_LIVE: Cell<i32> = const { Cell::new(0) };
+    static CONSTRUCTIONS_UNTIL_FAILURE: Cell<i32> = const { Cell::new(-1) };
+}
+
+/// A value that is counted while it exists, and whose construction can fail.
+/// The C++ throws `std::bad_alloc`; here it unwinds.
+struct FailingValue;
+
+impl FailingValue {
+    fn new() -> Self {
+        let left = CONSTRUCTIONS_UNTIL_FAILURE.get();
+        CONSTRUCTIONS_UNTIL_FAILURE.set(left - 1);
+        if left == 0 {
+            resume_unwind(Box::new("bad_alloc"));
+        }
+        NUM_LIVE.set(NUM_LIVE.get() + 1);
+        FailingValue
+    }
+}
+
+impl Default for FailingValue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for FailingValue {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FailingValue {
+    fn drop(&mut self) {
+        NUM_LIVE.set(NUM_LIVE.get() - 1);
+    }
+}
+
+/// A tree whose growth or copy fails can still be destroyed, and loses no node
+#[test]
+fn highs_hash_tree_failed_allocation() {
+    let num_key = 200;
+    let fill = |tree: &mut HighsHashTree<i32, FailingValue>| {
+        for i in 0..num_key {
+            tree.insert(i, FailingValue::new());
+        }
+    };
+    for copy in [false, true] {
+        let mut num_failure = 0;
+        let mut failed = true;
+        while failed {
+            CONSTRUCTIONS_UNTIL_FAILURE.set(-1);
+            {
+                let mut tree = HighsHashTree::new();
+                let mut other = HighsHashTree::new();
+                if copy {
+                    fill(&mut tree);
+                    fill(&mut other);
+                }
+                CONSTRUCTIONS_UNTIL_FAILURE.set(num_failure);
+                failed = catch_unwind(AssertUnwindSafe(|| {
+                    if copy {
+                        tree = other.clone();
+                    } else {
+                        fill(&mut tree);
+                    }
+                }))
+                .is_err();
+                CONSTRUCTIONS_UNTIL_FAILURE.set(-1);
+            }
+            num_failure += 1;
+            if NUM_LIVE.get() != 0 {
+                break;
+            }
+        }
+        assert_eq!(NUM_LIVE.get(), 0, "copy {copy} failure {num_failure}");
+        assert!(num_failure > num_key);
     }
 }
 

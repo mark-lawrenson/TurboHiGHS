@@ -51,21 +51,34 @@ impl HighsCDouble {
     }
 
     /// splits a 53 bit double precision number into two 26 bit parts
-    /// such that x + y = a holds exactly
+    /// such that x + y = a holds exactly. x is a rounded to 26 bits, which is
+    /// done on its bits: a product with 2^27 + 1 gives the same x, but overflows
+    /// if a is above 2^996
     #[inline(always)]
     fn split(a: f64) -> (f64, f64) {
-        const FACTOR: f64 = ((1 << 27) + 1) as f64;
-        let c = FACTOR * a;
-        let x = c - (c - a);
+        // wraps for a NaN with the sign bit set, as in C++
+        let bits = a.to_bits().wrapping_add(1 << 26) & !((1u64 << 27) - 1);
+        let x = f64::from_bits(bits);
         let y = a - x;
         (x, y)
     }
 
     /// performs an exact transformation such that x + y = a * b
-    /// and x = double(a * b).
+    /// and x = double(a * b). The operation uses 10 flops for
+    /// addition/subtraction and 7 flops for multiplication, or one
+    /// multiplication and one fused multiply-add if the target has an
+    /// instruction for it (elsewhere `mul_add` is a slow library call).
+    ///
+    /// The condition is the one under which GCC defines the C++'s
+    /// `FP_FAST_FMA`, so a Rust and a C++ build for the same target take the
+    /// same branch. That matters: the branches agree unless the product is
+    /// nearly subnormal, but an error of zero can differ in its sign.
     #[inline(always)]
     fn two_product(a: f64, b: f64) -> (f64, f64) {
         let x = a * b;
+        if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {
+            return (x, a.mul_add(b, -x));
+        }
         let (a1, a2) = Self::split(a);
         let (b1, b2) = Self::split(b);
         let y = a2 * b2 - (((x - a1 * b1) - a2 * b1) - a1 * b2);
@@ -80,6 +93,14 @@ impl HighsCDouble {
     #[inline(always)]
     pub const fn new(val: f64) -> Self {
         HighsCDouble { hi: val, lo: 0.0 }
+    }
+
+    /// the product of two doubles. `HighsCDouble::new(a) * b` gives the same,
+    /// but also multiplies and adds the part of a that is zero
+    #[inline(always)]
+    pub fn product(a: f64, b: f64) -> Self {
+        let (hi, lo) = Self::two_product(a, b);
+        HighsCDouble { hi, lo }
     }
 
     /// `explicit operator double()`
