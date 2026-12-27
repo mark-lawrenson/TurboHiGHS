@@ -5170,6 +5170,24 @@ TEST_CASE("rounded-value-of-substitution-in-objective",
   lp.a_matrix_.index_ = {4, 5, 4, 5};
   lp.a_matrix_.value_ = {0.000001, -1.5e-12, 0.000001, 1e-9};
   checkOptimumOfPresolve(lp, 0);
+
+  // min 10 y,  0.000007201 x - 4.7e-11 y = 0.13847501397
+  // 0.000007201 x + a <= 2.27695002794,  x <= 19229.97,  y <= 1 and a binary
+  // The optimum is 0 with x = 19229.97. The rounding of x only moves y by
+  // 1.4e-7, but that costs more than the tolerance: HiGHS ended at 1.4e-6
+  lp.num_col_ = 3;
+  // a, x, y
+  lp.col_cost_ = {0, 0, 10};
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_ = {1, 19229.97, 1};
+  lp.integrality_.assign(3, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {0.13847501397, -kHighsInf};
+  lp.row_upper_ = {0.13847501397, 2.27695002794};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {1, 2, 0, 1};
+  lp.a_matrix_.value_ = {0.000007201, -4.7e-11, 1, 0.000007201};
+  checkOptimumOfPresolve(lp, 0);
 }
 
 TEST_CASE("implied-bound-with-side-error-before-probing",

@@ -825,8 +825,7 @@ class HPresolve {
           std::max(sideMagnitude(row),
                    termErrors(row).coefficients / kCoefficientError) /
           std::abs(val);
-      return rounding <= primal_feastol ||
-             std::abs(model->col_cost_[col]) * rounding <= primal_feastol;
+      return std::abs(model->col_cost_[col]) * rounding <= primal_feastol;
     }
     const double error = sideError(row) / std::abs(val);
     if (mipsolver != nullptr && error > primal_feastol &&
