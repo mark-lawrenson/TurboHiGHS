@@ -46,12 +46,50 @@ pub struct HighsLinearSumBounds {
     pub num_inf_sum_upper: Vec<HighsInt>,
 }
 
+/// `direction * bound * coefficient` with direction = +1 or -1. For a nonzero
+/// bound, `direction * HighsCDouble(bound)` is exactly {direction * bound, +0}.
+/// Starting from that value saves one double-double product and gives the same
+/// bits. A zero bound keeps the full expression, so that no sign of zero changes.
+#[inline]
+fn directed_term(direction: HighsInt, bound: f64, coefficient: f64) -> HighsCDouble {
+    if bound == 0.0 {
+        return (direction as f64) * HighsCDouble::from(bound) * coefficient;
+    }
+    HighsCDouble::from(direction as f64 * bound) * coefficient
+}
+
+/// `updatePair`: a bound and an implied bound with the same bits give the same
+/// term, so compute it once.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn update_pair(
+    num_infs_orig: &mut HighsInt,
+    activity_orig: &mut HighsCDouble,
+    num_infs: &mut HighsInt,
+    activity: &mut HighsCDouble,
+    direction: HighsInt,
+    bound: f64,
+    impl_bound: f64,
+    coefficient: f64,
+) {
+    if bound.to_bits() != impl_bound.to_bits() {
+        update_dir(num_infs_orig, activity_orig, direction, bound, coefficient);
+        update_dir(num_infs, activity, direction, impl_bound, coefficient);
+    } else if bound.abs() != kHighsInf {
+        let term = directed_term(direction, bound, coefficient);
+        *activity_orig += term;
+        *activity += term;
+    } else {
+        *num_infs_orig += direction;
+        *num_infs += direction;
+    }
+}
+
 /// `update(numInfs, activity, direction, bound, coefficient)`.
 #[inline]
 fn update_dir(num_infs: &mut HighsInt, activity: &mut HighsCDouble, direction: HighsInt, bound: f64, coefficient: f64) {
     if bound.abs() != kHighsInf {
-        // `direction * static_cast<HighsCDouble>(bound) * coefficient`
-        *activity += (direction as f64) * HighsCDouble::from(bound) * coefficient;
+        *activity += directed_term(direction, bound, coefficient);
     } else {
         *num_infs += direction;
     }
@@ -102,37 +140,56 @@ impl HighsLinearSumBounds {
         self.sum_upper_orig.resize(n, HighsCDouble::default());
     }
 
-    pub fn sum_scaled(&mut self, sum: HighsInt, scale: f64) {
+    pub fn clear(&mut self, sum: HighsInt) {
         let s = sum as usize;
-        self.sum_lower_orig[s] *= scale;
-        self.sum_upper_orig[s] *= scale;
-        self.sum_lower[s] *= scale;
-        self.sum_upper[s] *= scale;
-
-        if scale < 0.0 {
-            std::mem::swap(&mut self.sum_lower[s], &mut self.sum_upper[s]);
-            std::mem::swap(&mut self.sum_lower_orig[s], &mut self.sum_upper_orig[s]);
-            let t = self.num_inf_sum_lower[s];
-            self.num_inf_sum_lower[s] = self.num_inf_sum_upper[s];
-            self.num_inf_sum_upper[s] = t;
-            let t = self.num_inf_sum_lower_orig[s];
-            self.num_inf_sum_lower_orig[s] = self.num_inf_sum_upper_orig[s];
-            self.num_inf_sum_upper_orig[s] = t;
-        }
+        self.sum_lower_orig[s] = HighsCDouble::new(0.0);
+        self.sum_upper_orig[s] = HighsCDouble::new(0.0);
+        self.sum_lower[s] = HighsCDouble::new(0.0);
+        self.sum_upper[s] = HighsCDouble::new(0.0);
+        self.num_inf_sum_lower_orig[s] = 0;
+        self.num_inf_sum_upper_orig[s] = 0;
+        self.num_inf_sum_lower[s] = 0;
+        self.num_inf_sum_upper[s] = 0;
     }
 
     pub fn add(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64) {
-        self.handle_var_upper(sum, coefficient, var.upper, 1);
-        self.handle_var_lower(sum, coefficient, var.lower, 1);
-        self.handle_impl_var_upper(sum, coefficient, self.get_impl_var_upper(sum, var), 1);
-        self.handle_impl_var_lower(sum, coefficient, self.get_impl_var_lower(sum, var), 1);
+        self.add_or_remove(sum, var, coefficient, 1);
     }
 
     pub fn remove(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64) {
-        self.handle_var_upper(sum, coefficient, var.upper, -1);
-        self.handle_var_lower(sum, coefficient, var.lower, -1);
-        self.handle_impl_var_upper(sum, coefficient, self.get_impl_var_upper(sum, var), -1);
-        self.handle_impl_var_lower(sum, coefficient, self.get_impl_var_lower(sum, var), -1);
+        self.add_or_remove(sum, var, coefficient, -1);
+    }
+
+    fn add_or_remove(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64, direction: HighsInt) {
+        let s = sum as usize;
+        let impl_upper = self.get_impl_var_upper(sum, var);
+        let impl_lower = self.get_impl_var_lower(sum, var);
+        // the bound that enters the upper sums, and the one that enters the lower
+        let (for_upper, impl_for_upper, for_lower, impl_for_lower) = if coefficient > 0.0 {
+            (var.upper, impl_upper, var.lower, impl_lower)
+        } else {
+            (var.lower, impl_lower, var.upper, impl_upper)
+        };
+        update_pair(
+            &mut self.num_inf_sum_upper_orig[s],
+            &mut self.sum_upper_orig[s],
+            &mut self.num_inf_sum_upper[s],
+            &mut self.sum_upper[s],
+            direction,
+            for_upper,
+            impl_for_upper,
+            coefficient,
+        );
+        update_pair(
+            &mut self.num_inf_sum_lower_orig[s],
+            &mut self.sum_lower_orig[s],
+            &mut self.num_inf_sum_lower[s],
+            &mut self.sum_lower[s],
+            direction,
+            for_lower,
+            impl_for_lower,
+            coefficient,
+        );
     }
 
     pub fn updated_var_upper(&mut self, sum: HighsInt, var: VarBounds, coefficient: f64, old_var_upper: f64) {
