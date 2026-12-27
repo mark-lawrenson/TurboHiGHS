@@ -3674,6 +3674,43 @@ TEST_CASE("rounded-coefficient-over-large-range", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("equation-left-with-one-column", "[highs_test_mip_solver]") {
+  // min -3 x1
+  // -1.999999999999996 x2 + 2 x1 >= -7972.999999999984136,  4 x0 >= 4
+  // 7 x3 - 9.9999999999 x2 + 10 x1 = -39659.9999996034
+  // -6.9999999999993 x2 + 7 x1 = -27761.9999999972238
+  // x0 binary, x3 integer, x1 <= 1e6, 0 <= x2 <= 1e4, 0 <= x3 <= 3e9
+  // The point x0 = 1, x1 = x3 = 0, x2 = 3966 is exact, so no bound is above 0.
+  // Presolve leaves 9.9e-11 x2 = 3.92634e-7 and used to take the value of x2
+  // from it, off by 0.012. That gave an optimum of 0.036. Within the tolerance
+  // of the equation, x2 can go to 1e4, which is worth -18102.
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, -3, 0, 0};
+  lp.col_lower_ = {0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {1, 1e6, 1e4, 3e9};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-7972.999999999984136, 4, -39659.99999960340,
+                   -27761.9999999972238};
+  lp.row_upper_ = {kHighsInf, kHighsInf, -39659.99999960340,
+                   -27761.9999999972238};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 4, 7, 8};
+  lp.a_matrix_.index_ = {1, 0, 2, 3, 0, 2, 3, 2};
+  lp.a_matrix_.value_ = {
+      4, 2, 10, 7, -1.999999999999996, -9.99999999990, -6.9999999999993, 7};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().mip_dual_bound < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("domination-difference-over-large-range", "[highs_test_mip_solver]") {
   // 2 x1 - 2 x2 = -10002,  -4 x1 + 3.999999999997 x2 >= 20004,  x1 free,
   // 0 <= x2 <= 7e8, and an integer column that is fixed

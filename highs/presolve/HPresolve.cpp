@@ -3573,6 +3573,13 @@ HPresolve::Result HPresolve::singletonCol(HighsPostsolveStack& postsolve_stack,
     if (colDeleted[col]) return Result::kOk;
   };
 
+  // the reductions above can remove the other columns of the row. if its small
+  // coefficient then magnifies the rounding error of the side, only the rule
+  // for a row with one column has room for that
+  if (mipsolver != nullptr && rowsize[row] == 1 &&
+      sideError(row) > primal_feastol * std::abs(colCoef))
+    return singletonCol(postsolve_stack, col, timing);
+
   // update column implied bounds
   TermErrors errors;
   HPRESOLVE_TIMED_CHECKED_CALL_IF(
