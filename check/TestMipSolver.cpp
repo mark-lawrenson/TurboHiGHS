@@ -19710,28 +19710,36 @@ TEST_CASE("MIP-independent-parts", "[highs_test_mip_solver]") {
   };
   test(HighsModelStatus::kOptimal);
 
-  // A callback sees the counts of the model as a whole, and an interrupt leaves
-  // a solution and a bound of the model once each part has had a turn
-  Highs h;
-  h.setOptionValue("output_flag", dev_run);
-  int64_t num_nodes = 0;
-  h.setCallback([&](int, const std::string&, const HighsCallbackOutput* output,
-                    HighsCallbackInput* input, void*) {
-    REQUIRE(output->mip_node_count >= num_nodes);
-    num_nodes = output->mip_node_count;
-    input->user_interrupt = num_nodes >= 200;
-  });
-  h.startCallback(kCallbackMipInterrupt);
-  h.setOptionValue("mip_rel_gap", 0);
-  REQUIRE(h.passModel(model.lp) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kWarning);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kInterrupt);
-  const HighsInfo& info = h.getInfo();
-  REQUIRE(info.mip_node_count >= num_nodes);
-  REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
-  REQUIRE(info.objective_function_value >= expected - 1e-6);
-  REQUIRE(info.mip_dual_bound <= expected + 1e-6);
-  REQUIRE(info.mip_dual_bound > -kHighsInf);
+  // A callback sees the counts of the model as a whole. Once each part has had
+  // a turn it shows a solution and a bound of the model, and an interrupt
+  // leaves both. The interrupt can't wait for a number of nodes, since how many
+  // a solve takes depends on the number of threads
+  for (const bool interrupt : {false, true}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    int64_t num_nodes = 0;
+    h.setCallback([&](int, const std::string&,
+                      const HighsCallbackOutput* output,
+                      HighsCallbackInput* input, void*) {
+      REQUIRE(output->mip_node_count >= num_nodes);
+      num_nodes = output->mip_node_count;
+      input->user_interrupt = interrupt &&
+                              output->mip_primal_bound < kHighsInf &&
+                              output->mip_dual_bound > -kHighsInf;
+    });
+    h.startCallback(kCallbackMipInterrupt);
+    h.setOptionValue("mip_rel_gap", 0);
+    REQUIRE(h.passModel(model.lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == (interrupt ? HighsStatus::kWarning : HighsStatus::kOk));
+    REQUIRE(h.getModelStatus() == (interrupt ? HighsModelStatus::kInterrupt
+                                             : HighsModelStatus::kOptimal));
+    const HighsInfo& info = h.getInfo();
+    REQUIRE(info.mip_node_count >= num_nodes);
+    REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+    REQUIRE(info.objective_function_value >= expected - 1e-6);
+    REQUIRE(info.mip_dual_bound <= expected + 1e-6);
+    REQUIRE(info.mip_dual_bound > -kHighsInf);
+  }
 
   // One part without a solution leaves none for the model: the last one has no
   // point at a sum near the middle
