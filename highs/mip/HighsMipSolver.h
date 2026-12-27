@@ -170,6 +170,9 @@ class HighsMipSolver {
   bool solves_again_ = false;
   // Whether presolve keeps the small matrix values that the first solve drops
   bool keeps_small_terms_ = false;
+  // The number of nodes at which a repeated solve ends without a result. The
+  // small matrix values can make the search endless
+  int64_t node_budget_ = std::numeric_limits<int64_t>::max();
 
   // The best solution of the search beside presolve. The MIP search never sees
   // it: see HighsEarlySearch

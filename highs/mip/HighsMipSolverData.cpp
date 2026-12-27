@@ -3808,6 +3808,12 @@ bool HighsMipSolverData::checkLimits(int64_t nodeOffset,
     return true;
   }
 
+  if (!mipsolver.submip && num_nodes >= mipsolver.node_budget_) {
+    if (mipsolver.modelstatus_ == HighsModelStatus::kNotset)
+      mipsolver.modelstatus_ = HighsModelStatus::kUnknown;
+    return true;
+  }
+
   if (options.mip_max_leaves != kHighsIInf &&
       num_leaves >= options.mip_max_leaves) {
     if (mipsolver.modelstatus_ == HighsModelStatus::kNotset) {

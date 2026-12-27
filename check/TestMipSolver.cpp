@@ -16218,6 +16218,38 @@ TEST_CASE("solve-again-drops-gain-from-tolerance", "[highs_test_mip_solver]") {
   Highs::resetGlobalScheduler(true);
 }
 
+TEST_CASE("solve-again-ends-without-result", "[highs_test_mip_solver]") {
+  // The optimum is 0. The second solve keeps the value of 9.8e-16, and then its
+  // search branched on x0 without end. Without presolve two nodes are enough
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {8, -28, 0, 0, 0, 20, 0};
+  lp.col_lower_ = {-78, 0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf, 0};
+  lp.col_upper_.assign(7, kHighsInf);
+  lp.col_upper_[4] = 0;
+  lp.col_upper_[5] = 5000;
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, 0, 0, 0, -kHighsInf};
+  lp.row_upper_.assign(5, 0);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 10, 12};
+  lp.a_matrix_.index_ = {4, 5, 6, 2, 3, 1, 3, 0, 1, 4, 2, 5};
+  lp.a_matrix_.value_ = {1, -1, 1, 1, -1, 9.8e-16, 1, -2, 7, -8, 4, -5};
+  for (HighsInt seed = 0; seed < 5; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("time_limit", 60);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("solve-again-denies-solution", "[highs_test_mip_solver]") {
   // u + 1e-10 z = 1,  v = 10 u >= 10,  z - w = 9000
   // Without the small value u = 1 is a solution, and it misses the first row by
