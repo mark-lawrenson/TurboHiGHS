@@ -11,6 +11,7 @@
 #include <atomic>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <tuple>
 
 #include "HighsExternalApi.h"
@@ -424,10 +425,16 @@ void HighsLpRelaxation::loadModel() {
   HighsInt num_col = lpmodel.num_col_;
   lpsolver.clearSolver();
   lpsolver.clearModel();
-  const bool accepted =
-      mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver);
-  assert(accepted);
-  (void)accepted;
+  if (!mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver)) {
+    // Propagation can move a bound beyond what counts as infinite, and the LP
+    // solver refuses such an LP. With the bounds of the model it is still a
+    // relaxation. It must not stay empty: the search relies on its rows
+    lpmodel = *mipsolver.model_;
+    lpmodel.offset_ = 0;
+    lpmodel.integrality_.clear();
+    if (!mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver))
+      throw std::runtime_error("The LP solver refuses the LP relaxation");
+  }
   colLbBuffer.resize(num_col);
   colUbBuffer.resize(num_col);
 }

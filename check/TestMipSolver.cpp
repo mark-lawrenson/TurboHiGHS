@@ -18999,3 +18999,35 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
     for (HighsInt seed = 0; seed < 10; ++seed)
       solve(search, presolve, seed, HighsModelStatus::kOptimal, -95.13);
 }
+
+TEST_CASE("mip-lp-with-bound-beyond-infinite", "[highs_test_mip_solver]") {
+  // The equations and x3 >= 0 ask for x1 >= 1.4e13 and x2 >= 1.1e24, so
+  // propagation gives x2 a lower bound beyond infinite_bound. The LP solver
+  // refuses such an LP, and the MIP solver went on with an empty one. With more
+  // than one thread it then read rows that this LP doesn't have
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_.assign(4, 0);
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {0, kHighsInf, kHighsInf, 1};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[3] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, -1, -kHighsInf};
+  lp.row_upper_ = {0, -1, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 8};
+  lp.a_matrix_.index_ = {1, 2, 0, 1, 3, 0, 2, 3};
+  lp.a_matrix_.value_ = {4, -5e-11, -4e-21, -7e-14, 1, -2e-13, -9e-12, 1};
+  for (const HighsInt threads : {1, 2, 8}) {
+    Highs::resetGlobalScheduler(true);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", threads);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    // x3 = 0 is feasible
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  }
+  Highs::resetGlobalScheduler(true);
+}
