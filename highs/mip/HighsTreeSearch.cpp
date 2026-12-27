@@ -640,6 +640,10 @@ bool HighsTreeSearch::runHeuristics(const HighsInt i, bool& infeasible) {
     return false;
   }
 
+  // Once the time is up, a heuristic would still load an LP of its own and
+  // factorize its basis before it ends
+  if (worker.search_ptr_->outOfTime()) return false;
+
   if (!mipdata_->parallelLockActive())
     profiling_->start(kMipClockDivePrimalHeuristics);
   if (mipdata_->incumbent.empty()) {
@@ -823,7 +827,10 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           if (suboptimal || stop) break;
         }
         considerHeuristics = false;
-        if (worker.getGlobalDomain().infeasible()) {
+        // Once the time is up, no dive starts either. Its first LP would be
+        // loaded and factorized as well
+        if (worker.getGlobalDomain().infeasible() ||
+            worker.search_ptr_->outOfTime()) {
           stop = true;
           break;
         }
