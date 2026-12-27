@@ -152,6 +152,9 @@ class HighsLpRelaxation {
   // during a call of strong branching for which threads can solve LPs ahead
   HighsTrialsAhead* trialsAhead = nullptr;
   bool solveNodeLp();
+  // Limits the next solve to the time that the MIP has left. The LP solver's
+  // clock runs only while it solves, so a limit set earlier is too late
+  void passTimeLeft();
   // Whether removeWorkerSpecificRows has left this LP, or the LP that this is a
   // copy of, unsolved. The worker of the LP itself solves it when it installs
   // its first node, beside the other workers. The worker of a copy would only

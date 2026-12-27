@@ -18098,6 +18098,76 @@ TEST_CASE("mip-open-nodes-time-limit", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-worker-lp-time-limit", "[highs_test_mip_solver]") {
+  // A new worker takes the cuts of another worker's pool out of its LP, and
+  // solves it before it installs its first node. That solve has the time that
+  // the MIP has left, not the limit of the last LP that was solved
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, -1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {3};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {2, 2};
+
+  highs::parallel::initialize_scheduler(1);
+  for (const bool late : {false, true}) {
+    // The clock of this MIP stands at zero
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("time_limit", late ? 0.0 : kHighsInf);
+    highs.passModel(lp);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+    HighsProfiling profiling;
+    profiling.multi_threaded = false;
+    profiling.initialize(mipsolver.timer_, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+    mipdata.feastol = 1e-6;
+    mipdata.setupDomainPropagation();
+    mipdata.rowintegral = {1};
+    HighsLpRelaxation& first = mipdata.getLp();
+    first.loadModel();
+    mipdata.firstrootbasis.valid = true;
+    mipdata.firstrootbasis.col_status.assign(2, HighsBasisStatus::kLower);
+    mipdata.firstrootbasis.row_status.assign(1, HighsBasisStatus::kBasic);
+    // x + y <= 1 from the pool of a worker
+    mipdata.cutpools.emplace_back(2, 30, 10000, 1);
+    HighsInt index[] = {0, 1};
+    double value[] = {1, 1};
+    HighsCutSet cuts;
+    cuts.cutindices = {
+        mipdata.cutpools[1].addCut(mipsolver, index, value, 2, 1.0)};
+    cuts.cutpools = {1};
+    cuts.resize(2);
+    cuts.upper_ = {1};
+    cuts.ARstart_ = {0, 2};
+    cuts.ARindex_ = {0, 1};
+    cuts.ARvalue_ = {1, 1};
+    first.addCuts(cuts);
+    REQUIRE(first.numRows() == 2);
+    first.getLpSolver().setOptionValue("time_limit", kHighsInf);
+
+    HighsLpRelaxation second(first);
+    second.setProfiling(&profiling);
+    second.removeWorkerSpecificRows();
+    REQUIRE(second.numRows() == 1);
+    second.coldInstall();
+    REQUIRE(second.getLpSolver().getModelStatus() ==
+            (late ? HighsModelStatus::kTimeLimit : HighsModelStatus::kOptimal));
+  }
+  Highs::resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-presolve-time-limit", "[highs_test_mip_solver]") {
   // The limit is reached in presolve, so the search must not be set up, which
   // takes long for a large model

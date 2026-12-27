@@ -916,6 +916,7 @@ void HighsLpRelaxation::solvePendingLp() {
   // The clock of the round leaves this solve out, as it is not for a node
   HighsWorkClock::Scope uncounted;
   mipsolver.profiling_->solveCall("LP0", mipsolver.submip);
+  passTimeLeft();
   if (!solveNodeLp()) lpsolver.optimizeLp();
   if (!isCopy) return;
   // As a copy of the solved LP: it has the basis and nothing else
@@ -2869,15 +2870,19 @@ void HighsLpRelaxation::optimizeIpm(Highs& ipm, const bool use_hipo,
   }
 }
 
+void HighsLpRelaxation::passTimeLeft() {
+  lpsolver.setOptionValue(
+      "time_limit",
+      std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -
+                   mipsolver.timer_.read(),
+               0.0));
+}
+
 HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   assert(pendingSolve == PendingSolve::kNone);
   has_unproven_ray = false;
   const HighsInfo& info = lpsolver.getInfo();
-  const double this_time_limit =
-      std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -
-                   mipsolver.timer_.read(),
-               0.0);
-  lpsolver.setOptionValue("time_limit", this_time_limit);
+  passTimeLeft();
   // lpsolver.setOptionValue("output_flag", true);
   const bool valid_basis = lpsolver.getBasis().valid;
 
