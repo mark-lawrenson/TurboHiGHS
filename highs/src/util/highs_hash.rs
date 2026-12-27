@@ -261,11 +261,26 @@ impl HighsHashHelpers {
             .wrapping_mul((b as u64).wrapping_add(Self::c[2 * k + 1]))
     }
 
-    pub fn sparse_combine(hash: &mut u64, index: HighsInt, mut value: u64) {
-        value = ((value << 1) & Self::M61()) | 1;
+    pub fn sparse_combine(hash: &mut u64, index: HighsInt, value: u64) {
+        Self::sparse_combine_monomial(hash, Self::sparse_monomial(index), value);
+    }
+
+    /// the monomial of an index in `sparse_combine`, which depends on the index
+    /// alone, so that a caller hashing many entries can compute it once
+    pub fn sparse_monomial(index: HighsInt) -> u64 {
+        // make sure that the constant has at most 61 bits, as otherwise the modulo
+        // algorithm for multiplication mod M61 might not work properly due to
+        // overflow
         let a = Self::c[(index & 63) as usize] & Self::M61();
         let degree = ((index as i64 as u64) >> 6) + 1;
-        *hash = hash.wrapping_add(Self::multiply_modM61(value, Self::modexp_M61(a, degree)));
+        Self::modexp_M61(a, degree)
+    }
+
+    /// `sparse_combine` for the entry whose index has the given monomial
+    pub fn sparse_combine_monomial(hash: &mut u64, monomial: u64, mut value: u64) {
+        // make sure input value is never zero and at most 61bits are used
+        value = ((value << 1) & Self::M61()) | 1;
+        *hash = hash.wrapping_add(Self::multiply_modM61(value, monomial));
         *hash = (*hash >> 61) + (*hash & Self::M61());
         if *hash >= Self::M61() {
             *hash -= Self::M61();
@@ -466,10 +481,23 @@ impl HighsHashHelpers {
     }
 
     pub fn double_hash_code(val: f64) -> u32 {
-        let (hashbits, exponent) = std_frexp(val * Self::golden_ratio_reciprocal());
+        let scaled = val * Self::golden_ratio_reciprocal();
+        let bits = scaled.to_bits();
+        let mut exponent = ((bits >> 52) & 0x7ff) as i32;
+        let hashbits;
+        if exponent != 0 && exponent != 0x7ff {
+            // the number is normal: take its exponent from the bits, and store the
+            // one that frexp followed by ldexp with 15 leads to
+            exponent -= 1022;
+            hashbits = f64::from_bits((bits & !(0x7ffu64 << 52)) | ((1022 + 15) << 52));
+        } else {
+            let mantissa;
+            (mantissa, exponent) = std_frexp(scaled);
+            hashbits = std_ldexp(mantissa, 15);
+        }
         let mut hashvalue = (exponent as i16 as u16) as u32;
         // (u16)(i16)double: the conversion of a double to i16 truncates
-        hashvalue = (hashvalue << 16) | (double_to_i16(std_ldexp(hashbits, 15)) as u16 as u32);
+        hashvalue = (hashvalue << 16) | (double_to_i16(hashbits) as u16 as u32);
         hashvalue
     }
 }
