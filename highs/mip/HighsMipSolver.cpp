@@ -225,7 +225,7 @@ void HighsMipSolver::run(const bool again) {
     cleanupSolve();
     return;
   }
-  if (!submip && !again && modelstatus_ == HighsModelStatus::kNotset) {
+  if (!submip && !solves_again_ && modelstatus_ == HighsModelStatus::kNotset) {
     const double lower_bound = mipdata_->lower_bound;
     const double global_lower_bound = global_lower_bound_;
     if (solveParts()) {
@@ -521,6 +521,9 @@ bool HighsMipSolver::solveParts() {
       HighsMipSolver& solver = *solve.solver;
       now = &solve;
       solver.pause_at_ = turn_end;
+      // What is left of the budget of the model as a whole
+      solver.node_budget_ =
+          node_budget_ - (mipdata_->num_nodes - solve.counted[0]);
       solve.options.time_limit =
           options.time_limit - timer_.read() + solver.timer_.read();
       profiling_->stop(kSolveTime);

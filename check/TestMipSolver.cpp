@@ -19796,3 +19796,30 @@ TEST_CASE("MIP-independent-parts-tolerances", "[highs_test_mip_solver]") {
   for (HighsInt part = 0; part != 4; ++part) expected += alike.addCover(400);
   REQUIRE(std::fabs(objective(alike) - expected) <= 1.1e-6);
 }
+
+TEST_CASE("MIP-independent-parts-again", "[highs_test_mip_solver]") {
+  // The first solve leaves out the small matrix value of the column without a
+  // bound, and takes few nodes since it solves each part alone. The second solve
+  // gets a number of nodes that depends on that, so it has to do the same
+  ModelOfParts model;
+  double expected = 0;
+  for (const int num_cols : {70, 80, 90}) expected += model.addCover(num_cols);
+  model.addCol(1, kHighsInf, {1e-10});
+  Highs h;
+  std::string log;
+  h.setOptionValue("log_to_console", dev_run);
+  h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
+                    HighsCallbackInput*, void*) { log += message; });
+  h.startCallback(kCallbackLogging);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(model.lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - expected) < 1e-6);
+  size_t num_solves_by_parts = 0;
+  for (size_t at = log.find("independent parts"); at != std::string::npos;
+       at = log.find("independent parts", at + 1))
+    ++num_solves_by_parts;
+  REQUIRE(num_solves_by_parts == 2);
+  REQUIRE(log.find("without presolve") == std::string::npos);
+}
