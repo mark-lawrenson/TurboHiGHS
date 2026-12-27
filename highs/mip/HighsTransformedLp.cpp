@@ -574,6 +574,7 @@ void HighsTransformedLp::refreshScreenTerms() {
       screenTerms.reset(new ScreenTerm[2 * dim]);
       screenVarBounds.reset(new ScreenVarBound[2 * dim]);
       screenSums.resize(dim);
+      screenAway.resize(2 * dim);
     }
     screenKinds.assign(2 * dim, ScreenKind::kUnknown);
     screenDomainChanges = globaldom_.getNumDomainChanges();
@@ -597,6 +598,7 @@ void HighsTransformedLp::setScreenTerms(HighsInt col) {
   ScreenTerm* const terms = &screenTerms[2 * col];
   ScreenVarBound* const varBounds = &screenVarBounds[2 * col];
   kinds[0] = kinds[1] = ScreenKind::kOther;
+  screenAway[2 * col] = screenAway[2 * col + 1] = false;
   if (row >= 0 && !lprelaxation.isModelRow(row)) screenCutSlacks.push_back(col);
 
   if (range < mip.options_mip_->small_matrix_value) {
@@ -633,6 +635,7 @@ void HighsTransformedLp::setScreenTerms(HighsInt col) {
       if (fraction <= epsilon || fraction >= 1.0 - epsilon) fraction = 0.0;
       kinds[k] = ScreenKind::kInteger;
       terms[k] = ScreenTerm{k == 0 ? lb : ub, value, range, fraction};
+      screenAway[2 * col + k] = value > feastol;
     }
     return;
   }
@@ -779,6 +782,44 @@ static bool roundingFits(std::pair<double, double>* terms, HighsInt numTerms,
     }
   }
   return true;
+}
+
+bool HighsTransformedLp::isSurelyTooLong(const std::vector<HighsInt>& inds,
+                                         const std::vector<double>& vals,
+                                         HighsInt maxTerms) {
+  const HighsInt len = inds.size();
+  refreshScreenTerms();
+  auto position = [&](HighsInt i) {
+    const HighsInt k = 2 * inds[i] + (vals[i] < 0);
+    if (screenKinds[k] == ScreenKind::kUnknown) setScreenTerms(inds[i]);
+    return k;
+  };
+
+  // Most rows without that many terms show it soon
+  HighsInt numFirst = 0;
+  for (HighsInt i = 0; i != len / 8; ++i) numFirst += screenAway[position(i)];
+  if (16 * numFirst < maxTerms) return false;
+
+  // preprocessBaseInequality() scales the row to a largest coefficient of at
+  // most 1, and takes integers with small ones for continuous columns
+  double maxAbs = 1.0 / 1024;
+  for (HighsInt i = 0; i != len; ++i)
+    maxAbs = std::max(maxAbs, std::abs(vals[i]));
+  const double feastol = lprelaxation.getMipSolver().mipdata_->feastol;
+  const double least = 11 * feastol * 2.0 * maxAbs;
+
+  HighsInt numTerms = 0;
+  HighsInt numOthers = 0;  // that it can take for terms to drop
+  for (HighsInt i = 0; i != len; ++i) {
+    const HighsInt k = position(i);
+    const bool isInteger = screenKinds[k] == ScreenKind::kInteger;
+    if (!isInteger && screenKinds[k] != ScreenKind::kContinuous) return false;
+    if (isInteger && std::abs(vals[i]) > least)
+      numTerms += screenAway[k];
+    else
+      ++numOthers;
+  }
+  return numTerms - numOthers > maxTerms;
 }
 
 HighsTransformedLp::Screen HighsTransformedLp::screen(

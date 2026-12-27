@@ -974,6 +974,10 @@ double HighsCutGeneration::tightenCut(const HighsDomain& globaldom) {
   return side + rhsError;
 }
 
+HighsInt HighsCutGeneration::maxRowLen() const {
+  return 100 + 0.15 * lpRelaxation.numCols();
+}
+
 bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
                                                   bool& hasGeneralInts,
                                                   bool& hasContinuous) {
@@ -1050,7 +1054,7 @@ bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
     }
   }
 
-  HighsInt maxLen = 100 + 0.15 * (lpRelaxation.numCols());
+  HighsInt maxLen = maxRowLen();
 
   if (rowlen - numZeros > maxLen) {
     HighsInt numCancel = rowlen - numZeros - maxLen;
@@ -1195,6 +1199,13 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
         inds, vals, rowlen, tmprhs_);
   }
 #endif
+
+  // Without this check a row with too many terms is only given up once it is
+  // transformed. For a row of a few hundred terms that is hardly more work
+  const HighsInt maxLen = maxRowLen();
+  if (static_cast<HighsInt>(inds_.size()) > std::max(maxLen, HighsInt{1000}) &&
+      transLp.isSurelyTooLong(inds_, vals_, maxLen))
+    return false;
 
   bool intsPositive = true;
   if (!transLp.transform(vals_, upper, solval, inds_, rhs_, intsPositive))

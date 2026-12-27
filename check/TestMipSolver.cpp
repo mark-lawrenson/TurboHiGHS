@@ -6344,6 +6344,109 @@ TEST_CASE("mip-transformed-lp-tightened-bound", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-transformed-lp-too-long", "[highs_test_mip_solver]") {
+  // Cut generation gives a base row up if more than a number of its terms can't
+  // be dropped: integers that are not at the bound they are shifted to.
+  // isSurelyTooLong() may only say so if it holds for the transformed row,
+  // however many terms can be dropped in their place
+  const HighsInt num_col = 80;
+  const HighsInt num_row = 12;
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_row;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  for (HighsInt col = 0; col != num_col; ++col) {
+    lp.col_cost_.push_back(below(41) - 20);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(col % 4 ? 1 : 7);
+    lp.integrality_.push_back(col % 8 == 5 ? HighsVarType::kContinuous
+                                           : HighsVarType::kInteger);
+  }
+  for (HighsInt row = 0; row != num_row; ++row) {
+    for (HighsInt col = below(5); col < num_col; col += 1 + below(5)) {
+      lp.a_matrix_.index_.push_back(col);
+      lp.a_matrix_.value_.push_back(1 + below(9));
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+    lp.row_lower_.push_back(-kHighsInf);
+    lp.row_upper_.push_back(40 + below(20) + 0.5);
+  }
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  lp = highs.getLp();
+  lp.ensureColwise();
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  HighsProfiling profiling;
+  profiling.multi_threaded = false;
+  profiling.initialize(mipsolver.timer_, true);
+  mipsolver.setProfiling(&profiling);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.feastol = 1e-6;
+  mipdata.epsilon = 1e-9;
+  mipdata.rowintegral.assign(num_row, false);
+  highs::parallel::initialize_scheduler(1);
+  mipdata.setupDomainPropagation();
+  for (HighsInt col = 0; col != num_col; ++col)
+    if (mipsolver.isColIntegral(col)) mipdata.integral_cols.push_back(col);
+  mipdata.uplocks.assign(num_col, 1);
+  mipdata.downlocks.assign(num_col, 1);
+
+  HighsLpRelaxation& lprelaxation = mipdata.getLp();
+  lprelaxation.setProfiling(&profiling);
+  lprelaxation.loadModel();
+  REQUIRE(lprelaxation.resolveLp() == HighsLpRelaxation::Status::kOptimal);
+  HighsTransformedLp transLp(lprelaxation, mipdata.implications,
+                             mipdata.getDomain());
+
+  HighsInt numLong = 0;
+  HighsInt numSure = 0;
+  for (HighsInt trial = 0; trial != 2000; ++trial) {
+    std::vector<HighsInt> inds;
+    std::vector<double> vals;
+    for (HighsInt col = below(3); col < num_col + num_row;
+         col += 1 + below(3)) {
+      inds.push_back(col);
+      vals.push_back((1 + below(9)) * (below(2) ? 1.0 : -1.0) *
+                     (below(20) ? 1.0 : 1e-6));
+    }
+    const HighsInt maxTerms = below(30);
+    const bool sure = transLp.isSurelyTooLong(inds, vals, maxTerms);
+
+    std::vector<double> upper;
+    std::vector<double> solval;
+    double rhs = 1.0;
+    bool integersPositive = true;
+    HighsInt numKept = 0;
+    if (transLp.transform(vals, upper, solval, inds, rhs, integersPositive)) {
+      for (size_t i = 0; i != inds.size(); ++i) {
+        const double slack = vals[i] > 0 ? solval[i] : upper[i] - solval[i];
+        if (!lprelaxation.isColIntegral(inds[i]) || std::fabs(vals[i]) < 1e-3)
+          --numKept;
+        else if (slack > mipdata.feastol)
+          ++numKept;
+      }
+    }
+    if (sure) REQUIRE(numKept > maxTerms);
+    numSure += sure;
+    numLong += numKept > maxTerms;
+  }
+  REQUIRE(numSure > 200);
+  REQUIRE(numSure <= numLong);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("dynamic-row-matrix-columns", "[highs_test_mip_solver]") {
   // Rows are added, unlinked from the columns and removed at random. Each
   // column has to give the entries of its linked rows, the latest row first
