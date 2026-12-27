@@ -1037,7 +1037,7 @@ class HighsDomain {
       HighsPseudocost& pseudocost, ProofActivity* sharedActivity = nullptr);
 
   void tightenCoefficients(HighsInt* inds, double* vals, HighsInt len,
-                           double& rhs) const;
+                           HighsCDouble& rhs) const;
 
   double getMinActivity(HighsInt row) const {
     return activitymininf_[row] == 0 ? static_cast<double>(activitymin_[row])

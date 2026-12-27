@@ -79,6 +79,8 @@ class HighsCutGeneration {
 
   bool postprocessCut(const HighsDomain& globaldom);
 
+  double tightenCut(const HighsDomain& globaldom);
+
   bool preprocessBaseInequality(bool& hasUnboundedInts, bool& hasGeneralInts,
                                 bool& hasContinuous);
 

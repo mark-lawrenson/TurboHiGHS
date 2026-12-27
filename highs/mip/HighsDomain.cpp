@@ -3267,7 +3267,7 @@ void HighsDomain::conflictAnalyzeReconvergence(
 }
 
 void HighsDomain::tightenCoefficients(HighsInt* inds, double* vals,
-                                      HighsInt len, double& rhs) const {
+                                      HighsInt len, HighsCDouble& rhs) const {
   HighsCDouble maxactivity = 0;
 
   for (HighsInt i = 0; i != len; ++i) {
@@ -3304,8 +3304,9 @@ void HighsDomain::tightenCoefficients(HighsInt* inds, double* vals,
     if (tightened != 0) {
       // printf("tightened %" HIGHSINT_FORMAT " coefficients, rhs changed from
       // %g to %g\n",
-      //       tightened, rhs, static_cast<double>(upper));
-      rhs = static_cast<double>(upper);
+      //       tightened, static_cast<double>(rhs),
+      //       static_cast<double>(upper));
+      rhs = upper;
     }
   }
 }

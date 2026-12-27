@@ -1174,7 +1174,9 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
   rhs = std::ldexp(static_cast<double>(proofRhs), expShift);
 
-  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
+  HighsCDouble side = rhs;
+  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), side);
+  rhs = static_cast<double>(side);
 
   mipsolver.mipdata_->debugSolution.checkCut(inds.data(), vals.data(),
                                              inds.size(), rhs);
@@ -1344,7 +1346,9 @@ double HighsLpRelaxation::tightenProof(const HighsDomain& globaldomain,
   for (size_t i = 0; i != inds.size(); ++i)
     terms += largestTerm(vals[i], globaldomain.col_lower_[inds[i]],
                          globaldomain.col_upper_[inds[i]]);
-  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
+  HighsCDouble side = rhs;
+  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), side);
+  rhs = static_cast<double>(side);
   return rhs + 1e-15 * terms;
 }
 

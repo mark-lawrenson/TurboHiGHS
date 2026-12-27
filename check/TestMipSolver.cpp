@@ -3569,6 +3569,43 @@ TEST_CASE("domination-small-coefficient-difference",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("cut-scaled-with-large-side", "[highs_test_mip_solver]") {
+  // min x0 - 5 x1 + 5 x2 + 600000000000508
+  // -2 x0 + 7 x1 - x2 <= 900000000000769,  -5 x0 + x1 >= 600000000000523,
+  // 3 x0 - x1 - 2 x2 <= -400000000000347
+  // x0 in [-100000000000088, -100000000000087],
+  // x1 in [100000000000083, 100000000000086], x2 binary, all integer
+  // The optimum is 0, at x0 = -100000000000088, x1 = 100000000000084 and
+  // x2 = 0. The cut 1353 x0 - 64 x2 <= -135300000000118847 is exact. It is
+  // divided by 64, and its coefficients are tightened. Both used to round the
+  // side down: 17.765625 x0 - x2 <= -1776562500001563.5 left x2 >= 1 and an
+  // optimum of 5.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.offset_ = 600000000000508;
+  lp.col_cost_ = {1, -5, 5};
+  lp.col_lower_ = {-100000000000088, 100000000000083, 0};
+  lp.col_upper_ = {-100000000000087, 100000000000086, 1};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf, 600000000000523, -kHighsInf};
+  lp.row_upper_ = {900000000000769, kHighsInf, -400000000000347};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 2};
+  lp.a_matrix_.value_ = {-2, -5, 3, 7, 1, -1, -1, -2};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_abs_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(h.getInfo().objective_function_value) < 1e-2);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("rounded-coefficient-over-large-range", "[highs_test_mip_solver]") {
   // min -6 x1 + 18 x2 + 5 x3
   // x2 <= x1,  0.009000875 x1 + 9e-15 x3 <= 0.009000875,  4 x2 + 6e-12 x3 >= 4
