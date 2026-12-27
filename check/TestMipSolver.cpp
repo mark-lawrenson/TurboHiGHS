@@ -16338,6 +16338,33 @@ TEST_CASE("cancelled-value-of-bounded-column", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("dropped-value-of-bounded-column", "[highs_test_mip_solver]") {
+  // min 7 n,  x - a z = 5,  4e6 x + n >= 20000001,  z <= 1  with n integer.
+  // Over the bounds of z its term is within the feasibility tolerance. Without
+  // it, the first row had that much room, the second multiplied it by 4e6, and
+  // n = 0 was optimal
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  // Columns n, x, z, s
+  lp.col_cost_ = {7, 0, 0, 0};
+  lp.col_lower_ = {0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {20, kHighsInf, 0, 9};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {5, 20000001, -kHighsInf};
+  lp.row_upper_ = {5, kHighsInf, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6};
+  lp.a_matrix_.index_ = {1, 2, 0, 1, 2, 3};
+  for (const bool tiny : {false, true}) {
+    lp.col_upper_[2] = tiny ? 1e6 : 9000;
+    lp.a_matrix_.value_ = {1, tiny ? -9e-13 : -1e-10, 1, 4e6, 1, 1};
+    // Without presolve, the LP can use its tolerance in the same way
+    checkOptimum(lp, kHighsOnString, 7);
+  }
+}
+
 TEST_CASE("small-terms-of-equations", "[highs_test_mip_solver]") {
   // The term of the last coefficient of each model is within the feasibility
   // tolerance, so presolve drops it, also if it is off. The equation used to

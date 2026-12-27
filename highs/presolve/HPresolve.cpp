@@ -5439,10 +5439,12 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral. also remove the others if all that a row loses stays within the
-  // feasibility tolerance, because a solution can miss the row by that. a
-  // restart doesn't know what its rows have lost, so it keeps the rest. a
-  // sub-MIP and a second solve remove only the smallest of them.
+  // integral. also remove the others if the term is at most 1e-12 over the
+  // bounds of the column. a larger term must stay, even if it is within the
+  // feasibility tolerance: the row is relaxed by it, and another row or a cost
+  // can multiply that room, so that a solution within the tolerance is better
+  // than the optimum. a restart doesn't know what its rows have lost, so it
+  // keeps the rest.
   //
   // the term of a column without a bound has no limit, but a column at a usual
   // value misses the row by far less than the tolerance. such a value is often
@@ -5476,9 +5478,8 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
           size * (model->col_upper_[col] - model->col_lower_[col]) +
           std::min(sideError(row), 0.1 * primal_feastol);
       if (!isCancelled(Avalue[pos], row, col, 0.0) &&
-          ((size > kDefaultMipSmallMatrixValue && !first_presolve) ||
-           mipsolver->mipdata_->numRestarts != 0 ||
-           !isCancelled(Avalue[pos], col, 0.0, primal_feastol) ||
+          (mipsolver->mipdata_->numRestarts != 0 ||
+           !isCancelled(Avalue[pos], col, 0.0, kDefaultMipSmallMatrixValue) ||
            loss[row] + miss > primal_feastol))
         continue;
       loss[row] += miss;
