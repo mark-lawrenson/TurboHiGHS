@@ -2826,14 +2826,13 @@ bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
   // istanbul-no-cutoff
   if (!root_handoff)
     ipm.setOptionValue("simplex_iteration_limit", simplex_iteration_count);
-  // The hand-off of the first root LP is the one IPM solve here that
-  // can be long, so it gets the time the MIP has left
-  if (root_handoff)
-    ipm.setOptionValue(
-        "time_limit",
-        std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
-                     mipsolver.timer_.read(),
-                 0.0));
+  // IPM, crossover and the simplex clean-up after it can each be long, so
+  // they get the time the MIP has left
+  ipm.setOptionValue(
+      "time_limit",
+      std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
+                   mipsolver.timer_.read(),
+               0.0));
   return use_hipo;
 }
 
