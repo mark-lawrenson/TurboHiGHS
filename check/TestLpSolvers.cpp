@@ -1424,6 +1424,47 @@ TEST_CASE("infeasibility-proof-large-bounds", "[highs_lp_solver]") {
   check(lp);
 }
 
+TEST_CASE("infeasibility-proof-better-than-optimum", "[highs_lp_solver]") {
+  // With a row that asks for a solution better than the optimum, the LP is
+  // infeasible. The multipliers that prove it are rounded, so columns without
+  // an upper bound had a coefficient of about 1e-12 where it is zero. This was
+  // charged as if they could reach 1e10, which was more than the gap. So the
+  // proof was refused, and the status was kUnknown
+  for (const std::string& model : {"bandm", "e226"}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    const std::string filename =
+        std::string(HIGHS_DIR) + "/check/instances/" + model + ".mps";
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    const HighsLp lp = highs.getLp();
+    REQUIRE(lp.sense_ == ObjSense::kMinimize);
+    const double optimum = highs.getInfo().objective_function_value;
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      if (!lp.col_cost_[iCol]) continue;
+      index.push_back(iCol);
+      value.push_back(lp.col_cost_[iCol]);
+    }
+    for (const double improvement : {1e-4, 1e-5, 1e-6}) {
+      const double upper =
+          optimum - lp.offset_ - improvement * std::fabs(optimum);
+      for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+        REQUIRE(highs.clear() == HighsStatus::kOk);
+        highs.setOptionValue("output_flag", dev_run);
+        highs.setOptionValue("presolve", presolve);
+        REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(highs.addRow(-kHighsInf, upper,
+                             static_cast<HighsInt>(index.size()), index.data(),
+                             value.data()) == HighsStatus::kOk);
+        REQUIRE(highs.run() == HighsStatus::kOk);
+        REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+      }
+    }
+  }
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where

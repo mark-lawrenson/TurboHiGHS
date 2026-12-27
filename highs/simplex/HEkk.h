@@ -145,6 +145,9 @@ class HEkk {
   void tightenByRows(const HighsInt iCol, double& lower, double& upper) const;
   bool proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
                                   const HighsInt row_out);
+  HighsCDouble proofCoefficient(const std::vector<HighsCDouble>& multiplier,
+                                const HighsInt iVar) const;
+  void refineProofMultipliers(std::vector<HighsCDouble>& multiplier);
 
   double getValueScale(const HighsInt count, const vector<double>& value) const;
   double getMaxAbsRowValue(HighsInt row);
@@ -306,6 +309,9 @@ class HEkk {
   // its proof is too weak for the size of its multipliers, or because
   // primal simplex has no proof
   bool refused_infeasibility_ = false;
+
+  // Whether the LP is as the user passed it, and not from presolve
+  bool exact_lp_ = false;
 
   // Data to be retained after computing primal or dual ray
   HighsRayRecord dual_ray_record_;

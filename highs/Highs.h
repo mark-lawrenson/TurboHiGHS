@@ -1702,6 +1702,10 @@ class Highs {
 
   HighsProfiling* profiling_ = nullptr;
 
+  // Whether the incumbent LP is as the user passed it. Those of the MIP solver,
+  // which calls optimizeLp(), come from presolve
+  bool exact_incumbent_lp_ = false;
+
   HighsInt max_threads_ = 0;
   // Set while Highs::optimizeModel() is solving, so that it can't be
   // called again from within the solve, for example by a callback

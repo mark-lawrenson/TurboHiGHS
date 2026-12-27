@@ -4736,6 +4736,60 @@ void HEkk::tightenByRows(const HighsInt iCol, double& lower,
   }
 }
 
+HighsCDouble HEkk::proofCoefficient(const std::vector<HighsCDouble>& multiplier,
+                                    const HighsInt iVar) const {
+  // Coefficient of a variable in the sum of the rows with these multipliers
+  if (iVar >= lp_.num_col_) return multiplier[iVar - lp_.num_col_];
+  const HighsSparseMatrix& matrix = lp_.a_matrix_;
+  assert(matrix.isColwise());
+  HighsCDouble value = 0.0;
+  for (HighsInt iEl = matrix.start_[iVar]; iEl < matrix.start_[iVar + 1]; iEl++)
+    value += multiplier[matrix.index_[iEl]] * matrix.value_[iEl];
+  return value;
+}
+
+void HEkk::refineProofMultipliers(std::vector<HighsCDouble>& multiplier) {
+  // The basic variables that a proof of infeasibility is about have a
+  // coefficient of about one, and the others have zero but for rounding. Take
+  // the rounding out, by solving with the factor for the multipliers that are
+  // worth it. Twice, so that about 1e-12 becomes 1e-28
+  const HighsInt num_row = lp_.num_row_;
+  std::vector<double> coefficient(num_row);
+  double max_coefficient = 0.0;
+  for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+    coefficient[iRow] =
+        double(proofCoefficient(multiplier, basis_.basicIndex_[iRow]));
+    max_coefficient = std::max(max_coefficient, std::fabs(coefficient[iRow]));
+  }
+  for (double& value : coefficient)
+    if (std::fabs(value) <= 1e-6 * max_coefficient) value = 0.0;
+  // The density is an average over the solves of simplex, and not of these
+  const double dual_col_density = info_.dual_col_density;
+  for (HighsInt pass = 0; pass < 2; pass++) {
+    HVector error;
+    error.setup(num_row);
+    double max_error = 0.0;
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      error.array[iRow] =
+          double(proofCoefficient(multiplier, basis_.basicIndex_[iRow]) -
+                 coefficient[iRow]);
+      max_error = std::max(max_error, std::fabs(error.array[iRow]));
+    }
+    if (!max_error) break;
+    // Scaled, since tiny values are dropped
+    const double scale = nearestPowerOfTwoScale(max_error);
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      if (!error.array[iRow]) continue;
+      error.array[iRow] *= scale;
+      error.index[error.count++] = iRow;
+    }
+    fullBtran(error);
+    for (HighsInt iRow = 0; iRow < num_row; iRow++)
+      multiplier[iRow] -= error.array[iRow] / scale;
+  }
+  info_.dual_col_density = dual_col_density;
+}
+
 bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
                                       const HighsInt row_out) {
   // To be called from inside HEkkDual
@@ -4758,6 +4812,17 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     simplex_nla_.reportArray("Row e_p.0", lp.num_col_, &row_ep, true);
     unitBtranIterativeRefinement(row_out, row_ep);
     simplex_nla_.reportArray("Row e_p.1", lp.num_col_, &row_ep, true);
+  }
+
+  // The multipliers before small ones are removed, to be refined if they are no
+  // proof. Presolve rounds the data of its LP, and a refined proof could rest on
+  // that rounding. So only the LP as the user passed it gets one
+  const bool may_refine = exact_lp_ && row_ep.count;
+  std::vector<HighsCDouble> multiplier;
+  if (may_refine) {
+    multiplier.assign(lp.num_row_, 0.0);
+    for (HighsInt iX = 0; iX < row_ep.count; iX++)
+      multiplier[row_ep.index[iX]] = move_out * row_ep.array[row_ep.index[iX]];
   }
 
   // Refine row_ep by removing relatively small values
@@ -4916,8 +4981,8 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       rounding[iCol] *= kHighsMacheps * (num_term[iCol] + 2);
   };
   const double tolerance = options_->primal_feasibility_tolerance;
-  const double row_size = proof_size;
-  const double row_terms = proof_terms;
+  double row_size = proof_size;
+  double row_terms = proof_terms;
   double gap = 0.0;
   bool infinite_implied_upper = false;
   auto gapIsProof = [&](const std::vector<double>& lower,
@@ -4926,7 +4991,7 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     HighsCDouble sumInf = 0.0;
     proof_size = row_size;
     proof_terms = row_terms;
-    for (HighsInt i = 0; i < proof_num_nz; ++i) {
+    for (size_t i = 0; i < proof_index.size(); ++i) {
       const HighsInt iCol = proof_index[i];
       const double value = proof_value[i];
       const double bound = value > 0 ? upper[iCol] : lower[iCol];
@@ -5007,6 +5072,40 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     }
     if (!lower.empty())
       proof_of_primal_infeasibility = gapIsProof(lower, upper);
+  }
+  if (!proof_of_primal_infeasibility && may_refine) {
+    // Basic columns have a zero coefficient but for the rounding of the
+    // multipliers, which leaves about 1e-12. For a column without a bound this
+    // is charged at the large value, which can be more than the gap. So take
+    // the rounding out. If the proof still fails, the LP is treated as it was
+    const bool refused_infeasibility = refused_infeasibility_;
+    refineProofMultipliers(multiplier);
+    proof_lower = 0.0;
+    row_size = 0.0;
+    row_terms = 0.0;
+    for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
+      const double value = double(multiplier[iRow]);
+      const double side = value > 0 ? lp.row_lower_[iRow] : lp.row_upper_[iRow];
+      if (highs_isInfinity(std::fabs(side))) {
+        // Infinite sides are not used
+        multiplier[iRow] = 0.0;
+        continue;
+      }
+      const HighsCDouble term = multiplier[iRow] * side;
+      proof_lower += term;
+      row_size += std::fabs(value);
+      row_terms += std::fabs(static_cast<double>(term));
+    }
+    proof_value.clear();
+    proof_index.clear();
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      const double value = double(proofCoefficient(multiplier, iCol));
+      if (!value) continue;
+      proof_value.push_back(value);
+      proof_index.push_back(iCol);
+    }
+    proof_of_primal_infeasibility = gapIsProof(lp.col_lower_, lp.col_upper_);
+    refused_infeasibility_ = refused_infeasibility;
   }
 
   const double local_report = false;

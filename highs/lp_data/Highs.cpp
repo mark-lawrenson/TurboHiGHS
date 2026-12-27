@@ -1410,6 +1410,7 @@ HighsStatus Highs::optimizeModel() {
   // An exception must not leave this->profiling_ pointing to profiling
   HighsUndoStack undo;
   undo.save(this->profiling_);
+  undo.set(this->exact_incumbent_lp_, true);
   if (!already_profiling) this->initializeProfiling(&profiling);
   status = this->optimizeModelTryCatch();
   if (!already_profiling) {
@@ -4805,6 +4806,7 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
   HighsLpSolverObject solver_object(lp, basis_, solution_, info_, ekk_instance_,
                                     callback_, options_, timer_);
   solver_object.setProfiling(this->profiling_);
+  ekk_instance_.exact_lp_ = this->exact_incumbent_lp_ && &lp == &model_.lp_;
 
   // Solve the LP
   return_status = solveLp(solver_object, message);
