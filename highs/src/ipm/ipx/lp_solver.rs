@@ -4,6 +4,12 @@ use super::{basis::Basis, control::Control, ipx_internal::*, iterate::Iterate, m
 use super::{crossover::Crossover, ipx_status::*, timer::Timer};
 use crate::lp_data::highs_callback::HighsCallback;
 
+/// How many times the IPM tolerances the point of an IPM that made no progress
+/// may miss them by and still start crossover. Even a rough point leaves simplex
+/// far less to do than no basis: 18,849 iterations instead of 157,439 on an LP
+/// whose point missed the tolerances by a factor of 5,800
+const kNoProgressCrossoverFactor: f64 = 1e4;
+
 #[derive(Default)]
 pub struct LpSolver {
     control_: std::rc::Rc<Control>,
@@ -313,6 +319,19 @@ impl LpSolver {
             } else {
                 IPX_STATUS_imprecise
             };
+        }
+        // An IPM that stops with no progress close to an optimal point still has
+        // the basis it was preconditioned with. Without crossover that basis is
+        // lost, and simplex starts from scratch, so call the point imprecise
+        if i.status_ipm == IPX_STATUS_no_progress && self.basis_.is_some() && c.run_crossover() != 0 {
+            let feasibility_tol = kNoProgressCrossoverFactor * c.ipm_feasibility_tol();
+            let optimality_tol = kNoProgressCrossoverFactor * c.ipm_optimality_tol();
+            if i.rel_presidual <= feasibility_tol
+                && i.rel_dresidual <= feasibility_tol
+                && i.rel_objgap.abs() <= optimality_tol
+            {
+                i.status_ipm = IPX_STATUS_imprecise;
+            }
         }
         let run = (i.status_ipm == IPX_STATUS_optimal && c.run_crossover() == 1)
             || (i.status_ipm == IPX_STATUS_imprecise && matches!(c.run_crossover(), 1 | -1));

@@ -315,16 +315,14 @@ pub fn add_normal_product(A: &SparseMatrix, D: Option<&[f64]>, rhs: &[f64], lhs:
 
 /// Triangular solve with A or A' (trans 't'/'T'). uplo starts with 'u'/'U'
 /// for upper. If unitdiag is 0, the diagonal entry is the last (upper) or
-/// first (lower) of each column. Return the number of nonzeros in the
-/// solution.
-pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, unitdiag: i32) -> Int {
+/// first (lower) of each column.
+pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, unitdiag: i32) {
     let ncol = A.cols();
     let Ap = &A.colptr_;
     let Ai = &A.rowidx_;
     let Ax = &A.values_;
     let upper = matches!(uplo.as_bytes()[0], b'u' | b'U');
     let ud = unitdiag != 0;
-    let mut nz: Int = 0;
     if trans == b't' || trans == b'T' {
         if upper {
             for i in 0..ncol as usize {
@@ -339,9 +337,6 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                     debug_assert!(Ai[end] == i as Int);
                     x[i] /= Ax[end];
                 }
-                if x[i] != 0.0 {
-                    nz += 1;
-                }
             }
         } else {
             for i in (0..ncol as usize).rev() {
@@ -355,9 +350,6 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                 if !ud {
                     debug_assert!(Ai[begin - 1] == i as Int);
                     x[i] /= Ax[begin - 1];
-                }
-                if x[i] != 0.0 {
-                    nz += 1;
                 }
             }
         }
@@ -374,7 +366,6 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                 for p in begin..end {
                     x[Ai[p] as usize] -= Ax[p] * temp;
                 }
-                nz += 1;
             }
         }
     } else {
@@ -390,11 +381,9 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                 for p in begin..end {
                     x[Ai[p] as usize] -= Ax[p] * temp;
                 }
-                nz += 1;
             }
         }
     }
-    nz
 }
 
 /// x = U\(L\x), L unit lower, U upper with diagonal last.

@@ -19,6 +19,7 @@ pub struct ipx_parameters {
 
     // Interior point method
     pub ipm_maxiter: ipxint,
+    pub ipm_max_bad_iter: ipxint,
     pub ipm_feasibility_tol: f64,
     pub ipm_optimality_tol: f64,
     pub ipm_drop_primal: f64,

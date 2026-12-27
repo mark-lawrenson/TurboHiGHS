@@ -57,6 +57,12 @@ pub fn solve_lp_ipx(
         p.start_crossover_tol = -1.;
     }
     p.run_centring = options.run_centring as super::ipx::ipx_config::ipxint;
+    // IPX moves a basic variable that is within ipm_drop_primal of a bound onto
+    // the bound. That can be a large part of the range of the variable, and the
+    // MIP solver fixes a column that the analytic centre has at a bound
+    if options.run_centring {
+        p.ipm_drop_primal = 0.;
+    }
     p.max_centring_steps = options.max_centring_steps;
     p.centring_ratio_tolerance = options.centring_ratio_tolerance;
     lps.set_parameters(p);
@@ -345,6 +351,7 @@ mod hipo {
         highs_info::HighsInfo,
         highs_lp::HighsLp,
         highs_lp_solver_object::HighsLpSolverObject,
+        highs_lp_utils::calculate_row_values_quad_solution,
         highs_options::HighsOptions,
         highs_qp_solver_object::HighsQpSolverObject,
         highs_solution::{
@@ -465,6 +472,12 @@ mod hipo {
                 HighsModelStatus::kUnboundedOrInfeasible
             };
             get_hipo_non_vertex_solution(options, &hipo, solution);
+            // This point has run off along a ray, where rounding alone sets the row
+            // values that HiPO keeps apart from A * x. HiGHS calls the LP unbounded if
+            // the point is feasible, so give it the activities of the point itself
+            if *status == HighsModelStatus::kUnboundedOrInfeasible {
+                calculate_row_values_quad_solution(lp, solution, -1);
+            }
             return kOk;
         }
         if !matches!(solve_status, kStatusOptimal | kStatusImprecise) {

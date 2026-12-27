@@ -108,6 +108,7 @@ impl Control {
     pub fn dualize(&self) -> Int { self.parameters_.borrow().dualize }
     pub fn scale(&self) -> Int { self.parameters_.borrow().scale }
     pub fn ipm_maxiter(&self) -> Int { self.parameters_.borrow().ipm_maxiter }
+    pub fn ipm_max_bad_iter(&self) -> Int { self.parameters_.borrow().ipm_max_bad_iter }
     pub fn ipm_feasibility_tol(&self) -> f64 { self.parameters_.borrow().ipm_feasibility_tol }
     pub fn ipm_optimality_tol(&self) -> f64 { self.parameters_.borrow().ipm_optimality_tol }
     pub fn ipm_drop_primal(&self) -> f64 { self.parameters_.borrow().ipm_drop_primal }

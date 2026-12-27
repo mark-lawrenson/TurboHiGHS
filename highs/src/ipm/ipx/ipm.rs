@@ -10,6 +10,14 @@ use super::{
     utils::{infnorm, twonorm},
 };
 
+/// IPM terminates after this many iterations in a row without progress.
+const kMaxIterNoProgress: Int = 50;
+
+/// std::max of C++, which keeps a NaN first argument.
+fn max_cpp(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+
 struct Step {
     x: Vector,
     xl: Vector,
@@ -182,7 +190,18 @@ impl IPM<'_> {
         maxiter: Int,
     ) {
         let mut step = Step::new(pt);
+        // Counts the bad iterations since the last good iteration.
         let mut bad = 0;
+        // Counts the long steps that left the iterate feasible and not optimal
+        // since its objective gap last fell to 0.9 of stalled_gap.
+        let mut num_gap_stalls = 0;
+        let mut stalled_gap = f64::INFINITY;
+        // Counts the iterations since a residual above its tolerance, the
+        // complementarity gap or the objective gap last fell to 0.9 of the
+        // smallest value it had, whatever the step sizes. The values are kept
+        // in best_measures in that order.
+        let mut num_iter_no_progress = 0;
+        let mut best_measures = [f64::INFINITY; 4];
         let c = self.control;
         let initial_iter = info.iter;
         loop {
@@ -220,6 +239,25 @@ impl IPM<'_> {
                 };
                 break;
             }
+            if bad >= c.ipm_max_bad_iter() {
+                // The caller wants fewer bad iterations than the test above needs
+                // to tell a model that is infeasible or unbounded.
+                info.status_ipm = IPX_STATUS_no_progress;
+                break;
+            }
+            if num_gap_stalls >= 5 {
+                // The iterate is feasible, so the model is not infeasible, and
+                // its objectives are no evidence that it is unbounded.
+                info.status_ipm = IPX_STATUS_no_progress;
+                break;
+            }
+            if num_iter_no_progress >= kMaxIterNoProgress {
+                // Nothing has improved, though too few of these iterations in a
+                // row were bad for the tests above. That is no evidence that the
+                // model is infeasible or unbounded.
+                info.status_ipm = IPX_STATUS_no_progress;
+                break;
+            }
             if info.iter >= maxiter {
                 info.status_ipm = IPX_STATUS_iter_limit;
                 break;
@@ -250,8 +288,7 @@ impl IPM<'_> {
                 break;
             }
             let (p, d) = step_sizes(pt, &step, None, false);
-            let (pr, dr, gap) = (pt.presidual(), pt.dresidual(), pt.complementarity());
-            let obj_gap = (pt.pobjective_after_postproc() - pt.dobjective_after_postproc()).abs();
+            let (pr, dr, mu_gap) = (pt.presidual(), pt.dresidual(), pt.complementarity());
             step.update(pt, p, d);
             let tol = pt.feasibility_tol();
             let stalled_p = p >= 0.9
@@ -260,23 +297,49 @@ impl IPM<'_> {
             let stalled_d = d >= 0.9
                 && pt.dresidual() > 0.9 * dr
                 && pt.dresidual() > tol * (1. + pt.model().norm_c());
-            let stalled_gap = p.min(d) >= 0.9 && pt.complementarity() > 0.9 * gap;
-            // A feasible iterate that is not yet optimal goes on only to close
-            // the objective gap, and that gap can stay when complementarity is
-            // already zero, from a dual residual within the tolerance that the
-            // Newton steps do not reduce. If a long step does not reduce the
-            // gap, the iterate has stagnated, though no residual above the
-            // tolerance counts it, and it would repeat until the time limit.
-            let stalled_obj_gap = p.max(d) >= 0.9
-                && pt.feasible()
-                && !pt.optimal()
-                && (pt.pobjective_after_postproc() - pt.dobjective_after_postproc()).abs() > 0.9 * obj_gap;
-            if p.min(d) < 0.05 || stalled_p || stalled_d || stalled_gap || stalled_obj_gap {
+            let stalled_c = p.min(d) >= 0.9 && pt.complementarity() > 0.9 * mu_gap;
+            if p.min(d) < 0.05 || stalled_p || stalled_d || stalled_c {
                 bad += 1;
             } else {
                 bad = 0;
             }
+
+            // A feasible iterate that is not yet optimal goes on only to close
+            // the objective gap, and that gap can stay when complementarity is
+            // already zero, from a dual residual within the tolerance that the
+            // Newton steps do not reduce. No residual above the tolerance counts
+            // such an iterate, and it would repeat until the time limit. Count the
+            // long steps since the gap last fell, apart from the bad iterations:
+            // those are taken as a sign of an infeasible or unbounded LP, and a
+            // feasible iterate is none.
+            let gap = (pt.pobjective_after_postproc() - pt.dobjective_after_postproc()).abs();
+            if !pt.feasible() || pt.optimal() {
+                num_gap_stalls = 0;
+                stalled_gap = f64::INFINITY;
+            } else if !(gap > 0.9 * stalled_gap) {
+                num_gap_stalls = 0;
+                stalled_gap = gap;
+            } else if p.max(d) >= 0.9 {
+                num_gap_stalls += 1;
+            }
             self.best_complementarity = self.best_complementarity.min(pt.complementarity());
+
+            // The tests above start to count again after a step of medium length,
+            // also if it changed nothing. Rounding can keep a residual where it is
+            // while the step sizes vary, and IPM would go on until the time limit.
+            let measures = [
+                max_cpp(pt.presidual(), tol * (1. + pt.model().norm_bounds())),
+                max_cpp(pt.dresidual(), tol * (1. + pt.model().norm_c())),
+                pt.complementarity(),
+                gap,
+            ];
+            num_iter_no_progress += 1;
+            for (best, measure) in best_measures.iter_mut().zip(measures) {
+                if measure < 0.9 * *best {
+                    *best = measure;
+                    num_iter_no_progress = 0;
+                }
+            }
             info.iter += 1;
         }
         check_error(info);
