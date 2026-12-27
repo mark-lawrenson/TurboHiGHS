@@ -119,6 +119,10 @@ class HighsDomain {
     void pushQueue(std::set<LocalDomChg>::iterator domchgPos);
     std::set<LocalDomChg>::iterator popQueue();
     void clearQueue();
+
+    // Whether what explains a bound change or an infeasibility is too long to
+    // learn from
+    bool explanationTooLong() const;
     HighsInt queueSize() const;
     bool resolvable(HighsInt domChgPos) const;
 

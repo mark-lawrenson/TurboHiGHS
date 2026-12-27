@@ -59,10 +59,11 @@ std::pair<HighsInt, HighsInt> HighsConflictPool::allocateConflict(
   return {conflictIndex, start};
 }
 
-void HighsConflictPool::addConflictCut(
+bool HighsConflictPool::addConflictCut(
     const HighsDomain& domain,
     const std::set<HighsDomain::ConflictSet::LocalDomChg>& reasonSideFrontier) {
   HighsInt conflictLen = reasonSideFrontier.size();
+  if (conflictLen > kMaxConflictLen) return false;
   auto alloc = allocateConflict(conflictLen);
   HighsInt conflictIndex = alloc.first;
   HighsInt start = alloc.second;
@@ -91,14 +92,16 @@ void HighsConflictPool::addConflictCut(
   assert(deferredDomains_.empty());
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
     conflictProp->conflictAdded(conflictIndex, start, end);
+  return true;
 }
 
-void HighsConflictPool::addReconvergenceCut(
+bool HighsConflictPool::addReconvergenceCut(
     const HighsDomain& domain,
     const std::set<HighsDomain::ConflictSet::LocalDomChg>&
         reconvergenceFrontier,
     const HighsDomainChange& reconvergenceDomchg) {
   HighsInt conflictLen = reconvergenceFrontier.size() + 1;
+  if (conflictLen > kMaxConflictLen) return false;
   auto alloc = allocateConflict(conflictLen);
   HighsInt conflictIndex = alloc.first;
   HighsInt start = alloc.second;
@@ -129,6 +132,7 @@ void HighsConflictPool::addReconvergenceCut(
   assert(deferredDomains_.empty());
   for (HighsDomain::ConflictPoolPropagation* conflictProp : propagationDomains)
     conflictProp->conflictAdded(conflictIndex, start, end);
+  return true;
 }
 
 void HighsConflictPool::removeConflict(HighsInt conflict) {

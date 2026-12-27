@@ -6366,6 +6366,62 @@ TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-conflict-length-limit", "[highs_test_mip_solver]") {
+  // The limit on the pool counts conflicts. On models with many integer columns
+  // thousands of conflicts of thousands of bounds took gigabytes, so that a
+  // long one isn't kept. With x_1 + ... + x_n <= length - 1, the conflict of
+  // length columns that are fixed at 1 needs all of them
+  const HighsInt num_col = 5000;
+  for (HighsInt length : {900, 1500}) {
+    HighsLp lp;
+    lp.num_col_ = num_col;
+    lp.num_row_ = 1;
+    lp.col_cost_.assign(num_col, 0);
+    lp.col_lower_.assign(num_col, 0);
+    lp.col_upper_.assign(num_col, 1);
+    lp.integrality_.assign(num_col, HighsVarType::kInteger);
+    lp.row_lower_ = {-kHighsInf};
+    lp.row_upper_ = {static_cast<double>(length - 1)};
+    lp.a_matrix_.num_col_ = num_col;
+    lp.a_matrix_.num_row_ = 1;
+    lp.a_matrix_.start_.resize(num_col + 1);
+    std::iota(lp.a_matrix_.start_.begin(), lp.a_matrix_.start_.end(), 0);
+    lp.a_matrix_.index_.assign(num_col, 0);
+    lp.a_matrix_.value_.assign(num_col, 1);
+
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.passModel(lp);
+
+    // the domains refer to the pool until they are destroyed
+    HighsConflictPool conflictpool(5, 100);
+    HighsCallback callback(&highs);
+    HighsSolution solution;
+    HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+    mipsolver.mipdata_ =
+        std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+    mipsolver.mipdata_->feastol = 1e-6;
+    mipsolver.mipdata_->setupDomainPropagation();
+    mipsolver.mipdata_->nodequeue.setNumCol(num_col);
+    mipsolver.mipdata_->integral_cols.resize(num_col);
+    std::iota(mipsolver.mipdata_->integral_cols.begin(),
+              mipsolver.mipdata_->integral_cols.end(), 0);
+    HighsDomain& globaldom = mipsolver.mipdata_->getDomain();
+    globaldom.addConflictPool(conflictpool);
+
+    HighsDomain localdom = globaldom;
+    for (HighsInt col = 0; col < length; ++col)
+      localdom.changeBound(HighsBoundType::kLower, col, 1);
+    localdom.propagate();
+    REQUIRE(localdom.infeasible());
+    localdom.conflictAnalysis(conflictpool, globaldom,
+                              mipsolver.mipdata_->getPseudoCost());
+    REQUIRE(conflictpool.getNumConflicts() == (length == 900 ? 1 : 0));
+
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-conflict-infinite-term-in-reused-cut-slot",
           "[highs_test_mip_solver]") {
   // As above, but the next cut is z <= x + w, which bounds x on the same side.

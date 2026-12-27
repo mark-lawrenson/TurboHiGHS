@@ -3244,9 +3244,7 @@ void HighsDomain::conflictAnalyzeReconvergence(
           static_cast<double>(activitymin.finite)))
     return;
 
-  if (10 * conflictSet.resolvedDomainChanges.size() >
-      1000 + 3 * mipsolver->mipdata_->integral_cols.size())
-    return;
+  if (conflictSet.explanationTooLong()) return;
 
   conflictSet.reconvergenceFrontier.insert(
       conflictSet.resolvedDomainChanges.begin(),
@@ -4451,6 +4449,13 @@ HighsDomain::ConflictSet::popQueue() {
 
 void HighsDomain::ConflictSet::clearQueue() { resolveQueue.clear(); }
 
+bool HighsDomain::ConflictSet::explanationTooLong() const {
+  const size_t len = resolvedDomainChanges.size();
+  const size_t numIntegral = localdom.mipsolver->mipdata_->integral_cols.size();
+  return len > static_cast<size_t>(HighsConflictPool::kMaxConflictLen) ||
+         10 * len > 1000 + 3 * numIntegral;
+}
+
 HighsInt HighsDomain::ConflictSet::queueSize() const {
   return resolveQueue.size();
 }
@@ -4561,8 +4566,8 @@ HighsInt HighsDomain::ConflictSet::computeCuts(HighsInt depthLevel,
     localdom.mipsolver->mipdata_->debugSolution.checkConflictReasonFrontier(
         reasonSideFrontier, localdom.domchgstack_);
 
-    conflictPool.addConflictCut(localdom, reasonSideFrontier);
-    ++numConflicts;
+    if (conflictPool.addConflictCut(localdom, reasonSideFrontier))
+      ++numConflicts;
   }
 
   // if the queue size is 1 then we have a resolvable UIP that is not the
@@ -4581,9 +4586,9 @@ HighsInt HighsDomain::ConflictSet::computeCuts(HighsInt depthLevel,
       localdom.mipsolver->mipdata_->debugSolution
           .checkConflictReconvergenceFrontier(reconvergenceFrontier, uip,
                                               localdom.domchgstack_);
-      conflictPool.addReconvergenceCut(localdom, reconvergenceFrontier,
-                                       uip.domchg);
-      ++numConflicts;
+      if (conflictPool.addReconvergenceCut(localdom, reconvergenceFrontier,
+                                           uip.domchg))
+        ++numConflicts;
     }
   }
 
@@ -4606,9 +4611,7 @@ void HighsDomain::ConflictSet::conflictAnalysis(HighsConflictPool& conflictPool,
     }
   }
 
-  if (10 * resolvedDomainChanges.size() >
-      1000 + 3 * localdom.mipsolver->mipdata_->integral_cols.size())
-    return;
+  if (explanationTooLong()) return;
 
   for (const LocalDomChg& locdomchg : resolvedDomainChanges)
     insertIntoFrontier(reasonSideFrontier, locdomchg);
@@ -4681,9 +4684,7 @@ void HighsDomain::ConflictSet::conflictAnalysis(const HighsInt* proofinds,
       pseudocost.increaseConflictScoreDown(locdomchg.domchg.column);
   }
 
-  if (10 * resolvedDomainChanges.size() >
-      1000 + 3 * localdom.mipsolver->mipdata_->integral_cols.size())
-    return;
+  if (explanationTooLong()) return;
 
   reasonSideFrontier.insert(resolvedDomainChanges.begin(),
                             resolvedDomainChanges.end());
