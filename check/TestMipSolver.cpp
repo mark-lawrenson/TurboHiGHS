@@ -3569,6 +3569,36 @@ TEST_CASE("domination-small-coefficient-difference",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("domination-difference-over-large-range", "[highs_test_mip_solver]") {
+  // 2 x1 - 2 x2 = -10002,  -4 x1 + 3.999999999997 x2 >= 20004,  x1 free,
+  // 0 <= x2 <= 7e8, and an integer column that is fixed
+  // The first row gives x1 = x2 - 5001, and that leaves -3e-12 x2 >= 0 of the
+  // second. So x2 = 0 is feasible, and x2 = 7e8 misses the row by 2.1e-3.
+  // Presolve used to take the difference of 3e-12 as a rounding error. It then
+  // fixed x2 at 7e8 as dominated, and the MIP was infeasible.
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_.assign(3, 0);
+  lp.col_lower_ = {0, -kHighsInf, 0};
+  lp.col_upper_ = {0, kHighsInf, 7e8};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-10002, 20004};
+  lp.row_upper_ = {-10002, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {2, -4, -2, 3.999999999997};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-presolve-keeps-cancelled-coefficients",
           "[highs_test_mip_solver]") {
   // min t - z

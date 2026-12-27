@@ -95,21 +95,29 @@ HPresolve::Result HPresolve::dominatedColumns(
     signatures[col].second |= rowUpperFinite << rowHashedPos;
   };
 
-  // allowance for rounding errors when two coefficients or costs are compared.
-  // it must be relative: a difference that is small in itself can count over
-  // the range of a column
-  auto roundingAllowance = [&](double a, double b) {
-    return std::min(options->small_matrix_value,
-                    1e-12 * std::max(std::abs(a), std::abs(b)));
+  // whether coefficient or cost a of column j differs from b of column k by a
+  // rounding error only. a difference that is tiny next to them can still count
+  // over the distance that the columns are moved against each other. that is at
+  // most the smaller of their ranges, and what it adds up to must be negligible
+  auto isRounding = [&](double a, double b, HighsInt j, HighsInt k) {
+    const double diff = std::abs(a - b);
+    if (diff > 1e-12 * std::max(std::abs(a), std::abs(b))) return false;
+    auto range = [&](HighsInt col) {
+      return std::min(model->col_upper_[col], implColUpper[col]) -
+             std::max(model->col_lower_[col], implColLower[col]);
+    };
+    return diff * std::max(1.0, std::min(range(j), range(k))) <=
+           options->small_matrix_value;
   };
 
-  auto checkDominationNonZero = [&](HighsInt row, double aj, double ak) {
+  auto checkDominationNonZero = [&](HighsInt row, HighsInt j, double aj,
+                                    HighsInt k, double ak) {
+    if (aj == ak) return true;
     if (isRanged(row)) {
       // the row is an equality or ranged row, therefore the coefficients must
       // be parallel, otherwise one of the inequalities given by the row rules
       // out domination
-      if (std::abs(aj - ak) > roundingAllowance(aj, ak)) return false;
-      return true;
+      return isRounding(aj, ak, j, k);
     }
 
     // normalize row to a <= constraint
@@ -120,8 +128,7 @@ HPresolve::Result HPresolve::dominatedColumns(
 
     // the coefficient of the dominating column needs to be smaller than or
     // equal to the coefficient of the dominated column
-    if (aj > ak + roundingAllowance(aj, ak)) return false;
-    return true;
+    return aj <= ak || isRounding(aj, ak, j, k);
   };
 
   auto checkSignatures = [&](HighsInt scalj, HighsInt j, HighsInt scalk,
@@ -157,17 +164,16 @@ HPresolve::Result HPresolve::dominatedColumns(
 
     // the dominating columns cost must be smaller or equal to the dominated
     // columns cost
-    if (scalj * model->col_cost_[j] >
-        scalk * model->col_cost_[k] +
-            roundingAllowance(model->col_cost_[j], model->col_cost_[k]))
-      return false;
+    const double cj = scalj * model->col_cost_[j];
+    const double ck = scalk * model->col_cost_[k];
+    if (cj > ck && !isRounding(cj, ck, j, k)) return false;
 
     // finally check the column vectors
     for (const HighsSliceNonzero& nonz : getColumnVector(j)) {
       work++;
       HighsInt row = nonz.index();
       HighsInt akPos = findNonzero(row, k);
-      if (!checkDominationNonZero(row, scalj * nonz.value(),
+      if (!checkDominationNonZero(row, j, scalj * nonz.value(), k,
                                   scalk * (akPos == -1 ? 0.0 : Avalue[akPos])))
         return false;
     }
@@ -179,7 +185,8 @@ HPresolve::Result HPresolve::dominatedColumns(
       HighsInt ajPos = findNonzero(row, j);
       // only rows in which aj does not occur are left to check
       if (ajPos != -1) continue;
-      if (!checkDominationNonZero(row, 0.0, scalk * nonz.value())) return false;
+      if (!checkDominationNonZero(row, j, 0.0, k, scalk * nonz.value()))
+        return false;
     }
 
     return true;
@@ -377,8 +384,8 @@ HPresolve::Result HPresolve::dominatedColumns(
 
         // check the coefficients in this row in advance to avoid the
         // (potentially slow) element-wise comparison of the columns
-        if (!checkDominationNonZero(row, direction * rows.coefShortestRow,
-                                    multiplier * direction * Avalue[pos]))
+        if (!checkDominationNonZero(row, col, direction * rows.coefShortestRow,
+                                    k, multiplier * direction * Avalue[pos]))
           continue;
 
         // the signatures may pass due to hash collisions, so also check the
@@ -389,7 +396,7 @@ HPresolve::Result HPresolve::dominatedColumns(
           HighsInt secondPos = findNonzero(secondRow, k);
           if (secondPos == -1 ||
               !checkDominationNonZero(
-                  secondRow, direction * rows.coefSecondShortestRow,
+                  secondRow, col, direction * rows.coefSecondShortestRow, k,
                   multiplier * direction * Avalue[secondPos]))
             continue;
         }
