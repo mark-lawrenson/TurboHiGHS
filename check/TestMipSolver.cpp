@@ -16168,6 +16168,56 @@ TEST_CASE("solve-again-keeps-better-solution", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOffString, -317.47, true);
 }
 
+TEST_CASE("solve-again-drops-gain-from-tolerance", "[highs_test_mip_solver]") {
+  // The optimum is -1464.7652. Without the four small matrix values, the
+  // solution of the first solve missed three rows by 9.9e-7 each. The flat
+  // coefficients of x1 made it better by 2.8, and it replaced the optimum that
+  // the second solve found, for the seeds 0 and 37
+  HighsLp lp;
+  lp.offset_ = -652.037776;
+  lp.num_col_ = 10;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0.001800018, -0.00009, 0.000400049, -2.99983,  17.99983,
+                  -74,         49.99982, 4.99984,     -86.00024, 9.00011};
+  lp.col_lower_.assign(10, 0);
+  lp.col_upper_ = {1e7, kHighsInf, 1e7, 1000, kHighsInf,
+                   1,   50,        1,   50,   kHighsInf};
+  lp.integrality_.assign(10, HighsVarType::kContinuous);
+  for (HighsInt col : {5, 6, 7, 8})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {12182.2, -kHighsInf, 1184.99999926976, 391.2379997795,
+                   -kHighsInf};
+  lp.row_upper_ = {12182.2, 24364.400441, kHighsInf, 391.2379997795,
+                   8751.7039997795};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 6, 11, 13, 15, 20, 23, 26, 30, 32};
+  lp.a_matrix_.index_ = {3, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 0, 1, 0,
+                         1, 2, 3, 4, 2, 3, 4, 0, 1, 2, 0, 1, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {8e-14,  -0.00037, -0.0007399999,
+                         -9e-14, -5e-14,   -5e-14,
+                         0.0004, 0.0008,   -7e-13,
+                         -1e-5,  -3e-5,    237,
+                         474,    6,        12,
+                         697,    1394,     31,
+                         73,     656.99,   68,
+                         -51,    -153,     9,
+                         18,     9,        -83,
+                         -166,   85,       765,
+                         0.01,   0.03};
+  for (const HighsInt seed : {0, 1, 2, 3, 37}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 1);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 1464.7652) < 1e-2);
+  }
+  Highs::resetGlobalScheduler(true);
+}
+
 TEST_CASE("solve-again-has-no-cutoff", "[highs_test_mip_solver]") {
   // min 1 - s,  1e-13 t + p - r = 0,  p = q,  q = s,  r = s,  s <= 0  with an
   // integer column that is in no row. The optimum is 1, and s = 1e-6 is within

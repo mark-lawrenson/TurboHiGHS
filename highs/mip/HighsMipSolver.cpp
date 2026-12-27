@@ -89,6 +89,7 @@ void HighsMipSolver::run(const bool again) {
 
   std::unique_ptr<HighsMipSolverData> last_run;
   if (again) {
+    if (!solves_again_ && haveFeasibleSolution()) mipdata_->giveBackTolerance();
     last_run = std::move(mipdata_);
     model_ = orig_model_;
     if (!haveFeasibleSolution()) {

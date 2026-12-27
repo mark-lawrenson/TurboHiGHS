@@ -300,6 +300,12 @@ struct HighsMipSolverData {
   // have. If the final incumbent misses the model by more than rounding, take
   // the best point with its integers that doesn't, if it is as good
   void polishIncumbent();
+  // The first solve can use the tolerances where small matrix values are
+  // missing, and then its solution is better than the optimum. For the solve
+  // with these values, replaces the solution by the best one with the same
+  // integers that needs no tolerance in the model without them, or else in the
+  // model. Nothing changes if the solution needs none, or if there is no other
+  void giveBackTolerance();
   bool feasibleInOriginalSpace(const std::vector<double>& reduced_col_value,
                                double& transformed_solobj,
                                HighsSolution& original_space_solution,

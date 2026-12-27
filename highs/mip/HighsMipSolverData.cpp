@@ -1751,6 +1751,57 @@ void HighsMipSolverData::polishIncumbent() {
       mipsolver.model_->offset_;
 }
 
+void HighsMipSolverData::giveBackTolerance() {
+  const HighsLp& model = *mipsolver.orig_model_;
+  // A strict tolerance, as in repairSolution. The miss counts as it is, however
+  // large the terms of the row are, because flat coefficients can multiply it
+  const double tolerance =
+      std::max(1e-3 * mipsolver.options_mip_->mip_feasibility_tolerance,
+               kMinimumKktTolerance);
+  if (model.hasSemiVariables() ||
+      largestRowMiss(model, mipsolver.solution_) <= tolerance)
+    return;
+  HighsLp lp = model;
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (lp.integrality_[i] == HighsVarType::kInteger)
+      lp.col_lower_[i] = lp.col_upper_[i] = std::round(mipsolver.solution_[i]);
+  lp.integrality_.clear();
+  HighsLp without_values = lp;
+  for (double& value : without_values.a_matrix_.value_)
+    if (std::fabs(value) <= mipsolver.options_mip_->small_matrix_value)
+      value = 0;
+
+  // Whether there is such a solution of the LP
+  auto useSolutionOf = [&](HighsLp use_lp) {
+    Highs solver;
+    solver.setProfiling(mipsolver.profiling_);
+    solver.setOptionValue("output_flag", false);
+    solver.setOptionValue("solver", kSimplexString);
+    solver.setOptionValue("presolve", kHighsOffString);
+    solver.setOptionValue(
+        "time_limit",
+        std::max(mipsolver.options_mip_->time_limit - mipsolver.timer_.read(),
+                 0.1));
+    solver.setOptionValue("primal_feasibility_tolerance", tolerance);
+    if (!passLp(std::move(use_lp), solver, false)) return false;
+    solver.optimizeLp();
+    if (solver.getModelStatus() != HighsModelStatus::kOptimal) return false;
+    HighsSolution solution = solver.getSolution();
+    calculateRowValuesQuad(model, solution);
+    MipViolation violation;
+    HighsCDouble objective;
+    if (!mipsolver.solutionFeasible(&model, solution.col_value,
+                                    &solution.row_value, violation, objective))
+      return false;
+    violation.copy(mipsolver.bound_violation_, mipsolver.row_violation_,
+                   mipsolver.integrality_violation_);
+    mipsolver.solution_ = std::move(solution.col_value);
+    mipsolver.solution_objective_ = static_cast<double>(objective);
+    return true;
+  };
+  if (!useSolutionOf(std::move(without_values))) useSolutionOf(std::move(lp));
+}
+
 bool HighsMipSolverData::repairSolution(HighsSolution& solution,
                                         const bool feasible,
                                         const bool polish) {
