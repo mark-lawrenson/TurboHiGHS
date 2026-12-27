@@ -19100,3 +19100,40 @@ TEST_CASE("mip-ray-beside-dropped-value", "[highs_test_mip_solver]") {
   for (HighsInt seed = 0; seed < 5; ++seed)
     REQUIRE(isUnbounded(solve(kHighsOnString, seed)));
 }
+
+TEST_CASE("mip-root-cuts-that-move-nothing", "[highs_test_mip_solver]") {
+  // One step of a double at 2.8e16 is 4, so every cut round at the root leaves
+  // the LP solution where it was. The progress of such a round was NaN. No
+  // round counted as a stall then, and the root only ended at the time limit.
+  // The model is what a restart left of a larger one. After a restart the root
+  // has no other limit on its rounds, so the factor takes that limit away
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 0, 1, 1, 0, 0};
+  lp.col_lower_ = {0, 0, -463, -1, -15, 27999999999999948.0};
+  lp.col_upper_ = {1, 1, -407, 0, -12, 3e16};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-2.8e16, -28000000000000064.0, -kHighsInf};
+  lp.row_upper_ = {-2.8e16, -28000000000000064.0, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 9};
+  lp.a_matrix_.index_ = {2, 4, 5, 0, 1, 4, 5, 1, 3};
+  lp.a_matrix_.value_ = {0.125, 1, -1, -1, 1, 9, -1, -5, -5};
+  for (const bool kernel : {false, true}) {
+    for (HighsInt seed = 0; seed < 3; ++seed) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", kHighsOffString);
+      h.setOptionValue("mip_root_sepa_rounds_factor", 1e6);
+      h.setOptionValue("mip_node_lp_kernel", kernel);
+      h.setOptionValue("random_seed", seed);
+      h.setOptionValue("time_limit", 30.0);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kTimeLimit);
+      h.resetThreadScheduler(true);
+    }
+  }
+}

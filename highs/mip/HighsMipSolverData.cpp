@@ -3404,7 +3404,10 @@ restart:
       sqrnorm += curdirection[i] * curdirection[i];
     }
 #if 1
-    double scale = double(1.0 / sqrt(sqrnorm));
+    // The cuts of a round can leave the LP solution where it was. That is no
+    // progress, and must not become NaN: every comparison with it is false, so
+    // no round would count as a stall any more
+    double scale = sqrnorm > 0 ? double(1.0 / sqrt(sqrnorm)) : 0.0;
     sqrnorm = 0.0;
     HighsCDouble dotproduct = 0.0;
     for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
@@ -3415,7 +3418,7 @@ restart:
     }
 #endif
 
-    double progress = double(dotproduct / sqrt(sqrnorm));
+    double progress = sqrnorm > 0 ? double(dotproduct / sqrt(sqrnorm)) : 0.0;
 
     if (nseparounds == 1) {
       smoothprogress = progress;
@@ -3423,7 +3426,7 @@ restart:
       double alpha = 1.0 / 3.0;
       double nextprogress = (1.0 - alpha) * smoothprogress + alpha * progress;
 
-      if (nextprogress < smoothprogress * 1.01 &&
+      if (nextprogress <= smoothprogress * 1.01 &&
           (getLp().getObjective() - firstlpsolobj <=
                (rootlpsolobj - firstlpsolobj) * 1.001 ||
            getLp().getObjective() - rootlpsolobj < 0.0001 * feastol))
