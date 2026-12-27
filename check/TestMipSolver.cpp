@@ -21947,11 +21947,11 @@ TEST_CASE("MIP-independent-parts", "[highs_test_mip_solver]") {
   };
   test(HighsModelStatus::kOptimal);
 
-  // A callback sees the counts of the model as a whole. Once each part has had
-  // a turn it shows a solution and a bound of the model, and an interrupt
-  // leaves both. The interrupt can't wait for a number of nodes, since how many
-  // a solve takes depends on the number of threads
-  for (const bool interrupt : {false, true}) {
+  // A callback sees the counts of the model as a whole. It shows a solution and
+  // a bound of the model before the first node of any part, and an interrupt
+  // leaves both, before that node or after it
+  for (const int64_t interrupt_at : {int64_t{0}, int64_t{1}, INT64_MAX}) {
+    const bool interrupt = interrupt_at != INT64_MAX;
     Highs h;
     h.setOptionValue("output_flag", dev_run);
     h.setOptionValue("mip_small_tree", false);
@@ -21961,9 +21961,10 @@ TEST_CASE("MIP-independent-parts", "[highs_test_mip_solver]") {
                       HighsCallbackInput* input, void*) {
       REQUIRE(output->mip_node_count >= num_nodes);
       num_nodes = output->mip_node_count;
-      input->user_interrupt = interrupt &&
-                              output->mip_primal_bound < kHighsInf &&
-                              output->mip_dual_bound > -kHighsInf;
+      const bool has_both = output->mip_primal_bound < kHighsInf &&
+                            output->mip_dual_bound > -kHighsInf;
+      REQUIRE((has_both || num_nodes == 0));
+      input->user_interrupt = has_both && num_nodes >= interrupt_at;
     });
     h.startCallback(kCallbackMipInterrupt);
     h.setOptionValue("mip_rel_gap", 0);

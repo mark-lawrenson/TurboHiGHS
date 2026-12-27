@@ -260,6 +260,12 @@ void HighsMipSolver::run(const bool again) {
     cleanupSolve();
     return;
   }
+  // Initialise master worker.
+  mipdata_->workers.emplace_back(
+      *this, &mipdata_->getLp(), &mipdata_->getDomain(),
+      &mipdata_->getCutPool(), &mipdata_->getConflictPool(),
+      &mipdata_->getPseudoCost());
+
   if (!submip && !solves_again_ && modelstatus_ == HighsModelStatus::kNotset) {
     const double lower_bound = mipdata_->lower_bound;
     const double global_lower_bound = global_lower_bound_;
@@ -278,11 +284,6 @@ void HighsMipSolver::run(const bool again) {
     mipdata_->sepa_lp_iterations_before_run = mipdata_->sepa_lp_iterations;
     mipdata_->sb_lp_iterations_before_run = mipdata_->sb_lp_iterations;
   }
-  // Initialise master worker.
-  mipdata_->workers.emplace_back(
-      *this, &mipdata_->getLp(), &mipdata_->getDomain(),
-      &mipdata_->getCutPool(), &mipdata_->getConflictPool(),
-      &mipdata_->getPseudoCost());
 
   if (solveRoot()) searchTree();
   if (starts_over_) startOver();
@@ -443,9 +444,10 @@ bool HighsMipSolver::limitsWholeModel() const {
 }
 
 bool HighsMipSolver::solveSmallTree() {
-  // The tree starts without a solution
+  // The tree starts without a solution. A part of a model mostly has one from
+  // the heuristics before the split, and is solved here all the same
   if (!options_mip_->mip_small_tree || limitsWholeModel() ||
-      mipdata_->upper_limit != kHighsInf)
+      (!whole_ && mipdata_->upper_limit != kHighsInf))
     return false;
   // Without presolve no other solve follows an infeasible one. If the reading
   // errors can count without a limit, then only the search has the proofs with
@@ -458,7 +460,9 @@ bool HighsMipSolver::solveSmallTree() {
   if (outcome == HighsSmallTree::Outcome::kGaveUp) return false;
   double bound = std::min(tree.bound(), tree.objective());
   if (outcome == HighsSmallTree::Outcome::kInfeasible) {
-    modelstatus_ = HighsModelStatus::kInfeasible;
+    // With an incumbent this only says that nothing is better
+    if (mipdata_->upper_bound == kHighsInf)
+      modelstatus_ = HighsModelStatus::kInfeasible;
   } else {
     // Only the search has rules for a solution that the model before presolve
     // makes worse, or that needs the room for rounding errors there. The tree
@@ -469,7 +473,7 @@ bool HighsMipSolver::solveSmallTree() {
       return false;
     mipdata_->addIncumbent(tree.solution(), tree.objective(),
                            kSolutionSourceEvaluateNode);
-    assert(bound <= mipdata_->upper_bound + mipdata_->leastGain());
+    assert(whole_ || bound <= mipdata_->upper_bound + mipdata_->leastGain());
   }
   mipdata_->num_nodes += tree.numNodes();
   mipdata_->total_lp_iterations += tree.numPivots();
@@ -492,7 +496,22 @@ bool HighsMipSolver::solveParts() {
                "\nThe model falls into %d independent parts, the largest with "
                "%d of the %d columns. Solving each alone\n",
                int(num_parts), int(parts.numCols(0)), int(numCol()));
-  endEarlySearch();
+
+  // A solution and a bound of the model as a whole: its parts have none before
+  // each has solved its root
+  if (!runStartHeuristics() || mipdata_->checkLimits()) return true;
+  const HighsLpRelaxation::Status lp_status =
+      HighsRootNode(*this, mipdata_->workers[0]).runFirstLp();
+  if (terminate()) {
+    modelstatus_ = terminationStatus();
+    return true;
+  }
+  // As after the root of a whole model, cleanupSolve() finds the model status.
+  // The LP is also infeasible if nothing is better than the incumbent
+  if (lp_status == HighsLpRelaxation::Status::kInfeasible ||
+      lp_status == HighsLpRelaxation::Status::kUnbounded ||
+      mipdata_->checkLimits())
+    return true;
 
   // Counts of a solver that are also counts of this one
   static constexpr int64_t HighsMipSolverData::*kCounts[] = {
@@ -505,6 +524,8 @@ bool HighsMipSolver::solveParts() {
     Whole whole;
     HighsLp lp;
     HighsOptions options;
+    // Its share of the basis of the first LP
+    HighsBasis basis;
     std::unique_ptr<HighsMipSolver> solver;
     // What this solver has counted already
     int64_t counted[sizeof(kCounts) / sizeof(kCounts[0])] = {};
@@ -513,7 +534,18 @@ bool HighsMipSolver::solveParts() {
           const HighsInt part, const HighsOptions& part_options)
         : whole{mipdata, parts, part, parts.rows(part)},
           lp(parts.extract(part, whole.rows)),
-          options(part_options) {}
+          options(part_options) {
+      // The first LP leaves a basis of the model without cuts, or the slack
+      // basis
+      const HighsBasis& from = mipdata.firstrootbasis;
+      assert(from.valid);
+      assert(from.col_status.size() == size_t(mipdata.mipsolver.numCol()));
+      assert(from.row_status.size() == size_t(mipdata.mipsolver.numRow()));
+      for (HighsInt i = 0; i != lp.num_col_; ++i)
+        basis.col_status.push_back(from.col_status[parts.col(part, i)]);
+      for (const HighsInt row : whole.rows)
+        basis.row_status.push_back(from.row_status[row]);
+    }
   };
   const Solve* now = nullptr;
 
@@ -545,9 +577,20 @@ bool HighsMipSolver::solveParts() {
   part_options.mip_abs_gap = options.mip_abs_gap / num_parts;
   std::vector<std::unique_ptr<Solve>> solves(num_parts);
 
-  const std::vector<double> start = mipdata_->incumbent;
-  std::vector<double> solution(numCol());
+  // The best solution of each part, at first its share of the incumbent
+  std::vector<double> solution = mipdata_->incumbent;
+  const bool has_start = !solution.empty();
+  solution.resize(numCol());
   std::vector<double> objective(num_parts, kHighsInf);
+  if (has_start && mipdata_->checkSolution(solution))
+    for (HighsInt part = 0; part != num_parts; ++part) {
+      HighsCDouble total = 0;
+      for (HighsInt i = 0; i != parts.numCols(part); ++i) {
+        const HighsInt col = parts.col(part, i);
+        total += static_cast<HighsCDouble>(colCost(col)) * solution[col];
+      }
+      objective[part] = double(total);
+    }
   std::vector<double> dual_bound(num_parts, -kHighsInf);
   HighsModelStatus status = HighsModelStatus::kNotset;
 
@@ -567,6 +610,12 @@ bool HighsMipSolver::solveParts() {
                std::max(
                    options.mip_abs_gap,
                    options.mip_rel_gap * std::fabs(total + model_->offset_));
+  };
+  // The bound of the first LP holds until that of the parts is better
+  auto updateBound = [&]() {
+    mipdata_->updateLowerBound(
+        std::min(std::max(sum(dual_bound), mipdata_->lower_bound),
+                 mipdata_->upper_bound));
   };
   // Makes the solutions of the parts one of the model, once each has one. False
   // if it violates the model before presolve
@@ -608,11 +657,9 @@ bool HighsMipSolver::solveParts() {
         solves[part].reset(new Solve(*mipdata_, parts, part, part_options));
         Solve& solve = *solves[part];
         HighsSolution part_start;
-        const std::vector<double>& from =
-            objective[part] == kHighsInf ? start : solution;
-        if (!from.empty()) {
+        if (has_start || objective[part] != kHighsInf) {
           for (HighsInt i = 0; i != solve.lp.num_col_; ++i)
-            part_start.col_value.push_back(from[parts.col(part, i)]);
+            part_start.col_value.push_back(solution[parts.col(part, i)]);
           calculateRowValuesQuad(solve.lp, part_start.col_value,
                                  part_start.row_value);
           part_start.value_valid = true;
@@ -621,6 +668,7 @@ bool HighsMipSolver::solveParts() {
             new HighsMipSolver(callback, solve.options, solve.lp, part_start));
         solve.solver->whole_ = &solve.whole;
         solve.solver->cut_log_ = cut_log_;
+        solve.solver->rootbasis = &solve.basis;
         solve.solver->initialiseTerminator(*this);
         solve.solver->setProfiling(profiling_);
       }
@@ -665,7 +713,7 @@ bool HighsMipSolver::solveParts() {
         return false;
       } else if (solver.modelstatus_ == HighsModelStatus::kInfeasible) {
         // This contradicts the incumbent
-        if (!start.empty()) return false;
+        if (has_start) return false;
         modelstatus_ = HighsModelStatus::kInfeasible;
         mipdata_->pruned_treeweight = 1.0;
         mipdata_->updateLowerBound(kHighsInf);
@@ -685,8 +733,7 @@ bool HighsMipSolver::solveParts() {
           solution[parts.col(part, i)] = solver.solution_[i];
       }
       if (!solver.paused_) solves[part].reset();
-      mipdata_->updateLowerBound(
-          std::min(sum(dual_bound), mipdata_->upper_bound));
+      updateBound();
       mipdata_->printDisplayLine();
       if (status != HighsModelStatus::kNotset || gapIsClosed()) break;
     }
@@ -713,7 +760,7 @@ bool HighsMipSolver::solveParts() {
     if (status == HighsModelStatus::kNotset &&
         mipdata_->clearlyBetter(total_bound, mipdata_->upper_bound))
       return false;
-    mipdata_->updateLowerBound(std::min(total_bound, mipdata_->upper_bound));
+    updateBound();
   }
   if (status == HighsModelStatus::kNotset) mipdata_->pruned_treeweight = 1.0;
   modelstatus_ = status;
