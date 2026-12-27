@@ -56,6 +56,9 @@ class HighsEarlySearch {
   // On a smaller model presolve ends before a search beside it can help, and
   // starting and stopping the search takes time from the main thread
   static constexpr HighsInt kMinNonzeros = 5000;
+  // The jump and each lane have a copy of the model. On a larger one that can
+  // take the memory that the solve needs, and a copy takes long to end
+  static constexpr HighsInt kMaxNonzeros = 10000000;
 
   // Starts the search. The solver must outlive it, and its original model must
   // not change

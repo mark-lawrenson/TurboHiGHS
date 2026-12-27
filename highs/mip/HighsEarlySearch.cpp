@@ -866,6 +866,8 @@ class HighsEarlySearch::Diver {
                  HighsCallbackInput* data_in,
                  void*) { data_in->user_interrupt = timeUp(); });
       highs_->startCallback(kCallbackSimplexInterrupt);
+      // The main thread waits for the end, so look for it in each iteration
+      highs_->setOptionValue("simplex_callback_frequency", 1);
     }
     if (highs_->passModel(std::move(rest)) == HighsStatus::kError ||
         highs_->run() == HighsStatus::kError ||

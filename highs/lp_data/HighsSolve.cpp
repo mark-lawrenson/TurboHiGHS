@@ -1175,6 +1175,10 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                                   options.primal_feasibility_tolerance);
   }
   HighsLp& mip = has_semi_variables ? use_lp : lp;
+  // A solution at an upper bound that HiGHS has set for a semi-variable is an
+  // error, and the early search doesn't know these bounds
+  if (!lp.mods_.save_tightened_semi_variable_upper_bound_index.empty())
+    options_undo.set(options.mip_heuristic_run_early_search, false);
   // For issue-3726-mip unit test, the following lines ensure that
   // solving the MIP yields HighsModelStatus::kOptimal with objective
   // of 13, but without them it yields HighsModelStatus::kInfeasible

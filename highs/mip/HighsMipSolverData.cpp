@@ -3194,7 +3194,7 @@ restart:
   // The LP can start an interior point solve beside simplex, on one thread
   if (mipsolver.early_search_ &&
       (mipsolver.isBetter(mipsolver.early_solution_) ||
-       mipsolver.solution_objective_ == kHighsInf))
+       !mipsolver.haveFeasibleSolution()))
     mipsolver.early_search_->beside(
         numIdle() - 1, [&]() { status = evaluateRootLp(worker); });
   else

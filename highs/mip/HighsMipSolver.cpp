@@ -76,6 +76,9 @@ HighsMipSolver::HighsMipSolver(HighsCallback& callback,
 HighsMipSolver::~HighsMipSolver() = default;
 
 void HighsMipSolver::run(const bool again) {
+  // The MIP can also be solved again for another reason, and then takes nothing
+  // from the early search: that finds other solutions in each run
+  const bool early_denies = again && earlySolutionDeniesResult();
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -96,7 +99,10 @@ void HighsMipSolver::run(const bool again) {
       solution_.clear();
       solution_objective_ = kHighsInf;
     }
-    if (isBetter(early_solution_)) useSolution(early_solution_);
+    if (early_denies && isBetter(early_solution_)) {
+      useSolution(early_solution_);
+      reported_objective_ = solution_objective_;
+    }
     if (haveFeasibleSolution()) {
       start_solution_.x = solution_;
       start_solution_.objective = solution_objective_;
@@ -134,7 +140,8 @@ void HighsMipSolver::run(const bool again) {
   if (options_mip_->mip_heuristic_run_early_search && !submip && !again &&
       solution_objective_ == kHighsInf &&
       options_mip_->presolve != kHighsOffString && getMaxNumWorkers() > 1 &&
-      orig_model_->a_matrix_.numNz() >= HighsEarlySearch::kMinNonzeros)
+      orig_model_->a_matrix_.numNz() >= HighsEarlySearch::kMinNonzeros &&
+      orig_model_->a_matrix_.numNz() <= HighsEarlySearch::kMaxNonzeros)
     early_search_.reset(new HighsEarlySearch(*this));
   presolveKeepingSymmetry(options_mip_->presolve_reduction_limit);
   profiling_->stop(kMipClockRunPresolve);
@@ -230,6 +237,11 @@ restart:
       cleanupSolve();
       return;
     }
+    // The user can solve another MIP to find a solution, and that needs a
+    // scheduler without open tasks
+    if (early_search_ && callback_->user_callback &&
+        callback_->active[kCallbackMipUserSolution])
+      early_search_->stop();
     // Possibly query existence of an external solution
     if (!submip)
       mipdata_->queryExternalSolution(
@@ -560,7 +572,7 @@ bool HighsMipSolver::infeasibleInDoubt() const {
 bool HighsMipSolver::isBetter(const HighsEarlySolution& solution) const {
   const int sense = static_cast<int>(orig_model_->sense_);
   return solution.exists() &&
-         (solution_objective_ == kHighsInf ||
+         (!haveFeasibleSolution() ||
           sense * solution.objective < sense * solution_objective_);
 }
 
@@ -594,7 +606,7 @@ void HighsMipSolver::reportEarlySolution() {
   if (!early_search_) return;
   const double last_objective = early_solution_.objective;
   if (early_search_->hasNews()) early_solution_ = early_search_->take();
-  if (solution_objective_ != kHighsInf && !isBetter(early_solution_))
+  if (haveFeasibleSolution() && !isBetter(early_solution_))
     early_search_->requestStop();
   if (early_solution_.objective == last_objective || !isBetter(early_solution_))
     return;
@@ -650,7 +662,9 @@ void HighsMipSolver::cleanupSolve() {
 
   // A limit has stopped the search before it had a better solution
   if (isBetter(early_solution_) &&
-      highsStatusFromHighsModelStatus(modelstatus_) == HighsStatus::kWarning) {
+      (modelstatus_ == HighsModelStatus::kObjectiveTarget ||
+       highsStatusFromHighsModelStatus(modelstatus_) ==
+           HighsStatus::kWarning)) {
     useSolution(early_solution_);
     mipdata_->upper_bound = mipdata_->reportedUpperBound();
   }
@@ -787,6 +801,21 @@ void HighsMipSolver::cleanupSolve() {
   else if (modelstatus_ == HighsModelStatus::kNotset)
     modelstatus_ = HighsModelStatus::kInfeasible;
 
+  // No other solve follows one without presolve, and it need not have started
+  // from the early solution. If that denies the result, then nothing is proven
+  if (options_mip_->presolve == kHighsOffString && isBetter(early_solution_)) {
+    const bool denied = earlySolutionDeniesResult();
+    if (denied || modelstatus_ == HighsModelStatus::kUnknown) {
+      useSolution(early_solution_);
+      havesolution = feasible = true;
+      modelstatus_ = HighsModelStatus::kUnknown;
+      primal_bound_ = solution_objective_;
+      dual_bound_ = denied ? -sense * kHighsInf
+                           : sense * std::min(sense * dual_bound_,
+                                              sense * primal_bound_);
+    }
+  }
+
   profiling_->stop(kPostsolveTime);
   timer_.stop();
 
@@ -804,6 +833,14 @@ void HighsMipSolver::cleanupSolve() {
   }
 
   assert(modelstatus_ != HighsModelStatus::kNotset);
+
+  // The early search can have reported a solution that is better than this one
+  // by the gap or the tolerance. The last one reported is the one returned
+  if (modelstatus_ == HighsModelStatus::kOptimal && haveFeasibleSolution() &&
+      isBetter(early_solution_) && !resultInDoubt()) {
+    reported_objective_ = solution_objective_;
+    mipdata_->reportImprovingSolution(solution_objective_, solution_);
+  }
 
   if (improving_solution_file_ != nullptr) fclose(improving_solution_file_);
 }

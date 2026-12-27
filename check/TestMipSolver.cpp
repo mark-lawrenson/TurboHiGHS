@@ -18331,9 +18331,12 @@ TEST_CASE("mip-early-search", "[highs_test_mip_solver]") {
   // The search starts before the first message of presolve, and here has a
   // second alone
   bool waited = false, stop = false;
+  std::vector<double> reported;
   h.setCallback(
-      [&](int, const std::string& message, const HighsCallbackOutput*,
-          HighsCallbackInput*, void*) {
+      [&](int type, const std::string& message,
+          const HighsCallbackOutput* data_out, HighsCallbackInput*, void*) {
+        if (type == kCallbackMipImprovingSolution)
+          reported = data_out->mip_solution;
         if (waited || message.find("Presolving model") == std::string::npos)
           return;
         waited = true;
@@ -18394,7 +18397,119 @@ TEST_CASE("mip-early-search", "[highs_test_mip_solver]") {
     REQUIRE(h.run() == HighsStatus::kError);
     REQUIRE(waited);
   }
+
+  SECTION("a limit is no error if HiGHS has bounded a semi-variable") {
+    // The best value is the bound of 1e5 that HiGHS sets for the solve, and a
+    // solution there is an error
+    h.addVar(1, kHighsInf);
+    h.changeColCost(num_col, -1);
+    h.changeColIntegrality(num_col, HighsVarType::kSemiInteger);
+    h.setOptionValue("mip_heuristic_run_early_search", true);
+    h.setOptionValue("time_limit", 0.5);
+    REQUIRE(h.run() == HighsStatus::kWarning);
+    REQUIRE(waited);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kTimeLimit);
+  }
+
+  SECTION("the solution returned is the last one reported") {
+    // Without costs the MIP search ends with another one that is no better, as
+    // presolve leaves out the columns fixed at zero
+    for (HighsInt i = 0; i < num_col; i++) h.changeColCost(i, 0);
+    for (HighsInt job = 0; job < 50; job++)
+      h.changeColBounds(num_machine * job, 0, 0);
+    h.startCallback(kCallbackMipImprovingSolution);
+    h.setOptionValue("mip_heuristic_run_early_search", true);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(waited);
+    const std::vector<double>& returned = h.getSolution().col_value;
+    REQUIRE(reported.size() == returned.size());
+    double difference = 0;
+    for (size_t i = 0; i < returned.size(); i++)
+      difference = std::max(std::fabs(reported[i] - returned[i]), difference);
+    REQUIRE(difference < 1e-5);
+  }
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-early-solution", "[highs_test_mip_solver]") {
+  // min x + y with x >= 1, and an integer y
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {1, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {10, 10};
+  lp.row_lower_ = {1};
+  lp.row_upper_ = {kHighsInf};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 1;
+  lp.a_matrix_.start_ = {0, 1, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1};
+  HighsOptions options;
+  options.output_flag = false;
+  HighsCallback callback(nullptr);
+  highs::parallel::initialize_scheduler(1);
+  auto early = [&](const double x) {
+    HighsEarlySolution solution;
+    solution.x = {x, 0};
+    solution.objective = x;
+    solution.row_violation = std::max(1 - x, 0.0);
+    return solution;
+  };
+
+  SECTION("is better than an infeasible one") {
+    HighsSolution infeasible;
+    infeasible.value_valid = true;
+    infeasible.col_value = {0, 0};
+    infeasible.row_value = {0};
+    HighsMipSolver mipsolver(callback, options, lp, infeasible);
+    REQUIRE(!mipsolver.haveFeasibleSolution());
+    REQUIRE(mipsolver.isBetter(early(2)));
+    mipsolver.useSolution(early(2));
+    REQUIRE(!mipsolver.isBetter(early(3)));
+    REQUIRE(mipsolver.isBetter(early(1)));
+  }
+
+  SECTION("enters a second solve only if it denies the result of the first") {
+    // One that needs no tolerance denies that the model is infeasible
+    for (const bool strict : {false, true}) {
+      HighsMipSolver mipsolver(callback, options, lp, HighsSolution());
+      HighsProfiling profiling;
+      profiling.multi_threaded = false;
+      profiling.initialize(mipsolver.timer_, true);
+      mipsolver.setProfiling(&profiling);
+      mipsolver.modelstatus_ = HighsModelStatus::kInfeasible;
+      mipsolver.early_solution_ = early(2);
+      if (strict) mipsolver.early_solution_.strict_objective = 2;
+      mipsolver.solves_again_ = true;
+      mipsolver.run(true);
+      REQUIRE(mipsolver.start_solution_.exists() == strict);
+      REQUIRE(mipsolver.modelstatus_ == HighsModelStatus::kOptimal);
+      REQUIRE(mipsolver.solution_objective_ == 1);
+    }
+  }
+
+  SECTION("leaves the result open if it denies that of the last solve") {
+    // A solution below the optimum of 1 stands for a solve that went wrong
+    options.presolve = kHighsOffString;
+    for (const bool strict : {false, true}) {
+      HighsMipSolver mipsolver(callback, options, lp, HighsSolution());
+      HighsProfiling profiling;
+      profiling.multi_threaded = false;
+      profiling.initialize(mipsolver.timer_, true);
+      mipsolver.setProfiling(&profiling);
+      mipsolver.early_solution_ = early(0.5);
+      if (strict) mipsolver.early_solution_.strict_objective = 0.5;
+      mipsolver.run();
+      REQUIRE(mipsolver.modelstatus_ == (strict ? HighsModelStatus::kUnknown
+                                                : HighsModelStatus::kOptimal));
+      REQUIRE(mipsolver.solution_objective_ == (strict ? 0.5 : 1));
+      REQUIRE(mipsolver.dual_bound_ == (strict ? -kHighsInf : 1));
+    }
+  }
 }
 
 namespace {

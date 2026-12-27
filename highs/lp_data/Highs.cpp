@@ -4766,6 +4766,8 @@ HighsStatus Highs::completeSolutionFromDiscreteAssignment() {
     // mip_max_nodes...
     HighsUndoStack options_undo;
     options_undo.set(options_.mip_max_nodes, options_.mip_max_start_nodes);
+    // The solution must not depend on the time that the early search had
+    options_undo.set(options_.mip_heuristic_run_early_search, false);
     // Solve the model
     basis_.clear();
     if (this->profiling_) {
