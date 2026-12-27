@@ -95,6 +95,45 @@ fn highs_c_double_exact_arithmetic() {
 }
 
 #[test]
+fn highs_c_double_product_of_large_factor() {
+    // read through black_box (volatile in C++) to prevent constant folding
+    let data = black_box([1e301, 1.7e308, 1e-5, 0.0]);
+    let small = data[2];
+    let zero = data[3];
+    for large in [data[0], data[1]] {
+        assert!((HighsCDouble::new(large) * zero).to_f64() == 0.0);
+        assert!((HighsCDouble::new(zero) * large).to_f64() == 0.0);
+
+        let hi: f64 = large * small;
+        let product = HighsCDouble::new(large) * small;
+        assert!(product.to_f64() == hi);
+        assert!((product - hi).to_f64() == large.mul_add(small, -hi));
+    }
+}
+
+/// The error of a product is that of a fused multiply-add, whichever branch
+/// `two_product` takes on this target; an error of zero may differ in its sign.
+/// (Not in the C++ suite.)
+#[test]
+fn highs_c_double_product_error_is_that_of_fma() {
+    let mut rand = HighsRandom::new(7);
+    for _ in 0..2_000_000 {
+        let mut draw = |max_exponent: HighsInt| {
+            // a random mantissa and sign, and an exponent in (-450, max_exponent)
+            let bits = (rand.integer() as u64) << 32 ^ (rand.integer() as u64) << 11 ^ rand.integer() as u64;
+            let exponent = rand.integer_min_sup(-450, max_exponent);
+            f64::from_bits(bits & !(0x7ff << 52) | ((1023 + exponent) as u64) << 52 | (rand.bit() as u64) << 63)
+        };
+        let (a, b) = (draw(1020), draw(3));
+        let product = HighsCDouble::product(a, b);
+        assert_eq!(product.hi.to_bits(), (a * b).to_bits());
+        assert_eq!(product.lo, a.mul_add(b, -(a * b)), "{a:e} * {b:e}");
+        let through_class = HighsCDouble::new(a) * b;
+        assert_eq!((product.hi, product.lo), (through_class.hi, through_class.lo));
+    }
+}
+
+#[test]
 fn highs_c_double_floor() {
     for v in [1e-34, 1e-32, 1e-30, 1e-23, 1e-12, 1e-1, 0.99, -0.99, -1e-1, -1e-12, -1e-23, -1e-30, -1e-32, -1e-34] {
         test_floor(HighsCDouble::new(v));
