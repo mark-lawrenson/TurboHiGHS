@@ -1225,7 +1225,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // not have. Only a solve without presolve checks a ray against the rows
         // of the model, so one that denies an optimal solution needs that solve
         bool optimal_without_values = false;
-        bool limits_nodes = false;
+        int64_t extra_nodes = 0;
         if (solver.droppedTermsCanCount()) {
           solved_again = true;
           optimal_without_values =
@@ -1238,11 +1238,12 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                        utilModelStatusToString(solver.modelstatus_).c_str());
           solver.keeps_small_terms_ = true;
           // With the values, a node can leave an integer column free however
-          // often the search branches on it. A search that takes many more nodes
-          // than the first has no result, and is in doubt like any other then
+          // often the search branches on it. A search that takes many more
+          // nodes than the first has no result, and is in doubt like any other
+          // then
           if (solver.modelstatus_ == HighsModelStatus::kOptimal) {
-            limits_nodes = true;
-            solver.node_budget_ = 10 * solver.node_count_ + 5000;
+            extra_nodes = 10 * solver.node_count_ + 5000;
+            solver.node_budget_ = solver.node_count_ + extra_nodes;
           }
           solver.run(true);
           solver.global_lower_bound_ = -kHighsInf;
@@ -1280,7 +1281,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         options_undo.set(options.presolve, kHighsOffString);
         solver.solves_again_ = true;
         // The count of nodes goes on from the solves before
-        if (limits_nodes) solver.node_budget_ = 10 * solver.node_count_ + 5000;
+        if (extra_nodes) solver.node_budget_ = solver.node_count_ + extra_nodes;
         solver.run(true);
         // A solution that violates the model is not returned
         if (!solver.haveFeasibleSolution())

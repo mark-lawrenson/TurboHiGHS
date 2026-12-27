@@ -16294,6 +16294,99 @@ TEST_CASE("solve-again-denies-solution", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("solve-again-keeps-solution-without-room",
+          "[highs_test_mip_solver]") {
+  // The first solve finds the optimum of 271.34. With the two small values, the
+  // second finds a point with terms of 1e19. It misses a row by 441, which
+  // their rounding errors allow for, and its objective of -788.66 replaced the
+  // optimum
+  HighsLp lp;
+  lp.offset_ = 3;
+  lp.num_col_ = 9;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-7, -32, 4, -4, 16, 8, -2, 0, 2};
+  lp.col_lower_ = {-1, -kHighsInf, -15,        -kHighsInf, -kHighsInf,
+                   -8, -5000,      -kHighsInf, 0};
+  lp.col_upper_ = {0, kHighsInf, 0,    kHighsInf, kHighsInf,
+                   0, kHighsInf, 5000, 5000};
+  lp.integrality_.assign(9, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 2, 5})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {-76, -18.2899999999999925, 32.959999999999938, -14.67};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 5, 8, 11, 13};
+  lp.a_matrix_.index_ = {0, 1, 3, 4, 5, 1, 6, 7, 3, 7, 8, 6, 8};
+  lp.a_matrix_.value_ = {3,  8,        1, -4, -2, 2.5e-15, -1,
+                         -1, -6.2e-14, 1, 1,  1,  -1};
+  for (HighsInt seed = 0; seed < 5; ++seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    // The second solve may lack a proof
+    if (h.getModelStatus() != HighsModelStatus::kUnknown)
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 271.34) < 1e-4);
+  }
+  Highs::resetGlobalScheduler(true);
+}
+
+TEST_CASE("solve-again-passes-over-better-solution",
+          "[highs_test_mip_solver]") {
+  // The second solve ends with a point that is better than the solution of the
+  // first, and needs the room for rounding errors. The solution of the first is
+  // kept, but it is not optimal: the first model has an optimum of -30, where
+  // it has 0, and the second is unbounded, where it has 48
+  for (const bool bounded : {true, false}) {
+    HighsLp lp;
+    lp.num_col_ = 7;
+    lp.num_row_ = 3;
+    lp.integrality_.assign(7, HighsVarType::kContinuous);
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    if (bounded) {
+      lp.col_cost_ = {-3, 0, 3, 0, 9, 0, -6};
+      lp.col_lower_ = {-kHighsInf, 0,          -kHighsInf, -kHighsInf,
+                       -5,         -kHighsInf, -5};
+      lp.col_upper_ = {kHighsInf, 2, kHighsInf, 1, kHighsInf, kHighsInf, 5};
+      lp.integrality_[4] = HighsVarType::kInteger;
+      lp.row_lower_ = {0, -kHighsInf, -1.28e-16};
+      lp.row_upper_ = {0, 0, -1.28e-16};
+      lp.a_matrix_.start_ = {0, 3, 5, 7};
+      lp.a_matrix_.index_ = {0, 2, 4, 5, 6, 2, 6};
+      lp.a_matrix_.value_ = {1, -1, -3, 2, 1, -3.2e-17, 1};
+    } else {
+      lp.col_cost_ = {-1, 6, 12.999999999999999724, -5, 12, -9, 5};
+      lp.col_lower_ = {0,          3,          -kHighsInf, -kHighsInf,
+                       -kHighsInf, -kHighsInf, -1};
+      lp.col_upper_ = {0, 13, 5, kHighsInf, kHighsInf, kHighsInf, 1};
+      lp.integrality_[1] = HighsVarType::kInteger;
+      lp.row_lower_ = {0, 8, 0};
+      lp.row_upper_ = lp.row_lower_;
+      lp.a_matrix_.start_ = {0, 4, 9, 11};
+      lp.a_matrix_.index_ = {2, 3, 5, 6, 0, 1, 2, 4, 5, 2, 4};
+      lp.a_matrix_.value_ = {2, -1, -3, 1, -1, 1, -4.6e-17, 2, 1, 1, 8.1e-17};
+    }
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    // The solve without presolve may lack a proof
+    if (h.getModelStatus() == HighsModelStatus::kOptimal) {
+      REQUIRE(bounded);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value + 30) < 1e-4);
+    }
+  }
+  Highs::resetGlobalScheduler(true);
+}
+
 TEST_CASE("solve-again-has-no-cutoff", "[highs_test_mip_solver]") {
   // min 1 - s,  1e-13 t + p - r = 0,  p = q,  q = s,  r = s,  s <= 0  with an
   // integer column that is in no row. The optimum is 1, and s = 1e-6 is within

@@ -661,12 +661,26 @@ void HighsMipSolver::cleanupSolve() {
                            solution_objective_ == kHighsInf &&
                            (modelstatus_ == HighsModelStatus::kNotset ||
                             modelstatus_ == HighsModelStatus::kInfeasible);
-  if (isBetter(start_solution_) &&
+  double passed_over_objective = kHighsInf;
+  double passed_over_price = 0.0;
+  if (start_solution_.exists() &&
       (solution_objective_ == kHighsInf ||
        sense * start_solution_.objective +
                mipdata_->roomPrice(start_solution_.x) <
-           sense * solution_objective_))
+           sense * solution_objective_ + mipdata_->roomPrice(solution_))) {
+    // A better objective that is passed over for its price still limits the
+    // bound: this solve has not proven that the model has nothing better than
+    // the solution before
+    if (solution_objective_ != kHighsInf && !isBetter(start_solution_)) {
+      passed_over_objective = sense * solution_objective_;
+      passed_over_price = mipdata_->roomPrice(solution_);
+    }
     useSolution(start_solution_);
+    // The primal bound is the objective of the solution that is returned
+    if (mipdata_->upper_bound != kHighsInf)
+      mipdata_->upper_bound = std::max(
+          mipdata_->upper_bound, sense * solution_objective_ - model_->offset_);
+  }
 
   bool havesolution = solution_objective_ != kHighsInf;
   bool feasible;
@@ -734,7 +748,7 @@ void HighsMipSolver::cleanupSolve() {
   discarded_sepa_lp_iterations_ = mipdata_->discarded_sepa_lp_iterations;
   // Every comparison with NaN is false, so it would pass for a closed gap
   if (std::isnan(dual_bound_)) dual_bound_ = -kHighsInf;
-  dual_bound_ = std::min(dual_bound_, primal_bound_);
+  dual_bound_ = std::min({dual_bound_, primal_bound_, passed_over_objective});
   primal_dual_integral_ = mipdata_->primal_dual_integral.value;
 
   // The true objective of a solution that needs the room for rounding errors
@@ -743,7 +757,8 @@ void HighsMipSolver::cleanupSolve() {
   if (feasible && !submip &&
       (optimal || modelstatus_ == HighsModelStatus::kOptimal))
     dual_bound_ =
-        std::min(dual_bound_, primal_bound_ - mipdata_->roomPrice(solution_));
+        std::min({dual_bound_, primal_bound_ - mipdata_->roomPrice(solution_),
+                  passed_over_objective - passed_over_price});
 
   // However the search ended, the incumbent is optimal only if the bounds meet.
   // They need not if the presolve of a restart reduces the rest of the model to
