@@ -22034,6 +22034,39 @@ TEST_CASE("MIP-independent-parts-tolerances", "[highs_test_mip_solver]") {
   }
   for (HighsInt part = 0; part != 4; ++part) expected += alike.addCover(400);
   REQUIRE(std::fabs(objective(alike) - expected) <= 1.1e-6);
+
+  // Two covers with the same eight columns, whose costs are all below 2e-6. A
+  // solver may take a point for the best one that costs 9e-8 more. In 28 of
+  // them that is too much
+  const std::vector<double> tiny_cost = {17.7e-7, 4.695e-7, 4.95e-7, 0.897e-7,
+                                         4.92e-7, 3.6e-7,   6e-7,    8.193e-7};
+  const std::vector<int> weight1 = {38, 6, 37, 10, 48, 14, 47, 33};
+  const std::vector<int> weight2 = {7, 21, 53, 23, 20, 42, 54, 25};
+  double least = kHighsInf;
+  for (int set = 0; set != 1 << 8; ++set) {
+    int sum1 = 0;
+    int sum2 = 0;
+    double cost = 0;
+    for (int j = 0; j != 8; ++j)
+      if (set >> j & 1) {
+        sum1 += weight1[j];
+        sum2 += weight2[j];
+        cost += tiny_cost[j];
+      }
+    if (sum1 >= 83 && sum2 >= 100) least = std::min(least, cost);
+  }
+  ModelOfParts tiny;
+  expected = 28 * least;
+  for (int part = 0; part != 28; ++part) {
+    tiny.addRow(83, kHighsInf);
+    tiny.addRow(100, kHighsInf);
+    for (int i = 0; i != 8; ++i) {
+      const int j = (part + i) % 8;
+      tiny.addCol(tiny_cost[j], 1, {double(weight1[j]), double(weight2[j])});
+    }
+  }
+  for (HighsInt part = 0; part != 4; ++part) expected += tiny.addCover(400);
+  REQUIRE(std::fabs(objective(tiny) - expected) <= 1.1e-6);
 }
 
 TEST_CASE("MIP-independent-parts-again", "[highs_test_mip_solver]") {

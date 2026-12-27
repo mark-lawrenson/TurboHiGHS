@@ -108,6 +108,8 @@ class HighsMipSolver {
     HighsInt part;
     // The rows of the part there
     std::vector<HighsInt> rows;
+    // What the costs there are multiplied with in the part
+    double cost_scale;
 
     // The row of the part that is this row there, or -1
     HighsInt rowInPart(const HighsInt row) const {

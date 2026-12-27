@@ -532,9 +532,19 @@ bool HighsMipSolver::solveParts() {
 
     Solve(const HighsMipSolverData& mipdata, const HighsIndependentParts& parts,
           const HighsInt part, const HighsOptions& part_options)
-        : whole{mipdata, parts, part, parts.rows(part)},
+        : whole{mipdata, parts, part, parts.rows(part), 1.0},
           lp(parts.extract(part, whole.rows)),
           options(part_options) {
+      // The tolerances for an objective are absolute, so the errors of many
+      // parts add up. With tiny costs that is more than the sum may miss
+      double largest = 0;
+      for (const double cost : lp.col_cost_)
+        largest = std::max(largest, std::fabs(cost));
+      while (largest > 0 && whole.cost_scale < parts.numParts() &&
+             2 * whole.cost_scale * largest <= 1)
+        whole.cost_scale *= 2;
+      for (double& cost : lp.col_cost_) cost *= whole.cost_scale;
+      options.mip_abs_gap *= whole.cost_scale;
       // The first LP leaves a basis of the model without cuts, or the slack
       // basis
       const HighsBasis& from = mipdata.firstrootbasis;
@@ -695,6 +705,7 @@ bool HighsMipSolver::solveParts() {
       }
       max_submip_level = std::max(max_submip_level, solver.max_submip_level);
 
+      const double scale = solve.whole.cost_scale;
       double bound = solver.dual_bound_;
       if (solver.paused_) {
         unfinished.push_back(part);
@@ -725,10 +736,10 @@ bool HighsMipSolver::solveParts() {
         return false;
       }
 
-      dual_bound[part] = std::max(dual_bound[part], bound);
+      dual_bound[part] = std::max(dual_bound[part], bound / scale);
       if (solver.haveFeasibleSolution() &&
-          solver.solution_objective_ < objective[part]) {
-        objective[part] = solver.solution_objective_;
+          solver.solution_objective_ / scale < objective[part]) {
+        objective[part] = solver.solution_objective_ / scale;
         for (HighsInt i = 0; i != solve.lp.num_col_; ++i)
           solution[parts.col(part, i)] = solver.solution_[i];
       }

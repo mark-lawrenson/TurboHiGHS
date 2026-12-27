@@ -824,7 +824,8 @@ double HighsMipSolverData::leastGain() const {
   if (!mipsolver.whole_) return feastol;
   // Half of it is left for the tolerances of the parts, which add up too
   const HighsMipSolver::Whole& whole = *mipsolver.whole_;
-  return std::max(whole.mipdata.leastGain() / (2 * whole.parts.numParts()),
+  return std::max(whole.cost_scale * whole.mipdata.leastGain() /
+                      (2 * whole.parts.numParts()),
                   epsilon);
 }
 
@@ -1027,6 +1028,7 @@ void HighsMipSolverData::init() {
     presolveMagnitude = takeRows(from.presolveMagnitude);
     rowShrinkage = takeRows(from.rowShrinkage);
     costError = takeCols(from.costError);
+    for (double& error : costError) error *= whole.cost_scale;
     colLowerError = takeCols(from.colLowerError);
     colUpperError = takeCols(from.colUpperError);
     colLowerValueError = takeCols(from.colLowerValueError);
