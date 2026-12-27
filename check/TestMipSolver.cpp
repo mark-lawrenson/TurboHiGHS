@@ -18629,6 +18629,41 @@ TEST_CASE("mip-ray-along-dropped-value", "[highs_test_mip_solver]") {
   test(HighsModelStatus::kUnbounded);
 }
 
+TEST_CASE("mip-ray-needs-feasible-point", "[highs_test_mip_solver]") {
+  // min a + 3.6e-9 z,  a + 3.9e-14 y = 6 + 2.184e-10,  5.4 y <= 30240 - 1e-8
+  // 2.7e-13 z - 6.1 y <= 200000,  a + b - w = 2,  a and b integer,  z free
+  // z has a ray, but there is no solution: a = 6 needs y = 5600, which misses
+  // the second row by 1e-8. A rounding error of the first row moves y by more
+  // than that, so the point that simplex returned met every row, and HiGHS
+  // returned unbounded
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {1, 0, 0, 3.6e-9, 0};
+  lp.col_lower_ = {0, 0, 0, -kHighsInf, 0};
+  lp.col_upper_ = {9, 1, kHighsInf, kHighsInf, 5};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, 6.0000000002184, 2};
+  lp.row_upper_ = {200000, 30240 - 1e-8, 6.0000000002184, 2};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 3, 5, 8};
+  lp.a_matrix_.index_ = {2, 3, 2, 0, 2, 0, 1, 4};
+  lp.a_matrix_.value_ = {-6.1, 2.7e-13, 5.4, 1, 3.9e-14, 1, 1, -1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    for (HighsInt seed = 0; seed < 10; ++seed) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("random_seed", seed);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
 TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
   // The first solve leaves out the small value, and ends with the optimum. The
   // second keeps it, and errors of presolve then leave the reduced model a ray

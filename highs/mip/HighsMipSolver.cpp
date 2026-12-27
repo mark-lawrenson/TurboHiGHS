@@ -333,12 +333,27 @@ HighsModelStatus HighsMipSolver::statusWithRay() const {
     calculateRowValuesQuad(lp, solution_, row_value);
     calculateRowValuesQuad(lp, point, point_row_value);
     const std::vector<double> errors = rowRoundingErrors(lp, point);
-    for (HighsInt i = 0; feasible && i != lp.num_row_; ++i)
+    // A small matrix value turns a rounding error of its row into a large move
+    // of its column, and that can hide a miss in another row. So the point also
+    // has to meet the rows without these values
+    std::vector<HighsCDouble> large_terms(point_row_value.begin(),
+                                          point_row_value.end());
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el)
+        if (std::fabs(lp.a_matrix_.value_[el]) <=
+            options_mip_->small_matrix_value)
+          large_terms[lp.a_matrix_.index_[el]] -=
+              HighsCDouble(lp.a_matrix_.value_[el]) * point[i];
+    for (HighsInt i = 0; feasible && i != lp.num_row_; ++i) {
+      const double error = errors[i] * precision / kRowRoundingError;
       feasible = mipRowFeasible(lp.row_lower_[i], row_value[i],
                                 lp.row_upper_[i], tolerance) &&
                  mipRowFeasible(lp.row_lower_[i], point_row_value[i],
-                                lp.row_upper_[i], 0.0,
-                                errors[i] * precision / kRowRoundingError);
+                                lp.row_upper_[i], 0.0, error) &&
+                 mipRowFeasible(lp.row_lower_[i], double(large_terms[i]),
+                                lp.row_upper_[i], 0.0, error);
+    }
   }
   return feasible ? HighsModelStatus::kUnbounded
                   : HighsModelStatus::kUnboundedOrInfeasible;
