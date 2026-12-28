@@ -10566,6 +10566,64 @@ TEST_CASE("mip-infeasible-lp-with-side-in-doubt", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 0);
 }
 
+TEST_CASE("mip-infeasible-root-lp-is-solved-once", "[highs_test_mip_solver]") {
+  // A network with a binary column for each arc. The arcs from the first half of
+  // the nodes to the second have room for one unit less than has to cross, so
+  // the root LP is infeasible. Presolve of the LP leaves no dual ray, and HiGHS
+  // solved the LP again from scratch to get one: 52 iterations instead of 18
+  const HighsInt num_node = 8;
+  HighsLp lp;
+  lp.num_row_ = num_node;
+  lp.row_lower_.assign(num_node, 0);
+  lp.a_matrix_.start_ = {0};
+  auto addCol = [&](const double cost, const double upper,
+                    const HighsVarType type) {
+    ++lp.num_col_;
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(upper);
+    lp.integrality_.push_back(type);
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  };
+  for (HighsInt i = 0; i != num_node; ++i)
+    for (HighsInt j = 0; j != num_node; ++j) {
+      if (i == j) continue;
+      const bool from_first = i < num_node / 2;
+      const bool to_first = j < num_node / 2;
+      const double flow = !from_first && to_first ? 0 : 1 + (3 * i + 5 * j) % 9;
+      const double room =
+          from_first && !to_first ? flow : flow + 5 + (7 * i + 2 * j) % 11;
+      lp.row_lower_[i] += flow;
+      lp.row_lower_[j] -= flow;
+      const HighsInt link = lp.num_row_++;
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {i, j, link});
+      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {1, -1, 1});
+      addCol(1 + (i + 2 * j) % 5, kHighsInf, HighsVarType::kContinuous);
+      lp.a_matrix_.index_.push_back(link);
+      lp.a_matrix_.value_.push_back(-room);
+      addCol(5 + (4 * i + j) % 7, 1, HighsVarType::kInteger);
+    }
+  lp.row_upper_ = lp.row_lower_;
+  lp.row_lower_.resize(lp.num_row_, -kHighsInf);
+  lp.row_upper_.resize(lp.num_row_, 0);
+  auto check = [&](const HighsModelStatus status) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == status);
+    const HighsInt num_iteration = h.getInfo().simplex_iteration_count;
+    h.resetThreadScheduler(true);
+    return num_iteration;
+  };
+  check(HighsModelStatus::kOptimal);
+  for (std::vector<double>* side : {&lp.row_lower_, &lp.row_upper_}) {
+    ++(*side)[0];
+    --(*side)[num_node - 1];
+  }
+  REQUIRE(check(HighsModelStatus::kInfeasible) < 30);
+}
+
 TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
           "[highs_test_mip_solver]") {
   // An infeasible model. Presolve can stop at its reduction limit when no

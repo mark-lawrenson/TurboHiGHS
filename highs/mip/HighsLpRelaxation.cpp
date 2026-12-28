@@ -3189,20 +3189,26 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
         return Status::kInfeasible;
       }
       hasdualproof = false;
-      // Presolve of the LP leaves no ray, and rounding errors can be the reason
-      // for its result, or for the one of simplex. So solve the LP from scratch
-      // with simplex and without presolve
+      // Presolve of the LP leaves no ray. Simplex finds one if it goes on
+      // without presolve from the basis where it stopped. Without a proof
+      // after that, rounding errors can be the reason for the result of
+      // presolve, or for the one of simplex. So solve the LP from scratch then
       if (resolve_on_error ||
           lpsolver.getOptions().presolve != kHighsOffString) {
         const std::string presolve = lpsolver.getOptions().presolve;
         lpsolver.setOptionValue("presolve", kHighsOffString);
-        lpsolver.clearSolver();
         const bool was_retrying = retrying_after_error;
         retrying_after_error = true;
-        const Status status_from_scratch = run(false);
+        Status status_with_ray = Status::kError;
+        if (!hasdualray && lpsolver.setBasisOfInfeasiblePresolvedLp())
+          status_with_ray = run(false);
+        if (status_with_ray == Status::kError) {
+          lpsolver.clearSolver();
+          status_with_ray = run(false);
+        }
         retrying_after_error = was_retrying;
         lpsolver.setOptionValue("presolve", presolve);
-        return status_from_scratch;
+        return status_with_ray;
       }
       // Without a proof the LP says nothing
       if (hasdualray) storeUnprovenRayCols();

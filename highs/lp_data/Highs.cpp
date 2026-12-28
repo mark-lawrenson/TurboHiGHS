@@ -2208,7 +2208,13 @@ bool Highs::lpSolveReduced(OptimizeModelContext& context,
           model_status_ == HighsModelStatus::kInterrupt;
       if (lp_state.no_incumbent_lp_solution_or_basis) {
         // Postsolve won't be performed, so clear the HEkk data
-        // corresponding to the (strictly reduced) presolved LP here
+        // corresponding to the (strictly reduced) presolved LP here.
+        // setBasisOfInfeasiblePresolvedLp() needs the basis and its duals
+        if (model_status_ == HighsModelStatus::kInfeasible && basis_.valid &&
+            solution_.dual_valid && lp_state.may_require_basis_postsolve) {
+          presolve_.data_.recovered_solution_ = std::move(solution_);
+          presolve_.data_.recovered_basis_ = std::move(basis_);
+        }
         cleared_simplex_work_ += ekk_instance_.cumulative_synthetic_tick_ +
                                  ekk_instance_.total_synthetic_tick_;
         ekk_instance_.clear();
@@ -4565,6 +4571,20 @@ HighsPostsolveStatus Highs::runPostsolve(PresolveComponent& presolve,
       HighsPostsolveStatus::kSolutionRecovered;
   presolve.postsolve_status_ = postsolve_status;
   return postsolve_status;
+}
+
+bool Highs::setBasisOfInfeasiblePresolvedLp() {
+  HighsBasis& basis = presolve_.data_.recovered_basis_;
+  if (model_status_ != HighsModelStatus::kInfeasible || !basis.valid)
+    return false;
+  model_.lp_.ensureColwise();
+  const bool recovered =
+      runPostsolve() == HighsPostsolveStatus::kSolutionRecovered &&
+      setBasis(basis, "Highs::setBasisOfInfeasiblePresolvedLp") ==
+          HighsStatus::kOk;
+  // Postsolve can't run on its own result
+  basis.valid = false;
+  return recovered;
 }
 
 void Highs::clearDerivedModelProperties() {

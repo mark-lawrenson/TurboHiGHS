@@ -1440,6 +1440,11 @@ class Highs {
   void reportSimplexStats(FILE* file) const {
     ekk_instance_.reportSimplexStats(file);
   }
+  // If simplex has found the presolved LP infeasible, then there is no dual ray
+  // of the LP. This sets the basis of the LP that postsolve makes of the last
+  // one, so that simplex can go on from there and find a ray. Returns whether
+  // there is such a basis
+  bool setBasisOfInfeasiblePresolvedLp();
 
   /**
    * @brief Put a copy of the current iterate - basis; invertible
