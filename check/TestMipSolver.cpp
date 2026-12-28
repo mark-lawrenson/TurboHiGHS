@@ -20751,8 +20751,8 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
   };
   auto solve = [&](const HighsLp& lp, const std::string& presolve,
                    const HighsInt seed, const HighsModelStatus status,
-                   const double objective,
-                   const double time_limit = kHighsInf) {
+                   const double objective, const double time_limit = kHighsInf,
+                   const bool presolve_errs = true) {
     INFO("presolve " << presolve << " seed " << seed);
     Log log;
     if (time_limit < kHighsInf) log.sleep = time_limit;
@@ -20768,7 +20768,8 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
     h.run();
     REQUIRE(h.getModelStatus() == status);
     // Without presolve the second solve has checked the ray already
-    REQUIRE(log.num_ray_in_doubt == (presolve == kHighsOnString ? 1 : 0));
+    REQUIRE(log.num_ray_in_doubt ==
+            (presolve_errs && presolve == kHighsOnString ? 1 : 0));
     REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
     if (status != HighsModelStatus::kUnbounded)
       REQUIRE(std::fabs(h.getInfo().objective_function_value - objective) <
@@ -20794,7 +20795,8 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
     solve(unbounded, presolve, 0, HighsModelStatus::kUnbounded, 0);
 
   // The search of the second solve claimed the ray, on a reduced model without
-  // integer columns
+  // integer columns. Presolve had dropped coefficients of columns without a
+  // bound. It keeps them now, and the second solve ends with the optimum
   HighsLp search;
   search.num_col_ = 9;
   search.num_row_ = 7;
@@ -20822,7 +20824,8 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
                              1,  1,       -1, 8.3e-15, 1,  -1, 1};
   for (const std::string& presolve : {kHighsOnString, kHighsOffString})
     for (HighsInt seed = 0; seed < 10; ++seed)
-      solve(search, presolve, seed, HighsModelStatus::kOptimal, -95.13);
+      solve(search, presolve, seed, HighsModelStatus::kOptimal, -95.13,
+            kHighsInf, false);
 }
 
 TEST_CASE("mip-lp-with-bound-beyond-infinite", "[highs_test_mip_solver]") {

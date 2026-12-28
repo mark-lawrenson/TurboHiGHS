@@ -926,9 +926,10 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, HighsCDouble val,
     error = errorOfSum(old.first, old.second, val, error);
     val += old.first;
   }
-  // addToMatrix counts a term that it drops
+  // addToMatrix counts a term that it drops, if the term has a limit
   const double sum = static_cast<double>(val);
-  return isCancelled(sum, row, col, error) || isAccurate(col, sum, error);
+  return (hasBothBounds(col) && isCancelled(sum, row, col, error)) ||
+         isAccurate(col, sum, error);
 }
 
 double HPresolve::substitutionError(HighsInt substcol, HighsInt staycol,

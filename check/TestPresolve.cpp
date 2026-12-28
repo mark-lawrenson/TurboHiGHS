@@ -4736,3 +4736,59 @@ TEST_CASE("mip-infeasible-with-exact-numbers", "[highs_test_presolve]") {
           "ENDATA\n",
           start) != HighsModelStatus::kOptimal);
 }
+
+TEST_CASE("cancelled-coefficient-of-free-column", "[highs_test_presolve]") {
+  // The coefficients of f_1 are a multiple of those of f_0 up to their last
+  // digits. Combining two rows cancels f_1 down to these digits. Presolve
+  // dropped what was left as a rounding error, but f_1 has no bound, so the
+  // term can have any size, and the row said something that the model doesn't
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_abs_gap", 0);
+  h.setOptionValue("mip_max_nodes", 1);
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+
+  // f = (834940300918, 278313433640) is feasible, and sparsify made the model
+  // infeasible
+  lp.num_col_ = 2;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger};
+  lp.row_lower_ = {-1262101.243622, 66.891485189508, 1168520.01643964,
+                   402.398532046};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 1168520.01643964, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {631050.121811,  -1893150.365433, -33.4924896098,
+                         100.4774688293997, -584120.851503, 1752362.554509001,
+                         -201.699266023, 605.097798069};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+
+  // f = (-88830403, 29610135) and b = 0 is optimal. The two equations were
+  // taken as parallel, and b became 0.0093
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 1};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-kHighsInf, 1271809.5717125595, 177.44031385731215};
+  lp.row_upper_ = {5.1022154463891215, 1271809.5717125595, 177.44031385731215};
+  lp.a_matrix_.start_ = {0, 3, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1};
+  lp.a_matrix_.value_ = {2.55110770987,  7.65332312961,      -3,
+                         635904.7902978, 1907714.3708933997, -3,
+                         88.7201555962,  266.16046678860009};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE((h.getModelStatus() != HighsModelStatus::kOptimal ||
+           h.getInfo().objective_function_value < 1e-5));
+  h.resetThreadScheduler(true);
+}

@@ -772,6 +772,13 @@ class HPresolve {
   // must not count over the bounds of the column. else the reduction isn't done
   bool isAccurate(HighsInt col, double val, double error) const;
 
+  // whether a term of the column has a limit. if not, a row can't get room for
+  // a coefficient that is dropped, however small that is
+  bool hasBothBounds(HighsInt col) const {
+    return model->col_lower_[col] != -kHighsInf &&
+           model->col_upper_[col] != kHighsInf;
+  }
+
   // whether the coefficient stays accurate if val is added to it once the row
   // has its old unit back. val has to be computed as the reduction does it: a
   // rounding error of a large coefficient that the reduction leaves, but this
