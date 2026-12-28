@@ -133,6 +133,51 @@ HighsTransformedLp::HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
   }
 }
 
+HighsTransformedLp::HighsTransformedLp(const HighsTransformedLp& other)
+    : lprelaxation(other.lprelaxation), globaldom_(other.globaldom_) {
+  copyFrom(other);
+}
+
+void HighsTransformedLp::copyFrom(const HighsTransformedLp& other) {
+  assert(&lprelaxation == &other.lprelaxation);
+  assert(&globaldom_ == &other.globaldom_);
+  bestVub = other.bestVub;
+  bestVlb = other.bestVlb;
+  simpleLbDist = other.simpleLbDist;
+  simpleUbDist = other.simpleUbDist;
+  lbDist = other.lbDist;
+  ubDist = other.ubDist;
+  boundDist = other.boundDist;
+  boundTypes = other.boundTypes;
+  varBoundChanges = other.varBoundChanges;
+  assert(vectorsum.getNonzeros().empty());
+  vectorsum.setDimension(boundTypes.size());
+
+  lpRowTerms.clear();
+  if (screenKinds.size() != 2 * boundTypes.size()) screenTerms.reset();
+  screenCutSlacks.clear();
+  screenDomainChanges = -1;
+  pathCutSlacks.clear();
+  pathDomainChanges = -1;
+}
+
+bool HighsTransformedLp::rowsAreIndependent() const {
+  // A column can get into a row as part of a variable bound. If it is an
+  // integer that is itself replaced by a variable bound, transform() treats it
+  // as it did in an earlier row
+  auto isReplaced = [&](HighsInt col) {
+    return col != -1 && boundDist[col] == 0.0 && simpleLbDist[col] != 0.0 &&
+           simpleUbDist[col] != 0.0;
+  };
+  for (HighsInt col : lprelaxation.getMipSolver().mipdata_->continuous_cols)
+    if (isReplaced(bestVub[col].first) || isReplaced(bestVlb[col].first))
+      return false;
+  for (HighsInt col : lprelaxation.getMipSolver().mipdata_->integral_cols)
+    if (isReplaced(bestVub[col].first) || isReplaced(bestVlb[col].first))
+      return false;
+  return true;
+}
+
 double HighsTransformedLp::computeLpRowTerms(HighsInt row) const {
   double terms = roundedTerms(1.0, lprelaxation.slackLower(row, globaldom_),
                               lprelaxation.slackUpper(row, globaldom_));
@@ -279,6 +324,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       mip.mipdata_->implications.cleanupVub(col, bestVub[col].first,
                                             bestVub[col].second, ub, redundant,
                                             infeasible, false);
+      ++varBoundChanges;
       if (redundant) {
         bestVub[col].first = -1;
         ubDist[col] = simpleUbDist[col];
@@ -299,6 +345,7 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
       mip.mipdata_->implications.cleanupVlb(col, bestVlb[col].first,
                                             bestVlb[col].second, lb, redundant,
                                             infeasible, false);
+      ++varBoundChanges;
       if (redundant) {
         bestVlb[col].first = -1;
         lbDist[col] = simpleLbDist[col];

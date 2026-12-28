@@ -39,6 +39,23 @@ class HighsLpAggregator {
  public:
   HighsLpAggregator(const HighsLpRelaxation& lprelaxation);
 
+  /// follows the size of the LP, with an empty aggregation
+  void reset();
+
+  /// what is needed to get a current aggregation back
+  struct Copy {
+    std::vector<std::pair<HighsInt, double>> rows;
+    std::vector<HighsInt> inds;
+    double dropped;
+    double droppedNegated;
+  };
+  Copy copy() const {
+    return Copy{rows, vectorsum.nonzeroinds, dropped, droppedNegated};
+  }
+
+  /// takes the place of an empty aggregation
+  void restore(const Copy& copy);
+
   /// add an LP row to the aggregation using the given weight
   void addRow(HighsInt row, double weight);
 

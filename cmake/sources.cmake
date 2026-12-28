@@ -402,6 +402,7 @@ set(highs_sources
     mip/HighsObjectiveFunction.cpp
     mip/HighsPathSeparator.cpp
     mip/HighsPlugins.cpp
+    mip/HighsRowTeam.cpp
     mip/HighsPrimalHeuristics.cpp
     mip/HighsPseudocost.cpp
     mip/HighsRedcostFixing.cpp
@@ -590,6 +591,7 @@ set(highs_headers
     mip/HighsTableauSeparator.h
     mip/HighsTransformedLp.h
     mip/HighsTreeSearch.h
+    mip/HighsRowTeam.h
     mip/HighsTrialsAhead.h
     mip/HighsWorkClock.h
     mip/MipTimer.h

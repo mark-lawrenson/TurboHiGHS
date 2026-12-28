@@ -109,6 +109,8 @@ class HighsTransformedLp {
 
   void setPathTerm(HighsInt col);
 
+  HighsInt varBoundChanges = 0;
+
  public:
   // Result of screen()
   enum class Screen : uint8_t {
@@ -119,6 +121,20 @@ class HighsTransformedLp {
   HighsTransformedLp(const HighsLpRelaxation& lprelaxation,
                      HighsImplications& implications,
                      const HighsDomain& globaldom);
+
+  HighsTransformedLp(const HighsTransformedLp& other);
+
+  /// becomes what the other one is, but for what is stored on first use. Both
+  /// belong to the same LP relaxation and domain
+  void copyFrom(const HighsTransformedLp& other);
+
+  /// what transform() does with a row doesn't depend on the rows before it, as
+  /// long as neither the bounds nor the variable bounds change
+  bool rowsAreIndependent() const;
+
+  /// how often transform() has tightened or dropped a variable bound, which
+  /// later rows then see. It leaves nothing else to them
+  HighsInt numVarBoundChanges() const { return varBoundChanges; }
 
   double boundDistance(HighsInt col) const { return boundDist[col]; }
 

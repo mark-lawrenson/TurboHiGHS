@@ -23,6 +23,7 @@
 #include "mip/HighsMipWorker.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRoundEnd.h"
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsWorkClock.h"
 #include "parallel/HighsParallel.h"
 
@@ -121,6 +122,11 @@ class HighsLanes {
     const auto target = [&](int64_t longest) {
       return lane.due + offer(longest - lane.start);
     };
+    // Whether the round would have to wait for the lane if it ended now
+    int64_t now = before;
+    const std::function<bool()> isBehind = [&]() {
+      return now < target(roundEnd.furthest());
+    };
     HighsSplitDeque* deque = HighsTaskExecutor::getThisWorkerDeque();
     Forecast forecast(roundEnd);
     lane.search->run(
@@ -128,9 +134,10 @@ class HighsLanes {
           if (outOfTime()) return true;
           const int64_t longest = roundEnd.longest();
           if (longest >= 0) return clock() >= target(longest) || searchEnds();
-          const int64_t now = clock();
+          now = clock();
           // An idle thread takes tasks that workers have spawned
           HighsWorkClock::Scope apart;
+          HighsRowTeam::Guest guest(isBehind);
           while (deque->yieldToAny()) {
           }
           if (now >= target(forecast.longest()) + kLead)

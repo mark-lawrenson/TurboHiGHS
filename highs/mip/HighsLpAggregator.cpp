@@ -13,6 +13,11 @@
 
 HighsLpAggregator::HighsLpAggregator(const HighsLpRelaxation& lprelaxation)
     : lprelaxation(lprelaxation), dropped(0.0), droppedNegated(0.0) {
+  reset();
+}
+
+void HighsLpAggregator::reset() {
+  clear();
   vectorsum.setDimension(lprelaxation.getLp().num_row_ +
                          lprelaxation.getLp().num_col_);
 }
@@ -79,6 +84,22 @@ void HighsLpAggregator::getCurrentAggregation(std::vector<HighsInt>& inds,
   inds = vectorsum.nonzeroinds;
   // The entries are gone for later calls, so both sides are kept until clear()
   rhs = negate ? droppedNegated : dropped;
+}
+
+void HighsLpAggregator::restore(const Copy& copy) {
+  assert(isEmpty());
+  for (const std::pair<HighsInt, double>& row : copy.rows)
+    addRow(row.first, row.second);
+  // the same sums, without those that have been dropped since
+  std::vector<HighsCDouble> kept;
+  kept.reserve(copy.inds.size());
+  for (HighsInt col : copy.inds) kept.push_back(vectorsum.values[col]);
+  vectorsum.clear();
+  vectorsum.nonzeroinds = copy.inds;
+  for (size_t i = 0; i != kept.size(); ++i)
+    vectorsum.values[copy.inds[i]] = kept[i];
+  dropped = copy.dropped;
+  droppedNegated = copy.droppedNegated;
 }
 
 void HighsLpAggregator::clear() {

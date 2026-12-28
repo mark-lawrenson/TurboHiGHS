@@ -290,6 +290,7 @@ _srcs = [
     'mip/HighsPseudocost.cpp',
     'mip/HighsRedcostFixing.cpp',
     'mip/HighsRootNode.cpp',
+    'mip/HighsRowTeam.cpp',
     'mip/HighsSearch.cpp',
     'mip/HighsSeparation.cpp',
     'mip/HighsSeparator.cpp',

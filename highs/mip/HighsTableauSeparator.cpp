@@ -18,6 +18,7 @@
 #include "mip/HighsLpAggregator.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsTransformedLp.h"
 
 struct FractionalInteger {
@@ -56,9 +57,6 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   HighsInt numCol = lpRelaxation.numCols();
 
   HighsCutGeneration cutGen(lpRelaxation, cutpool);
-
-  std::vector<HighsInt> baseRowInds;
-  std::vector<double> baseRowVals;
 
   const HighsSolution& lpSolution = lpRelaxation.getSolution();
 
@@ -206,14 +204,14 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   auto tooLong = [&](size_t numNonzeros) {
     return 10 * numNonzeros > 10000 + static_cast<size_t>(mip.numCol());
   };
-  std::vector<double> sums;
   // Whether a row of the tableau is certain to be too long. Most are if the LP
   // has long rows, and their first columns show it for a fraction of the work.
   // It isn't worth trying if that takes more than a quarter of the columns at
   // best, nor going on with more than half of them
   const double mostNonzeros = 1000.0 + 0.1 * mip.numCol();
   const double mostCols = 0.5 * numCol;
-  auto isSurelyTooLong = [&](const FractionalInteger& fracvar) {
+  auto isSurelyTooLong = [&](const FractionalInteger& fracvar,
+                             std::vector<double>& sums) {
     if (mostNonzeros > 0.25 * numCol) return false;
     double work = 0.0;
     double maxTerm = 0.0;
@@ -260,26 +258,24 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     }
   };
 
-  for (const auto& fracvar : fractionalBasisvars) {
-    if (cutpool.getNumCuts() - numCuts >= 1000) break;
-
-    if (fracvar.score <
-        bestScoreFac[cutpool.getNumCuts() - numCuts >= 50] * bestScore)
-      break;
-
-    if (isSurelyTooLong(fracvar)) continue;
-
-    assert(lpAggregator.isEmpty());
-    for (const auto& rowWeight : fracvar.row_ep)
-      lpAggregator.addRow(rowWeight.first, rowWeight.second);
-
-    double rhs;
-    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, false);
-
-    if (tooLong(baseRowInds.size() - fracvar.row_ep.size())) {
-      lpAggregator.clear();
-      continue;
+  auto makeRow = [&](HighsInt k, bool negation, HighsRowTeam::Work& work) {
+    if (negation) {
+      work.aggregator.getCurrentAggregation(work.inds, work.vals, work.rhs,
+                                            true);
+      return true;
     }
+    const FractionalInteger& fracvar = fractionalBasisvars[k];
+    if (isSurelyTooLong(fracvar, work.buffer)) return false;
+
+    for (const auto& rowWeight : fracvar.row_ep)
+      work.aggregator.addRow(rowWeight.first, rowWeight.second);
+
+    const std::vector<HighsInt>& baseRowInds = work.inds;
+    const std::vector<double>& baseRowVals = work.vals;
+    work.aggregator.getCurrentAggregation(work.inds, work.vals, work.rhs,
+                                          false);
+
+    if (tooLong(baseRowInds.size() - fracvar.row_ep.size())) return false;
 
     HighsInt len = baseRowInds.size();
     if (len > (HighsInt)fracvar.row_ep.size()) {
@@ -291,25 +287,28 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
           minAbsVal = std::min(std::abs(baseRowVals[i]), minAbsVal);
         }
       }
-      if (maxAbsVal / minAbsVal > 1e6) {
-        lpAggregator.clear();
-        continue;
-      }
+      if (maxAbsVal / minAbsVal > 1e6) return false;
     }
 
     mip.mipdata_->debugSolution.checkRowAggregation(
         lpSolver.getLp(), baseRowInds.data(), baseRowVals.data(),
         baseRowInds.size());
+    return true;
+  };
 
-    cutGen.generateCut(transLp, lpAggregator, baseRowInds, baseRowVals, rhs);
-    if (transLp.getGlobaldom().infeasible()) break;
+  auto stop = [&](HighsInt k) {
+    const HighsInt numNewCuts = cutpool.getNumCuts() - numCuts;
+    // the row before this one gave the first cuts
+    if (bestScore == -1.0 && numNewCuts != 0)
+      bestScore = fractionalBasisvars[k - 1].score;
+    return numNewCuts >= 1000 || fractionalBasisvars[k].score <
+                                     bestScoreFac[numNewCuts >= 50] * bestScore;
+  };
 
-    lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, true);
-    cutGen.generateCut(transLp, lpAggregator, baseRowInds, baseRowVals, rhs);
-    if (transLp.getGlobaldom().infeasible()) break;
-
-    lpAggregator.clear();
-    if (bestScore == -1.0 && cutpool.getNumCuts() != numCuts)
-      bestScore = fracvar.score;
-  }
+  HighsRowTeam::Work work(lpAggregator, transLp, cutGen);
+  const HighsRowTeam::Session session(rowTeam, pace, fractionalBasisvars.size(),
+                                      lpRelaxation, transLp, cutpool);
+  HighsRowTeam::separate(session.team(), fractionalBasisvars.size(), work,
+                         makeRow, false, stop,
+                         [&]() { return transLp.getGlobaldom().infeasible(); });
 }

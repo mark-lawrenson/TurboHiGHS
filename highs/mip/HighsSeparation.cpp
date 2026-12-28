@@ -20,6 +20,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsPlugins.h"
 #include "mip/HighsRoundEnd.h"
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsTransformedLp.h"
 #include "mip/HighsWorkClock.h"
 
@@ -36,12 +37,17 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker, bool atNodes)
   implBoundClock = 990;
   cliqueClock = 991;
   const HighsMipSolver& mipsolver = mipworker.getMipSolver();
-  for (const HighsSeparatorInfo& info : highsPlugins().separators)
+  rowTeam.reset(new HighsRowTeam());
+  for (const HighsSeparatorInfo& info : highsPlugins().separators) {
     separators.push_back(
         pluginIsOn(info.name, info.on, mipsolver.options_mip_->mip_plugins)
             ? info.make(mipsolver, atNodes)
             : nullptr);
+    if (separators.back()) separators.back()->setRowTeam(rowTeam.get());
+  }
 }
+
+HighsSeparation::~HighsSeparation() = default;
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
                                           HighsLpRelaxation::Status& status) {

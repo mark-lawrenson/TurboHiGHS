@@ -42,11 +42,15 @@
 
 #include <vector>
 
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsSeparator.h"
 
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 class HighsModkSeparator : public HighsSeparator {
+ private:
+  HighsRowTeam::Pace pace;
+
  public:
   void separateLpSolution(HighsLpRelaxation& lpRelaxation,
                           HighsLpAggregator& lpAggregator,

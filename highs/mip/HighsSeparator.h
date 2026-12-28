@@ -31,6 +31,7 @@ class HighsTransformedLp;
 class HighsCutPool;
 class HighsLpAggregator;
 class HighsMipSolver;
+class HighsRowTeam;
 
 /// Finds cuts: rows that hold for every solution better than the incumbent and
 /// that the LP solution violates. It adds them to the pool, which chooses those
@@ -45,6 +46,9 @@ class HighsSeparator {
   HighsInt numCutsFound;
   HighsInt numCalls;
   int clockIndex;
+
+ protected:
+  HighsRowTeam* rowTeam = nullptr;
 
  public:
   HighsSeparator(const HighsMipSolver& mipsolver, const std::string& name);
@@ -66,6 +70,10 @@ class HighsSeparator {
 
   void run(HighsLpRelaxation& lpRelaxation, HighsLpAggregator& lpAggregator,
            HighsTransformedLp& transLp, HighsCutPool& cutpool);
+
+  /// The threads without work that can take rows ahead of it. A separator may
+  /// leave them alone
+  void setRowTeam(HighsRowTeam* team) { rowTeam = team; }
 
   HighsInt getNumCutsFound() const { return numCutsFound; }
 

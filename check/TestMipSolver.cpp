@@ -19604,6 +19604,77 @@ TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-separation-team", "[highs_test_mip_solver]") {
+  // Threads without work look for cuts in rows ahead of the separators. When
+  // they come and go differs from run to run, and the search has to take the
+  // same path nevertheless. In a job shop with whole start times many cuts
+  // tighten bounds that the rows after them read, so those have to be worked
+  // out again
+  std::mt19937_64 random(3);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  const HighsInt num_job = 9;
+  double length[num_job][2];
+  double horizon = 0;
+  for (auto& job : length)
+    for (double& machine : job) horizon += machine = 1 + below(20);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("parallel", kHighsOnString);
+  h.setOptionValue("mip_max_nodes", 5);
+  // The end of the last job, and the start of each job on each machine
+  h.addVar(0, horizon);
+  h.changeColCost(0, 1);
+  auto start = [](HighsInt job, HighsInt machine) {
+    return 1 + 2 * job + machine;
+  };
+  for (HighsInt i = 0; i < 2 * num_job; i++) {
+    h.addVar(0, horizon);
+    h.changeColIntegrality(1 + i, HighsVarType::kInteger);
+  }
+  auto isAfter = [&](HighsInt later, HighsInt earlier, double least) {
+    const HighsInt index[] = {later, earlier};
+    const double value[] = {1, -1};
+    h.addRow(least, kHighsInf, 2, index, value);
+  };
+  for (HighsInt job = 0; job < num_job; job++) {
+    const HighsInt first = below(2);
+    isAfter(start(job, 1 - first), start(job, first), length[job][first]);
+    isAfter(0, start(job, 1 - first), length[job][1 - first]);
+  }
+  for (HighsInt machine = 0; machine < 2; machine++)
+    for (HighsInt i = 0; i < num_job; i++)
+      for (HighsInt j = 0; j < i; j++) {
+        // A binary says whether i or j goes first
+        const HighsInt binary = h.getNumCol();
+        h.addVar(0, 1);
+        h.changeColIntegrality(binary, HighsVarType::kInteger);
+        const HighsInt index[] = {start(j, machine), start(i, machine), binary};
+        const double j_after_i[] = {1, -1, -horizon};
+        const double i_after_j[] = {-1, 1, horizon};
+        h.addRow(length[i][machine] - horizon, kHighsInf, 3, index, j_after_i);
+        h.addRow(length[j][machine], kHighsInf, 3, index, i_after_j);
+      }
+  for (const HighsInt threads : {4, 8}) {
+    h.resetThreadScheduler(true);
+    h.setOptionValue("threads", threads);
+    h.clearSolver();
+    h.run();
+    const HighsInfo first = h.getInfo();
+    const std::vector<double> value = h.getSolution().col_value;
+    REQUIRE(first.simplex_iteration_count > 100);
+    for (HighsInt run = 0; run < 5; run++) {
+      h.clearSolver();
+      h.run();
+      const HighsInfo& info = h.getInfo();
+      REQUIRE(info.mip_node_count == first.mip_node_count);
+      REQUIRE(info.simplex_iteration_count == first.simplex_iteration_count);
+      REQUIRE(info.mip_dual_bound == first.mip_dual_bound);
+      REQUIRE(h.getSolution().col_value == value);
+    }
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-trivial-point-outside-implied-integer-bounds",
           "[highs_test_mip_solver]") {
   // min 20 a + 30 b + 40 c - 3 d - 4 e - 5 f

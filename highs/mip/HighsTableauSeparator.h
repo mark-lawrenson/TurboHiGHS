@@ -13,6 +13,7 @@
 #ifndef MIP_HIGHS_TABLEAU_SEPARATOR_H_
 #define MIP_HIGHS_TABLEAU_SEPARATOR_H_
 
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsSeparator.h"
 
 /// Helper class to compute single-row relaxations from the current LP
@@ -20,6 +21,7 @@
 class HighsTableauSeparator : public HighsSeparator {
  private:
   int64_t numTries;
+  HighsRowTeam::Pace pace;
 
  public:
   void separateLpSolution(HighsLpRelaxation& lpRelaxation,

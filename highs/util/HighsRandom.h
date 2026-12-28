@@ -139,6 +139,13 @@ class HighsRandom {
     state = advanced(state);
   }
 
+  /**
+   * @brief Whether both will return the same numbers from now on
+   */
+  bool operator==(const HighsRandom& other) const {
+    return state == other.state;
+  }
+
   static uint64_t advanced(uint64_t from) {
     from ^= from >> 12;
     from ^= from << 25;

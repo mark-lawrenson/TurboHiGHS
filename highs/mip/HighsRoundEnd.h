@@ -87,6 +87,17 @@ class HighsRoundEnd {
                               HighsWorkClock::readAlone());
   }
 
+  // Whether a thread can be without a worker now, as seen from any depth of the
+  // search of one
+  static bool hasFreeThread(HighsInt numThreads) {
+    const Participation* part = current();
+    if (!part || part->roundEnd_.numWorkers_ < numThreads) return true;
+    for (HighsInt i = 0; i < numThreads; ++i)
+      if (part->roundEnd_.slots_[i].finish.load(std::memory_order_relaxed) >= 0)
+        return true;
+    return false;
+  }
+
   // Publishes that the worker's clock has reached the given value, and how much
   // of that it had to do alone
   void publish(HighsInt worker, int64_t clock, int64_t alone) {
