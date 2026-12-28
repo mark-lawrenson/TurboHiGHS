@@ -387,19 +387,17 @@ HPresolve::Result HPresolve::fourierMotzkin(
     for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
       const auto& nz = *it;
       if (nz.index() == col) continue;
-      double val = scale * nz.value();
-      const bool exact = isShort(scale) && isShort(val) &&
+      const bool exact = isShort(scale) && isShort(scale * nz.value()) &&
                          isExactShort(nz.value(), Aerror[it.position()]);
-      double error =
-          std::abs(scale) * (Aerror[it.position()] +
-                             (exact ? 0.0 : std::abs(nz.value()) * scaleError));
+      const double error = errorOfScaled(getCoefficient(it.position()), scale,
+                                         exact ? 0.0 : scaleError);
+      const HighsCDouble val = unroundedMultiple(scale, nz.value(), error);
       if (newRowMark[nz.index()] == -1) {
         newRowMark[nz.index()] = static_cast<HighsInt>(newRowEntries.size());
         newRowEntries.push_back({nz.index(), val, error});
       } else {
         newRowEntry& entry = newRowEntries[newRowMark[nz.index()]];
-        entry.error =
-            errorOfSum(static_cast<double>(entry.val), entry.error, val, error);
+        entry.error = errorOfSum(entry.val, entry.error, val, error);
         entry.val += val;
       }
     }
@@ -822,7 +820,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
       for (const auto& e : nr.entries) {
         indices.push_back(e.col);
         values.push_back(static_cast<double>(e.val));
-        errors.push_back(e.error);
+        errors.push_back(errorOfStored(e.val, e.error));
       }
       rowLower.push_back(-kHighsInf);
       rowUpper.push_back(nr.upper);

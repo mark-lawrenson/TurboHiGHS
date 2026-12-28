@@ -4396,3 +4396,40 @@ TEST_CASE("mip-implied-integer-that-misses", "[highs_test_presolve]") {
                     " UP BND u1 1\n LO BND y -5\n UP BND y 9\nENDATA\n") <
           9.9915);
 }
+
+TEST_CASE("mip-coefficient-that-lost-digits", "[highs_test_presolve]") {
+  // Presolve replaces x by a multiple of y. The product of two coefficients is
+  // rounded, and the coefficient that y keeps misses its right value by a part
+  // that the integer y multiplies. Each model has a point that meets every row
+  // exactly, and presolve called it infeasible. Returns the optimum, or else
+  // infinity
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto optimum = [&](const std::string& text) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    const double value = h.getModelStatus() == HighsModelStatus::kOptimal
+                             ? h.getInfo().objective_function_value
+                             : kHighsInf;
+    h.resetThreadScheduler(true);
+    return value;
+  };
+  // 2^24 - 2^-32 is stored as 2^24, which has so few digits that it counted as
+  // exact. y = 1000 and x = 4095999.9847412109375
+  REQUIRE(
+      std::fabs(optimum("NAME a\nROWS\n N obj\n E r1\n E r2\nCOLUMNS\n x r1 1\n"
+                        " x r2 4096.0000152587890625\n M 'MARKER' 'INTORG'\n"
+                        " y obj 1\n y r1 -4095.9999847412109375\n"
+                        " y r2 -16777215.9999847412109375\n"
+                        " M 'MARKER' 'INTEND'\nRHS\n"
+                        " RHS r2 0.01525855623185634613037109375\nBOUNDS\n"
+                        " UP BND x 8191999.969482421875\n UP BND y 2000\n"
+                        "ENDATA\n") -
+                1000) < 1e-6);
+}

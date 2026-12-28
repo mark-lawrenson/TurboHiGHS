@@ -647,9 +647,27 @@ class HPresolve {
     return error <= 1.5 * kCoefficientError * std::abs(val) && isShort(val);
   }
 
+  // whether a product is stored without a rounding error. that it is an integer
+  // or short doesn't show that: 2^24 - 2^-32 is stored as 2^24
+  static bool isExactProduct(double val1, double val2) {
+    return static_cast<double>(static_cast<HighsCDouble>(val1) * val2 -
+                               val1 * val2) == 0.0;
+  }
+
+  // the error bound of a result once it is stored as a double. one that is
+  // rounded to an integer or a short value would count as exact with the error
+  // of a coefficient of the model
+  static double errorOfStored(const HighsCDouble& val, double error) {
+    const double stored = static_cast<double>(val);
+    return static_cast<double>(val - stored) != 0.0 &&
+                   (stored == std::floor(stored) || isShort(stored))
+               ? std::max(error, 2.0 * kCoefficientError * std::abs(stored))
+               : error;
+  }
+
   // error bound of scale times the coefficient at pos. a product of integers is
-  // exact, and so is a short one of short values. any other is rounded, also if
-  // it looks like an integer
+  // exact, and so is a short one of short values, see unroundedMultiple. any
+  // other is rounded, also if it looks like an integer
   double errorOfMultiple(HighsInt pos, double scale) const {
     const double error = std::abs(scale) * Aerror[pos];
     return (scale == std::floor(scale) &&
@@ -660,13 +678,30 @@ class HPresolve {
                : error + kCoefficientError * std::abs(scale * Avalue[pos]);
   }
 
+  // scale times a coefficient. the error bound is that of errorOfMultiple or
+  // errorOfProduct, which show whether both are exact. their product is then
+  // not rounded before it goes into a sum: if most of the sum cancels, what is
+  // left would miss its right value by the digits that rounding took away
+  static HighsCDouble unroundedMultiple(double scale, double val,
+                                        double error) {
+    const double product = scale * val;
+    return isExactInteger(product, error) || isExactShort(product, error)
+               ? static_cast<HighsCDouble>(scale) * val
+               : HighsCDouble(product);
+  }
+
   // error bound of the sum of two coefficients
-  static double errorOfSum(double val1, double error1, double val2,
-                           double error2) {
-    return (isExactInteger(val1, error1) && isExactInteger(val2, error2)) ||
-                   (isExactShort(val1, error1) && isExactShort(val2, error2))
-               ? kCoefficientError * std::abs(val1 + val2)
-               : error1 + error2;
+  static double errorOfSum(const HighsCDouble& val1, double error1,
+                           const HighsCDouble& val2, double error2) {
+    const double rounded1 = static_cast<double>(val1);
+    const double rounded2 = static_cast<double>(val2);
+    const double sum = static_cast<double>(val1 + val2);
+    const bool exact =
+        (isExactInteger(rounded1, error1) &&
+         isExactInteger(rounded2, error2)) ||
+        (isExactShort(rounded1, error1) && isExactShort(rounded2, error2));
+    return errorOfStored(val1 + val2, exact ? kCoefficientError * std::abs(sum)
+                                            : error1 + error2);
   }
 
   // adds a term with an error bound to the cost of a column. what may only be
@@ -693,6 +728,13 @@ class HPresolve {
     return {withoutStorageError(Avalue[pos]) * unit, Aerror[pos] * unit};
   }
 
+  // error bound of scale times coef, where scale has the relative error that
+  // substitutionError gives
+  static double errorOfScaled(const Coefficient& coef, double scale,
+                              double scaleError) {
+    return std::abs(scale) * (coef.second + std::abs(coef.first) * scaleError);
+  }
+
   // error bound of what the substitution of a column adds to a row: coef is the
   // coefficient of the column there, pivot that in the equation, and other that
   // of another column in the equation
@@ -710,7 +752,8 @@ class HPresolve {
   // has its old unit back. val has to be computed as the reduction does it: a
   // rounding error of a large coefficient that the reduction leaves, but this
   // test doesn't see, would stay in the row as a tiny coefficient
-  bool staysAccurate(HighsInt row, HighsInt col, double val, double error);
+  bool staysAccurate(HighsInt row, HighsInt col, HighsCDouble val,
+                     double error);
 
   // relative error of the factor in substcol = scale * staycol + offset. row is
   // the equation that it comes from, or -1 if the bounds of substcol are the
@@ -927,8 +970,8 @@ class HPresolve {
     addToMatrix(row, col, val, kCoefficientError * std::abs(val));
   }
 
-  void addToMatrix(const HighsInt row, const HighsInt col, const double val,
-                   const double error);
+  void addToMatrix(const HighsInt row, const HighsInt col,
+                   const HighsCDouble& val, const double error);
 
   // replaces the value of an existing nonzero. If the new value is known, use
   // this instead of adding the difference to the old value: the sum has the

@@ -30,10 +30,11 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     // the row gets its old unit back before the equation is added
     scale *= rowUnit[Arow[pos]];
     const Coefficient coef = getRestoredCoefficient(pos);
-    const double val = scale * Avalue[eqPos];
-    return isCancelled(coef.first + val, Arow[pos], Acol[eqPos],
-                       errorOfSum(coef.first, coef.second, val,
-                                  errorOfMultiple(eqPos, scale)));
+    const double error = errorOfMultiple(eqPos, scale);
+    const HighsCDouble val = unroundedMultiple(scale, Avalue[eqPos], error);
+    return isCancelled(static_cast<double>(coef.first + val), Arow[pos],
+                       Acol[eqPos],
+                       errorOfSum(coef.first, coef.second, val, error));
   };
 
   // whether the rounding error of a large side of the equation would be too
@@ -90,8 +91,10 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     return mipsolver != nullptr &&
            std::any_of(
                rowpositions.begin(), rowpositions.end(), [&](HighsInt eqPos) {
-                 return !staysAccurate(row, Acol[eqPos], scale * Avalue[eqPos],
-                                       errorOfMultiple(eqPos, scale));
+                 const double error = errorOfMultiple(eqPos, scale);
+                 return !staysAccurate(
+                     row, Acol[eqPos],
+                     unroundedMultiple(scale, Avalue[eqPos], error), error);
                });
   };
 
@@ -319,9 +322,11 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
       addToRowUpper(row, static_cast<HighsCDouble>(scale) * rhs);
       increaseRowMagnitude(row, scale * rowMagnitude[eqrow], rowRounded[eqrow]);
 
-      for (HighsInt pos : rowpositions)
-        addToMatrix(row, Acol[pos], scale * Avalue[pos],
-                    errorOfMultiple(pos, scale));
+      for (HighsInt pos : rowpositions) {
+        const double error = errorOfMultiple(pos, scale);
+        addToMatrix(row, Acol[pos],
+                    unroundedMultiple(scale, Avalue[pos], error), error);
+      }
 
       reinsertEquation(row);
     }

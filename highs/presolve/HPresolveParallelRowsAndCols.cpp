@@ -832,9 +832,11 @@ HPresolve::Result HPresolve::equalityRowAddition(
     if (pos != -1)
       unlink(pos);  // all common nonzeros are cancelled, as the rows are
                     // parallel
-    else            // might introduce a singleton
-      addToMatrix(removerow, Acol[rowiter], scale * Avalue[rowiter],
-                  errorOfMultiple(rowiter, scale));
+    else {          // might introduce a singleton
+      const double error = errorOfMultiple(rowiter, scale);
+      addToMatrix(removerow, Acol[rowiter],
+                  unroundedMultiple(scale, Avalue[rowiter], error), error);
+    }
   }
 
   addToRowLower(removerow,

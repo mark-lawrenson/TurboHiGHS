@@ -916,7 +916,7 @@ bool HPresolve::isAccurate(HighsInt col, double val, double error) const {
          0.1 * primal_feastol;
 }
 
-bool HPresolve::staysAccurate(HighsInt row, HighsInt col, double val,
+bool HPresolve::staysAccurate(HighsInt row, HighsInt col, HighsCDouble val,
                               double error) {
   const HighsInt pos = findNonzero(row, col);
   if (pos != -1) {
@@ -925,7 +925,8 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, double val,
     val += old.first;
   }
   // addToMatrix counts a term that it drops
-  return isCancelled(val, row, col, error) || isAccurate(col, val, error);
+  const double sum = static_cast<double>(val);
+  return isCancelled(sum, row, col, error) || isAccurate(col, sum, error);
 }
 
 double HPresolve::substitutionError(HighsInt substcol, HighsInt staycol,
@@ -936,10 +937,15 @@ double HPresolve::substitutionError(HighsInt substcol, HighsInt staycol,
   if (row != -1) {
     const HighsInt substpos = findNonzero(row, substcol);
     const HighsInt staypos = findNonzero(row, staycol);
-    if (integral && isExactInteger(Avalue[substpos], Aerror[substpos]) &&
+    const bool exact =
+        isExactProduct(scale, Avalue[substpos]) &&
+        std::abs(scale * Avalue[substpos]) == std::abs(Avalue[staypos]);
+    if (exact && integral &&
+        isExactInteger(Avalue[substpos], Aerror[substpos]) &&
         isExactInteger(Avalue[staypos], Aerror[staypos]))
       return 0.0;
-    if (isShort(scale) && isExactShort(Avalue[substpos], Aerror[substpos]) &&
+    if (exact && isShort(scale) &&
+        isExactShort(Avalue[substpos], Aerror[substpos]) &&
         isExactShort(Avalue[staypos], Aerror[staypos]))
       return 0.0;
     return kCoefficientError + relativeError(substpos) + relativeError(staypos);
@@ -961,9 +967,9 @@ bool HPresolve::substitutionIsAccurate(HighsInt substcol, HighsInt staycol,
   for (HighsInt pos = colhead[substcol]; pos != -1; pos = Anext[pos]) {
     if (Arow[pos] == row) continue;
     const Coefficient coef = getRestoredCoefficient(pos);
-    if (!staysAccurate(Arow[pos], staycol, scale * coef.first,
-                       std::abs(scale) *
-                           (coef.second + std::abs(coef.first) * scaleError)))
+    const double error = errorOfScaled(coef, scale, scaleError);
+    if (!staysAccurate(Arow[pos], staycol,
+                       unroundedMultiple(scale, coef.first, error), error))
       return false;
   }
   return true;
@@ -977,12 +983,15 @@ bool HPresolve::substitutionIsAccurate(HighsInt row, HighsInt col) {
     if (pos == pivot) continue;
     const Coefficient coef = getRestoredCoefficient(pos);
     const double scale = coef.first * rowscale;
-    for (HighsInt rowiter : rowpositions)
-      if (rowiter != pivot &&
-          !staysAccurate(Arow[pos], Acol[rowiter], scale * Avalue[rowiter],
-                         errorOfProduct(coef, getCoefficient(pivot),
-                                        getCoefficient(rowiter))))
+    for (HighsInt rowiter : rowpositions) {
+      if (rowiter == pivot) continue;
+      const double error =
+          errorOfProduct(coef, getCoefficient(pivot), getCoefficient(rowiter));
+      if (!staysAccurate(Arow[pos], Acol[rowiter],
+                         unroundedMultiple(scale, Avalue[rowiter], error),
+                         error))
         return false;
+    }
   }
   return true;
 }
@@ -1019,7 +1028,7 @@ void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error) {
   const double term = static_cast<double>(val);
   const bool exact =
       isExactInteger(cost, costError[col]) && isExactInteger(term, error);
-  error = errorOfSum(cost, costError[col], term, error);
+  error = errorOfSum(cost, costError[col], val, error);
   cost = static_cast<double>(cost + val);
   if (!exact) error += kCoefficientError * std::abs(cost);
   costError[col] = error;
@@ -1914,7 +1923,7 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
 }
 
 void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
-                            const double val, const double error) {
+                            const HighsCDouble& val, const double error) {
   HighsInt pos = findNonzero(row, col);
 
   markChangedRow(row);
@@ -1925,15 +1934,17 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
     // keeps it as before, unless it is zero. a stored coefficient is never
     // zero: zero marks a free position, and the sizes of rows and columns count
     // the others
-    if (val == 0.0 ||
-        (mipsolver != nullptr && isCancelled(val, row, col, error))) {
-      relaxRowForTerm(row, col, val, error);
+    const double value = static_cast<double>(val);
+    const double valueError = errorOfStored(val, error);
+    if (value == 0.0 ||
+        (mipsolver != nullptr && isCancelled(value, row, col, valueError))) {
+      relaxRowForTerm(row, col, value, valueError);
       return;
     }
     if (freeslots.empty()) {
       pos = static_cast<HighsInt>(Avalue.size());
-      Avalue.push_back(val);
-      Aerror.push_back(error);
+      Avalue.push_back(value);
+      Aerror.push_back(valueError);
       Arow.push_back(row);
       Acol.push_back(col);
       Anext.push_back(-1);
@@ -1943,18 +1954,18 @@ void HPresolve::addToMatrix(const HighsInt row, const HighsInt col,
     } else {
       pos = freeslots.back();
       freeslots.pop_back();
-      Avalue[pos] = val;
-      Aerror[pos] = error;
+      Avalue[pos] = value;
+      Aerror[pos] = valueError;
       Arow[pos] = row;
       Acol[pos] = col;
       Aprev[pos] = -1;
     }
 
     link(pos);
-    matrixNonZeroChanged(row, col, 0.0, val, false, false);
+    matrixNonZeroChanged(row, col, 0.0, value, false, false);
 
   } else {
-    const double sum = Avalue[pos] + val;
+    const double sum = static_cast<double>(Avalue[pos] + val);
     const double sumError = errorOfSum(Avalue[pos], Aerror[pos], val, error);
     if (isCancelled(sum, row, col, sumError))
       relaxRowForTerm(row, col, sum, sumError);
@@ -2904,8 +2915,10 @@ HPresolve::Result HPresolve::transformColumn(
   }
 
   model->offset_ += model->col_cost_[col] * constant;
-  const bool exactCost = scale == std::floor(scale) &&
-                         isExactInteger(model->col_cost_[col], costError[col]);
+  const bool exactCost =
+      scale == std::floor(scale) &&
+      isExactInteger(model->col_cost_[col], costError[col]) &&
+      isExactProduct(scale, model->col_cost_[col]);
   model->col_cost_[col] *= scale;
   costError[col] *= std::abs(scale);
   if (!exactCost)
@@ -6426,8 +6439,8 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     HighsInt colrow = Arow[coliter];
     restoreUnit(colrow);
     double colval = Avalue[coliter];
-    double error =
-        std::abs(scale) * (Aerror[coliter] + std::abs(colval) * scaleError);
+    const double error =
+        errorOfScaled(getCoefficient(coliter), scale, scaleError);
     // walk to the next position before doing any modifications, because
     // the current position will be deleted in the loop below
     assert(Acol[coliter] == substcol);
@@ -6442,7 +6455,8 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     addToRowUpper(colrow, -static_cast<HighsCDouble>(colval) * offset);
     increaseRowMagnitude(colrow, colval * offsetMagnitude, offsetRounded);
 
-    addToMatrix(colrow, staycol, scale * colval, error);
+    addToMatrix(colrow, staycol, unroundedMultiple(scale, colval, error),
+                error);
     // printf("after substitution: ");
     // debugPrintRow(colrow);
 
@@ -6455,10 +6469,10 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     model->offset_ += model->col_cost_[substcol] * offset;
     assert(std::isfinite(model->offset_));
 
-    addToCost(
-        staycol, scale * model->col_cost_[substcol],
-        std::abs(scale) * (costError[substcol] +
-                           std::abs(model->col_cost_[substcol]) * scaleError));
+    const double cost = model->col_cost_[substcol];
+    const double error =
+        errorOfScaled({cost, costError[substcol]}, scale, scaleError);
+    addToCost(staycol, unroundedMultiple(scale, cost, error), error);
     model->col_cost_[substcol] = 0.0;
   }
 

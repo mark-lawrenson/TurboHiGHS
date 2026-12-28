@@ -365,9 +365,10 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
     for (HighsInt rowiter : rowpositions) {
       assert(Arow[rowiter] == row);
 
-      if (Acol[rowiter] != col)
-        addToMatrix(colrow, Acol[rowiter], scale * Avalue[rowiter],
-                    errorOfProduct(coef, pivot, getCoefficient(rowiter)));
+      if (Acol[rowiter] == col) continue;
+      const double error = errorOfProduct(coef, pivot, getCoefficient(rowiter));
+      addToMatrix(colrow, Acol[rowiter],
+                  unroundedMultiple(scale, Avalue[rowiter], error), error);
     }
 
     // check if this is an equation row and it now has a different size
