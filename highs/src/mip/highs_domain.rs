@@ -3669,6 +3669,53 @@ mod pool_tests {
         domain.propagate(ctx);
         assert_eq!(data.get_domain().col_upper_, [4., 1.]);
     }
+
+    /// C++ test `mip-conflict-length-limit`
+    #[test]
+    fn mip_conflict_length_limit() {
+        // The limit on the pool counts conflicts. On models with many integer columns
+        // thousands of conflicts of thousands of bounds took gigabytes, so that a
+        // long one isn't kept. With x_1 + ... + x_n <= length - 1, the conflict of
+        // length columns that are fixed at 1 needs all of them
+        let n = 5000;
+        for length in [900, 1500] {
+            let mut highs = Highs::new();
+            let mut callback = HighsCallback::new(&mut highs);
+            let mut lp = HighsLp::default();
+            lp.num_col_ = n;
+            lp.num_row_ = 1;
+            lp.col_cost_ = vec![0.; n as usize];
+            lp.col_lower_ = vec![0.; n as usize];
+            lp.col_upper_ = vec![1.; n as usize];
+            lp.integrality_ = vec![HighsVarType::kInteger; n as usize];
+            lp.row_lower_ = vec![-kHighsInf];
+            lp.row_upper_ = vec![(length - 1) as f64];
+            lp.a_matrix_.start_ = (0..=n).collect();
+            lp.a_matrix_.index_ = vec![0; n as usize];
+            lp.a_matrix_.value_ = vec![1.; n as usize];
+            lp.set_matrix_dimensions();
+            let solution = HighsSolution::default();
+            let solver = HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &solution, false, 0);
+            let mut data = HighsMipSolverData::new(&solver);
+            data.progress.feastol = 1e-6;
+            data.setup_propagation_rows(&lp);
+            data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+            data.nodequeue.set_num_col(n);
+            data.integral_cols = (0..n).collect();
+
+            let mut localdom = HighsDomain::clone_boxed(data.get_domain(), data.locked_pools());
+            for col in 0..length {
+                localdom.change_bound_col(data.propagation(), HighsBoundType::kLower, col, 1., Reason::unspecified());
+            }
+            localdom.propagate(data.propagation());
+            assert!(localdom.infeasible());
+            let mut conflictpool = HighsConflictPool::new(5, 100);
+            let mut globaldom = HighsDomain::clone_boxed(data.get_domain(), data.locked_pools());
+            let mut pseudocost = HighsPseudocost::with_num_col(n, 8);
+            localdom.conflict_analysis(data.search_inputs().conflict_inputs(), &mut conflictpool, &mut globaldom, &mut pseudocost);
+            assert_eq!(conflictpool.get_num_conflicts(), if length == 900 { 1 } else { 0 });
+        }
+    }
 }
 
 impl<'a> ConflictSet<'a> {

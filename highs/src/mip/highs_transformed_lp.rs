@@ -1695,3 +1695,215 @@ fn path_term(input: RowInput<'_>, bounds: Bounds<'_>, col: HighsInt) -> PathTerm
     term.radius = radius + kHighsTiny * 100. * range.size;
     term
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_const::{HighsVarType, MatrixFormat};
+    use crate::lp_data::h_struct::{HighsProfiling, HighsSolution};
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::lp_data::highs_lp::HighsLp;
+    use crate::lp_data::highs_status::HighsStatus;
+    use crate::mip::highs_lp_relaxation::{LpDomain, Status};
+    use crate::mip::highs_mip_solver::HighsMipSolver;
+    use crate::mip::highs_mip_solver_data::{search_inputs, search_plan, HighsMipSolverData};
+    use crate::mip::highs_mip_worker::MipView;
+
+    /// The model with its LP relaxation solved, as the C++ tests set it up
+    fn solved_relaxation(highs: &mut Highs, lp: &HighsLp, integral_cols: Vec<HighsInt>) -> (HighsMipSolver, Box<HighsMipSolverData>) {
+        crate::parallel::highs_parallel::initialize_scheduler(1);
+        let mut callback = HighsCallback::new(&mut *highs);
+        let mut solver = HighsMipSolver::new(&mut callback, highs.get_options(), lp, &HighsSolution::default(), false, 0);
+        solver.set_profiling(HighsProfiling::default().for_worker(false));
+        let mut data = HighsMipSolverData::new(&solver);
+        data.progress.feastol = 1e-6;
+        data.progress.epsilon = 1e-9;
+        data.rowintegral = vec![0; lp.num_row_ as usize];
+        data.setup_propagation_rows(lp);
+        data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+        data.integral_cols = integral_cols;
+        data.uplocks = vec![1; lp.num_col_ as usize];
+        data.downlocks = vec![1; lp.num_col_ as usize];
+        {
+            let inputs = search_inputs!(data, false);
+            let view = MipView::Serial(&solver, &inputs);
+            data.lps[0].load_model(view, &data.domains[0]).unwrap();
+            let result = data.lps[0].resolve_lp(view, &mut data.cutpools[0], LpDomain::Root(&mut data.domains[0]), kHighsInf);
+            assert_eq!(result.finish(&mut data.domains[0], None), Status::kOptimal);
+        }
+        (solver, data)
+    }
+
+    /// C++ test `mip-transformed-lp-tightened-bound`
+    #[test]
+    fn mip_transformed_lp_tightened_bound() {
+        // The transformed LP measures the distances of the LP solution to the bounds
+        // of a column. Cleaning up the variable bounds may tighten those bounds, here
+        // from an infinite lower bound of a free integer column to a finite one
+        // objective: min x
+        // columns: x (free integer), y (binary)
+        // row: x >= -5
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 2;
+        lp.num_row_ = 1;
+        lp.col_cost_ = vec![1., 0.];
+        lp.col_lower_ = vec![-kHighsInf, 0.];
+        lp.col_upper_ = vec![kHighsInf, 1.];
+        lp.row_lower_ = vec![-5.];
+        lp.row_upper_ = vec![kHighsInf];
+        lp.a_matrix_.start_ = vec![0, 1, 1];
+        lp.a_matrix_.index_ = vec![0];
+        lp.a_matrix_.value_ = vec![1.];
+        lp.integrality_ = vec![HighsVarType::kInteger; 2];
+        lp.set_matrix_dimensions();
+        let mut highs = Highs::new();
+        let (solver, mut data) = solved_relaxation(&mut highs, &lp, vec![0, 1]);
+        assert_eq!(data.lps[0].get_solution().col_value[0], -5.0);
+
+        // x >= 100 y - 150 implies x >= -150
+        data.implications.add_vlb(&data.domains[0], 0, 1, 100.0, -150.0, -1);
+        assert_eq!(data.domains[0].col_lower_[0], -kHighsInf);
+        let plan = search_plan!(data);
+        let view = CutView::Serial(&solver, &plan, &data.progress, 0);
+        let mut trans_lp = HighsTransformedLp::new(
+            view, &data.nodequeue, &data.cutpools[0], &data.lps[0],
+            &mut SeparationInput::Serial(&mut data.implications), &mut data.domains[0], None, &data.cliquetable,
+        );
+        assert_eq!(data.domains[0].col_lower_[0], -150.0);
+        assert_eq!(trans_lp.bound_distance(0), 145.0);
+
+        // With x = x' - 150 and x' >= 0, the row -x <= 5 is -x' <= -145
+        let mut vals = vec![-1.0];
+        let mut inds = vec![0];
+        let (mut upper, mut solval) = (Vec::new(), Vec::new());
+        let mut rhs = 5.0;
+        let mut integers_positive = false;
+        assert!(trans_lp.transform(
+            view, &data.cutpools[0], &data.lps[0], &data.domains[0], &mut vals, &mut upper, &mut solval,
+            &mut inds, &mut rhs, &mut integers_positive, false, false,
+        ));
+        assert_eq!(vals, [-1.0]);
+        assert_eq!(solval, [145.0]);
+        assert_eq!(rhs, -145.0);
+    }
+
+    /// `std::mt19937_64`
+    struct Mt19937_64([u64; 312], usize);
+
+    impl Mt19937_64 {
+        fn new(seed: u64) -> Self {
+            let mut x = [seed; 312];
+            for i in 1..312 {
+                x[i] = 6364136223846793005u64.wrapping_mul(x[i - 1] ^ (x[i - 1] >> 62)).wrapping_add(i as u64);
+            }
+            Self(x, 312)
+        }
+
+        fn next(&mut self) -> u64 {
+            if self.1 == 312 {
+                for k in 0..312 {
+                    let y = (self.0[k] & 0xffffffff80000000) | (self.0[(k + 1) % 312] & 0x7fffffff);
+                    self.0[k] = self.0[(k + 156) % 312] ^ (y >> 1) ^ if y & 1 != 0 { 0xb5026f5aa96619e9 } else { 0 };
+                }
+                self.1 = 0;
+            }
+            let mut z = self.0[self.1];
+            self.1 += 1;
+            z ^= (z >> 29) & 0x5555555555555555;
+            z ^= (z << 17) & 0x71d67fffeda60000;
+            z ^= (z << 37) & 0xfff7eee000000000;
+            z ^ (z >> 43)
+        }
+    }
+
+    /// C++ test `mip-transformed-lp-too-long`
+    #[test]
+    fn mip_transformed_lp_too_long() {
+        // Cut generation gives a base row up if more than a number of its terms can't
+        // be dropped: integers that are not at the bound they are shifted to.
+        // is_surely_too_long() may only say so if it holds for the transformed row,
+        // however many terms can be dropped in their place
+        let num_col: HighsInt = 80;
+        let num_row: HighsInt = 12;
+        let mut random = Mt19937_64::new(1);
+        let mut below = |n: HighsInt| (random.next() % n as u64) as HighsInt;
+        let mut lp = HighsLp::default();
+        lp.num_col_ = num_col;
+        lp.num_row_ = num_row;
+        lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+        lp.a_matrix_.start_ = vec![0];
+        for col in 0..num_col {
+            lp.col_cost_.push((below(41) - 20) as f64);
+            lp.col_lower_.push(0.);
+            lp.col_upper_.push(if col % 4 != 0 { 1. } else { 7. });
+            lp.integrality_.push(if col % 8 == 5 { HighsVarType::kContinuous } else { HighsVarType::kInteger });
+        }
+        for _ in 0..num_row {
+            let mut col = below(5);
+            while col < num_col {
+                lp.a_matrix_.index_.push(col);
+                lp.a_matrix_.value_.push((1 + below(9)) as f64);
+                col += 1 + below(5);
+            }
+            let end = lp.a_matrix_.index_.len() as HighsInt;
+            lp.a_matrix_.start_.push(end);
+            lp.row_lower_.push(-kHighsInf);
+            lp.row_upper_.push(40. + below(20) as f64 + 0.5);
+        }
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", false);
+        assert!(highs.pass_model(lp) == HighsStatus::kOk);
+        let mut lp = highs.get_lp().clone();
+        lp.ensure_colwise();
+        let integral_cols = (0..num_col).filter(|&col| lp.integrality_[col as usize] == HighsVarType::kInteger).collect();
+        let (solver, mut data) = solved_relaxation(&mut highs, &lp, integral_cols);
+        let plan = search_plan!(data);
+        let view = CutView::Serial(&solver, &plan, &data.progress, 0);
+        let mut trans_lp = HighsTransformedLp::new(
+            view, &data.nodequeue, &data.cutpools[0], &data.lps[0],
+            &mut SeparationInput::Serial(&mut data.implications), &mut data.domains[0], None, &data.cliquetable,
+        );
+        let (pool, relaxation, domain) = (&data.cutpools[0], &data.lps[0], &data.domains[0]);
+
+        let mut num_long = 0;
+        let mut num_sure = 0;
+        for _ in 0..2000 {
+            let mut inds: Vec<HighsInt> = Vec::new();
+            let mut vals: Vec<f64> = Vec::new();
+            let mut col = below(3);
+            while col < num_col + num_row {
+                inds.push(col);
+                let size = (1 + below(9)) as f64;
+                let sign = if below(2) != 0 { 1.0 } else { -1.0 };
+                vals.push(size * sign * if below(20) != 0 { 1.0 } else { 1e-6 });
+                col += 1 + below(3);
+            }
+            let max_terms = below(30);
+            let sure = trans_lp.is_surely_too_long(view, pool, relaxation, domain, &inds, &vals, max_terms);
+
+            let (mut upper, mut solval) = (Vec::new(), Vec::new());
+            let mut rhs = 1.0;
+            let mut integers_positive = true;
+            let mut num_kept = 0;
+            if trans_lp.transform(
+                view, pool, relaxation, domain, &mut vals, &mut upper, &mut solval, &mut inds, &mut rhs,
+                &mut integers_positive, false, false,
+            ) {
+                for i in 0..inds.len() {
+                    let slack = if vals[i] > 0. { solval[i] } else { upper[i] - solval[i] };
+                    if !relaxation.is_col_integral(view, pool, inds[i]) || vals[i].abs() < 1e-3 {
+                        num_kept -= 1;
+                    } else if slack > 1e-6 {
+                        num_kept += 1;
+                    }
+                }
+            }
+            assert!(!sure || num_kept > max_terms);
+            num_sure += sure as HighsInt;
+            num_long += (num_kept > max_terms) as HighsInt;
+        }
+        assert!(num_sure > 200, "{num_sure}");
+        assert!(num_sure <= num_long);
+    }
+}

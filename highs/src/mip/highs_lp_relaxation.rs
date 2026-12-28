@@ -211,7 +211,7 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
     let mut candidates = Vec::new();
     let worker_lp = HighsLpRelaxation::new(solver.options());
     global.find_candidates(&[3., 3.], &domain, 1e-6, &worker_lp, &mut candidates);
-    local.separate(&[3., 3.], &domain, &mut cuts, 1e-6, Some(&global), candidates);
+    local.separate(&[3., 3.], &domain, &mut cuts, 1e-6, Some(&global), &mut candidates);
     // the global cut is violated by 2 and comes before the local one, by 1
     assert_eq!(cuts.cutindices, [0, 0]);
     assert_eq!(cuts.cutpools, [0, 2]);

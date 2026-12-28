@@ -523,7 +523,7 @@ impl HighsCutPool {
     /// Ages the pool, adds its violated cuts to the candidates and chooses the
     /// cuts for the LP among all of them. `candidates` holds those that
     /// [`Self::find_candidates`] found in the pool `global`, which the workers
-    /// share, and is `Vec::new()` with one worker.
+    /// share, and is empty with one worker. The candidates chosen from are left in it.
     pub fn separate(
         &mut self,
         sol: &[f64],
@@ -531,7 +531,7 @@ impl HighsCutPool {
         cutset: &mut HighsCutSet,
         feastol: f64,
         global: Option<&HighsCutPool>,
-        mut candidates: Vec<HighsCutCandidate>,
+        candidates: &mut Vec<HighsCutCandidate>,
     ) {
         self.apply_age_resets();
         let nrows = self.matrix_.get_num_rows();
@@ -609,9 +609,9 @@ impl HighsCutPool {
     }
 
     /// The choice among the candidates at the end of `separate`.
-    fn select_cuts(&mut self, mut candidates: Vec<HighsCutCandidate>, num_col: HighsInt, cutset: &mut HighsCutSet, global: Option<&HighsCutPool>) {
+    fn select_cuts(&mut self, candidates: &mut Vec<HighsCutCandidate>, num_col: HighsInt, cutset: &mut HighsCutSet, global: Option<&HighsCutPool>) {
         let n = candidates.len() as u64;
-        pdqsort_by(&mut candidates, |a, b| {
+        pdqsort_by(candidates, |a, b| {
             if a.score > b.score {
                 return true;
             }
@@ -655,7 +655,7 @@ impl HighsCutPool {
         let mut chosen: Option<ChosenCuts> = None;
         let mut num_compared: i64 = 0;
 
-        for c in &candidates {
+        for c in candidates.iter() {
             let pool = self.pool_at(c.pool, global);
             let num_chosen = cutset.cutindices.len();
             if chosen.is_none() && num_compared > 4 * (num_col as i64 + selectednnz as i64) {
@@ -1197,4 +1197,81 @@ fn sparse_dot(ind1: &[HighsInt], val1: &[f64], ind2: &[HighsInt], val2: &[f64]) 
         }
     }
     dotprod
+}
+
+/// C++ test `mip-cut-selection-by-column`
+#[test]
+fn mip_cut_selection_by_column() {
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_const::HighsVarType;
+    use crate::lp_data::h_struct::HighsSolution;
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::mip::highs_mip_solver::HighsMipSolver;
+    use crate::util::highs_random::HighsRandom;
+
+    // A cut is not chosen if it is nearly parallel to one chosen before it. If
+    // there are many, separate() meets only those that share a column with the
+    // candidate, and it has to choose as a comparison with all of them does
+    const kNumCol: HighsInt = 200;
+    let n = kNumCol as usize;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = kNumCol;
+    lp.col_cost_ = vec![0.; n];
+    lp.col_lower_ = vec![0.; n];
+    lp.col_upper_ = vec![1.; n];
+    lp.integrality_ = vec![HighsVarType::kInteger; n];
+    lp.a_matrix_.start_ = vec![0; n + 1];
+    lp.set_matrix_dimensions();
+    let mut highs = Highs::new();
+    let mut callback = HighsCallback::new(&mut highs);
+    let solver = HighsMipSolver::new(&mut callback, highs.get_options(), &lp, &HighsSolution::default(), false, 0);
+    let domain = HighsDomain::new(&solver);
+    let debug = HighsDebugSol::new();
+    let mut shared = HighsCutPool::new(kNumCol, 10, 10000, 0);
+    let mut own = HighsCutPool::new(kNumCol, 10, 10000, 1);
+
+    // Cuts of 2 to 8 entries in the shared pool and in one of a worker, all of
+    // them violated at the point
+    let point = vec![0.5; n];
+    let mut random = HighsRandom::new(1);
+    for k in 0..2000 {
+        let first = random.integer_sup(kNumCol);
+        let step = 1 + random.integer_sup(24);
+        let len = 2 + random.integer_sup(7);
+        let mut index: Vec<HighsInt> = Vec::new();
+        let mut value: Vec<f64> = Vec::new();
+        let mut side = -random.real(0.5, 5.);
+        for i in 0..len {
+            index.push((first + i * step) % kNumCol);
+            let size = random.real(1., 9.);
+            value.push(size * if random.bit() { 1. } else { -1. });
+            side += value[i as usize] * point[index[i as usize] as usize];
+        }
+        if k % 2 == 0 {
+            shared.insert_cut(&lp, &debug, None, &mut index, &mut value, side, false, false, false);
+        } else {
+            own.insert_cut(&lp, &debug, Some(&shared), &mut index, &mut value, side, false, false, false);
+        }
+    }
+
+    let mut cutset = HighsCutSet::default();
+    let mut candidates = Vec::new();
+    let worker_lp = HighsLpRelaxation::new(solver.options());
+    shared.find_candidates(&point, &domain, 1e-6, &worker_lp, &mut candidates);
+    own.separate(&point, &domain, &mut cutset, 1e-6, Some(&shared), &mut candidates);
+
+    let mut pools: Vec<HighsInt> = Vec::new();
+    let mut cuts: Vec<HighsInt> = Vec::new();
+    for c in &candidates {
+        let pool = own.pool_at(c.pool, Some(&shared));
+        let parallel = pools.iter().zip(&cuts)
+            .any(|(&p, &cut)| own.pool_at(p, Some(&shared)).get_parallelism_pool(cut, c.cut, pool) > 0.1);
+        if !parallel {
+            pools.push(c.pool);
+            cuts.push(c.cut);
+        }
+    }
+    assert!(cuts.len() > 50);
+    assert_eq!(cutset.cutpools, pools);
+    assert_eq!(cutset.cutindices, cuts);
 }

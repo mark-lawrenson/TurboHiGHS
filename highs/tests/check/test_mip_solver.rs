@@ -20,8 +20,11 @@ use highs::mip::highs_domain::Reason;
 use highs::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use highs::mip::highs_mip_solver::HighsMipSolver;
 use highs::mip::highs_mip_solver_data::HighsMipSolverData;
+use highs::mip::highs_dynamic_row_matrix::HighsDynamicRowMatrix;
 use highs::mip::highs_node_queue::HighsNodeQueue;
+use highs::mip::highs_pseudocost::HighsPseudocost;
 use highs::util::highs_int::HighsInt;
+use highs::util::highs_random::HighsRandom;
 
 const DEV_RUN: bool = false;
 const DOUBLE_EQUAL_TOLERANCE: f64 = 1e-5;
@@ -3551,4 +3554,95 @@ fn strengthen_coefs_fractional_bound() {
     assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
     assert!((h.get_info().objective_function_value - 239.25).abs() < 1e-6);
     Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn pseudocost_flush_conflict_weight() {
+    // the conflict scores of a worker decay with each conflict it analyses, and
+    // flushing the worker has to decay the global scores alike: with one worker
+    // both must then agree
+    let mut global = HighsPseudocost::with_num_col(2, 8);
+    global.increase_conflict_weight();
+    global.increase_conflict_score_up(0);
+    global.remove_changed();
+    let mut worker = HighsPseudocost::with_num_col(2, 8);
+
+    // 400 conflicts take the weight past the value at which it is rescaled
+    for num_conflicts in [1, 50, 400] {
+        global.sync_pseudo_cost(&mut worker);
+        for _ in 0..num_conflicts {
+            worker.increase_conflict_weight();
+            worker.increase_conflict_score_down(1);
+        }
+        let score_up = worker.get_conflict_score_up(0);
+        let score_down = worker.get_conflict_score_down(1);
+        global.flush_pseudo_cost(&mut worker);
+        assert!((global.get_conflict_score_up(0) - score_up).abs() <= 1e-9 * score_up);
+        assert!((global.get_conflict_score_down(1) - score_down).abs() <= 1e-9 * score_down);
+    }
+}
+
+#[test]
+fn dynamic_row_matrix_columns() {
+    // Rows are added, unlinked from the columns and removed at random. Each
+    // column has to give the entries of its linked rows, the latest row first
+    const NUM_COL: HighsInt = 6;
+    struct Row {
+        index: HighsInt,
+        values: Vec<f64>,
+        linked: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new(); // in the order in which they were added
+    let mut matrix = HighsDynamicRowMatrix::new(NUM_COL);
+    let mut random = HighsRandom::new(1);
+    for step in 0..2000 {
+        // many rows at first, then few
+        let add = random.integer_sup(1000) < if step < 1000 { 700 } else { 450 };
+        if add || rows.is_empty() {
+            let mut row = Row { index: 0, values: vec![0.; NUM_COL as usize], linked: random.integer_sup(8) != 0 };
+            let mut index = Vec::new();
+            let mut value = Vec::new();
+            for col in 0..NUM_COL {
+                if random.integer_sup(3) == 0 {
+                    continue;
+                }
+                let val = if random.integer_sup(2) != 0 { step + 1 } else { -step - 1 } as f64;
+                row.values[col as usize] = val;
+                index.push(col);
+                value.push(val);
+            }
+            row.index = matrix.add_row(&index, &value, index.len() as HighsInt, row.linked);
+            rows.push(row);
+        } else {
+            let k = random.integer_sup(rows.len() as HighsInt) as usize;
+            if random.integer_sup(2) != 0 {
+                matrix.unlink_columns(rows[k].index);
+                rows[k].linked = false;
+            } else {
+                matrix.remove_row(rows[k].index);
+                rows.remove(k);
+            }
+        }
+        for col in 0..NUM_COL {
+            let entries = |positive: bool| -> Vec<(HighsInt, f64)> {
+                rows.iter().rev()
+                    .map(|row| (row.index, row.values[col as usize], row.linked))
+                    .filter(|&(_, val, linked)| linked && val != 0. && (val > 0.) == positive)
+                    .map(|(index, val, _)| (index, val))
+                    .collect()
+            };
+            let mut visited = Vec::new();
+            matrix.for_each_column_entry::<true, _>(col, |row, val| {
+                visited.push((row, val));
+                true
+            });
+            assert_eq!(visited, entries(true));
+            visited.clear();
+            matrix.for_each_column_entry::<false, _>(col, |row, val| {
+                visited.push((row, val));
+                true
+            });
+            assert_eq!(visited, entries(false));
+        }
+    }
 }

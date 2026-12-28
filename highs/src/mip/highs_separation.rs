@@ -513,7 +513,7 @@ impl<'a> SeparationRound<'a> {
         if let Some(pool) = self.global_pool {
             pool.find_candidates(sol, propdomain, feastol, lp, &mut candidates);
         }
-        self.cutpool.separate(sol, propdomain, &mut state.cutset, feastol, self.global_pool, candidates);
+        self.cutpool.separate(sol, propdomain, &mut state.cutset, feastol, self.global_pool, &mut candidates);
 
         if state.cutset.num_cuts() > 0 {
             ncuts += state.cutset.num_cuts();
