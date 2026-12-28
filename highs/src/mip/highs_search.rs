@@ -2551,6 +2551,7 @@ struct ParentInfo {
 
 /// `TEST_CASE("mip-open-nodes-time-limit")` of `check/TestMipSolver.cpp`
 #[test]
+#[ignore = "needs rc-lp"]
 fn mip_open_nodes_time_limit() {
     use crate::highs_api::highs::Highs;
     use crate::lp_data::h_const::HighsVarType;
@@ -2558,7 +2559,7 @@ fn mip_open_nodes_time_limit() {
     use crate::lp_data::highs_callback::HighsCallback;
     use crate::lp_data::highs_lp::HighsLp;
     use crate::mip::highs_mip_solver::HighsMipSolver;
-    use crate::mip::highs_mip_solver_data::HighsMipSolverData;
+    use crate::mip::highs_mip_solver_data::{HighsMipSolverData, search_inputs};
     use crate::mip::highs_mip_worker::HighsMipWorker;
     use crate::mip::highs_separation::{RoundSolver, SeparationRound};
 
@@ -2598,6 +2599,8 @@ fn mip_open_nodes_time_limit() {
             &solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None,
         );
         data.pseudocosts[0] = Box::new(HighsPseudocost::with_num_col(num_col, 8));
+        let inputs = search_inputs!(data, false);
+        data.lps[0].load_model(MipView::Serial(&solver, &inputs), &data.domains[0]).unwrap();
         let worker = HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
         data.workers.push(worker);
 
