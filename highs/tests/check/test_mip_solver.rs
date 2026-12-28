@@ -16,7 +16,7 @@ use highs::lp_data::highs_status::HighsStatus;
 use highs::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use highs::mip::highs_conflict_pool::HighsConflictPool;
 use highs::mip::highs_cut_pool::HighsCutPool;
-use highs::mip::highs_domain::Reason;
+use highs::mip::highs_domain::{HighsDomain, Reason};
 use highs::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use highs::mip::highs_mip_solver::HighsMipSolver;
 use highs::mip::highs_mip_solver_data::HighsMipSolverData;
@@ -2305,6 +2305,262 @@ fn mip_equality_clique_fixing() {
 #[test]
 fn mip_equality_clique_fixing_to_zero() {
     equality_clique_fixing(0);
+}
+
+/// A point that satisfies all rows and cuts: a conflict says that its bound
+/// changes cannot all hold, so it must not hold at the point.
+fn assert_conflicts_exclude(pool: &HighsConflictPool, point: &[f64]) {
+    assert!(pool.get_num_conflicts() > 0);
+    let entries = pool.get_conflict_entry_vector();
+    for (start, end) in pool.get_conflict_ranges() {
+        if start < 0 {
+            continue;
+        }
+        let all_hold = entries[start as usize..end as usize].iter().all(|change| {
+            let value = point[change.column as usize];
+            if change.boundtype == HighsBoundType::kLower { value >= change.boundval } else { value <= change.boundval }
+        });
+        assert!(!all_hold);
+    }
+}
+
+#[test]
+fn mip_conflict_reason_in_reused_cut_slot() {
+    use HighsBoundType::kLower;
+    // A bound change names the cut that it comes from by the slot of the cut in
+    // its pool. The cut can age out while the bound change still stands, and the
+    // next cut takes the slot. Conflict analysis then explained x >= 1 with the
+    // new cut x + z <= 1, and learned that z = 1 implies x = 1. The point
+    // (0, 0, 1) satisfies both cuts
+    let (x, y, z) = (0, 1, 2);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![0.; 3];
+    lp.col_lower_ = vec![0.; 3];
+    lp.col_upper_ = vec![1.; 3];
+    lp.integrality_ = vec![HighsVarType::kInteger; 3];
+    // a redundant row
+    lp.row_lower_ = vec![-INF];
+    lp.row_upper_ = vec![3.];
+    lp.a_matrix_.start_ = vec![0, 1, 2, 3];
+    lp.a_matrix_.index_ = vec![0; 3];
+    lp.a_matrix_.value_ = vec![1.; 3];
+    lp.set_matrix_dimensions();
+
+    with_mip_solver(lp, |solver| {
+        solver.setup_domain_propagation();
+        solver.mipdata_mut().nodequeue.set_num_col(3);
+        let data = solver.mipdata();
+        let mut cutpool = HighsCutPool::new(3, 5, 100, 0);
+        let mut conflictpool = HighsConflictPool::new(5, 100);
+        let mut pseudocost = HighsPseudocost::with_num_col(3, 8);
+        let mut globaldom = HighsDomain::clone_boxed(&data.domains[0], None);
+        globaldom.add_cutpool(&mut cutpool);
+        globaldom.add_conflict_pool(&mut conflictpool);
+        let slot = cutpool.add_cut(solver, &mut [x, y], &mut [-1., 1.], 0., false, true, false);
+
+        // the cut y <= x gives x >= 1
+        let mut localdom = HighsDomain::clone_boxed(&globaldom, None);
+        for col in [z, y] {
+            localdom.change_bound_col(data.propagation(), kLower, col, 1., Reason::branching());
+            localdom.propagate(data.propagation());
+        }
+        assert!(!localdom.infeasible());
+        assert_eq!(localdom.col_lower_[x as usize], 1.);
+
+        while cutpool.get_num_cuts() > 0 {
+            cutpool.perform_aging();
+        }
+        assert_eq!(cutpool.add_cut(solver, &mut [x, z], &mut [1., 1.], 1., false, true, false), slot);
+        localdom.propagate(data.propagation());
+        assert!(localdom.infeasible());
+
+        localdom.conflict_analysis(data.conflict_inputs(), &mut conflictpool, &mut globaldom, &mut pseudocost);
+        assert_conflicts_exclude(&conflictpool, &[0., 0., 1.]);
+        Highs::reset_thread_scheduler(true);
+    });
+}
+
+#[test]
+fn mip_conflict_infinite_term_in_reused_cut_slot() {
+    use HighsBoundType::{kLower, kUpper};
+    // As above, but the next cut is z <= x + w, which bounds x on the same side.
+    // Nothing bounded w when the cut y <= x gave x >= 1. The slack for rounding
+    // errors was then infinite, and conflict analysis explained x >= 1 without
+    // any reason. It learned that u = 1 is impossible, but the point
+    // (0, 0, 1, 0, 0) satisfies x + u <= 1 and both cuts
+    let (x, y, u, z, w) = (0, 1, 2, 3, 4);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![0.; 5];
+    lp.col_lower_ = vec![0.; 5];
+    lp.col_upper_ = vec![1., 1., 1., 1., INF];
+    lp.integrality_ = vec![HighsVarType::kInteger; 5];
+    lp.integrality_[w as usize] = HighsVarType::kContinuous;
+    // x + u <= 1
+    lp.row_lower_ = vec![-INF];
+    lp.row_upper_ = vec![1.];
+    lp.a_matrix_.start_ = vec![0, 1, 1, 2, 2, 2];
+    lp.a_matrix_.index_ = vec![0; 2];
+    lp.a_matrix_.value_ = vec![1.; 2];
+    lp.set_matrix_dimensions();
+
+    for x_type in [HighsVarType::kInteger, HighsVarType::kContinuous] {
+        lp.integrality_[x as usize] = x_type;
+        with_mip_solver(lp.clone(), |solver| {
+            solver.mipdata_mut().progress.epsilon = 1e-9;
+            solver.setup_domain_propagation();
+            solver.mipdata_mut().nodequeue.set_num_col(5);
+            let data = solver.mipdata();
+            let mut cutpool = HighsCutPool::new(5, 5, 100, 0);
+            let mut conflictpool = HighsConflictPool::new(5, 100);
+            let mut pseudocost = HighsPseudocost::with_num_col(5, 8);
+            let mut globaldom = HighsDomain::clone_boxed(&data.domains[0], None);
+            globaldom.add_cutpool(&mut cutpool);
+            globaldom.add_conflict_pool(&mut conflictpool);
+            let slot = cutpool.add_cut(solver, &mut [x, y], &mut [-1., 1.], 0., false, true, false);
+
+            let mut localdom = HighsDomain::clone_boxed(&globaldom, None);
+            localdom.change_bound_col(data.propagation(), kLower, y, 1., Reason::branching());
+            localdom.propagate(data.propagation());
+            assert!(!localdom.infeasible());
+            assert_eq!(localdom.col_lower_[x as usize], 1.);
+            assert_eq!(localdom.col_upper_[u as usize], 0.);
+
+            while cutpool.get_num_cuts() > 0 {
+                cutpool.perform_aging();
+            }
+            globaldom.change_bound_col(data.propagation(), kUpper, w, 5., Reason::branching());
+            assert_eq!(cutpool.add_cut(solver, &mut [x, z, w], &mut [-1., 1., -1.], 0., false, true, false), slot);
+            localdom.change_bound_col(data.propagation(), kLower, u, 1., Reason::branching());
+            assert!(localdom.infeasible());
+
+            localdom.conflict_analysis(data.conflict_inputs(), &mut conflictpool, &mut globaldom, &mut pseudocost);
+            assert_conflicts_exclude(&conflictpool, &[0., 0., 1., 0., 0.]);
+            Highs::reset_thread_scheduler(true);
+        });
+    }
+}
+
+#[test]
+fn variable_bound_of_integer_column() {
+    // Cut generation replaces an integer column x by its distance to a variable
+    // bound c + a y and takes that distance for an integer. Bounds such as
+    // x >= 1.5 y were stored as they are, and a cut could then remove the
+    // optimum. Both values of the bound have to be integers.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![1.; 3];
+    lp.col_lower_ = vec![0.; 3];
+    lp.col_upper_ = vec![9., 1., 9.];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.row_lower_ = vec![1.];
+    lp.row_upper_ = vec![INF];
+    lp.a_matrix_.start_ = vec![0, 1, 2, 3];
+    lp.a_matrix_.index_ = vec![0; 3];
+    lp.a_matrix_.value_ = vec![1.; 3];
+    lp.set_matrix_dimensions();
+
+    // adds one bound of column col on binary column 1 and checks what is stored
+    let check = |upper: bool, col: HighsInt, coef: f64, constant: f64, expected: (f64, f64, HighsInt)| {
+        with_mip_solver(lp.clone(), |solver| {
+            solver.setup_domain_propagation();
+            let data = solver.mipdata_mut();
+            let (domain, implications) = (&data.domains[0], &mut data.implications);
+            if upper {
+                implications.add_vub(domain, col, 1, coef, constant, 0);
+            } else {
+                implications.add_vlb(domain, col, 1, coef, constant, 0);
+            }
+            let mut stored = Vec::new();
+            let bounds = if upper { implications.get_vubs(col) } else { implications.get_vlbs(col) };
+            bounds.for_each(|&bin_col, bound| {
+                assert_eq!(bin_col, 1);
+                stored.push((bound.coef, bound.constant, bound.origin));
+            });
+            assert_eq!(stored, [expected], "upper {upper} col {col} coef {coef} constant {constant}");
+        });
+    };
+
+    // an integer constant with a fractional coefficient
+    check(false, 0, 1.5, 0., (2., 0., 0));
+    check(false, 0, -1.5, 4., (-1., 4., 0));
+    check(true, 0, 1.5, 4., (1., 4., 0));
+    check(true, 0, -1.5, 4., (-2., 4., 0));
+    // both fractional: x <= 4 at y = 0 and x <= 2 at y = 1
+    check(true, 0, -1.7, 4.5, (-2., 4., 0));
+    check(false, 0, 1.7, 1.5, (2., 2., 0));
+    // no finite bound at y = 1
+    check(true, 0, INF, 2.5, (INF, 2., 0));
+    // rounding errors do not move the bound by a unit. The row does not belong to
+    // a bound that allows more than the row
+    check(true, 0, -2., 5. - 1e-15, (-2., 5., 0));
+    check(true, 0, -2., 5. - 5e-7, (-2., 5., -1));
+    check(false, 0, 2., 5e-7, (2., 0., -1));
+    // the bound of a continuous column stays
+    check(true, 2, -1.7, 4.5, (-1.7, 4.5, 0));
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn long_implication_chain() {
+    use HighsBoundType::kUpper;
+    // Fixing a binary column applies its implications, which fix further ones.
+    // Each step used to be a call inside the one before, so that a long chain
+    // overflowed the stack. A step fixes the next column of the chain and two
+    // more that hang off it, so that several columns wait at the depth limit.
+    let length = 200000;
+    let ncols = 3 * length;
+    let n = ncols as usize;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = ncols;
+    lp.num_row_ = 0;
+    lp.col_cost_ = vec![0.; n];
+    lp.col_lower_ = vec![0.; n];
+    lp.col_upper_ = vec![1.; n];
+    lp.integrality_ = vec![HighsVarType::kInteger; n];
+    lp.a_matrix_.start_ = vec![0; n + 1];
+    lp.set_matrix_dimensions();
+
+    with_mip_solver(lp, |solver| {
+        solver.setup_domain_propagation();
+        let data = solver.mipdata_mut();
+        // column "from" at 0 forces column "to" to 0
+        let mut add_implication = |from: HighsInt, to: HighsInt| {
+            data.cliquetable.do_add_clique(&[CliqueVar::new(from, 0), CliqueVar::new(to, 1)], false, kHighsIInf);
+        };
+        for i in 0..length {
+            add_implication(3 * i, 3 * i + 1);
+            if i + 1 != length {
+                add_implication(3 * i, 3 * i + 3);
+            }
+            add_implication(3 * i + 1, 3 * i + 2);
+        }
+
+        let upper_limit = data.progress.upper_limit;
+        let mut domain = HighsDomain::clone_boxed(&data.domains[0], None);
+        domain.change_bound_col(data.propagation(), kUpper, 0, 0., Reason::branching());
+        assert!(!domain.infeasible());
+        assert!(domain.col_upper_.iter().all(|&upper| upper == 0.));
+
+        // Two columns at the end can't both be 0. The conflict is found, and nothing
+        // of it is left after backtracking.
+        data.cliquetable.do_add_clique(&[CliqueVar::new(ncols - 1, 0), CliqueVar::new(ncols - 4, 0)], false, kHighsIInf);
+        domain.backtrack(upper_limit);
+        assert_eq!(domain.col_upper_[n - 1], 1.);
+        domain.change_bound_col(data.propagation(), kUpper, 0, 0., Reason::branching());
+        assert!(domain.infeasible());
+        domain.backtrack(upper_limit);
+        assert!(!domain.infeasible());
+        domain.change_bound_col(data.propagation(), kUpper, 1, 0., Reason::branching());
+        assert!(!domain.infeasible());
+        assert_eq!(domain.col_upper_[2], 0.);
+        assert_eq!(domain.col_upper_[3], 1.);
+        Highs::reset_thread_scheduler(true);
+    });
 }
 
 #[test]
