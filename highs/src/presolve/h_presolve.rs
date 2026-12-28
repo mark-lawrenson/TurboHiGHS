@@ -1,12 +1,18 @@
-//! Port of `highs/presolve/HPresolve.cpp`, `highs/presolve/HPresolve.h`.
+//! Port of `highs/presolve/HPresolve.cpp`, `highs/presolve/HPresolve.h`: the
+//! data, its setup and shrinking, the matrix storage, and the bounds that are
+//! implied for columns and row duals. The rest of the two files is in
+//! `h_presolve_errors.rs` (rounding errors), `h_presolve_scaling.rs`,
+//! `h_presolve_rows.rs`, `h_presolve_integer_rows.rs`, `h_presolve_cols.rs`,
+//! `h_presolve_dominated_cols.rs` (`computeColBounds`, `detectDominatedCol`)
+//! and `h_presolve_run.rs` (the drivers).
 use super::h_presolve_analysis::HPresolveAnalysis;
 use super::h_presolve_clique_table::HPresolveCliqueTable;
-use super::h_presolve_initial_sweep::HPresolveInitialSweep;
-use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult};
+use super::h_presolve_errors::{error_of_sum, std_max, std_min, stored_bound_error, TermErrors, K_COEFFICIENT_ERROR};
+use crate::io::highs_io::{highs_log_user, HighsLogOptions};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_lp::HighsLp;
+use crate::lp_data::highs_model_utils::util_presolve_rule_type_to_string;
 use crate::lp_data::highs_options::{may_require_basis_postsolve, may_require_dual_postsolve, use_pdlp, HighsOptions};
-use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
 use crate::mip::highs_mip_solver::{HighsMipSolver, PresolveMip};
 use crate::presolve::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::util::highs_c_double::HighsCDouble;
@@ -18,6 +24,7 @@ use crate::util::highs_matrix_slice::{
 };
 use crate::util::highs_splay::{highs_splay, highs_splay_link, highs_splay_unlink};
 use crate::util::highs_timer::HighsTimer;
+use crate::util::highs_utils::fractionality;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Result {
@@ -52,8 +59,13 @@ pub(super) struct PresolveOptions {
     pub presolve_pivot_threshold: f64,
     pub presolve_substitution_maxfillin: HighsInt,
     pub presolve_fm_obj_reformulation: bool,
-    presolve_off: bool,
-    presolve_rule_test: HighsInt,
+    pub infinite_cost: f64,
+    pub infinite_bound: f64,
+    pub large_matrix_value: f64,
+    pub output_flag: bool,
+    pub timeless_log: bool,
+    pub presolve_off: bool,
+    pub presolve_rule_test: HighsInt,
     mip_pool_age_limit: HighsInt,
     mip_pool_soft_limit: HighsInt,
 }
@@ -99,7 +111,8 @@ pub(super) struct LiftingOpportunities {
 pub struct HPresolve<'a> {
     pub(super) input: Input<'a>,
     pub(super) options: PresolveOptions,
-    timer: Option<HighsTimer>,
+    pub(super) log_options: HighsLogOptions,
+    pub(super) timer: Option<HighsTimer>,
     pub presolve_clique_table: HPresolveCliqueTable,
     pub analysis_: HPresolveAnalysis,
     pub primal_feastol: f64,
@@ -114,8 +127,8 @@ pub struct HPresolve<'a> {
     pub num_probes: Vec<u16>,
     pub num_deleted_rows: HighsInt,
     pub num_deleted_cols: HighsInt,
-    old_num_col: HighsInt,
-    old_num_row: HighsInt,
+    pub(super) old_num_col: HighsInt,
+    pub(super) old_num_row: HighsInt,
     pub row_deleted: Vec<bool>,
     pub col_deleted: Vec<bool>,
     pub changed_row_flag: Vec<bool>,
@@ -183,7 +196,7 @@ pub struct HPresolve<'a> {
     /// number of singleton columns in a row
     pub(super) rowsize_singleton: Vec<HighsInt>,
     pub colsize: Vec<HighsInt>,
-    num_check_limits_: usize,
+    pub(super) num_check_limits_: usize,
     /// whether to check that the aggregator does not lose the symmetry of the
     /// model, the work spent on that so far, and whether it did
     pub(super) check_aggregator_symmetry: bool,
@@ -209,6 +222,8 @@ pub struct HPresolve<'a> {
     /// iterates a `std::unordered_map`; this iterates rows in index order.
     pub(super) lifting_opportunities: std::sync::Arc<std::sync::Mutex<LiftingOpportunities>>,
     pub presolve_status_: HighsPresolveStatus,
+    /// `silentLog()`: a restart presolves without log
+    pub(super) silent: bool,
 }
 
 impl<'a> HPresolve<'a> {
@@ -233,6 +248,11 @@ impl<'a> HPresolve<'a> {
             presolve_pivot_threshold: options.presolve_pivot_threshold,
             presolve_substitution_maxfillin: options.presolve_substitution_maxfillin,
             presolve_fm_obj_reformulation: options.presolve_fm_obj_reformulation,
+            infinite_cost: options.infinite_cost,
+            infinite_bound: options.infinite_bound,
+            large_matrix_value: options.large_matrix_value,
+            output_flag: options.output_flag,
+            timeless_log: options.timeless_log,
             presolve_off: options.presolve == kHighsOffString,
             presolve_rule_test: options.presolve_rule_test,
             mip_pool_age_limit: options.mip_pool_age_limit,
@@ -240,7 +260,8 @@ impl<'a> HPresolve<'a> {
         };
         // Clock zero runs uninterrupted during presolve. Its copy reads the
         // same monotonic clock from the same start time.
-        self.timer = timer.filter(|_| options.time_limit < kHighsInf).cloned();
+        self.timer = timer.cloned();
+        self.log_options.clone_from(&options.log_options);
         self.choose_rules(options, mip);
         self.analysis_.setup(model, options);
         self.analysis_.presolve_timer_start(0);
@@ -262,6 +283,7 @@ impl<'a> HPresolve<'a> {
         self.probing_num_del_col = 0;
         self.num_probes = vec![0; mip.solver.num_col() as usize];
         mip.prepare_presolve();
+        self.silent = mip.mipdata().num_restarts > 0;
         self.configure(
             mip.solver.model(),
             mip.solver.options(),
@@ -269,6 +291,11 @@ impl<'a> HPresolve<'a> {
             Some(&mip.solver.timer_),
             true,
         );
+        let data = mip.mipdata();
+        if data.aggregator_loses_symmetry {
+            self.allow_rule_[kPresolveRuleAggregator as usize] = false;
+        }
+        self.check_aggregator_symmetry = data.detect_symmetries && !mip.solver.submip && data.num_restarts == 0;
         self.input = Input::Mip(mip);
     }
     pub fn model(&self) -> &HighsLp {
@@ -324,9 +351,38 @@ impl<'a> HPresolve<'a> {
                 rules[rule as usize] = false;
             }
         }
-        for i in kPresolveRuleMin..kPresolveRuleCount {
-            if options.presolve_rule_off & (1 << i) != 0 {
-                rules[i as usize] = false;
+        if options.presolve_rule_off != 0 {
+            let log = |message: &str| {
+                if !self.silent {
+                    highs_log_user(&self.log_options, HighsLogType::kInfo, message);
+                }
+            };
+            log("Presolve rules switched off:\n");
+            // the most fundamental rules can only be switched off in initial sweep
+            let mut off_in_initial_sweep = false;
+            for rule in kPresolveRuleMin..kPresolveRuleCount {
+                if options.presolve_rule_off & (1 << rule) == 0 {
+                    continue;
+                }
+                let in_initial_sweep = [
+                    kPresolveRuleEmptyRow,
+                    kPresolveRuleSingletonRow,
+                    kPresolveRuleRedundantRow,
+                    kPresolveRuleEmptyCol,
+                    kPresolveRuleFixedCol,
+                ]
+                .contains(&rule);
+                off_in_initial_sweep |= in_initial_sweep;
+                rules[rule as usize] = false;
+                log(&format!(
+                    " {} Rule {rule:2} (set bit {rule:2} = {:7}): {}\n",
+                    if in_initial_sweep { "*" } else { " " },
+                    1 << rule,
+                    util_presolve_rule_type_to_string(rule)
+                ));
+            }
+            if off_in_initial_sweep {
+                log(" * Only in initial sweep\n");
             }
         }
         self.may_require_dual_postsolve_ = !mip && may_require_dual_postsolve(options);
@@ -774,7 +830,8 @@ impl<'a> HPresolve<'a> {
         true
     }
     pub fn shrink_problem(&mut self, stack: &mut HighsPostsolveStack) {
-        if self.col_deleted.is_empty() && self.row_deleted.is_empty() {
+        // hasPresolveDataStructures
+        if self.col_deleted.is_empty() {
             return;
         }
         let mip = self.input.is_mip();
@@ -954,32 +1011,37 @@ impl<'a> HPresolve<'a> {
             self.a_row[p] = rows[self.a_row[p] as usize];
         }
         if self.input.is_mip() {
-            use crate::mip::{
-                highs_conflict_pool::HighsConflictPool, highs_cut_pool::HighsCutPool, highs_domain::HighsDomain,
-                highs_objective_function::HighsObjectiveFunction,
-            };
-            let mip = self.input.solver_mut();
-            let options = self.options;
-            mip.mipdata_mut().row_matrix_set = false;
-            mip.mipdata_mut().progress.objective_function = HighsObjectiveFunction::new(mip.solver);
-            mip.mipdata_mut().domains[0] = HighsDomain::new(mip.solver);
-            let data = mip.mipdata_mut();
-            data.cliquetable
-                .rebuild(n as HighsInt, stack, &data.domains[0], &cols, &rows);
-            self.presolve_clique_table.rebuild(&data.cliquetable);
-            data.implications.rebuild(&data.domains[0], stack, &cols, &rows);
-            *data.cutpools[0] = HighsCutPool::new(
-                n as HighsInt,
-                options.mip_pool_age_limit,
-                options.mip_pool_soft_limit,
-                0,
-            );
-            *data.conflictpools[0] =
-                HighsConflictPool::new(5 * options.mip_pool_age_limit, options.mip_pool_soft_limit);
-            data.debug_solution.shrink(&cols);
+            self.rebuild_mip_data(stack, &cols, &rows);
+            self.input.solver_mut().mipdata_mut().debug_solution.shrink(&cols);
         }
         self.input.model_mut().set_matrix_dimensions();
         self.analysis_.reset_num_deleted();
+    }
+
+    /// `rebuildMipData`: set up the data of the MIP solver for the model again,
+    /// after its rows and columns have been renumbered
+    pub(super) fn rebuild_mip_data(
+        &mut self,
+        stack: &HighsPostsolveStack,
+        new_col_index: &[HighsInt],
+        new_row_index: &[HighsInt],
+    ) {
+        use crate::mip::{
+            highs_conflict_pool::HighsConflictPool, highs_cut_pool::HighsCutPool, highs_domain::HighsDomain,
+            highs_objective_function::HighsObjectiveFunction,
+        };
+        let num_col = self.model().num_col_;
+        let options = self.options;
+        let mip = self.input.solver_mut();
+        mip.mipdata_mut().row_matrix_set = false;
+        mip.mipdata_mut().progress.objective_function = HighsObjectiveFunction::new(mip.solver);
+        mip.mipdata_mut().domains[0] = HighsDomain::new(mip.solver);
+        let data = mip.mipdata_mut();
+        data.cliquetable.rebuild(num_col, stack, &data.domains[0], new_col_index, new_row_index);
+        self.presolve_clique_table.rebuild(&data.cliquetable);
+        data.implications.rebuild(&data.domains[0], stack, new_col_index, new_row_index);
+        *data.cutpools[0] = HighsCutPool::new(num_col, options.mip_pool_age_limit, options.mip_pool_soft_limit, 0);
+        *data.conflictpools[0] = HighsConflictPool::new(5 * options.mip_pool_age_limit, options.mip_pool_soft_limit);
     }
 
     pub(super) fn to_csc(&mut self) {
@@ -994,6 +1056,7 @@ impl<'a> HPresolve<'a> {
         }
         a.value_.resize(nnz as usize, 0.0);
         a.index_.resize(nnz as usize, 0);
+        let mut error = vec![0.0; nnz as usize];
         for p in 0..self.a_value.len() {
             if self.a_value[p] == 0.0 {
                 continue;
@@ -1003,7 +1066,9 @@ impl<'a> HPresolve<'a> {
             self.colsize[c] -= 1;
             a.index_[i] = self.a_row[p];
             a.value_[i] = self.a_value[p];
+            error[i] = self.a_error[p];
         }
+        self.a_error = error;
     }
 
     pub(super) fn column_cursor(&self, c: usize) -> ListCursor {
@@ -1039,19 +1104,25 @@ impl<'a> HPresolve<'a> {
         }
         positions
     }
-    /// `reinsertEquation(row)`: `old_size` is the size the row was stored
-    /// with in the equation set.
-    pub(super) fn reinsert_equation(&mut self, r: usize, old_size: HighsInt) {
-        if old_size != self.rowsize[r] && self.equations.remove(&(old_size, r)) {
-            self.equations.insert((self.rowsize[r], r));
+    /// `reinsertEquation(row)`
+    pub(super) fn reinsert_equation(&mut self, r: usize) {
+        // check if this is an equation row and it now has a different size
+        if self.equation_size[r] != -1 && self.equation_size[r] != self.rowsize[r] {
+            self.erase_equation(r);
+            self.insert_equation(r);
         }
     }
+    /// `markRowDeleted`
     pub(super) fn mark_row_deleted(&mut self, r: usize) {
-        self.equations.remove(&(self.rowsize[r], r));
-        self.reset_single_equation_checked(r);
+        // remove the row from the set of equations. its sides may be undefined,
+        // as a term beyond the largest double leaves them, and then they aren't
+        // equal
+        self.erase_equation(r);
+        // prevents row from being added to change vector
         self.changed_row_flag[r] = true;
         self.row_deleted[r] = true;
         self.num_deleted_rows += 1;
+        self.single_equation_checked[r] = false;
     }
     pub(super) fn remove_row(&mut self, r: usize) {
         self.mark_row_deleted(r);
@@ -1073,16 +1144,23 @@ impl<'a> HPresolve<'a> {
         }
     }
 
+    /// How far an implied bound may miss the bound of a column that it implies:
+    /// only rounding errors. once the bound is dropped, the column can violate it
+    /// by the difference, and a row with a large coefficient multiplies that
+    fn implied_bound_tolerance(&self, bound: f64) -> f64 {
+        std_min(self.primal_feastol, kHighsTiny * std_max(1.0, bound.abs()))
+    }
+
     /// `isLowerImplied(col, implLower)`.
     pub(super) fn is_lower_implied_by(&self, col: HighsInt, impl_lower: f64) -> bool {
         let lower = self.model().col_lower_[col as usize];
-        lower == -kHighsInf || impl_lower >= lower - self.primal_feastol
+        lower == -kHighsInf || impl_lower >= lower - self.implied_bound_tolerance(lower)
     }
 
     /// `isUpperImplied(col, implUpper)`.
     pub(super) fn is_upper_implied_by(&self, col: HighsInt, impl_upper: f64) -> bool {
         let upper = self.model().col_upper_[col as usize];
-        upper == kHighsInf || impl_upper <= upper + self.primal_feastol
+        upper == kHighsInf || impl_upper <= upper + self.implied_bound_tolerance(upper)
     }
 
     /// `isLowerStrictlyImplied(col, tolerance)`.
@@ -1101,10 +1179,14 @@ impl<'a> HPresolve<'a> {
 
     /// `isStrictlyImpliedForDual(col, isLowerBound)`.
     fn is_strictly_implied_for_dual(&self, col: HighsInt, is_lower_bound: bool) -> bool {
-        let implied_margin = if self.colsize[col as usize] != 1 {
+        let c = col as usize;
+        // for singleton columns, a bound that is implied up to rounding errors
+        // suffices
+        let implied_margin = if self.colsize[c] != 1 {
             self.primal_feastol
         } else {
-            -self.primal_feastol
+            let lp = self.model();
+            -self.implied_bound_tolerance(if is_lower_bound { lp.col_lower_[c] } else { lp.col_upper_[c] })
         };
         if is_lower_bound {
             self.is_lower_strictly_implied(col, implied_margin)
@@ -1136,7 +1218,7 @@ impl<'a> HPresolve<'a> {
 
     /// `isDualImpliedLeq(row, implUpper)`.
     fn is_dual_implied_leq_by(&self, row: HighsInt, impl_upper: f64) -> bool {
-        self.model().row_upper_[row as usize] != kHighsInf && impl_upper <= self.options.dual_feasibility_tolerance
+        self.model().row_upper_[row as usize] != kHighsInf && impl_upper <= self.row_dual_sign_tolerance()
     }
 
     /// `isDualImpliedGeq(row)`.
@@ -1146,7 +1228,7 @@ impl<'a> HPresolve<'a> {
 
     /// `isDualImpliedGeq(row, implLower)`.
     fn is_dual_implied_geq_by(&self, row: HighsInt, impl_lower: f64) -> bool {
-        self.model().row_lower_[row as usize] != -kHighsInf && impl_lower >= -self.options.dual_feasibility_tolerance
+        self.model().row_lower_[row as usize] != -kHighsInf && impl_lower >= -self.row_dual_sign_tolerance()
     }
 
     /// `dualImpliedFreeGetRhsAndRowType(row, rhs, rowType,
@@ -1213,6 +1295,37 @@ impl<'a> HPresolve<'a> {
             return;
         }
         let threshold = 1000. * self.options.dual_feasibility_tolerance;
+
+        // checks whether the column gives the row dual an upper (direction = 1)
+        // or lower (direction = -1) bound by relaxing a finite bound that is
+        // implied
+        let is_relaxed = |h: &Self, col: HighsInt, val: f64, direction: f64| {
+            let lp = h.model();
+            if direction * val > 0. {
+                lp.col_upper_[col as usize] != kHighsInf
+            } else {
+                lp.col_lower_[col as usize] != -kHighsInf
+            }
+        };
+        // two bounds on the row dual that cross prove that the problem has no
+        // optimal solution, and must be kept for that. the exception is when both
+        // come from relaxing a finite column bound: if the opposite bound makes
+        // the row an implied equation, the bound of this column may be implied
+        // only by that equation. relaxing it as well would then make the problem
+        // unbounded, i.e. the two bounds on the row dual do not hold together
+        let both_relaxed = |h: &Self, opposite_source: HighsInt, direction: f64| {
+            if opposite_source == -1 || !is_relaxed(h, col, val, direction) {
+                return false;
+            }
+            // do not use find_nonzero, since it would splay the row
+            for nz in h.get_column_vector(opposite_source as usize) {
+                if nz.index() == row {
+                    return is_relaxed(h, opposite_source, nz.value(), -direction);
+                }
+            }
+            false
+        };
+        let r = row as usize;
         let check_implied_bound =
             |h: &mut Self, dual_row_bnd: f64, residual_act: f64, direction: f64| {
                 if direction * residual_act <= -kHighsInf {
@@ -1224,10 +1337,16 @@ impl<'a> HPresolve<'a> {
                 }
                 if direction * val > 0. {
                     // only tighten bound if it is tighter by a wide enough margin
-                    if implied_bound < h.impl_row_dual_upper[row as usize] - threshold {
+                    if implied_bound < h.impl_row_dual_upper[r] - threshold
+                        && (implied_bound >= h.impl_row_dual_lower[r]
+                            || !both_relaxed(h, h.row_dual_lower_source[r], 1.))
+                    {
                         h.change_impl_row_dual_upper(row, implied_bound, col);
                     }
-                } else if implied_bound > h.impl_row_dual_lower[row as usize] + threshold {
+                } else if implied_bound > h.impl_row_dual_lower[r] + threshold
+                    && (implied_bound <= h.impl_row_dual_upper[r]
+                        || !both_relaxed(h, h.row_dual_upper_source[r], -1.))
+                {
                     h.change_impl_row_dual_lower(row, implied_bound, col);
                 }
             };
@@ -1268,48 +1387,143 @@ impl<'a> HPresolve<'a> {
         (ok, my_row_lower, my_row_upper)
     }
 
-    /// `updateColImpliedBounds(row, col, val)`.
-    fn update_col_implied_bounds_nz(&mut self, stack: &HighsPostsolveStack, row: HighsInt, col: HighsInt, val: f64) -> Result {
+    /// `updateColImpliedBounds(row, col, val, errors)`: errors are those of the
+    /// row, or not known yet.
+    fn update_col_implied_bounds_nz(
+        &mut self,
+        stack: &HighsPostsolveStack,
+        row: HighsInt,
+        col: HighsInt,
+        val: f64,
+        errors: &mut TermErrors,
+    ) -> Result {
+        let (r, c) = (row as usize, col as usize);
+        let mip = self.input.is_mip();
+        // in a MIP, a row says nothing about an integer column if no value of the
+        // column changes the activity by more than the tolerance. take the range
+        // of a fixed column as 1: with a larger coefficient, its bounds can show
+        // that the row misses its side by the tolerance
+        let lp = self.model();
+        let is_continuous = lp.integrality_[c] == HighsVarType::kContinuous;
+        if mip
+            && !is_continuous
+            && val.abs() * std_max(1.0, lp.col_upper_[c] - lp.col_lower_[c]) <= self.primal_feastol
+        {
+            return Result::kOk;
+        }
         let (ok, row_lower, row_upper) = self.check_update_col_implied_bounds(row);
         if !ok {
             return Result::kOk;
         }
-        let threshold = 1000. * self.primal_feastol;
-        let c = col as usize;
-        let check_implied_bound = |h: &mut Self, row_bnd: f64, residual_act: f64, direction: f64| -> Result {
+        let feastol = self.primal_feastol;
+        let threshold = 1000. * feastol;
+        // do not use the implied bound if this a not a model row, since the row
+        // can be removed and should not be used, e.g., to identify a column as
+        // implied free
+        let use_impl_bound = !mip || !stack.is_cut_row(row);
+        let mut check_implied_bound = |h: &mut Self, row_bnd: f64, residual_act: f64, direction: f64| -> Result {
             if direction * residual_act <= -kHighsInf {
                 return Result::kOk;
             }
-            let implied_bound = ((HighsCDouble::from(row_bnd) - residual_act) / val).to_f64();
-            if implied_bound.abs() * kHighsTiny > h.primal_feastol {
+            let exact_bound = ((HighsCDouble::from(row_bnd) - residual_act) / val).to_f64();
+            if exact_bound.abs() * kHighsTiny > feastol {
                 return Result::kOk;
             }
-            // do not use the implied bound if this a not a model row
-            let use_impl_bound = !h.input.is_mip() || !stack.is_cut_row(row);
-            let mip = h.input.is_mip();
-            let integral = h.model().integrality_[c] != HighsVarType::kContinuous;
-            if direction * val > 0. {
-                let col_upper = h.model().col_upper_[c];
-                let update_col_bound = mip
-                    && ((integral && implied_bound < col_upper - h.primal_feastol)
-                        || (!use_impl_bound && implied_bound < col_upper - threshold));
-                if use_impl_bound && implied_bound < h.impl_col_upper[c] - threshold {
-                    h.change_impl_col_upper(col, implied_bound, row);
-                }
-                if update_col_bound {
-                    checked!(h.change_col_upper(c, implied_bound));
-                }
+            let is_upper = direction * val > 0.;
+            let tighter = if is_upper {
+                exact_bound < h.impl_col_upper[c] - threshold
             } else {
-                let col_lower = h.model().col_lower_[c];
-                let update_col_bound = mip
-                    && ((integral && implied_bound > col_lower + h.primal_feastol)
-                        || (!use_impl_bound && implied_bound > col_lower + threshold));
-                if use_impl_bound && implied_bound > h.impl_col_lower[c] + threshold {
+                exact_bound > h.impl_col_lower[c] + threshold
+            };
+            // the implied bound with room for an error of the row
+            let compute_bound = |h: &Self, mut error: f64, error_of_bounds: bool| {
+                // a small coefficient magnifies the rounding errors of the row
+                // side and the activity. they must not move the bound of an
+                // integer column past an integer, or that of any column past a
+                // feasible value
+                error /= val.abs();
+                let mut bound = exact_bound;
+                // the implied bound of a continuous column can be used in rows
+                // that magnify an error of any size. sides that presolve has
+                // changed without a rounding, or not at all, are exact but for
+                // the rounding of their decimals, so there only a large
+                // coefficient in the column counts. skip the search for it if the
+                // bound is of no use
+                if error > feastol
+                    || (mip
+                        && is_continuous
+                        && (h.row_rounded[r]
+                            || error_of_bounds
+                            || (tighter && error * h.get_max_abs_col_val(c) > feastol)))
+                {
+                    bound += if is_upper { error } else { -error };
+                }
+                // do not keep a bound of an integer column that misses an integer
+                // by less than the tolerance: another row may multiply what is
+                // missing by a large coefficient
+                if mip && !is_continuous {
+                    bound = if is_upper {
+                        std_max(bound, (bound + feastol).floor())
+                    } else {
+                        std_min(bound, (bound - feastol).ceil())
+                    };
+                }
+                bound
+            };
+            // only tighten bound if it is tighter by a wide enough margin
+            let update_impl_bound = |h: &Self, bound: f64| {
+                use_impl_bound
+                    && if is_upper {
+                        bound < h.impl_col_upper[c] - threshold
+                    } else {
+                        bound > h.impl_col_lower[c] + threshold
+                    }
+            };
+            // when solving a MIP, keep (1) tighter bounds on integer variables or
+            // (2) implied bound (as column bound)
+            let update_col_bound = |h: &Self, bound: f64| {
+                let lp = h.model();
+                let is_tighter = |margin: f64| {
+                    if is_upper { bound < lp.col_upper_[c] - margin } else { bound > lp.col_lower_[c] + margin }
+                };
+                mip && ((!is_continuous && is_tighter(feastol)) || (!use_impl_bound && is_tighter(threshold)))
+            };
+
+            let error = kHighsTiny
+                * std_max(std_max(std_max(1.0, row_bnd.abs()), residual_act.abs()), h.row_magnitude[r]);
+            let mut implied_bound = compute_bound(h, error, false);
+            if !update_impl_bound(h, implied_bound) && !update_col_bound(h, implied_bound) {
+                return Result::kOk;
+            }
+
+            // most bounds are not tighter, so look at the terms of the row only
+            // now
+            if errors.coefficients < 0.0 {
+                *errors = h.term_errors(r);
+            }
+            let row_term_error = errors.without(col);
+            let error_of_bounds = errors.bounds_without(col) > 0.0;
+            if row_term_error > error || error_of_bounds {
+                implied_bound = compute_bound(
+                    h,
+                    std_max(error, row_term_error),
+                    error_of_bounds || h.row_magnitude[r] != 0.0,
+                );
+            }
+            // the bound has no room for an error that is small
+            let bound_error =
+                if implied_bound == exact_bound { std_max(error, row_term_error) / val.abs() } else { 0.0 };
+
+            let new_col_bound = update_col_bound(h, implied_bound);
+            if update_impl_bound(h, implied_bound) {
+                if is_upper {
+                    h.change_impl_col_upper(col, implied_bound, row);
+                } else {
                     h.change_impl_col_lower(col, implied_bound, row);
                 }
-                if update_col_bound {
-                    checked!(h.change_col_lower(c, implied_bound));
-                }
+            }
+            if new_col_bound {
+                checked!(h.change_col_bound_with_error(c, implied_bound, !is_upper, bound_error));
             }
             Result::kOk
         };
@@ -1333,9 +1547,10 @@ impl<'a> HPresolve<'a> {
         if !self.check_update_col_implied_bounds(row).0 {
             return Result::kOk;
         }
+        let mut errors = TermErrors::default();
         let mut cursor = PreOrderCursor::new(self.rowroot[row as usize]);
         while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
-            checked!(self.update_col_implied_bounds_nz(stack, row, self.a_col[p], self.a_value[p]));
+            checked!(self.update_col_implied_bounds_nz(stack, row, self.a_col[p], self.a_value[p], &mut errors));
         }
         Result::kOk
     }
@@ -1489,6 +1704,8 @@ impl<'a> HPresolve<'a> {
             return;
         }
         self.input.model_mut().row_lower_[r] = new_lower;
+        self.record_side(r, old_lower);
+        self.record_side(r, new_lower);
         if !skip_row_dual_update {
             if old_lower == -kHighsInf && new_lower != -kHighsInf {
                 self.change_row_dual_upper(row, kHighsInf);
@@ -1517,6 +1734,8 @@ impl<'a> HPresolve<'a> {
             return;
         }
         self.input.model_mut().row_upper_[r] = new_upper;
+        self.record_side(r, old_upper);
+        self.record_side(r, new_upper);
         if !skip_row_dual_update {
             if old_upper == kHighsInf && new_upper != kHighsInf {
                 self.change_row_dual_lower(row, -kHighsInf);
@@ -1763,10 +1982,15 @@ impl<'a> HPresolve<'a> {
         }
     }
 
-    /// `changeColUpper(col, newUpper)`.
-    pub(super) fn change_col_upper(&mut self, c: usize, mut new_upper: f64) -> Result {
+    /// `changeColUpper(col, newUpper, error, valueError)`: the errors are those
+    /// of the new bound.
+    pub(super) fn change_col_upper(&mut self, c: usize, mut new_upper: f64, error: f64, value_error: f64) -> Result {
         let col = c as HighsInt;
-        if self.model().integrality_[c] != HighsVarType::kContinuous {
+        // the bound of an integer column is rounded
+        let is_continuous = self.model().integrality_[c] == HighsVarType::kContinuous;
+        self.col_upper_error[c] = if is_continuous { stored_bound_error(new_upper, error) } else { 0.0 };
+        self.col_upper_value_error[c] = if is_continuous { value_error } else { 0.0 };
+        if !is_continuous {
             new_upper = (new_upper + self.primal_feastol).floor();
             if new_upper == self.model().col_upper_[c] {
                 return Result::kOk;
@@ -1796,10 +2020,14 @@ impl<'a> HPresolve<'a> {
         Result::kOk
     }
 
-    /// `changeColLower(col, newLower)`.
-    pub(super) fn change_col_lower(&mut self, c: usize, mut new_lower: f64) -> Result {
+    /// `changeColLower(col, newLower, error, valueError)`.
+    pub(super) fn change_col_lower(&mut self, c: usize, mut new_lower: f64, error: f64, value_error: f64) -> Result {
         let col = c as HighsInt;
-        if self.model().integrality_[c] != HighsVarType::kContinuous {
+        // the bound of an integer column is rounded
+        let is_continuous = self.model().integrality_[c] == HighsVarType::kContinuous;
+        self.col_lower_error[c] = if is_continuous { stored_bound_error(new_lower, error) } else { 0.0 };
+        self.col_lower_value_error[c] = if is_continuous { value_error } else { 0.0 };
+        if !is_continuous {
             new_lower = (new_lower - self.primal_feastol).ceil();
             if new_lower == self.model().col_lower_[c] {
                 return Result::kOk;
@@ -1839,17 +2067,26 @@ impl<'a> HPresolve<'a> {
 
     /// `changeColLower` if `lower`, else `changeColUpper`.
     pub(super) fn change_col_bound(&mut self, c: usize, value: f64, lower: bool) -> Result {
-        if lower { self.change_col_lower(c, value) } else { self.change_col_upper(c, value) }
+        self.change_col_bound_with_error(c, value, lower, 0.0)
     }
 
-    /// `changeColBounds(col, newLower, newUpper)`.
-    pub(super) fn change_col_bounds(&mut self, c: usize, new_lower: f64, new_upper: f64) -> Result {
+    /// `changeColBounds(col, newLower, newUpper, lowerError, upperError)`.
+    pub(super) fn change_col_bounds(
+        &mut self,
+        c: usize,
+        new_lower: f64,
+        new_upper: f64,
+        lower_error: f64,
+        upper_error: f64,
+    ) -> Result {
         if new_lower > self.model().col_upper_[c] {
-            checked!(self.change_col_upper(c, new_upper));
-            checked!(self.change_col_lower(c, new_lower));
+            // change upper bound first
+            checked!(self.change_col_upper(c, new_upper, upper_error, 0.0));
+            checked!(self.change_col_lower(c, new_lower, lower_error, 0.0));
         } else {
-            checked!(self.change_col_lower(c, new_lower));
-            checked!(self.change_col_upper(c, new_upper));
+            // change lower bound first
+            checked!(self.change_col_lower(c, new_lower, lower_error, 0.0));
+            checked!(self.change_col_upper(c, new_upper, upper_error, 0.0));
         }
         Result::kOk
     }
