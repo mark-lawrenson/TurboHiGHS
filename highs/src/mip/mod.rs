@@ -35,5 +35,3 @@ pub mod highs_tableau_separator;
 pub mod highs_transformed_lp;
 pub mod highs_work_clock;
 pub mod mip_timer;
-#[cfg(test)]
-mod leaf_cmp;
