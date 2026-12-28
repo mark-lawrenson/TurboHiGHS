@@ -1449,3 +1449,59 @@ fn nodes_per_worker_follow_the_option_and_the_queue() {
     options.mip_search_simulate_concurrency = true;
     assert_eq!(HighsTreeSearch::nodes_per_worker(&options, 8, 1000), 2);
 }
+
+/// Every task of a round that ends by work clocks waits until all have started,
+/// also the one of the main thread. So each has to get a thread while the threads
+/// are still leaving the tasks before it
+#[cfg(test)]
+fn run_rounds_after(tasks_before: fn(usize)) {
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+    const kNumWorkers: usize = 8;
+    const kNumRounds: usize = 3000;
+
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        HighsTaskExecutor::initialize(kNumWorkers as i32);
+        for round in 0..kNumRounds {
+            tasks_before(kNumWorkers);
+            let round_end = Arc::new(HighsRoundEnd::new(kNumWorkers, 4, kNumWorkers as HighsInt));
+            let ended = AtomicUsize::new(0);
+            TaskGroup::scope(|tasks| {
+                let take_part = |i: usize| {
+                    let _participation = Participation::new(&round_end, i);
+                    HighsWorkClock::add_read(i as i64);
+                    ended.fetch_add(1, Ordering::Relaxed);
+                };
+                let take_part = &take_part;
+                for i in 1..kNumWorkers {
+                    tasks.spawn(move || take_part(i));
+                }
+                take_part(0);
+            });
+            assert_eq!(ended.into_inner(), kNumWorkers);
+            assert_eq!(round_end.longest(), kNumWorkers as i64 - 1);
+            done.send(round).unwrap();
+        }
+        HighsTaskExecutor::shutdown(true);
+    });
+    for round in 0..kNumRounds {
+        let ended = wait.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(ended, Ok(round), "a worker of the round has no thread");
+    }
+}
+
+#[test]
+fn every_worker_of_a_round_gets_a_thread_after_a_sync() {
+    run_rounds_after(|num| run_jobs(&HighsOptions::default(), num, (0..num).map(|_| || {})));
+}
+
+#[test]
+fn every_worker_of_a_round_gets_a_thread_after_an_owned_group() {
+    run_rounds_after(|num| {
+        let group = TaskGroup::new();
+        for _ in 0..num {
+            group.spawn(|| {});
+        }
+        group.task_wait();
+    });
+}
