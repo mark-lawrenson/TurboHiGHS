@@ -22,7 +22,7 @@ use crate::lp_data::h_const::{kCallbackMipImprovingSolution, kCallbackMipLogging
 use crate::lp_data::h_struct::HighsObjectiveSolution;
 use crate::lp_data::h_const::kCallbackMipInterrupt;
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
-use crate::mip::highs_search_control::{HighsPayoffs, HighsSearchPolicy, HighsSearchTelemetry, HighsSearchView};
+use crate::mip::highs_search_control::{Part, RootPass, HighsPayoffs, HighsSearchPolicy, HighsSearchTelemetry, HighsSearchView};
 use crate::mip::highs_work_clock::HighsWorkClock;
 use crate::mip::highs_separation::{HighsSeparation, RoundSolver, SeparationRound};
 use crate::parallel::highs_parallel::TaskGroup;
@@ -30,6 +30,7 @@ use crate::presolve::highs_postsolve_stack::HighsPostsolveStack;
 use crate::presolve::highs_symmetry::{HighsSymmetries, HighsSymmetryDetection, StabilizerOrbits};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
+use crate::util::highs_integers::HighsIntegers;
 use std::sync::{Arc, mpsc};
 use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
 use crate::highs_api::highs::Highs;
@@ -1410,6 +1411,25 @@ impl HighsMipSolverData {
             100
         };
     }
+    /// Counts of the solver of a part that are also counts of that of the whole
+    pub(super) fn counts_of_solve(&self) -> [i64; 5] {
+        [
+            self.progress.num_nodes,
+            self.progress.total_lp_iterations,
+            self.heuristic_lp_iterations,
+            self.sepa_lp_iterations,
+            self.sb_lp_iterations,
+        ]
+    }
+
+    pub(super) fn add_counts(&mut self, counts: &[i64; 5]) {
+        self.progress.num_nodes += counts[0];
+        self.progress.total_lp_iterations += counts[1];
+        self.heuristic_lp_iterations += counts[2];
+        self.sepa_lp_iterations += counts[3];
+        self.sb_lp_iterations += counts[4];
+    }
+
     /// `continueCounts`: goes on with the counts and the time of the last run
     pub(super) fn continue_counts(&mut self, last_run: &HighsMipSolverData) {
         let (to, from) = (&mut self.progress, &last_run.progress);
@@ -1493,9 +1513,6 @@ impl HighsMipSolverData {
         let nrow = model.num_row_;
         self.resize_row_errors(nrow as usize);
         self.max_abs_row_coef.resize(nrow as usize, 0.0);
-        self.row_magnitude.resize(nrow as usize, 0.0);
-        self.row_side_magnitude.resize(nrow as usize, 0.0);
-        self.row_coef_error.resize(nrow as usize, 0.0);
         for i in 0..nrow as usize {
             let mut maxabsval = 0.0f64;
 
@@ -1816,6 +1833,20 @@ impl HighsMipSolverData {
             }
         }
     }
+    /// The domain has the cutoff of an incumbent. So if it is empty, then there is
+    /// no better solution, or none at all
+    fn closed_by_domain(&mut self, ms: &HighsMipSolver) -> bool {
+        if !self.domains[0].infeasible() {
+            return false;
+        }
+        ms.modelstatus_.set(HighsModelStatus::kInfeasible);
+
+        self.progress.update_lower_bound(ms, kHighsInf, true, true);
+
+        self.pruned_treeweight = HighsCDouble::from(1.0);
+        true
+    }
+
     pub(super) fn run_setup(&mut self, ms: &mut HighsMipSolver, root_basis: Option<&HighsBasis>) {
         let model = ms.model();
 
@@ -1853,6 +1884,46 @@ impl HighsMipSolverData {
             &mut self.ar_value_,
         );
         self.row_matrix_set = true;
+
+        // The limits set by an incumbent depend on whether the objective is integral,
+        // so check that before a start solution is added. An incumbent carried over a
+        // restart gets its limits again, because presolve can make the objective
+        // integral or its scale coarser
+        self.check_obj_integrality(&ms.options().log_options);
+        if self.progress.upper_bound != kHighsInf {
+            let progress = &mut self.progress;
+            let integral = progress.objective_function.is_integral();
+            let scale = progress.objective_function.integral_scale();
+            if integral {
+                // The limits from before the restart allow for rounding errors at the
+                // step that the objective had then. If the step is larger now, a limit
+                // that stands for a multiple of it needs the larger tolerance. Otherwise
+                // the search can drop a solution with that objective, or end at a bound
+                // that cleanupSolve does not round up
+                let tolerance = progress.integral_objective_tolerance();
+                for limit in [&mut progress.upper_limit, &mut progress.optimality_limit] {
+                    let multiple = ((*limit + tolerance) * scale).floor() / scale;
+                    *limit = dmax(*limit, multiple + tolerance);
+                }
+            }
+            let new_upper_limit = progress.compute_new_upper_limit(ms, progress.upper_bound, 0.0, 0.0);
+            if new_upper_limit < progress.upper_limit {
+                progress.upper_limit = new_upper_limit;
+                progress.optimality_limit =
+                    progress.compute_new_upper_limit(ms, progress.upper_bound, ms.options().mip_abs_gap, ms.options().mip_rel_gap);
+            }
+            if integral {
+                // Presolve can move a column within the feasibility tolerance, so the
+                // offset of this model can differ a little from that of the last one. The
+                // lower bound from before the restart can then exceed the limit although
+                // a solution with the objective of the limit exists. The bound only ends
+                // the search if it excludes that multiple by half a step
+                let next_step = progress.optimality_limit + 0.5 / scale;
+                if dmax(progress.lower_bound, progress.upper_limit) < next_step {
+                    progress.lower_bound = dmin(progress.lower_bound, progress.optimality_limit);
+                }
+            }
+        }
         self.check_add_solution(ms, false);
 
         if ms.num_col() == 0 {
@@ -1901,40 +1972,71 @@ impl HighsMipSolverData {
         // compute the maximal absolute coefficients to filter propagation
         self.resize_row_errors(ms.num_row() as usize);
         self.max_abs_row_coef.resize(ms.num_row() as usize, 0.0);
-        self.row_magnitude.resize(ms.num_row() as usize, 0.0);
-        self.row_side_magnitude.resize(ms.num_row() as usize, 0.0);
-        self.row_coef_error.resize(ms.num_row() as usize, 0.0);
+        let mut round_coefs = false;
         for i in 0..ms.num_row() as usize {
             let mut maxabsval = 0.0f64;
 
-            let start = self.ar_start_[i];
-            let end = self.ar_start_[i + 1];
+            let entries = self.ar_start_[i] as usize..self.ar_start_[i + 1] as usize;
             let mut integral = true;
-            for j in start..end {
-                let j = j as usize;
-                integral = integral
-                    && ms.is_col_integral(self.ar_index_[j])
-                    && fractionality(self.ar_value_[j], None) <= self.progress.epsilon;
-
-                let a = self.ar_value_[j].abs();
-                if maxabsval < a {
-                    maxabsval = a;
+            // the most that the fractional parts of the coefficients can add to the
+            // activity over the bounds of the columns
+            let mut maxfraction = 0.0;
+            for j in entries.clone() {
+                let col = self.ar_index_[j];
+                let coef = self.ar_value_[j];
+                let fraction = fractionality(coef, None);
+                // a row with a term that rounding would take out stays as it is
+                integral = integral && ms.is_col_integral(col) && fraction <= self.progress.epsilon && fraction < coef.abs();
+                if integral && fraction != 0.0 {
+                    let model = ms.model();
+                    let maxabscol = dmax(model.col_lower_[col as usize].abs(), model.col_upper_[col as usize].abs());
+                    if maxabscol != kHighsInf || !HighsIntegers::is_storage_error(fraction, coef) {
+                        maxfraction += fraction * maxabscol;
+                    }
                 }
+
+                maxabsval = dmax(maxabsval, coef.abs());
             }
 
-            if integral {
+            // replace a row that is integral but for fractions far below the tolerance
+            // by the integral row. the activities of the two differ by maxfraction at
+            // most, so the integral row holds at every integral point that is feasible
+            // for the row, and its own integral points miss the row by feastol at most.
+            //
+            // the coefficients must be rounded with the sides. rounded sides alone cut
+            // off a feasible point by the fractions, and the LP solver can divide that
+            // by a small coefficient that is left when it combines two rows
+            let feastol = self.progress.feastol;
+            let rowintegral = integral && maxfraction <= 0.1 * feastol;
+            self.rowintegral[i] = rowintegral as u8;
+            if rowintegral {
                 let model = ms.model_mut();
-                if model.row_lower_[i] != -kHighsInf {
-                    model.row_lower_[i] = (model.row_lower_[i] - self.progress.feastol).ceil();
+                let (lower, upper) = (&mut model.row_lower_[i], &mut model.row_upper_[i]);
+                if *lower != -kHighsInf {
+                    *lower = (*lower - (feastol - maxfraction)).ceil();
                 }
+                if *upper != kHighsInf {
+                    *upper = (*upper + (feastol - maxfraction)).floor();
+                }
+                for coef in &mut self.ar_value_[entries] {
+                    let rounded = coef.round();
+                    round_coefs = round_coefs || rounded != *coef;
+                    *coef = rounded;
+                }
+                maxabsval = maxabsval.round();
+            }
+            self.max_abs_row_coef[i] = maxabsval;
+        }
 
-                if model.row_upper_[i] != kHighsInf {
-                    model.row_upper_[i] = (model.row_upper_[i] + self.progress.feastol).floor();
+        // round the same coefficients in the column-wise matrix
+        if round_coefs {
+            let matrix = &mut ms.model_mut().a_matrix_;
+            let num_nz = *matrix.start_.last().unwrap() as usize;
+            for (value, &row) in matrix.value_[..num_nz].iter_mut().zip(&matrix.index_) {
+                if self.rowintegral[row as usize] != 0 {
+                    *value = value.round();
                 }
             }
-
-            self.rowintegral[i] = integral as u8;
-            self.max_abs_row_coef[i] = maxabsval;
         }
 
         // compute row activities and propagate all rows once
@@ -1942,12 +2044,7 @@ impl HighsMipSolverData {
         self.progress.objective_function.setup_clique_partition(&model.col_cost_, &mut self.cliquetable);
         self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, &self.row_side_magnitude, &self.row_coef_error, Some(&self.progress.objective_function));
         self.propagate_global();
-        if self.domains[0].infeasible() {
-            ms.modelstatus_.set(HighsModelStatus::kInfeasible);
-
-            self.progress.update_lower_bound(ms, kHighsInf, true, true);
-
-            self.pruned_treeweight = HighsCDouble::from(1.0);
+        if self.closed_by_domain(ms) {
             return;
         }
 
@@ -1965,11 +2062,15 @@ impl HighsMipSolverData {
         for col in changed {
             self.cleanup_varbounds(col);
         }
+        // A variable bound can be tighter than the propagated bound of a continuous
+        // column, which has room for its rounding error
+        if self.closed_by_domain(ms) {
+            return;
+        }
         self.domains[0].clear_changed_cols();
 
         self.lps[0].get_lp_solver_mut().set_option_value("presolve", kHighsOffString);
 
-        self.check_obj_integrality(&ms.options().log_options);
         self.rootlpsol.clear();
         self.firstlpsol.clear();
         let mut num_binary: HighsInt = 0;
@@ -2791,9 +2892,35 @@ impl HighsMipSolverData {
         let model = ms.model_mut();
         let integrality = std::mem::take(&mut model.integrality_);
         let offset = model.offset_;
-        model.clone_from(self.lps[0].get_lp());
+        let before = std::mem::replace(model, self.lps[0].get_lp().clone());
         model.offset_ = offset;
         model.integrality_ = integrality;
+        // The rows of the model are those of the LP but for the coefficients that its
+        // solver has dropped, and the sides that passLp() has moved for them. Without
+        // such coefficients keep the matrix of the LP: its entries can have another
+        // order, and presolve depends on it
+        let smallest = self.lps[0].get_lp_solver().get_options().small_matrix_value;
+        if before.a_matrix_.value_.iter().any(|&value| value != 0.0 && value.abs() <= smallest) {
+            model.row_lower_[..before.row_lower_.len()].copy_from_slice(&before.row_lower_);
+            model.row_upper_[..before.row_upper_.len()].copy_from_slice(&before.row_upper_);
+            let lp_matrix = std::mem::take(&mut model.a_matrix_);
+            let matrix = &mut model.a_matrix_;
+            matrix.num_col_ = lp_matrix.num_col_;
+            matrix.num_row_ = lp_matrix.num_row_;
+            matrix.start_ = vec![0];
+            for col in 0..lp_matrix.num_col_ as usize {
+                for (from, first_row) in [(&before.a_matrix_, 0), (&lp_matrix, num_model_rows)] {
+                    for el in from.start_[col] as usize..from.start_[col + 1] as usize {
+                        if from.index_[el] < first_row {
+                            continue;
+                        }
+                        matrix.index_.push(from.index_[el]);
+                        matrix.value_.push(from.value_[el]);
+                    }
+                }
+                matrix.start_.push(matrix.index_.len() as HighsInt);
+            }
+        }
 
         let basis = &self.firstrootbasis;
         if basis.valid {
@@ -2848,6 +2975,9 @@ impl HighsMipSolverData {
         debug_assert!(restart_presolve_reduction_limit != 0);
         let further_presolve_reduction_limit =
             if restart_presolve_reduction_limit >= 0 { num_reductions + restart_presolve_reduction_limit } else { -1 };
+        let previous_lower_bound = self.progress.lower_bound;
+        // Keep unproven_bound: the global domain can exclude by now what the search
+        // gave up, because it has only what the open nodes have in common
         ms.presolve_with_data(Some(self), further_presolve_reduction_limit);
 
         if ms.modelstatus_.get() != HighsModelStatus::kNotset {
@@ -2857,9 +2987,19 @@ impl HighsMipSolverData {
             self.progress.optimality_limit -= model_offset;
 
             if ms.modelstatus_.get() == HighsModelStatus::kOptimal {
+                let previous_upper_bound = self.progress.upper_bound;
                 self.progress.upper_bound = 0.0;
-                self.progress.transform_new_integer_feasible_solution(ms, &[], true);
-            } else {
+                if self.progress.transform_new_integer_feasible_solution(ms, &[], &[], 0.0, true, None) == kHighsInf {
+                    // Solution is not feasible (due to an error in presolve), as in
+                    // HighsMipSolver::run(). Its bound is then wrong as well, so keep the
+                    // bounds and any incumbent from before the restart. Presolve sets the
+                    // lower bound to zero when it reduces the model to empty
+                    ms.modelstatus_.set(HighsModelStatus::kSolveError);
+                    self.progress.upper_bound = previous_upper_bound;
+                    self.progress.lower_bound = previous_lower_bound;
+                }
+            }
+            if ms.modelstatus_.get() != HighsModelStatus::kOptimal {
                 self.progress.upper_bound -= model_offset;
             }
 
@@ -2869,16 +3009,19 @@ impl HighsMipSolverData {
             // that housekeeping in updatePrimalDualIntegral is correct
             self.progress.lower_bound -= model_offset;
 
+            ms.pscostinit = None;
+            if matches!(ms.modelstatus_.get(), HighsModelStatus::kSolveError | HighsModelStatus::kPresolveError) {
+                return;
+            }
+
             // There must be a gap change, since it's now zero, so always call
             // updatePrimalDualIntegral (unless solving a sub-MIP)
             //
             // Surely there must be a lower bound change
             let not_optimal = ms.modelstatus_.get() != HighsModelStatus::kOptimal;
             self.progress.update_lower_bound(ms, self.progress.upper_bound, true, not_optimal);
-            if ms.solution_objective() != kHighsInf && ms.modelstatus_.get() == HighsModelStatus::kInfeasible {
-                ms.modelstatus_.set(HighsModelStatus::kOptimal);
-            }
-            ms.pscostinit = None;
+            // If presolve found the rest of the search infeasible, cleanupSolve sets
+            // kOptimal if there is a feasible solution
             return;
         }
         // Bounds are currently in the original space since presolve will have
@@ -3178,6 +3321,8 @@ pub(super) fn solve_lp_of_model(
 
 impl HighsMipSolverData {
     pub fn root_separation_round(&mut self, ms: &mut HighsMipSolver, sepa: &mut HighsSeparation, ncuts: &mut HighsInt, status: &mut LpStatus) -> bool {
+        let clock = HighsWorkClock::read();
+        let objective = self.get_lp().get_objective();
         let before = self.get_lp().get_num_lp_iterations();
         let (mut round, worker, _) = SeparationRound::serial(ms, self, true);
         *ncuts = round.separation_round(RoundSolver::Serial(ms), sepa, None, worker, status);
@@ -3186,11 +3331,16 @@ impl HighsMipSolverData {
         self.progress.total_lp_iterations += iters;
         self.sepa_lp_iterations += iters;
 
-        // As in C++, an LP error in the round does not stop the root:
-        // evaluate_root_lp resolves the LP if the domain changed and stops
-        // only on a limit
         *status = self.evaluate_root_lp(ms);
-        if Self::root_stopped(ms, *status) { return true; }
+        let gain = if HighsLpRelaxation::scaled_optimal(*status) { self.get_lp().get_objective() - objective } else { 0.0 };
+        let all_iters = self.get_lp().get_num_lp_iterations() - before;
+        self.workers[0].payoffs[Part::kRootCuts].add_call(
+            gain > self.progress.feastol || *status == LpStatus::kInfeasible,
+            gain,
+            all_iters,
+            HighsWorkClock::read() - clock,
+        );
+        if *status == LpStatus::kInfeasible { return true; }
 
         if ms.submip || self.progress.incumbent.is_empty() {
             let (heuristics, lp, mut active) = self.root_heuristics(ms);
@@ -3201,7 +3351,7 @@ impl HighsMipSolverData {
             }
             HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             *status = self.evaluate_root_lp(ms);
-            if Self::root_stopped(ms, *status) { return true; }
+            if *status == LpStatus::kInfeasible { return true; }
         }
         false
     }
@@ -3213,6 +3363,50 @@ impl HighsMipSolverData {
     }
 
     pub fn evaluate_root_lp(&mut self, ms: &HighsMipSolver) -> LpStatus {
+        // `getLp().resolveLp(&getDomain())`, for the LP that it is given. That
+        // borrows all else it needs, so each use makes its own
+        macro_rules! resolve {
+            () => {
+                |lp: &mut HighsLpRelaxation| -> LpStatus {
+                    let result = lp.resolve_lp(
+                        MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
+                        LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
+                    );
+                    if let Some((inds, vals, rhs)) = result.proof {
+                        let mut updates = CliqueUpdates {
+                            parallel: false,
+                            upper_limit: self.progress.upper_limit,
+                            debug_solution: &self.debug_solution,
+                            nodequeue: &mut self.nodequeue,
+                            pruned_treeweight: &mut self.pruned_treeweight,
+                        };
+                        self.cliquetable.extract_cliques_from_cut(
+                            &mut updates, &mut self.implications, &mut self.domains[0], self.progress.feastol,
+                            self.num_clique_entries_after_presolve, inds, vals, rhs,
+                        );
+                    }
+                    let (status, candidate) = (result.status, result.candidate);
+                    if let Some((sol, obj, source)) = candidate {
+                        let updates = CliqueUpdates {
+                            parallel: false,
+                            upper_limit: self.progress.upper_limit,
+                            debug_solution: &self.debug_solution,
+                            nodequeue: &mut self.nodequeue,
+                            pruned_treeweight: &mut self.pruned_treeweight,
+                        };
+                        let mut cliques = CutCliques {
+                            entries_after_presolve: &self.num_clique_entries_after_presolve, progress: &mut self.progress,
+                            others: &mut self.workers, redcost: &mut self.redcostfixing, integral_cols: &self.integral_cols,
+                            rows: lp.num_rows(), table: &mut self.cliquetable, implications: &mut self.implications, updates,
+                        };
+                        cliques.publish(ms, &mut self.domains[0], None, self.cutpools[0].get_num_cuts(),
+                            self.conflictpools[0].get_num_conflicts(), &sol, obj, source, true, false);
+                    }
+                    status
+                }
+            };
+        }
+
         loop {
             self.propagate_global();
             if let Some(orbits) = &self.global_orbits {
@@ -3222,7 +3416,7 @@ impl HighsMipSolverData {
                 }
             }
             if self.get_domain().infeasible() {
-                self.progress.update_lower_bound(ms, kHighsInf.min(self.progress.upper_bound), true, true);
+                self.progress.update_lower_bound(ms, dmin(kHighsInf, self.progress.upper_bound), true, true);
                 self.prune_root();
                 return LpStatus::kInfeasible;
             }
@@ -3232,46 +3426,63 @@ impl HighsMipSolverData {
                 self.remove_fixed_indices();
                 self.lps[0].flush_domain(&mut self.domains[0], true);
             }
-            let solved = bounds_changed || *self.get_lp().get_lp_solver().get_model_status() == HighsModelStatus::kNotset;
+            let solved = bounds_changed
+                || matches!(*self.get_lp().get_lp_solver().get_model_status(), HighsModelStatus::kNotset | HighsModelStatus::kSolveError);
             let status = if solved {
                 let before = self.get_lp().get_num_lp_iterations();
-                let result = self.lps[0].resolve_lp(
-                    MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
-                    LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
-                );
-                if let Some((inds, vals, rhs)) = result.proof {
-                    let mut updates = CliqueUpdates {
-                        parallel: false,
-                        upper_limit: self.progress.upper_limit,
-                        debug_solution: &self.debug_solution,
-                        nodequeue: &mut self.nodequeue,
-                        pruned_treeweight: &mut self.pruned_treeweight,
-                    };
-                    self.cliquetable.extract_cliques_from_cut(
-                        &mut updates, &mut self.implications, &mut self.domains[0], self.progress.feastol,
-                        self.num_clique_entries_after_presolve, inds, vals, rhs,
-                    );
+                let mut status = resolve!()(&mut self.lps[0]);
+                if self.lps[0].objective_unproven(MipView::Serial(ms, &search_inputs!(self, false)), self.progress.upper_limit) {
+                    status = self.lps[0].improve_duals(resolve!());
                 }
-                let status = result.status;
-                if let Some((sol, obj, source)) = result.candidate {
-                    self.add_incumbent(ms, &sol, obj, source, true, false);
+                if self.lps[0].solution_violates_model(MipView::Serial(ms, &search_inputs!(self, false)), self.progress.upper_bound) {
+                    let (improved, to_repair) = self.lps[0].improve_primal(self.progress.epsilon, resolve!());
+                    status = improved;
+                    if let Some(solution) = to_repair {
+                        self.add_repaired_incumbent(ms, &solution);
+                    }
                 }
                 self.progress.total_lp_iterations += self.get_lp().get_num_lp_iterations() - before;
                 self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
                 if status == LpStatus::kUnbounded {
-                    ms.modelstatus_.set(if ms.original_solution.read().unwrap().values.is_empty() {
-                        HighsModelStatus::kUnboundedOrInfeasible
-                    } else {
-                        HighsModelStatus::kUnbounded
-                    });
+                    // A finite global dual bound proves the MIP is not unbounded, and
+                    // the root LP only gains bounds and valid cuts, so an unbounded
+                    // resolve here is an LP failure: handle it as one, without a model
+                    // status
+                    if self.progress.lower_bound > -kHighsInf {
+                        crate::highs_log_dev!(
+                            &ms.options().log_options,
+                            HighsLogType::kInfo,
+                            "Root LP resolve unbounded although the dual bound is {}: treated as an LP failure\n",
+                            fmt_g(self.progress.lower_bound, 0, 6),
+                        );
+                        return LpStatus::kError;
+                    }
+                    let proven = self.lps[0].ray_proven(MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0]);
+                    ms.modelstatus_.set(if proven { ms.status_with_ray(self) } else { HighsModelStatus::kUnknown });
                     self.prune_root();
                     return status;
                 }
-                if status == LpStatus::kOptimal && self.get_lp().get_fractional_integers().is_empty()
+
+                // An integral LP solution that violates the model is repaired, which can
+                // make it worse. Then the LP does not prove that the incumbent is
+                // optimal, and the root node stays open. So it does if the duals do not
+                // prove the objective of the LP
+                if status == LpStatus::kOptimal
+                    && self.get_lp().get_fractional_integers().is_empty()
+                    && self.lps[0].objective_proven(MipView::Serial(ms, &search_inputs!(self, false)))
                     && self.add_incumbent(ms, &self.get_lp().get_solution().col_value.clone(), self.get_lp().get_objective(), kSolutionSourceEvaluateNode, true, false)
+                    && !self.progress.clearly_better(ms, self.get_lp().get_objective(), self.progress.upper_bound)
                 {
+                    // the incumbent can still be worse than the LP by up to the gap
+                    let upper_bound = self.progress.upper_bound;
+                    let room = self.progress.feastol * dmax((upper_bound + ms.model().offset_).abs(), 1.0);
                     ms.modelstatus_.set(HighsModelStatus::kOptimal);
-                    self.progress.update_lower_bound(ms, self.progress.upper_bound, true, true);
+                    let bound = if self.get_lp().get_objective() < upper_bound - room {
+                        dmax(self.get_lp().get_objective_bound(), self.progress.lower_bound)
+                    } else {
+                        upper_bound
+                    };
+                    self.progress.update_lower_bound(ms, bound, true, true);
                     self.prune_root();
                     return LpStatus::kInfeasible;
                 }
@@ -3283,23 +3494,14 @@ impl HighsMipSolverData {
             } else {
                 self.get_lp().get_status()
             };
-            if matches!(status, LpStatus::kError | LpStatus::kNotSet) {
-                // C++ continues past a root LP solve error and lets the tree resolve
-                // the node. Stop only on a limit or a relaxation that was never loaded.
-                let failure = self.get_lp().failure_status();
-                if failure != HighsModelStatus::kSolveError || self.get_lp().get_lp_solver().get_lp().num_col_ == 0 {
-                    ms.modelstatus_.set(failure);
-                    return LpStatus::kError;
-                }
-            }
             if status == LpStatus::kInfeasible {
-                self.progress.update_lower_bound(ms, kHighsInf.min(self.progress.upper_bound), true, true);
+                self.progress.update_lower_bound(ms, dmin(kHighsInf, self.progress.upper_bound), true, true);
                 self.prune_root();
                 return status;
             }
             if HighsLpRelaxation::unscaled_dual_feasible(self.get_lp().get_status()) {
-                let objective = self.get_lp().get_objective();
-                self.progress.update_lower_bound(ms, objective.max(self.progress.lower_bound), true, true);
+                let bound = self.get_lp().get_objective_bound();
+                self.progress.update_lower_bound(ms, dmax(bound, self.progress.lower_bound), true, true);
                 if solved {
                     self.redcostfixing.add_root_redcost_with_view(
                         MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &mut self.lps[0],
@@ -3322,7 +3524,7 @@ impl HighsMipSolverData {
     fn reevaluate_root(&mut self, ms: &mut HighsMipSolver, sepa: &mut HighsSeparation, rounds: &mut HighsInt, status: &mut LpStatus) -> bool {
         let separate = !self.get_domain().get_changed_cols().is_empty();
         *status = self.evaluate_root_lp(ms);
-        if Self::root_stopped(ms, *status) { return true; }
+        if *status == LpStatus::kInfeasible { return true; }
         if separate && HighsLpRelaxation::scaled_optimal(*status) {
             if self.root_separation_round(ms, sepa, &mut 0, status) { return true; }
             *rounds += 1;
@@ -3331,21 +3533,8 @@ impl HighsMipSolverData {
         false
     }
 
-    fn root_stopped(ms: &HighsMipSolver, status: LpStatus) -> bool {
-        status == LpStatus::kInfeasible
-            || (status == LpStatus::kError && ms.modelstatus_.get() != HighsModelStatus::kNotset)
-    }
-
-    fn remove_obsolete_root_rows(&mut self, ms: &HighsMipSolver) -> bool {
+    fn remove_obsolete_root_rows(&mut self, ms: &HighsMipSolver) {
         self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
-        if self.get_lp().get_status() == LpStatus::kError {
-            let failure = self.get_lp().failure_status();
-            if failure != HighsModelStatus::kSolveError {
-                ms.modelstatus_.set(failure);
-                return false;
-            }
-        }
-        true
     }
 
     pub fn evaluate_root_node(&mut self, ms: &mut HighsMipSolver) {
@@ -3365,12 +3554,29 @@ impl HighsMipSolverData {
         let compute_centre = ms.options().mip_find_analytic_centre;
         let mut max_rounds = if ms.submip { 5 } else { kHighsIInf };
         if self.num_restarts == 0 {
-            max_rounds = max_rounds.min((2.0 * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
+            max_rounds = max_rounds.min((ms.options().mip_root_sepa_rounds_factor * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
+        // PORT-LATER: lanes. C++ makes them here with mip_heuristic_run_lanes, which
+        // is off by default. Each separation round, root reduced cost and RENS then run
+        // beside them, and an incumbent ends the root's heuristics
+        let policy = self.search_policy.clone();
+        // Asked where the search would start the root again
+        let policy_restarts = |md: &Self, ms: &HighsMipSolver, fixing_rate: f64| match &policy {
+            Some(policy) => policy.root_restart(&md.search_view(ms, &md.workers[0].payoffs), fixing_rate),
+            None => true,
+        };
         loop {
-            let symmetry = self.start_symmetry_detection(ms, &tg);
+            self.update_telemetry(ms);
+            let pass = RootPass {
+                path: self.telemetry.path,
+                num_nodes: self.progress.num_nodes,
+                lp_iterations: self.progress.total_lp_iterations,
+                num_integer_cols: self.numintegercols,
+            };
+            self.telemetry.root_passes.push(pass);
+            let symmetry = self.start_symmetry_detection(ms, tg);
             let mut centre = (compute_centre && !self.analytic_center_computed)
-                .then(|| self.start_analytic_center_computation(ms, &tg));
+                .then(|| self.start_analytic_center_computation(ms, tg));
             self.get_lp_mut().set_iteration_limit(kHighsIInf);
             let inputs = search_inputs!(self, false);
             let view = MipView::Serial(ms, &inputs);
@@ -3380,7 +3586,7 @@ impl HighsMipSolverData {
             }
             self.domains[0].clear_changed_cols();
             self.lps[0].set_objective_limit(view, self.progress.upper_limit);
-            self.progress.update_lower_bound(ms, self.progress.lower_bound.max(self.get_domain().get_objective_lower_bound()), true, true);
+            self.progress.update_lower_bound(ms, dmax(self.progress.lower_bound, self.get_domain().get_objective_lower_bound()), true, true);
             self.print_display_line(ms, kSolutionSourceNone);
             if !ms.submip {
                 self.query_external_solution(ms, kExternalMipSolutionQueryOriginEvaluateRootNode0);
@@ -3392,13 +3598,15 @@ impl HighsMipSolverData {
                 lp.set_option_value("presolve", if ms.options().mip_root_presolve_only { kHighsOffString } else { kHighsOnString });
             }
             if ms.options().highs_debug_level != 0 { lp.set_option_value("output_flag", ms.options().output_flag); }
+            // PORT-LATER: early search. C++ solves the first root LP beside it while the
+            // search beside presolve has the only solution, or there is none
             let mut status = self.evaluate_root_lp(ms);
             if self.num_restarts == 0 { self.firstrootlpiters = self.progress.total_lp_iterations; }
             let lp = self.get_lp_mut().get_lp_solver_mut();
             lp.set_option_value("output_flag", false);
             lp.set_option_value("presolve", kHighsOffString);
             lp.set_option_value("parallel", kHighsOffString);
-            if status == LpStatus::kUnbounded || Self::root_stopped(ms, status) { return; }
+            if status == LpStatus::kUnbounded || status == LpStatus::kInfeasible { return; }
 
             self.firstlpsol = self.get_lp().get_solution().col_value.clone();
             self.firstlpsolobj = self.get_lp().get_objective();
@@ -3407,7 +3615,9 @@ impl HighsMipSolverData {
             if basis.valid && self.get_lp().num_rows() == ms.num_row() {
                 self.firstrootbasis = basis.clone();
             } else {
-                // The basis must fit the original rows even after a restart with cuts.
+                // the root basis is later expected to be consistent for the model without
+                // cuts so set it to the slack basis if the current basis already includes
+                // cuts, e.g. due to a restart
                 self.firstrootbasis.col_status = vec![HighsBasisStatus::kNonbasic; ms.num_col() as usize];
                 self.firstrootbasis.row_status = vec![HighsBasisStatus::kBasic; ms.num_row() as usize];
                 self.firstrootbasis.valid = true;
@@ -3419,14 +3629,11 @@ impl HighsMipSolverData {
                 self.get_cut_pool_mut().separate_lp_cuts_after_restart(&mut cuts);
                 self.lps[0].add_cuts(MipView::Serial(ms, &search_inputs!(self, false)).into(), &self.cutpools[0], &mut cuts);
                 status = self.evaluate_root_lp(ms);
-                if Self::root_stopped(ms, status) { return; }
-                if HighsLpRelaxation::scaled_optimal(status) {
-                    if !self.remove_obsolete_root_rows(ms) { return; }
-                } else {
-                    self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
-                }
+                self.remove_obsolete_root_rows(ms);
+                if status == LpStatus::kInfeasible { return; }
             }
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
+            // make sure first line after solving root LP is printed
             self.progress.last_disptime = -kHighsInf;
             self.progress.disptime = 0.0;
             let (heuristics, lp, mut active) = self.root_heuristics(ms);
@@ -3438,71 +3645,96 @@ impl HighsMipSolverData {
             if ms.options().mip_heuristic_run_shifting { heuristics.shifting(&mut active, lp, first); }
             HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             status = self.evaluate_root_lp(ms);
-            if Self::root_stopped(ms, status) { return; }
+            if status == LpStatus::kInfeasible { return; }
 
             self.rootlpsolobj = self.firstlpsolobj;
             self.remove_fixed_indices();
-            let restart_allowed = ms.options().mip_allow_restart && ms.options().presolve != kHighsOffString;
-            if restart_allowed && self.percentage_inactive_integers() >= 10.0 {
-                tg.cancel();
-                highs_log_user(&ms.options().log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", self.percentage_inactive_integers()));
-                tg.task_wait();
-                self.perform_restart(ms);
-                self.num_restarts_root += 1;
-                if ms.modelstatus_.get() == HighsModelStatus::kNotset { continue; }
-                return;
+            let may_restart = ms.options().mip_allow_restart && ms.options().presolve != kHighsOffString;
+            let root_fixing_rate = ms.options().mip_restart_root_fixing_rate;
+            if may_restart {
+                let rate = self.percentage_inactive_integers();
+                if rate >= root_fixing_rate && policy_restarts(self, ms, rate) {
+                    tg.cancel();
+                    highs_log_user(&ms.options().log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", rate));
+                    tg.task_wait();
+                    self.perform_restart(ms);
+                    self.num_restarts_root += 1;
+                    if ms.modelstatus_.get() == HighsModelStatus::kNotset { continue; }
+                    return;
+                }
             }
 
-            let mut avgdirection = vec![0.0; ms.num_col() as usize];
-            let mut curdirection = vec![0.0; ms.num_col() as usize];
+            let num_col = ms.num_col() as usize;
+            let mut avgdirection = vec![0.0; num_col];
+            let mut curdirection = vec![0.0; num_col];
             let mut stall = 0;
             let mut smoothprogress = 0.0;
             let mut rounds = 0;
             let mut sepa = HighsSeparation::new(ms);
-            while HighsLpRelaxation::scaled_optimal(status) && !self.get_lp().get_fractional_integers().is_empty() && stall < 3 {
+            // The rounds measure progress from the first root LP solution, which a failed
+            // first solve can leave without values
+            while HighsLpRelaxation::scaled_optimal(status)
+                && self.firstlpsol.len() == num_col
+                && !self.get_lp().get_fractional_integers().is_empty()
+                && stall < ms.options().mip_root_sepa_stall_rounds
+            {
                 self.print_display_line(ms, kSolutionSourceNone);
                 if self.check_limits(ms, 0) { return; }
                 if rounds == max_rounds { break; }
-                self.remove_fixed_indices();
-                if !ms.submip && ms.options().presolve != kHighsOffString && self.percentage_inactive_integers() >= 10.0 {
-                    stall = -1;
+                self.update_telemetry(ms);
+                if let Some(policy) = &policy && !policy.root_cut_round(&self.search_view(ms, &self.workers[0].payoffs), rounds) {
                     break;
+                }
+                self.remove_fixed_indices();
+                if !ms.submip && ms.options().presolve != kHighsOffString {
+                    let rate = self.percentage_inactive_integers();
+                    if rate >= root_fixing_rate && policy_restarts(self, ms, rate) {
+                        stall = -1;
+                        break;
+                    }
                 }
                 rounds += 1;
                 let mut ncuts = 0;
                 if self.root_separation_round(ms, &mut sepa, &mut ncuts, &mut status) { return; }
                 if rounds >= 5 && !ms.submip && let Some(result) = centre.take() {
                     if self.check_limits(ms, 0) { return; }
-                    self.finish_analytic_center_computation(ms, &tg, result);
+                    self.finish_analytic_center_computation(ms, tg, result);
                     let (heuristics, _, mut active) = self.root_heuristics(ms);
                     heuristics.central_rounding(&mut active);
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                     if self.check_limits(ms, 0) { return; }
                     status = self.evaluate_root_lp(ms);
-                    if Self::root_stopped(ms, status) { return; }
+                    if status == LpStatus::kInfeasible { return; }
                 }
+
+                // The progress can't be measured if the LP ended without a solution
+                if !HighsLpRelaxation::scaled_optimal(status) { break; }
+
                 let mut sqrnorm = HighsCDouble::from(0.0);
                 let solvals = &self.get_lp().get_solution().col_value;
-                for i in 0..curdirection.len() {
+                for i in 0..num_col {
                     curdirection[i] = self.firstlpsol[i] - solvals[i];
                     sqrnorm += curdirection[i] * curdirection[i];
                 }
-                let scale = f64::from(1.0 / sqrnorm.sqrt());
+                // The cuts of a round can leave the LP solution where it was. That is no
+                // progress, and must not become NaN: every comparison with it is false, so
+                // no round would count as a stall any more
+                let scale = if sqrnorm > 0.0 { f64::from(1.0 / sqrnorm.sqrt()) } else { 0.0 };
                 sqrnorm = 0.0.into();
                 let mut dotproduct = HighsCDouble::from(0.0);
-                for i in 0..curdirection.len() {
+                for i in 0..num_col {
                     avgdirection[i] = (scale * curdirection[i] - avgdirection[i]) / rounds as f64;
                     sqrnorm += avgdirection[i] * avgdirection[i];
                     dotproduct += avgdirection[i] * curdirection[i];
                 }
-                let progress = f64::from(dotproduct / sqrnorm.sqrt());
+                let progress = if sqrnorm > 0.0 { f64::from(dotproduct / sqrnorm.sqrt()) } else { 0.0 };
                 if rounds == 1 {
                     smoothprogress = progress;
                 } else {
                     let alpha = 1.0 / 3.0;
                     let nextprogress = (1.0 - alpha) * smoothprogress + alpha * progress;
                     let objective = self.get_lp().get_objective();
-                    if nextprogress < smoothprogress * 1.01 && (objective - self.firstlpsolobj <= (self.rootlpsolobj - self.firstlpsolobj) * 1.001
+                    if nextprogress <= smoothprogress * 1.01 && (objective - self.firstlpsolobj <= (self.rootlpsolobj - self.firstlpsolobj) * 1.001
                         || objective - self.rootlpsolobj < 0.0001 * self.progress.feastol) {
                         stall += 1;
                     } else {
@@ -3519,7 +3751,7 @@ impl HighsMipSolverData {
             }
             self.get_lp_mut().set_iteration_limit(kHighsIInf);
             status = self.evaluate_root_lp(ms);
-            if Self::root_stopped(ms, status) { return; }
+            if status == LpStatus::kInfeasible { return; }
             self.rootlpsol = self.get_lp().get_solution().col_value.clone();
             self.rootlpsolobj = self.get_lp().get_objective();
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
@@ -3535,9 +3767,11 @@ impl HighsMipSolverData {
                 heuristics.shifting(&mut active, lp, root);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
             }
+            // C++ asks for the centre once more before a restart at the end of the root,
+            // but it is always computed by then
             if let Some(result) = centre {
                 if self.check_limits(ms, 0) { return; }
-                self.finish_analytic_center_computation(ms, &tg, result);
+                self.finish_analytic_center_computation(ms, tg, result);
                 let (heuristics, _, mut active) = self.root_heuristics(ms);
                 heuristics.central_rounding(&mut active);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
@@ -3550,14 +3784,15 @@ impl HighsMipSolverData {
             }
             if self.check_limits(ms, 0) { return; }
             'heuristics: {
-                if self.rootlpsol.is_empty() || (self.progress.upper_limit != kHighsInf && !self.heuristics_within_effort(ms.submip)) { break 'heuristics; }
+                let allowed = |md: &Self, ms: &HighsMipSolver| md.more_heuristics_allowed(ms, &md.workers[0].payoffs);
+                if self.rootlpsol.is_empty() || (self.progress.upper_limit != kHighsInf && !allowed(self, ms)) { break 'heuristics; }
                 if ms.options().mip_heuristic_run_root_reduced_cost {
                     let (heuristics, _, mut active) = self.root_heuristics(ms);
                     heuristics.root_reduced_cost(&mut active);
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 }
                 if self.check_limits(ms, 0) || self.reevaluate_root(ms, &mut sepa, &mut rounds, &mut status) { return; }
-                if self.progress.upper_limit != kHighsInf && !self.heuristics_within_effort(ms.submip) { break 'heuristics; }
+                if self.progress.upper_limit != kHighsInf && !allowed(self, ms) { break 'heuristics; }
                 if self.check_limits(ms, 0) { return; }
                 if ms.options().mip_heuristic_run_rens {
                     let (heuristics, lp, mut active) = self.root_heuristics(ms);
@@ -3576,8 +3811,7 @@ impl HighsMipSolverData {
                 heuristics.feasibility_pump(&mut active, lp);
                 HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 if self.check_limits(ms, 0) { return; }
-                let status = self.evaluate_root_lp(ms);
-                if Self::root_stopped(ms, status) { return; }
+                if self.evaluate_root_lp(ms) == LpStatus::kInfeasible { return; }
             }
             if self.progress.lower_bound > self.progress.upper_limit {
                 ms.modelstatus_.set(HighsModelStatus::kOptimal);
@@ -3589,15 +3823,19 @@ impl HighsMipSolverData {
                 self.query_external_solution(ms, kExternalMipSolutionQueryOriginEvaluateRootNode4);
             }
             self.remove_fixed_indices();
-            if self.get_lp().get_lp_solver().get_basis().valid && !self.remove_obsolete_root_rows(ms) { return; }
+            if self.get_lp().get_lp_solver().get_basis().valid { self.remove_obsolete_root_rows(ms); }
             self.rootlpsolobj = self.get_lp().get_objective();
             self.print_display_line(ms, kSolutionSourceNone);
             if self.progress.lower_bound <= self.progress.upper_limit {
-                if !ms.submip && restart_allowed {
+                if !ms.submip && may_restart {
                     let rate = self.percentage_inactive_integers();
-                    if rate >= 2.5 || (rate > 0.0 && self.num_restarts == 0) {
+                    let options = ms.options();
+                    if (rate >= options.mip_restart_end_root_fixing_rate
+                        || (options.mip_restart_end_root_any_fixing && rate > 0.0 && self.num_restarts == 0))
+                        && policy_restarts(self, ms, rate)
+                    {
                         tg.cancel();
-                        highs_log_user(&ms.options().log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", rate));
+                        highs_log_user(&options.log_options, HighsLogType::kInfo, &format!("\n{:.1}% inactive integer columns, restarting\n", rate));
                         if stall != -1 { max_rounds = max_rounds.min(rounds); }
                         tg.task_wait();
                         self.perform_restart(ms);
@@ -3608,10 +3846,11 @@ impl HighsMipSolverData {
                     }
                 }
                 if let Some(result) = symmetry {
-                    self.finish_symmetry_detection(ms.options(), &tg, result);
+                    self.finish_symmetry_detection(ms.options(), tg, result);
                     status = self.evaluate_root_lp(ms);
-                    if Self::root_stopped(ms, status) { return; }
+                    if status == LpStatus::kInfeasible { return; }
                 }
+                // add the root node to the nodequeue to initialize the search
                 let estimate = if HighsLpRelaxation::scaled_optimal(status) {
                     self.get_lp().compute_best_estimate(MipView::Serial(ms, &search_inputs!(self, false)), &self.pseudocosts[0])
                 } else { self.progress.lower_bound };
@@ -3829,18 +4068,18 @@ impl HighsMipSolverData {
     }
 
     pub fn check_limits(&self, ms: &HighsMipSolver, node_offset: i64) -> bool {
-        self.search_inputs().check_limits(ms, node_offset)
+        self.search_inputs().check_limits(ms, self.get_domain(), node_offset)
     }
 }
 
 impl SearchInputs<'_> {
-    pub fn check_limits(&self, ms: &HighsMipSolver, node_offset: i64) -> bool {
-        self.check_limits_message(ms, node_offset, "MIP check limits")
+    pub fn check_limits(&self, ms: &HighsMipSolver, domain: &HighsDomain, node_offset: i64) -> bool {
+        self.check_limits_message(ms, domain, node_offset, "MIP check limits")
     }
 
-    /// `checkLimits(nodeOffset, message)`: `message` is what the interrupt
-    /// callback is told.
-    pub fn check_limits_message(&self, ms: &HighsMipSolver, node_offset: i64, message: &str) -> bool {
+    /// `checkLimits(nodeOffset, message)`: `domain` is the global domain, and
+    /// `message` is what the interrupt callback is told.
+    pub fn check_limits_message(&self, ms: &HighsMipSolver, domain: &HighsDomain, node_offset: i64, message: &str) -> bool {
         let options = ms.options();
         let log = &options.log_options;
 
@@ -3994,7 +4233,7 @@ impl MipProgress {
             );
         }
     }
-    fn set_callback_data_out(&self, ms: &HighsMipSolver, out: &mut HighsCallbackOutput, original_space_objective_value: f64) {
+    pub(super) fn set_callback_data_out(&self, ms: &HighsMipSolver, out: &mut HighsCallbackOutput, original_space_objective_value: f64) {
         let mut dual_bound = 0.0;
         let mut primal_bound = 0.0;
         let mut mip_rel_gap = 0.0;
@@ -4309,9 +4548,9 @@ fn node_limit_uses_search_progress_without_installed_data() {
     let mut data = HighsMipSolverData::new(&solver);
     data.progress.num_nodes = 3;
     let inputs = data.search_inputs();
-    assert!(!inputs.check_limits(&solver, 1));
+    assert!(!inputs.check_limits(&solver, data.get_domain(), 1));
     assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kNotset);
-    assert!(inputs.check_limits(&solver, 2));
+    assert!(inputs.check_limits(&solver, data.get_domain(), 2));
     assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kSolutionLimit);
 }
 

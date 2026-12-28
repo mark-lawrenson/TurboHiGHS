@@ -146,7 +146,7 @@ impl HighsMipSolverData {
             // spend longer than the time limit here
             if status.effort_since_last_improvement > k_max_effort_since_last_improvement
                 || status.total_effort > k_max_total_effort
-                || limits.check_limits_message(ms, 0, "MIP feasibility jump")
+                || limits.check_limits_message(ms, self.get_domain(), 0, "MIP feasibility jump")
             {
                 CallbackControlFlow::Terminate
             } else {

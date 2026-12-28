@@ -1258,7 +1258,7 @@ impl HighsSearch {
         if worker.context.parallel() {
             return self.check_local_limits(worker);
         }
-        worker.mipdata().check_limits_message(worker.context.serial(), node_offset, message)
+        worker.mipdata().check_limits_message(worker.context.serial(), worker.global, node_offset, message)
     }
 
     pub fn check_local_limits(&self, worker: &ActiveWorker<'_>) -> bool {
