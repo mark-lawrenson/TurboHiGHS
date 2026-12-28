@@ -18490,6 +18490,68 @@ TEST_CASE("mip-presolve-time-limit", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-enumeration-time-limit", "[highs_test_mip_solver]") {
+  // Presolve enumerates the solutions of 400 rows of eight binaries each. A
+  // binary that is one propagates along a chain of columns. Every solution of a
+  // row has its link at one, so presolve never gives up and goes on to the next
+  // row. All rows together take much longer than the limit
+  const HighsInt num_group = 400;
+  const HighsInt num_binary = 8;
+  const HighsInt chain_length = 250;
+  auto binary = [&](HighsInt group, HighsInt i) {
+    return group * num_binary + i;
+  };
+  auto link = [&](HighsInt group) { return num_group * num_binary + group; };
+  auto chain = [&](HighsInt i, HighsInt k) {
+    return num_group * (num_binary + 1) + i * chain_length + k;
+  };
+  HighsLp lp;
+  lp.num_col_ = chain(num_binary, 0);
+  lp.col_cost_.assign(lp.num_col_, 1);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  std::fill_n(lp.integrality_.begin(), num_group * num_binary,
+              HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  auto add_row = [&](double lower, const std::vector<HighsInt>& index,
+                     const std::vector<double>& value) {
+    lp.row_lower_.push_back(lower);
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), index.begin(),
+                               index.end());
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), value.begin(),
+                               value.end());
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  };
+  for (HighsInt group = 0; group != num_group; ++group) {
+    // At least one of the binaries is zero
+    std::vector<HighsInt> index(num_binary);
+    std::iota(index.begin(), index.end(), binary(group, 0));
+    add_row(1 - num_binary, index, std::vector<double>(num_binary, -1));
+    add_row(0, {link(group), index.back()}, {1, -1});
+    add_row(1, {link(group), index.back()}, {1, 1});
+    for (HighsInt i = 0; i != num_binary; ++i)
+      add_row(0, {chain(i, 0), binary(group, i)}, {1, -1});
+  }
+  for (HighsInt i = 0; i != num_binary; ++i)
+    for (HighsInt k = 1; k != chain_length; ++k)
+      add_row(0, {chain(i, k), chain(i, k - 1)}, {1, -1});
+  lp.num_row_ = lp.row_lower_.size();
+  lp.row_upper_.assign(lp.num_row_, kHighsInf);
+
+  const double time_limit = 0.1;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve_rule_test", kPresolveRuleEnumeration);
+  highs.setOptionValue("time_limit", time_limit);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kWarning);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
+  REQUIRE(highs.getRunTime() < time_limit + 1);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-path-separator-time-limit", "[highs_test_mip_solver]") {
   // Lot sizing with a stock after each period, and an equation of all stocks
   // and many other columns. A path of rows from almost any period reaches it,

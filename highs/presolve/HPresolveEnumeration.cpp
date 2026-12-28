@@ -386,6 +386,8 @@ HPresolve::Result HPresolve::enumerateSolutions(
   HighsInt numCliquesFound = 0;
   HighsInt numFails = 0;
   for (const auto& r : rows) {
+    // a few hundred rows can take minutes
+    HPRESOLVE_CHECKED_CALL(checkTimeLimit());
     // get row index
     HighsInt row = r.row;
     // skip redundant rows
