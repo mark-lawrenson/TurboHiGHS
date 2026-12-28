@@ -86,7 +86,7 @@ impl HPresolve<'_> {
                         return;
                     }
                     let mut opps = opps.lock().unwrap();
-                    let inserted = opps.rows.entry(row).or_default().insert_or_get((col, val), coef).1;
+                    let inserted = opps.rows.get_or_default(row).insert_or_get((col, val), coef).1;
                     debug_assert!(inserted);
                     opps.num += 1;
                 }));
@@ -196,7 +196,7 @@ impl HPresolve<'_> {
     fn lifting_for_probing(&mut self, stack: &mut HighsPostsolveStack) -> Result {
         type LiftingVar = (CliqueVar, f64);
         let mut liftingtable: Vec<(HighsInt, Vec<LiftingVar>, f64, HighsInt)> = Vec::new();
-        let opportunities = std::mem::take(&mut self.lifting_opportunities.lock().unwrap().rows);
+        let opportunities = self.lifting_opportunities.lock().unwrap().rows.clone();
         liftingtable.reserve(opportunities.len());
         // remember overall best score
         let mut bestscoretotal = -kHighsInf;
@@ -209,7 +209,7 @@ impl HPresolve<'_> {
         // row of the model may be redundant only because of them
         let has_cut_rows =
             self.input.solver().mipdata().num_restarts > 0 && !stack.get_cut_rows().is_empty();
-        for (&row, htree) in &opportunities {
+        for (&row, htree) in opportunities.iter() {
             let r = row as usize;
             if self.row_deleted[r] {
                 continue;
