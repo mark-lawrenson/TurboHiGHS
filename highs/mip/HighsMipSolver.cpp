@@ -672,13 +672,13 @@ HighsModelStatus HighsMipSolver::statusWithRay() const {
 }
 
 bool HighsMipSolver::droppedBetterSolution() const {
-  return mipdata_->clearlyBetter(mipdata_->dropped_objective - model_->offset_,
-                                 mipdata_->upper_bound);
+  return mipdata_->clearlyBetterInModel(
+      mipdata_->dropped_objective, mipdata_->upper_bound + model_->offset_);
 }
 
 bool HighsMipSolver::gaveUpBetterNode() const {
-  return mipdata_->clearlyBetter(mipdata_->unproven_bound - model_->offset_,
-                                 mipdata_->upper_bound);
+  return mipdata_->clearlyBetterInModel(
+      mipdata_->unproven_bound, mipdata_->upper_bound + model_->offset_);
 }
 
 bool HighsMipSolver::resultInDoubt() const {
@@ -1099,8 +1099,7 @@ void HighsMipSolver::cleanupSolve() {
   // empty, because the bound of a node given up before it stays
   const bool open_gap =
       (optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
-      mipdata_->clearlyBetter(dual_bound_ - model_->offset_,
-                              primal_bound_ - model_->offset_);
+      mipdata_->clearlyBetterInModel(dual_bound_, primal_bound_);
 
   // adjust objective sense in case of maximization problem
   if (orig_model_->sense_ == ObjSense::kMaximize) {

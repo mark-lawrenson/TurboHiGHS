@@ -327,7 +327,16 @@ struct HighsMipSolverData {
                                MipViolation& violation);
   // Whether an objective value (as used by the MIP solver in the reduced space)
   // is better than another one by more than the gap
-  bool clearlyBetter(const double objective, const double other) const;
+  bool clearlyBetter(const double objective, const double other) const {
+    return clearlyBetter(objective, other, other + mipsolver.model_->offset_);
+  }
+  // The same for two values of the whole model. A large offset must not be
+  // subtracted from them first: the difference can be lost to rounding
+  bool clearlyBetterInModel(const double objective, const double other) const {
+    return clearlyBetter(objective, other, other);
+  }
+  bool clearlyBetter(const double objective, const double other,
+                     const double other_in_model) const;
   // What a solution of the original model can gain because it meets a row only
   // with the room that the check leaves for the rounding errors of large terms.
   // Zero if it does not need the room, or if the gain is within the gap that

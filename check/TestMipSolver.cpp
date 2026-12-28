@@ -20713,3 +20713,47 @@ TEST_CASE("mip-cut-with-coefficient-rounded-up", "[highs_test_mip_solver]") {
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("dual-bound-of-dropped-solution-with-offset",
+          "[highs_test_mip_solver]") {
+  // The presolve of a restart leaves an objective offset of about 9.4e14,
+  // where doubles are 0.125 apart. HiGHS subtracted it before it compared a
+  // dropped solution with the incumbent. So their difference was lost, HiGHS
+  // did not solve the MIP again, and the dual bound was not the objective of
+  // the optimal solution
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {6, 0, -1, 0, -1, 5, -4};
+  lp.col_lower_ = {-94, 0, 0, 0, 0, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 19, kHighsInf, kHighsInf, 10, 0, 6};
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  std::fill_n(lp.integrality_.begin(), 2, HighsVarType::kInteger);
+  lp.row_lower_ = {255, -76.7600000001254, -kHighsInf, -76.76};
+  lp.row_upper_ = {255, -76.7600000001254, 258, -76.76};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 8, 10, 13};
+  lp.a_matrix_.index_ = {0, 2, 5, 6, 1, 2, 3, 4, 0, 1, 1, 3, 4};
+  lp.a_matrix_.value_ = {6,    -1,      5,  -9,    -8.46, -6.6e-12, -9.08,
+                         1.33, 1.7e-12, -1, -8.46, -9.08, 1.33};
+
+  for (const HighsInt seed : {0, 1}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const double objective = h.getInfo().objective_function_value;
+    const double optimum = 285.0;
+    REQUIRE(std::fabs(objective - optimum) < 1e-5 * std::fabs(optimum));
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - objective) <
+            1e-6 * std::fabs(optimum));
+    h.resetThreadScheduler(true);
+  }
+}

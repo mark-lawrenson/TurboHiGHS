@@ -2354,9 +2354,10 @@ try_again:
 }
 
 bool HighsMipSolverData::clearlyBetter(const double objective,
-                                       const double other) const {
+                                       const double other,
+                                       const double other_in_model) const {
   if (other == kHighsInf) return objective < kHighsInf;
-  const double size = std::fabs(other + mipsolver.model_->offset_);
+  const double size = std::fabs(other_in_model);
   return objective <
          other - std::max({mipsolver.options_mip_->mip_abs_gap,
                            mipsolver.options_mip_->mip_rel_gap * size,
