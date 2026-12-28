@@ -13,6 +13,7 @@ pub mod highs_dynamic_row_matrix;
 pub mod highs_feasibility_jump;
 pub mod highs_g_fk_solve;
 pub mod highs_implications;
+pub mod highs_independent_parts;
 pub mod highs_lp_aggregator;
 pub mod highs_lp_relaxation;
 pub mod highs_machine_sched_separator;

@@ -67,7 +67,7 @@ impl HighsPseudocostInitialization {
         maxCount: HighsInt,
         postsolve_stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack,
     ) -> Self {
-        let n = postsolve_stack.get_orig_num_col() as usize;
+        let n = postsolve_stack.get_next_col_index() as usize;
         let mut s = HighsPseudocostInitialization {
             pseudocostup: vec![0.0; n],
             pseudocostdown: vec![0.0; n],
