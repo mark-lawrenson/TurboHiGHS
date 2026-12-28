@@ -744,7 +744,7 @@ impl<'a> HPresolve<'a> {
     }
     /// The errors of the coefficients are those of stored values if `errors` is
     /// `None`.
-    pub(super) fn add_row_to_matrix(
+    pub fn add_row_to_matrix(
         &mut self,
         stack: &mut HighsPostsolveStack,
         lower: f64,

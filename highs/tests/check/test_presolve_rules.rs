@@ -1775,3 +1775,497 @@ fn presolve_off_on(
         );
     }
 }
+
+/// `presolve_rule_off` with all rules off that may be switched off but `keep`
+fn all_off_but(keep: i32) -> HighsInt {
+    let mut rule_off = 0;
+    for rule in kPresolveRuleDominatedCol..kPresolveRuleCount {
+        if rule != keep {
+            rule_off |= 1 << rule;
+        }
+    }
+    rule_off
+}
+
+/// Presolve a MIP as after a root restart, with its last num_cut rows as cuts.
+/// They are valid for the other rows, and presolve moves them to the cut pool,
+/// so the rows that are left must still have the given optimal objective value.
+fn presolve_with_cut_rows(
+    lp: &HighsLp,
+    num_cut: HighsInt,
+    rule_option: &str,
+    rule_value: HighsInt,
+    optimal_objective: f64,
+    lifting: HighsInt,
+) {
+    highs_parallel::initialize_scheduler(1);
+
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    assert_eq!(highs.set_option_value("threads", 1), HighsStatus::kOk);
+    assert_eq!(highs.set_option_value(rule_option, rule_value), HighsStatus::kOk);
+    assert_eq!(highs.set_option_value("mip_lifting_for_probing", lifting), HighsStatus::kOk);
+    assert_eq!(highs.pass_model(lp.clone()), HighsStatus::kOk);
+    // the model in highs is column-wise
+    let mip = highs.get_lp().clone();
+
+    let mut callback = HighsCallback::new(&mut highs);
+    let options = highs.get_options().clone();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+
+    let mut mipsolver = presolve_test_solver(&mut callback, &options, &mip, &solution, false, &mut profiling, false);
+    let data = mipdata(&mut mipsolver);
+    data.num_restarts = 1;
+    for i in mip.num_row_ - num_cut..mip.num_row_ {
+        data.progress.post_solve_stack.set_row_type(i, OrigRowType::kCut);
+    }
+    mipsolver.setup_domain_propagation();
+
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
+    let mut presolve = HPresolve::default();
+    presolve.set_input_mip(&mut mipsolver, -1);
+    assert!(presolve.ok_setup_presolve_data_structures());
+    let status = presolve.run(&mut stack);
+    drop(presolve);
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
+
+    // presolve either solves the MIP or leaves a model to solve
+    let mut objective = mipsolver.model().offset_;
+    if status != HighsModelStatus::kOptimal {
+        assert_eq!(status, HighsModelStatus::kNotset);
+        let mut presolved = Highs::default();
+        presolved.set_option_value("output_flag", dev_run);
+        presolved.set_option_value("presolve", kHighsOffString);
+        presolved.set_option_value("threads", 1);
+        assert_eq!(presolved.pass_model(mipsolver.model().clone()), HighsStatus::kOk);
+        assert_eq!(presolved.run(), HighsStatus::kOk);
+        assert_eq!(*presolved.get_model_status(), HighsModelStatus::kOptimal);
+        objective = presolved.get_info().objective_function_value;
+    }
+    assert!((objective - optimal_objective).abs() < 1e-5, "{objective} instead of {optimal_objective}");
+
+    HighsTaskExecutor::shutdown(true);
+}
+
+/// Presolves a binary model as after a restart, when the clique table holds the
+/// given cliques (literals, and whether one of them has to be 1) and what
+/// follows from them. Requires that presolve solves the model, and returns the
+/// objective
+fn presolve_with_clique_table(
+    lp: &HighsLp,
+    num_substitutions: usize,
+    cliques: &[(&[(HighsInt, HighsInt)], bool)],
+) -> f64 {
+    highs_parallel::initialize_scheduler(1);
+
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.pass_model(lp.clone());
+
+    let mut callback = HighsCallback::new(&mut highs);
+    let options = highs.get_options().clone();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+
+    let mut mipsolver = presolve_test_solver(&mut callback, &options, lp, &solution, false, &mut profiling, true);
+
+    let data = mipdata(&mut mipsolver);
+    for &(literals, equality) in cliques {
+        let mut literals: Vec<CliqueVar> = literals.iter().map(|&(col, val)| CliqueVar::new(col, val)).collect();
+        data.add_clique(&mut literals, equality, kHighsIInf);
+    }
+    assert_eq!(data.cliquetable.get_substitutions().len(), num_substitutions);
+    data.cliques_extracted = true;
+
+    let mut stack = std::mem::take(&mut data.progress.post_solve_stack);
+    let mut presolve = HPresolve::default();
+    presolve.set_input_mip(&mut mipsolver, -1);
+    assert!(presolve.ok_setup_presolve_data_structures());
+    let status = presolve.run(&mut stack);
+    drop(presolve);
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
+    assert_eq!(status, HighsModelStatus::kOptimal);
+    assert_eq!(mipsolver.model().num_col_, 0);
+
+    HighsTaskExecutor::shutdown(true);
+    mipsolver.model().offset_
+}
+
+#[test]
+fn test_parallel_rows_cut_equation() {
+    // the cut is an equation and parallel to the last three rows, except for
+    // their singletons s and w. adding it to them leaves only bounds on s and w
+    //   a + e             <= 17
+    //   b + f             <= 15
+    //   2b + 3c + 2a + w  >= 11
+    //   2b + 3c + 2a - w  >= 11
+    //   2b + 3c + 2a + s  <= 14, s >= 3
+    //   2b + 3c + 2a       = 11  (cut)
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 7;
+    lp.num_row_ = 6;
+    lp.col_cost_ = vec![-3.0, -2.0, -2.0, 0.0, 2.0, 0.0, 0.0];
+    lp.col_lower_ = vec![0.0, 0.0, 0.0, -2.0, 3.0, 0.0, 0.0];
+    lp.col_upper_ = vec![6.0, 3.0, 5.0, 2.0, 9.0, 9.0, 9.0];
+    lp.integrality_ = vec![HighsVarType::kContinuous; lp.num_col_ as usize];
+    for col in [0, 1, 2] {
+        lp.integrality_[col] = HighsVarType::kInteger;
+    }
+    lp.row_lower_ = vec![-kHighsInf, -kHighsInf, 11.0, 11.0, -kHighsInf, 11.0];
+    lp.row_upper_ = vec![17.0, 15.0, kHighsInf, kHighsInf, 14.0, 11.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    lp.a_matrix_.start_ = vec![0, 2, 4, 8, 12, 16, 19];
+    lp.a_matrix_.index_ = vec![0, 5, 1, 6, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 4, 0, 1, 2];
+    lp.a_matrix_.value_ = vec![1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 1.0, 2.0, 2.0, 3.0, -1.0, 2.0, 2.0, 3.0, 1.0, 2.0, 2.0, 3.0];
+    presolve_with_cut_rows(&lp, 1, "presolve_rule_test", kPresolveRuleParallelRowsAndCols as HighsInt, -8.0, -1);
+}
+
+#[test]
+fn test_sparsify_cut_equation() {
+    // the cut is the difference of the rows. sparsify must not subtract it from
+    // the first row, which would leave the second row twice
+    //   3x + u + v + 2y = 7
+    //        u + v +  y = 1
+    //   3x         +  y = 6  (cut)
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![-4.0, -1.0, 1.0, -2.0];
+    lp.col_lower_ = vec![0.0, -2.0, -3.0, 0.0];
+    lp.col_upper_ = vec![5.0, 3.0, 3.0, 7.0];
+    lp.integrality_ = vec![HighsVarType::kContinuous; lp.num_col_ as usize];
+    lp.row_lower_ = vec![7.0, 1.0, 6.0];
+    lp.row_upper_ = vec![7.0, 1.0, 6.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    lp.a_matrix_.start_ = vec![0, 4, 7, 9];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 3, 1, 2, 3, 0, 3];
+    lp.a_matrix_.value_ = vec![3.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 3.0, 1.0];
+    let rule_off = all_off_but(kPresolveRuleSparsify);
+    presolve_with_cut_rows(&lp, 1, "presolve_rule_off", rule_off, -44.0 / 3.0, -1);
+}
+
+#[test]
+fn test_implied_bound_aggregation_cut() {
+    // the bound z >= 40 x3 is a cut that follows from the rows with u. merging
+    // the bounds on z for the clique must not put the merged row in the place of
+    // the cut, since it would go to the cut pool
+    //   z >= 20 x2
+    //   x1 + x2 + x3 <= 1
+    //   z >= 40 x3 + 5u - 5
+    //   z >= 40 x3 - 5u
+    //   z >= 10 x1
+    //   z >= 40 x3  (cut)
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5;
+    lp.num_row_ = 6;
+    lp.col_cost_ = vec![-36.0, 0.0, -5.0, -27.0, 3.0];
+    lp.col_lower_ = vec![0.0; lp.num_col_ as usize];
+    lp.col_upper_ = vec![1.0, 1.0, 1.0, 1.0, 100.0];
+    lp.integrality_ = vec![HighsVarType::kInteger; lp.num_col_ as usize];
+    lp.integrality_[4] = HighsVarType::kContinuous;
+    lp.row_lower_ = vec![0.0, -kHighsInf, -5.0, 0.0, 0.0, -kHighsInf];
+    lp.row_upper_ = vec![kHighsInf, 1.0, kHighsInf, kHighsInf, kHighsInf, 0.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    lp.a_matrix_.start_ = vec![0, 2, 5, 8, 11, 13, 15];
+    lp.a_matrix_.index_ = vec![2, 4, 0, 2, 3, 1, 3, 4, 1, 3, 4, 0, 4, 3, 4];
+    lp.a_matrix_.value_ = vec![-20.0, 1.0, 1.0, 1.0, 1.0, -5.0, -40.0, 1.0, 5.0, -40.0, 1.0, -10.0, 1.0, 40.0, -1.0];
+    let rule_off = all_off_but(kPresolveRuleProbing);
+    presolve_with_cut_rows(&lp, 1, "presolve_rule_off", rule_off, -6.0, -1);
+}
+
+#[test]
+fn test_probing_redundant_row_cut() {
+    // probing on x finds the row 2z + 3y <= 5 redundant: for x = 1, z is 0, and
+    // for x = 0, the cut fixes y at 0. without the cut only that row does so
+    //   z - 2u + 2x >= 0
+    //   z + 2u + 2x >= 2
+    //   z      + 2x <= 2
+    //   2z + 3y     <= 5
+    //   2y + c      <= 5
+    //   3z + y + a  <= 10
+    //   y - x       <= 0  (cut)
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 7;
+    lp.num_row_ = 7;
+    lp.col_cost_ = vec![2.0, -5.0, 0.0, 1.0, -1.0, -2.0, 6.0];
+    lp.col_lower_ = vec![0.0; lp.num_col_ as usize];
+    lp.col_upper_ = vec![3.0, 3.0, 1.0, 6.0, 1.0, 4.0, 1.0];
+    lp.integrality_ = vec![HighsVarType::kInteger; lp.num_col_ as usize];
+    for col in [3, 4, 5] {
+        lp.integrality_[col] = HighsVarType::kContinuous;
+    }
+    lp.row_lower_ = vec![-kHighsInf; lp.num_row_ as usize];
+    lp.row_lower_[0] = 0.0;
+    lp.row_lower_[1] = 2.0;
+    lp.row_upper_ = vec![kHighsInf, kHighsInf, 2.0, 5.0, 5.0, 10.0, 0.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = lp.num_col_;
+    lp.a_matrix_.num_row_ = lp.num_row_;
+    lp.a_matrix_.start_ = vec![0, 3, 6, 8, 10, 12, 15, 17];
+    lp.a_matrix_.index_ = vec![0, 2, 6, 0, 2, 6, 0, 6, 0, 1, 1, 5, 0, 1, 3, 1, 6];
+    lp.a_matrix_.value_ = vec![1.0, -2.0, 2.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0, 2.0, 1.0, 3.0, 1.0, 1.0, 1.0, -1.0];
+    presolve_with_cut_rows(&lp, 1, "presolve_rule_test", kPresolveRuleProbing as HighsInt, -6.0, 0);
+}
+
+#[test]
+fn test_parallel_cols_merge_integer_negative_scale() {
+    // Merges integer columns with a negative scale, where rounding
+    // duplicateCol down in DuplicateColumn::undo puts col below its bound.
+    //
+    //   min  x1 - 3x2 +  x3 + x4
+    //   s.t. x1 - 3x2 + 3x3 + x4 >= -88
+    //                    x3 + x4 <= 6
+    //        x1 integer in [1059, inf), x2 integer in [387, inf),
+    //        x3 integer in [0   , 5], x4 continuous in [0, 5]
+    //
+    // Merge y := x1 - 3x2, free. Optimal: x3 = 5, x4 = 0, y = -103, obj = -98.
+    // Postsolve: x1 = 1059 gives x2 = 387.33. With x2 = 387, x1 = 1058 < 1059;
+    // with x2 = 388, x1 = 1061.
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.sense_ = ObjSense::kMinimize;
+    lp.col_cost_ = vec![1.0, -3.0, 1.0, 1.0];
+    lp.col_lower_ = vec![1059.0, 387.0, 0.0, 0.0];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, 5.0, 5.0];
+    lp.row_lower_ = vec![-88.0, -kHighsInf];
+    lp.row_upper_ = vec![kHighsInf, 6.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 4, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 3, 2, 3];
+    lp.a_matrix_.value_ = vec![1.0, -3.0, 3.0, 1.0, 1.0, 1.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kContinuous];
+
+    parallel_cols_merge(lp, 3, -98.0);
+}
+
+#[test]
+fn test_transform_column_underflow() {
+    // x0 is replaced by x0 = 1e-30 z. In the first row its coefficient of 1e-300
+    // becomes zero as a double, so the row must lose it. Presolve counted it
+    // among the nonzeros, and did not store it
+    //   1e-300 x0 + x1 <= 4
+    //          x0 + x1 >= 1
+    //   x1 binary
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![1.0, 1.0];
+    lp.col_lower_ = vec![-kHighsInf, 0.0];
+    lp.col_upper_ = vec![kHighsInf, 1.0];
+    lp.integrality_ = vec![HighsVarType::kContinuous, HighsVarType::kInteger];
+    lp.row_lower_ = vec![-kHighsInf, 1.0];
+    lp.row_upper_ = vec![4.0, kHighsInf];
+    lp.a_matrix_.num_col_ = 2;
+    lp.a_matrix_.num_row_ = 2;
+    lp.a_matrix_.start_ = vec![0, 2, 4];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![1e-300, 1.0, 1.0, 1.0];
+
+    highs_parallel::initialize_scheduler(1);
+
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+
+    let mut callback = HighsCallback::new(&mut highs);
+    let options = highs.get_options().clone();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+
+    let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
+
+    let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);
+    let mut presolve = HPresolve::default();
+    presolve.set_input_mip(&mut mipsolver, -1);
+    assert!(presolve.ok_setup_presolve_data_structures());
+    assert_eq!(presolve.num_nonzeros(), 4);
+    presolve.presolve_test_transform_column(&mut stack, 0, 1e-30, 0.0);
+    assert_eq!(presolve.num_nonzeros(), 3);
+    drop(presolve);
+    mipdata(&mut mipsolver).progress.post_solve_stack = stack;
+
+    HighsTaskExecutor::shutdown(true);
+}
+
+#[test]
+fn test_clique_loses_all_members() {
+    // the clique table holds x2 = 1 - x0 and x3 = 1 - x1. presolve applies rows 0
+    // and 1 the other way round and removes x0 and x1. the clique of row 2 loses
+    // x4 = x5, and is added again with x0 and x1 for x2 and x3. then x6 and x7
+    // are fixed to zero, and none of its columns is left
+    //   min -x2 - 2 x3 - x4 - x5 - 3 x6 - 3 x7
+    //   x0 + x2 = 1
+    //   x1 + x3 = 1
+    //   x2 + x3 + x4 + x5 + x6 + x7 <= 1
+    //   x4 - x5 = 0
+    //   x6 - x4 <= 0
+    //   x7 - x4 <= 0
+    //   x0, ..., x7 binary
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 8;
+    lp.num_row_ = 6;
+    lp.col_cost_ = vec![0.0, 0.0, -1.0, -2.0, -1.0, -1.0, -3.0, -3.0];
+    lp.col_lower_ = vec![0.0; 8];
+    lp.col_upper_ = vec![1.0; 8];
+    lp.integrality_ = vec![HighsVarType::kInteger; 8];
+    lp.row_lower_ = vec![1.0, 1.0, -kHighsInf, 0.0, -kHighsInf, -kHighsInf];
+    lp.row_upper_ = vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = 8;
+    lp.a_matrix_.num_row_ = 6;
+    lp.a_matrix_.start_ = vec![0, 2, 4, 10, 12, 14, 16];
+    lp.a_matrix_.index_ = vec![0, 2, 1, 3, 2, 3, 4, 5, 6, 7, 4, 5, 4, 6, 4, 7];
+    lp.a_matrix_.value_ = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0];
+    lp.a_matrix_.ensure_colwise();
+
+    let objective = presolve_with_clique_table(
+        &lp,
+        2,
+        &[(&[(0, 0), (2, 0)], false), (&[(0, 1), (2, 1)], false), (&[(1, 0), (3, 0)], false), (&[(1, 1), (3, 1)], false), (&[(2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)], false)],
+    );
+    assert_eq!(objective, -2.0);
+}
+
+#[test]
+fn test_clique_table_substitution_other_way_round() {
+    // the clique table holds x1 = 1 - x0. x0 is in no other row, so presolve
+    // applies row 0 as x0 = 1 - x1 and removes x0. the clique of row 1 is added
+    // again without x2 = x3, and must keep x1. with x0 for x1 it lost this member
+    // when x4 = x5 left it as well, and x6 = 1 followed, at a cost of 10
+    //   min x1 + 3 (x2 + x3 + x4 + x5) + 10 x6
+    //   x0 + x1 = 1
+    //   x1 + x2 + x3 + x4 + x5 + x6 = 1
+    //   x2 - x3 = 0
+    //   x4 - x5 = 0
+    //   x0, ..., x6 binary
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 7;
+    lp.num_row_ = 4;
+    lp.col_cost_ = vec![0.0, 1.0, 3.0, 3.0, 3.0, 3.0, 10.0];
+    lp.col_lower_ = vec![0.0; 7];
+    lp.col_upper_ = vec![1.0; 7];
+    lp.integrality_ = vec![HighsVarType::kInteger; 7];
+    lp.row_lower_ = vec![1.0, 1.0, 0.0, 0.0];
+    lp.row_upper_ = vec![1.0, 1.0, 0.0, 0.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = 7;
+    lp.a_matrix_.num_row_ = 4;
+    lp.a_matrix_.start_ = vec![0, 2, 8, 10, 12];
+    lp.a_matrix_.index_ = vec![0, 1, 1, 2, 3, 4, 5, 6, 2, 3, 4, 5];
+    lp.a_matrix_.value_ = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0];
+    lp.a_matrix_.ensure_colwise();
+
+    let objective = presolve_with_clique_table(
+        &lp,
+        1,
+        &[(&[(0, 0), (1, 0)], false), (&[(0, 1), (1, 1)], false), (&[(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)], true)],
+    );
+    assert_eq!(objective, 1.0);
+}
+
+#[test]
+fn test_clique_merging_fixes_member() {
+    // clique merging fixes x2 and x3 to zero, as each shares cliques with x0 and
+    // x1. it finds one of them when it extends row 0, and the other one when it
+    // merges the clique of row 1 or 2. that clique is not in the table then, and
+    // must not get the fixed column back
+    //   x0 + x1 = 1
+    //   x0 + x1 + x2 <= 1
+    //   x0 + x1 + x3 <= 1
+    //   x0, ..., x3 binary
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![1.0, 2.0, -1.0, -1.0];
+    lp.col_lower_ = vec![0.0; 4];
+    lp.col_upper_ = vec![1.0; 4];
+    lp.integrality_ = vec![HighsVarType::kInteger; 4];
+    lp.row_lower_ = vec![1.0, -kHighsInf, -kHighsInf];
+    lp.row_upper_ = vec![1.0, 1.0, 1.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = 4;
+    lp.a_matrix_.num_row_ = 3;
+    lp.a_matrix_.start_ = vec![0, 2, 5, 8];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 2, 0, 1, 3];
+    lp.a_matrix_.value_ = vec![1.0; 8];
+    lp.a_matrix_.ensure_colwise();
+
+    highs_parallel::initialize_scheduler(1);
+
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.pass_model(lp.clone());
+
+    let mut callback = HighsCallback::new(&mut highs);
+    let options = highs.get_options().clone();
+    let solution = HighsSolution::default();
+    let mut profiling = HighsProfiling::default();
+
+    let mut mipsolver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, true);
+
+    // rows 1 and 2 are known as cliques of an earlier model (origin -1)
+    let mipdata = mipdata(&mut mipsolver);
+    let v = |col: HighsInt| CliqueVar::new(col, 1);
+    mipdata.cliquetable.do_add_clique(&[v(0), v(1)], true, kHighsIInf);
+    mipdata.cliquetable.do_add_clique(&[v(0), v(1), v(2)], false, -1);
+    mipdata.cliquetable.do_add_clique(&[v(0), v(1), v(3)], false, -1);
+
+    let state = mipdata.implications.state(mipdata.progress.upper_limit, mipdata.parallel_lock_active());
+    mipdata.cliquetable.run_clique_merging(state, &mut mipdata.domains[0]);
+    assert!(!mipdata.domains[0].infeasible());
+    for col in [2, 3] {
+        assert!(mipdata.domains[0].is_fixed_to_val(col, 0));
+        assert_eq!(mipdata.cliquetable.num_cliques_col(col, true), 0);
+    }
+
+    HighsTaskExecutor::shutdown(true);
+}
+
+#[test]
+fn test_clique_merging_size_two_rows() {
+    // A row on two binaries is redundant only if another clique has both. The
+    // other size-two cliques of its members are no subsets of it.
+    //   row 0: x0 + x1 <= 1
+    //   row 1: x1 + x2 <= 1
+    //   rows 2 and 3: x3 + x4 <= 1
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5;
+    lp.num_row_ = 4;
+    lp.sense_ = ObjSense::kMinimize;
+    lp.col_cost_ = vec![-1.0; 5];
+    lp.col_lower_ = vec![0.0; 5];
+    lp.col_upper_ = vec![1.0; 5];
+    lp.integrality_ = vec![HighsVarType::kInteger; 5];
+    lp.row_lower_ = vec![-kHighsInf; 4];
+    lp.row_upper_ = vec![1.0; 4];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.num_col_ = 5;
+    lp.a_matrix_.num_row_ = 4;
+    lp.a_matrix_.start_ = vec![0, 2, 4, 6, 8];
+    lp.a_matrix_.index_ = vec![0, 1, 1, 2, 3, 4, 3, 4];
+    lp.a_matrix_.value_ = vec![1.0; 8];
+    lp.a_matrix_.ensure_colwise();
+
+    let mut highs = Highs::default();
+    let solution = HighsSolution::default();
+    let mut mipsolver = clique_solver(&mut highs, &lp, &solution);
+
+    let mipdata = mipdata(&mut mipsolver);
+    for (row, cols) in [[0, 1], [1, 2], [3, 4], [3, 4]].into_iter().enumerate() {
+        mipdata.cliquetable.do_add_clique(&cols.map(|col| CliqueVar::new(col, 1)), false, row as HighsInt);
+    }
+    let state = mipdata.implications.state(mipdata.progress.upper_limit, mipdata.parallel_lock_active());
+    mipdata.cliquetable.run_clique_merging(state, &mut mipdata.domains[0]);
+
+    assert_eq!(*mipdata.cliquetable.get_deleted_rows(), [2]);
+    assert_eq!(mipdata.cliquetable.num_cliques(), 3);
+
+    Highs::reset_thread_scheduler(true);
+}

@@ -14,6 +14,9 @@ use highs::mip::highs_mip_solver_data::*;
 use highs::parallel::highs_task_executor::*;
 use highs::presolve::highs_symmetry::*;
 use highs::util::highs_int::*;
+use highs::util::highs_random::HighsRandom;
+use highs::util::highs_timer::HighsTimer;
+use std::collections::BTreeSet;
 
 const dev_run: bool = false;
 
@@ -354,4 +357,182 @@ fn issue_3166() {
     assert!(symmetries.num_generators >= 0);
 
     HighsTaskExecutor::shutdown(false);
+}
+
+#[test]
+fn symmetry_time_limit() {
+    // The first refinement of a large model takes minutes
+    let lp = build_assignment_model();
+    let mut timer = HighsTimer::default();
+    timer.start(0);
+    for time_limit in [0.0, kHighsInf] {
+        let mut detection = HighsSymmetryDetection::default();
+        detection.load_model_as_graph(&lp, 1e-8);
+        assert_eq!(detection.initialize_detection(Some(&timer), time_limit), time_limit > 0.0);
+    }
+}
+
+#[test]
+fn symmetry_work_limit() {
+    // The refinement of a model that is symmetric stops at the limit, and does
+    // not when its work stays below it
+    let lp = build_assignment_model();
+    let mut unlimited = HighsSymmetryDetection::default();
+    unlimited.load_model_as_graph(&lp, 1e-8);
+    assert!(unlimited.initialize_detection(None, kHighsInf));
+    for limit in [unlimited.work / 2, unlimited.work + 1] {
+        let mut detection = HighsSymmetryDetection::default();
+        detection.work_limit = limit as f64;
+        detection.load_model_as_graph(&lp, 1e-8);
+        assert_eq!(detection.initialize_detection(None, kHighsInf), limit > unlimited.work);
+        assert_eq!(detection.work < unlimited.work, limit < unlimited.work);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ItemKind {
+    MissingOnce,
+    InOnce,
+    Free,
+}
+
+/// Branches at random with orbitopal fixing at every node, and adds the
+/// solutions that are left, as the sorted item sets of their blocks
+fn search_orbitope(
+    orbitope: &HighsOrbitopeMatrix,
+    ctx: Propagation<'_>,
+    mut domain: Box<HighsDomain>,
+    random: &mut HighsRandom,
+    reached: &mut BTreeSet<Vec<HighsInt>>,
+) {
+    let num_items = orbitope.num_rows;
+    domain.propagate(ctx);
+    if domain.infeasible() {
+        return;
+    }
+    if domain.get_branch_depth() > 0 {
+        orbitope.orbital_fixing(ctx, &mut domain);
+    }
+    if domain.infeasible() {
+        return;
+    }
+    let mut unfixed = Vec::new();
+    let mut blocks = vec![0; orbitope.row_length as usize];
+    for col in 0..orbitope.row_length * num_items {
+        if !domain.is_fixed(col) {
+            unfixed.push(col);
+        }
+        if domain.col_lower_[col as usize] == 1.0 {
+            blocks[(col / num_items) as usize] |= 1 << (col % num_items);
+        }
+    }
+    if unfixed.is_empty() {
+        blocks.sort_unstable();
+        reached.insert(blocks);
+        return;
+    }
+    let col = unfixed[random.integer_sup(unfixed.len() as HighsInt) as usize];
+    let mut up = HighsDomain::clone_boxed(&domain, None);
+    up.change_bound_col(ctx, HighsBoundType::kLower, col, 1.0, Reason::branching());
+    domain.change_bound_col(ctx, HighsBoundType::kUpper, col, 0.0, Reason::branching());
+    search_orbitope(orbitope, ctx, up, random, reached);
+    search_orbitope(orbitope, ctx, domain, random, reached);
+}
+
+#[test]
+fn symmetry_orbitope_keeps_every_solution() {
+    // Interchangeable blocks of binary items. An item is in at most one block,
+    // missing from at most one, or free, so that the orbitope has set packing
+    // rows, negated ones and ordinary ones. Branch at random with orbitopal
+    // fixing at every node: of every set of solutions that only differ in the
+    // order of the blocks, at least one has to be reached.
+    HighsTaskExecutor::initialize(1);
+    let mut random = HighsRandom::new(1);
+    for model in 0..500 {
+        let num_blocks = 2 + random.integer_sup(3);
+        let num_items = 2 + random.integer_sup(2);
+        let num_col = num_blocks * num_items;
+
+        let mut lp = HighsLp::default();
+        lp.num_col_ = num_col;
+        lp.num_row_ = num_items;
+        let mut kind = Vec::new();
+        for _ in 0..num_items {
+            let k = [ItemKind::MissingOnce, ItemKind::InOnce, ItemKind::Free][random.integer_sup(3) as usize];
+            kind.push(k);
+            lp.row_lower_.push(if k == ItemKind::MissingOnce { num_blocks as f64 - 1.0 } else { 0.0 });
+            lp.row_upper_.push(if k == ItemKind::InOnce { 1.0 } else { num_blocks as f64 });
+        }
+        lp.col_cost_ = vec![0.0; num_col as usize];
+        lp.col_lower_ = vec![0.0; num_col as usize];
+        lp.col_upper_ = vec![1.0; num_col as usize];
+        lp.integrality_ = vec![HighsVarType::kInteger; num_col as usize];
+        lp.a_matrix_.start_ = (0..=num_col).collect();
+        lp.a_matrix_.index_ = (0..num_col).map(|col| col % num_items).collect();
+        lp.a_matrix_.value_ = vec![1.0; num_col as usize];
+        lp.a_matrix_.num_col_ = lp.num_col_;
+        lp.a_matrix_.num_row_ = lp.num_row_;
+
+        let mut highs = Highs::default();
+        let solution = HighsSolution::default();
+        let mut mipsolver = mip_solver_for(&mut highs, &lp, &solution);
+        let mipdata = mipsolver.mipdata_mut();
+        mipdata.progress.epsilon = 1e-9;
+        for i in 0..num_items {
+            let k = kind[i as usize];
+            if k == ItemKind::Free {
+                continue;
+            }
+            let val = (k == ItemKind::InOnce) as HighsInt;
+            let mut clique: Vec<CliqueVar> =
+                (0..num_blocks).map(|block| CliqueVar::new(block * num_items + i, val)).collect();
+            mipdata.add_clique(&mut clique, false, kHighsIInf);
+        }
+
+        let mut orbitope = HighsOrbitopeMatrix::default();
+        orbitope.row_length = num_blocks;
+        orbitope.num_rows = num_items;
+        orbitope.matrix = (0..num_col).collect();
+        orbitope.determine_orbitope_type(&mut mipdata.cliquetable);
+
+        // a solution as the sorted item sets of its blocks
+        let mut families = BTreeSet::new();
+        for x in 0..(1 as HighsInt) << num_col {
+            let mut blocks: Vec<HighsInt> =
+                (0..num_blocks).map(|block| (x >> (block * num_items)) & ((1 << num_items) - 1)).collect();
+            let feasible = (0..num_items as usize).all(|i| {
+                let count = blocks.iter().filter(|&items| (items >> i) & 1 == 1).count() as f64;
+                count >= lp.row_lower_[i] && count <= lp.row_upper_[i]
+            });
+            blocks.sort_unstable();
+            if feasible {
+                families.insert(blocks);
+            }
+        }
+
+        let mut reached = BTreeSet::new();
+        let (domain, ctx) = mipdata.domain_for_propagation();
+        let domain = HighsDomain::clone_boxed(domain, None);
+        search_orbitope(&orbitope, ctx, domain, &mut random, &mut reached);
+        assert_eq!(reached, families, "model {model}: {num_blocks} blocks, items {kind:?}");
+    }
+    HighsTaskExecutor::shutdown(false);
+}
+
+#[test]
+fn symmetry_empty_model() {
+    // No column is left, with and without a row. There is no symmetry, and
+    // loading the model without a row must not write to an empty array
+    for num_row in [0, 2] {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 0;
+        lp.num_row_ = num_row;
+        lp.row_lower_ = vec![0.0; num_row as usize];
+        lp.row_upper_ = vec![1.0; num_row as usize];
+        lp.a_matrix_.start_ = vec![0];
+        let mut detection = HighsSymmetryDetection::default();
+        detection.load_model_as_graph(&lp, 1e-9);
+        assert!(!detection.initialize_detection(None, kHighsInf));
+        assert!(!detection.has_binary_candidates());
+    }
 }

@@ -472,7 +472,7 @@ impl HPresolve<'_> {
         );
     }
     /// `numNonzeros`
-    pub(super) fn num_nonzeros(&self) -> HighsInt {
+    pub fn num_nonzeros(&self) -> HighsInt {
         (self.a_value.len() - self.freeslots.len()) as HighsInt
     }
 
