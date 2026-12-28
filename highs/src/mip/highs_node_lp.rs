@@ -36,6 +36,7 @@
 //! - `f` is the factor in force. A snapshot's factor is swapped with it whole.
 //! - `s` has the work space of the solves with it.
 
+use std::hint::cold_path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
@@ -184,9 +185,8 @@ pub struct Line(pub [f64; 8]);
 #[inline(always)]
 fn add_lines(y: &mut [Line], v: &[Line], x: f64) {
     for (y, v) in y.iter_mut().zip(v) {
-        for l in 0..8 {
-            y.0[l] += v.0[l] * x;
-        }
+        // written as a whole: entry by entry this stays scalar code
+        y.0 = core::array::from_fn(|l| y.0[l] + v.0[l] * x);
     }
 }
 
@@ -505,6 +505,33 @@ fn make_pass<const DOWN: bool>(
     }
 }
 
+/// The places of the set bits of a byte, and how many there are
+const PLACES: [[u8; 8]; 256] = {
+    let mut of = [[0; 8]; 256];
+    let mut bits = 0;
+    while bits < 256 {
+        let (mut l, mut num) = (0, 0);
+        while l < 8 {
+            if bits >> l & 1 != 0 {
+                of[bits][num] = l;
+                num += 1;
+            }
+            l += 1;
+        }
+        bits += 1;
+    }
+    of
+};
+const NUM: [u8; 256] = {
+    let mut num = [0; 256];
+    let mut bits = 0;
+    while bits < 256 {
+        num[bits] = bits.count_ones() as u8;
+        bits += 1;
+    }
+    num
+};
+
 /// zeroes the values of a with |value| <= TINY and lists the other positions in
 /// ascending order; returns how many. ix has room for all
 pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
@@ -513,21 +540,14 @@ pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
     let mut p = 0;
     let (eights, rest) = a.as_chunks_mut::<8>();
     for v in eights {
-        let mut keep = [0u64; 8];
-        for l in 0..8 {
-            keep[l] = if v[l].abs() > TINY { !0 } else { 0 };
-        }
-        for l in 0..8 {
-            v[l] = f64::from_bits(v[l].to_bits() & keep[l]);
-        }
+        let keep = v.map(|v| (v.abs() > TINY) as u8);
+        *v = core::array::from_fn(|l| f64::from_bits(v[l].to_bits() & (keep[l] as u64).wrapping_neg()));
+        // the eight flags as the bits of one byte
+        let bits = (u64::from_le_bytes(keep).wrapping_mul(0x0102_0408_1020_4080) >> 56) as usize;
         // nz <= p, so all eight stay inside ix, also those that don't count
         let out: &mut [Pos; 8] = (&mut ix[nz..nz + 8]).try_into().unwrap();
-        let mut c = 0usize;
-        for l in 0..8 {
-            out[c & 7] = Pos::new(p + l);
-            c += (keep[l] & 1) as usize;
-        }
-        nz += c;
+        *out = PLACES[bits].map(|l| Pos::new(p + l as usize));
+        nz += NUM[bits] as usize;
         p += 8;
     }
     for v in rest {
@@ -821,8 +841,10 @@ impl Solves {
         } else {
             let etype = &f.etype[..ne];
             let einv = &f.einv[..ne];
+            let (er, es) = (&f.er[..ne], &f.es[..ne + 1]);
+            let (ei, ev) = (&f.ei[..], &f.ev[..f.ei.len()]);
             for e in 0..ne {
-                let r = f.er[e];
+                let r = er[e];
                 let mut xr = a[r];
                 if etype[e] != 0 {
                     let joined = range(&f.ers, e);
@@ -842,8 +864,8 @@ impl Solves {
                 }
                 xr *= einv[e];
                 a[r] = xr;
-                let entries = range(&f.es, e);
-                let entries = f.ei[entries.clone()].iter().zip(&f.ev[entries]);
+                let entries = range(es, e);
+                let entries = ei[entries.clone()].iter().zip(&ev[entries]);
                 if dense {
                     for (&i, &v) in entries {
                         a[i] -= v * xr;
@@ -1313,19 +1335,14 @@ impl Weights {
                 let mut x = A[p.from as usize].0;
                 for e in &self.terms[p.term as usize..p.end as usize] {
                     let y = &A[e.at as usize].0;
-                    for h in 0..kRun {
-                        x[h] -= y[h] * e.v;
-                    }
+                    // written as a whole: entry by entry this stays scalar code
+                    x = core::array::from_fn(|h| x[h] - y[h] * e.v);
                 }
                 if s < nu {
                     let inv = f.uinv[p.t];
-                    for h in 0..kRun {
-                        x[h] *= inv;
-                    }
+                    x = x.map(|x| x * inv);
                 } else {
-                    for h in 0..kRun {
-                        sum[h] += x[h] * x[h];
-                    }
+                    sum = core::array::from_fn(|h| sum[h] + x[h] * x[h]);
                 }
                 A[s].0 = x;
             }
@@ -1562,16 +1579,20 @@ impl Basics {
         let (mut bn, mut bd) = (0.0, 1.0);
         let mut br = None;
         let mut k = 0;
+        let len = self.inf.len();
+        let (inf, w, inl) = (&self.inf.raw()[..len], &self.w.raw()[..len], &mut self.inl.raw_mut()[..len]);
+        let il = &mut self.il[..];
         for t in 0..self.nil {
-            let p = self.il[t];
-            let v = self.inf[p];
-            self.il[k] = p; // no branch on v: which rows leave looks random
+            let p = il[t];
+            let v = inf[p.at()];
+            il[k] = p; // no branch on v: which rows leave looks random
             k += (v > 0.0) as usize;
-            self.inl[p] = (v > 0.0) as u8;
-            let w = self.w[p];
-            if v * bd > bn * w {
+            inl[p.at()] = (v > 0.0) as u8;
+            // A branch, for few rows are better than all before them. Blended, each comparison would wait for the last
+            if v * bd > bn * w[p.at()] {
+                cold_path();
                 bn = v;
-                bd = w;
+                bd = w[p.at()];
                 br = Some(p);
             }
         }
@@ -1599,8 +1620,11 @@ impl Basics {
         kai: f64,
     ) {
         let Basics { xb, lb, ub, w, inf, ptb, least, il, inl, nil } = self;
-        let (xb, w, inf) = (xb.raw_mut(), w.raw_mut(), inf.raw_mut());
-        let (lb, ub, ptb, least) = (lb.raw(), ub.raw(), ptb.raw(), least.raw());
+        // All of one length: a place that is inside the first is inside them all
+        let len = xb.len();
+        let (xb, w, inf) = (&mut xb.raw_mut()[..len], &mut w.raw_mut()[..len], &mut inf.raw_mut()[..len]);
+        let (lb, ub) = (&lb.raw()[..len], &ub.raw()[..len]);
+        let (ptb, least) = (&ptb.raw()[..len], &least.raw()[..len]);
         let mut end = *nil;
         let mut add = |p: Pos| {
             il[end] = p;
@@ -1886,9 +1910,9 @@ fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
         lo1.raw_mut().fill(INF);
         hi1.raw_mut().fill(0.0);
         for j in Col::first(n) {
-            for k in entries(cs, j) {
-                let v = val[k].abs() * scol[j.var()];
-                let i = ci[k];
+            let (scale, column) = (scol[j.var()], entries(cs, j));
+            for (&i, v) in ci[column.clone()].iter().zip(&val[column]) {
+                let v = v.abs() * scale;
                 lo1[i] = smin(lo1[i], v);
                 hi1[i] = smax(hi1[i], v);
             }
@@ -1898,8 +1922,9 @@ fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
         }
         for j in Col::first(n) {
             let (mut a, mut b) = (INF, 0.0);
-            for k in entries(cs, j) {
-                let v = val[k].abs() * srow[ci[k]];
+            let column = entries(cs, j);
+            for (&i, v) in ci[column.clone()].iter().zip(&val[column]) {
+                let v = v.abs() * srow[i];
                 a = smin(a, v);
                 b = smax(b, v);
             }
@@ -1911,8 +1936,9 @@ fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
     }
     for j in Col::first(n) {
         let mut b = 0.0;
-        for k in entries(cs, j) {
-            b = smax(b, val[k].abs() * srow[ci[k]]);
+        let column = entries(cs, j);
+        for (&i, v) in ci[column.clone()].iter().zip(&val[column]) {
+            b = smax(b, v.abs() * srow[i]);
         }
         scol[j.var()] = if b > 0.0 { nearest_power(1.0 / b) } else { 1.0 };
     }
@@ -3771,15 +3797,24 @@ impl HighsNodeLp {
             let x = a[p];
             let begin = self.lp.rs[i] as usize;
             let len = self.r.ract[i] as usize - begin;
-            let fours = len.next_multiple_of(4);
-            let (to, _) = self.tl[work..work + fours].as_chunks_mut::<4>();
-            let (term, _) = self.tv[work..work + fours].as_chunks_mut::<4>();
-            let (col, _) = self.r.ri[begin..begin + fours].as_chunks::<4>();
-            let (val, _) = self.r.rv[begin..begin + fours].as_chunks::<4>();
-            for (((to, term), col), val) in to.iter_mut().zip(term).zip(col).zip(val) {
-                *to = *col;
-                for l in 0..4 {
-                    term[l] = val[l] * x;
+            // Four at least, so that a short row takes no branch on its length
+            let (to, term) = (&mut self.tl[work..], &mut self.tv[work..]);
+            let (col, val) = (&self.r.ri[begin..], &self.r.rv[begin..]);
+            let (to, more_to) = to.split_first_chunk_mut::<4>().unwrap();
+            let (term, more_term) = term.split_first_chunk_mut::<4>().unwrap();
+            let (col, more_col) = col.split_first_chunk::<4>().unwrap();
+            let (val, more_val) = val.split_first_chunk::<4>().unwrap();
+            *to = *col;
+            *term = val.map(|v| v * x);
+            if len > 4 {
+                let more = (len - 4).next_multiple_of(4);
+                let (to, _) = more_to[..more].as_chunks_mut::<4>();
+                let (term, _) = more_term[..more].as_chunks_mut::<4>();
+                let (col, _) = more_col[..more].as_chunks::<4>();
+                let (val, _) = more_val[..more].as_chunks::<4>();
+                for (((to, term), col), val) in to.iter_mut().zip(term).zip(col).zip(val) {
+                    *to = *col;
+                    *term = val.map(|v| v * x);
                 }
             }
             work += len;
@@ -3803,7 +3838,8 @@ impl HighsNodeLp {
         // Few terms: their columns in the order of the first term of each. The
         // other terms of a column find the zero that the first one leaves
         let from = if list { to } else { &self.nbl[..self.nnb] };
-        let (jx, va) = (&mut self.tj[..], &mut self.ta[..]);
+        let jx = &mut self.tj[..];
+        let va = &mut self.ta[..jx.len()];
         let mut end = 0;
         for &j in from {
             let v = std::mem::replace(&mut y[j], 0.0);
@@ -3836,7 +3872,8 @@ impl HighsNodeLp {
             self.fewTaken = self.grpv[1] as usize <= self.nt / 16;
             return (self.grpv[1] > 0) as usize;
         }
-        let (a, dj, var) = (&mut self.ca[..], &mut self.cd[..], &mut self.cj[..]);
+        let a = &mut self.ca[..];
+        let (dj, var) = (&mut self.cd[..a.len()], &mut self.cj[..a.len()]);
         let (grp, hit, C) = (&mut self.grpv[..], &mut self.at[..], &mut self.cand[..]);
         let mut slope = *left;
         let (mut cn, mut ng) = (0, 0);
@@ -3939,26 +3976,48 @@ impl HighsNodeLp {
         // A fixed variable is no candidate. A free one is at an alpha of any sign,
         // with a dual value of zero
         const DIR: [f64; 4] = [-1.0, f64::NAN, 1.0, 0.0];
-        let (a, dj, var) = (&mut self.ca[..], &mut self.cd[..], &mut self.cj[..]);
+        let a = &mut self.ca[..];
+        let (dj, var) = (&mut self.cd[..a.len()], &mut self.cj[..a.len()]);
+        let mv = &self.mv.raw()[..self.N];
+        let d = &self.d.raw()[..self.N];
         let mut nc = 0;
         // Not infinite, so that a product with zero is zero
         let mut step = f64::MAX;
-        for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-            let mj = self.mv[j];
+        let mut meet = |j: Var, t: f64, step: &mut f64| {
+            let mj = mv[j.at()];
             let dir = DIR[(mj + 1) as usize & 3];
             let al = if mj == 2 { t.abs() } else { t * dir * sg };
-            let dual = self.d[j] * dir;
-            if !((al > Ta) & (dual <= step * al)) {
-                continue;
+            let dual = d[j.at()] * dir;
+            if !(al > Ta) || !(dual <= *step * al) {
+                return;
             }
             a[nc] = al;
             dj[nc] = dual;
             var[nc] = j;
             nc += 1;
             let rel = dual + self.dtol;
-            if rel < step * al {
-                step = rel / al;
+            if rel < *step * al {
+                *step = rel / al;
             }
+        };
+        let (twos, last) = self.tj[..self.nt].as_chunks::<2>();
+        let (row, last_row) = self.ta[..self.nt].as_chunks::<2>();
+        let mut limit = step * sg;
+        for (j, t) in twos.iter().zip(row) {
+            // true wherever meet() keeps one, and at a free variable: 0 <= 0
+            let near = |l: usize| {
+                let j = j[l].at();
+                let side = DIR[(mv[j] + 1) as usize & 3];
+                d[j] * side <= t[l] * side * limit
+            };
+            if near(0) | near(1) {
+                meet(j[0], t[0], &mut step);
+                meet(j[1], t[1], &mut step);
+                limit = step * sg;
+            }
+        }
+        for (&j, &t) in last.iter().zip(last_row) {
+            meet(j, t, &mut step);
         }
         let mut rest = *slope;
         let mut cn = 0;
@@ -4032,11 +4091,13 @@ impl HighsNodeLp {
         }
         if by_row <= by_col {
             let sum = &mut self.ta[..num];
+            let (r, lp, pos) = (&self.r, &*self.lp, self.pos.cut());
+            let (col, val) = (&r.ri[..], &r.rv[..]);
             for (sum, &p) in sum.iter_mut().zip(rows) {
                 let mut v = t[p];
-                let row = self.r.passive(&self.lp, p.home_row(cap));
-                for (&j, &a) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                    v -= a * t[self.pos[j.var()]];
+                let row = r.passive(lp, p.home_row(cap));
+                for (&j, &a) in col[row.clone()].iter().zip(&val[row]) {
+                    v -= a * t[pos[j.var()]];
                 }
                 *sum = v;
             }
