@@ -1801,6 +1801,17 @@ static bool fitsInRow(double val, double lb, double ub, double room) {
   return std::fabs(val) * (ub - lb) <= room;
 }
 
+HighsCDouble HighsDomain::looseCrossedBound(HighsInt col,
+                                            const HighsCDouble& boundVal,
+                                            double val, bool isUpper) const {
+  const double shift = feastol() / std::fabs(val);
+  if (isUpper && boundVal < col_lower_[col])
+    return std::min(boundVal + shift, HighsCDouble{col_lower_[col]});
+  if (!isUpper && boundVal > col_upper_[col])
+    return std::max(boundVal - shift, HighsCDouble{col_upper_[col]});
+  return boundVal;
+}
+
 HighsInt HighsDomain::propagateRowUpper(
     const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
     const std::vector<HighsInt>& entries, double Rupper,
@@ -1856,6 +1867,9 @@ HighsInt HighsDomain::propagateRowUpper(
                         : static_cast<double>(boundVal) - col_lower_[Rindex[i]],
           Rvalue[i], feastol());
       boundVal += Rvalue[i] > 0 ? shift : -shift;
+      if (shift == 0.0)
+        boundVal = looseCrossedBound(Rindex[i], boundVal, Rvalue[i],
+                                     Rvalue[i] > 0);
     }
     // skips a bound that is too large, and one that is undefined because
     // activities passed the largest double
@@ -1940,6 +1954,9 @@ HighsInt HighsDomain::propagateRowLower(
                         : static_cast<double>(boundVal) - col_lower_[Rindex[i]],
           Rvalue[i], feastol());
       boundVal += Rvalue[i] < 0 ? shift : -shift;
+      if (shift == 0.0)
+        boundVal = looseCrossedBound(Rindex[i], boundVal, Rvalue[i],
+                                     Rvalue[i] < 0);
     }
     if (!(abs(boundVal) * kHighsTiny <= feastol())) continue;
 

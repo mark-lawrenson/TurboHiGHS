@@ -1315,7 +1315,7 @@ void HighsCliqueTable::extractCliques(
     const HighsMipSolver& mipsolver, std::vector<HighsInt>& inds,
     std::vector<double>& vals, std::vector<int8_t>& complementation, double rhs,
     HighsInt nbin, std::vector<HighsInt>& perm, std::vector<CliqueVar>& clique,
-    double feastol) {
+    double feastol, double roundingError) {
   HighsImplications& implics = mipsolver.mipdata_->implications;
   HighsDomain& globaldom = mipsolver.mipdata_->getDomain();
 
@@ -1383,6 +1383,11 @@ void HighsCliqueTable::extractCliques(
 
   // only one binary means we do have no cliques
   if (nbin <= 1) return;
+
+  // presolve removes the row if no point misses it by more than the tolerance,
+  // but its cliques stay. so a miss of the tolerance and a rounding error must
+  // not make a clique
+  rhs += roundingError;
 
   pdqsort(perm.begin(), binaryend, [&](HighsInt p1, HighsInt p2) {
     return std::make_pair(vals[p1], p1) > std::make_pair(vals[p2], p2);
@@ -1995,10 +2000,13 @@ void HighsCliqueTable::extractCliques(HighsMipSolver& mipsolver,
         // an error above the tolerance would make cliques that the row does not
         // imply. A small coefficient magnifies it, and the variable bound of an
         // integer column must not lose an integer to it
-        const double error = kHighsTiny * largest;
-        if (error > mipsolver.mipdata_->feastol * smallest) rhs += error;
+        double error = kHighsTiny * largest;
+        if (error > mipsolver.mipdata_->feastol * smallest) {
+          rhs += error;
+          error = 0.0;
+        }
         extractCliques(mipsolver, inds, vals, complementation, rhs, nbin, perm,
-                       clique, mipsolver.mipdata_->feastol);
+                       clique, mipsolver.mipdata_->feastol, error);
         if (globaldom.infeasible()) return;
       }
     };

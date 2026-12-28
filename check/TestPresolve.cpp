@@ -4269,3 +4269,65 @@ TEST_CASE("mip-dropped-term-in-small-cost", "[highs_test_presolve]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 347.065) < 1e-4);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("cliques-hold-within-tolerance", "[highs_test_presolve]") {
+  // Presolve removes a row if no point misses it by more than the tolerance,
+  // but the cliques and substitutions that follow from it stay. So they must
+  // hold for each point within the tolerance, or they force a column away from
+  // the optimum when a dual reduction moves another one
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  auto check = [&](const HighsLp& lp, const double optimum) {
+    for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      // a point within the tolerance can be better than the optimum
+      REQUIRE(h.getInfo().objective_function_value < optimum + 1e-6);
+      REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+    }
+  };
+
+  // min 6x - 6y + z,  x >= u,  -0.18y - 0.03z + 1e-6u = 1.260001,
+  // x and y binary, z in {-48..-42}, u in [0, 1]
+  // With u = 0, y = 1 misses the equation by 1e-6. A rounding error made that
+  // more than the tolerance and a clique. Then 1e-6x = 1e-6 was left of the
+  // equation and removed, and the clique moved y to 0, which gave -42
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {6, -6, 1, 0};
+  lp.col_lower_ = {0, 0, -48, 0};
+  lp.col_upper_ = {1, 1, -42, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kInteger, HighsVarType::kContinuous};
+  lp.row_lower_ = {0, 1.260001};
+  lp.row_upper_ = {kHighsInf, 1.260001};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5};
+  lp.a_matrix_.index_ = {0, 3, 1, 2, 3};
+  lp.a_matrix_.value_ = {1, -1, -0.18, -0.03, 1e-6};
+  check(lp, -48);
+
+  // min -5a + 8y - 6z - 7b - 3c,  5a - 4b - 7c >= -5
+  // -3e-7a - 2e-6y + z - 61.0039603b = -0.0019803
+  // a, b, c binary, y in [-990, 990], z in [0, 61]
+  // With a = b = 0, the equation needs y = 990.15, but y = 990 misses it by
+  // only 3e-7. Presolve took a + b = 1 from that, and -3e-7a - 3e-7b = -3e-7
+  // was left of the equation and removed. That gave 7912
+  lp.num_col_ = 5;
+  lp.col_cost_ = {-5, 8, -6, -7, -3};
+  lp.col_lower_ = {0, -990, 0, 0, 0};
+  lp.col_upper_ = {1, 990, 61, 1, 1};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-5, -0.0019803};
+  lp.row_upper_ = {kHighsInf, -0.0019803};
+  lp.a_matrix_.start_ = {0, 3, 7};
+  lp.a_matrix_.index_ = {0, 3, 4, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {5, -4, -7, -3e-7, -2e-6, 1, -61.0039603};
+  check(lp, -8293);
+  h.resetThreadScheduler(true);
+}

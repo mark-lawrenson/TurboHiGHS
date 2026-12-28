@@ -792,6 +792,13 @@ class HighsDomain {
   // than feastol
   bool withinRowTolerance(HighsInt col, double val) const;
 
+  // the bound that a row implies for a column with coefficient val, if it has
+  // no room for the tolerance of the row, see looseRowShift. if it passes the
+  // other bound of the column, then the row misses its side, and that must be by
+  // more than the tolerance to say that there is no point
+  HighsCDouble looseCrossedBound(HighsInt col, const HighsCDouble& boundVal,
+                                 double val, bool isUpper) const;
+
   // These two get the whole row, and look for new bounds of the columns at the
   // given positions of it. The others have to fit in the room of the row, but
   // their terms count for the rounding error of a new bound
