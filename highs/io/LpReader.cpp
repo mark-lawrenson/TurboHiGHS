@@ -1000,9 +1000,11 @@ void Parser::addVariableTerm(HighsInt col, const Token& var, double coef,
                 " appears more than once in this constraint",
             "repeated here", "the coefficients are summed");
       entry.repeated = true;
+      const bool integers =
+          coef == std::floor(coef) && entry.value == std::floor(entry.value);
       entry.value += coef;
       // The sum of two numbers can be rounded to an integer too
-      if (coef != std::floor(coef) && entry.value == std::floor(entry.value))
+      if (!integers && entry.value == std::floor(entry.value))
         lp_.has_rounded_integer_ = true;
     }
   }

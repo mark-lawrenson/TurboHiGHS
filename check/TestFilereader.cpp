@@ -1155,6 +1155,9 @@ TEST_CASE("rounded-integers", "[highs_filereader]") {
   // The sum of two numbers is rounded
   REQUIRE(testMps("1", "0.25000000000000005"));
   REQUIRE(testLp("0.3 x + 0.70000000000000005 x"));
+  REQUIRE(testMps("1", "4503599627370497"));
+  REQUIRE(testLp("4000000000 x - 2e-7 x"));
+  REQUIRE(testLp("- 2e-7 x + 4000000000 x"));
   REQUIRE(!testLp("3 x + 4 x"));
 }
 

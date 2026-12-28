@@ -1607,9 +1607,12 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
       row_upper.at(rowidx) = row_lower.at(rowidx) + fabs(val);
     }
     // The sum of two numbers can be rounded to an integer too
-    if (val != std::floor(val) &&
-        (row_lower.at(rowidx) == std::floor(row_lower.at(rowidx)) ||
-         row_upper.at(rowidx) == std::floor(row_upper.at(rowidx))))
+    const bool lower_is_integer =
+        row_lower.at(rowidx) == std::floor(row_lower.at(rowidx));
+    const bool upper_is_integer =
+        row_upper.at(rowidx) == std::floor(row_upper.at(rowidx));
+    if (lower_is_integer != upper_is_integer ||
+        (lower_is_integer && val != std::floor(val)))
       has_rounded_integer_ = true;
     has_row_entry_[rowidx] = true;
   };
