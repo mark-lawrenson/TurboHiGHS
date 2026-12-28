@@ -169,7 +169,10 @@ impl HEkkDual {
             multi_iChoice: 0,
             multi_nFinish: 0,
             multi_iteration: 0,
-            multi_chooseAgain: 0,
+            // The C++ leaves this unset, and phase 1 reads it when it starts with
+            // updates since the last INVERT. No candidates have been chosen yet,
+            // so they must be, for the reason given in solvePhase2 of the C++
+            multi_chooseAgain: 1,
             multi_choice: Vec::new(),
             multi_finish: Vec::new(),
         };
