@@ -294,6 +294,11 @@ impl LpSolver {
         self.control_.reset_timer();
         self.control_.open_logfile();
         self.control_.h_log("IPX version 1.0\n");
+        self.control_.h_log(if self.control_.run_centring() != 0 {
+            "Interior point solve for analytic centre\n"
+        } else {
+            "Interior point solve\n"
+        });
         let pt = self.iterate_.insert(Iterate::new(&self.model_));
         pt.set_feasibility_tol(self.control_.ipm_feasibility_tol());
         pt.set_optimality_tol(self.control_.ipm_optimality_tol());
@@ -336,6 +341,11 @@ impl LpSolver {
         let run = (i.status_ipm == IPX_STATUS_optimal && c.run_crossover() == 1)
             || (i.status_ipm == IPX_STATUS_imprecise && matches!(c.run_crossover(), 1 | -1));
         if run {
+            c.h_log(if c.run_crossover() == 1 {
+                "Running crossover as requested\n"
+            } else {
+                "Running crossover since IPX is imprecise\n"
+            });
             let size = pt.x().len();
             self.x_crossover_.resize(size, 0.);
             self.y_crossover_.resize(pt.y().len(), 0.);
@@ -386,7 +396,7 @@ impl LpSolver {
     }
     fn run_ipm(&mut self) {
         use super::{
-            ipm::{IPM, check_error},
+            ipm::{IPM, check_error, print_header},
             kkt_solver_basis::KKTSolverBasis,
             kkt_solver_diag::KKTSolverDiag,
             starting_basis::starting_basis,
@@ -400,6 +410,7 @@ impl LpSolver {
             best_complementarity: 0.,
         };
         if !self.x_start_.is_empty() {
+            c.h_log(" Using starting point provided by user. Skipping initial iterations.\n");
             pt.initialize(
                 &self.x_start_,
                 &self.xl_start_,
@@ -444,6 +455,7 @@ impl LpSolver {
             i.status_ipm = IPX_STATUS_debug;
             return;
         }
+        c.h_log(" Constructing starting basis...\n");
         let basis = self.basis_.insert(Basis::new(c, model));
         starting_basis(pt, basis, i);
         if i.errflag != 0 {
@@ -470,6 +482,7 @@ impl LpSolver {
         }
         let mut kkt = KKTSolverBasis::new(c, basis);
         let t = Timer::default();
+        print_header(c);
         ipm.driver(&mut kkt, pt, i, c.ipm_maxiter());
         i.time_ipm2 = t.elapsed();
     }

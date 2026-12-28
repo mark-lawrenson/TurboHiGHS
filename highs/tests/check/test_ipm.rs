@@ -262,3 +262,25 @@ fn test_3512() {
 
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn test_ipx_gap_stall_optimal() {
+    // An LP of 30 columns and 3 rows with an optimum of -4. Next to it the dual
+    // objective jumps between -8 and 0, and the dual residual comes and goes, so
+    // a feasible iterate whose gap stays lies among iterates that are not
+    // feasible. IPX counted it with them as a sign of dual infeasibility, and
+    // the LP was called unbounded
+    for solver in [kIpxString, kIpmString] {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("solver", solver);
+        highs.set_option_value("threads", 1);
+        highs.set_option_value("presolve", kHighsOffString);
+        highs.set_option_value(kRunCrossoverString, kHighsOffString);
+        highs.read_model(&instance("ipx-gap-stall-optimal.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_info().objective_function_value + 4.0).abs() < 1e-6);
+        Highs::reset_thread_scheduler(true);
+    }
+}

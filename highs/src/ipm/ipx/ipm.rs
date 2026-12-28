@@ -1,7 +1,7 @@
 //! Port of `highs/ipm/ipx/ipm.cc`, `highs/ipm/ipx/ipm.h`.
 
 use super::{
-    control::Control,
+    control::{Control, format_int, format_str, scientific, time},
     ipx_internal::*,
     ipx_status::*,
     iterate::{Iterate, State},
@@ -57,6 +57,40 @@ pub struct IPM<'a> {
     pub control: &'a Control,
     pub best_complementarity: f64,
 }
+/// `IPM::PrintHeader`, without the columns of the debug output
+pub fn print_header(c: &Control) {
+    let f = format_str;
+    let mut line = format!(
+        " {}  {}  {}  {}  {}  {}",
+        f("Iter", 4), f("primal obj", 15), f("dual obj", 15), f("pinf", 9), f("dinf", 9), f("gap", 8)
+    );
+    if !c.timeless_log() {
+        line += &format!("   {}", f("time", 7));
+    }
+    c.h_log(&line);
+    c.h_log("\n");
+}
+/// `IPM::PrintOutput`, without the columns of the debug output
+fn print_output(c: &Control, pt: &Iterate, iter: Int) {
+    let ipm_optimal = pt.feasible() && pt.optimal();
+    let (pobj, dobj) = (pt.pobjective_after_postproc(), pt.dobjective_after_postproc());
+    let gap = (pobj - dobj).abs() / (1. + 0.5 * (pobj + dobj).abs());
+    let mut line = format!(
+        " {}{}  {}  {}  {}  {}  {}",
+        format_int(iter, 3),
+        if ipm_optimal { "*" } else { " " },
+        scientific(pobj, 15, 8),
+        scientific(dobj, 15, 8),
+        scientific(pt.presidual() / pt.bounds_measure_, 9, 2),
+        scientific(pt.dresidual() / pt.costs_measure_, 9, 2),
+        scientific(gap, 8, 2)
+    );
+    if !c.timeless_log() {
+        line += &format!("  {}", time(c.elapsed()));
+    }
+    c.h_log(&line);
+    c.h_log("\n");
+}
 pub fn check_error(info: &mut Info) {
     match info.errflag {
         IPX_ERROR_user_interrupt => {
@@ -73,6 +107,7 @@ pub fn check_error(info: &mut Info) {
 }
 impl IPM<'_> {
     pub fn starting_point(&mut self, kkt: &mut dyn KKTSolver, pt: &mut Iterate, info: &mut Info) {
+        print_header(self.control);
         let model = pt.model();
         let (lb, ub, c, ai) = (model.lb(), model.ub(), model.c(), model.ai());
         let Step {
@@ -180,6 +215,7 @@ impl IPM<'_> {
         }
         pt.initialize(&x, &xl, &xu, &y, &zl, &zu);
         self.best_complementarity = pt.complementarity();
+        print_output(self.control, pt, info.iter);
         info.status_ipm = IPX_STATUS_not_run;
     }
     pub fn driver(
@@ -341,12 +377,14 @@ impl IPM<'_> {
                 }
             }
             info.iter += 1;
+            print_output(c, pt, info.iter);
         }
         check_error(info);
         if c.run_centring() != 0
             && info.status_ipm == IPX_STATUS_optimal
             && info.centring_tried == 0
         {
+            c.h_log("Performing centring steps...\n");
             let frozen = pt.mu();
             let mut prev = centrality(pt, None, frozen);
             for _ in 0..c.max_centring_steps() {
@@ -373,6 +411,7 @@ impl IPM<'_> {
                 }
                 step.update(pt, p, d);
                 info.iter += 1;
+                print_output(c, pt, info.iter);
                 prev = centrality(pt, None, pt.mu());
             }
             info.centring_success = (prev.0 < c.centring_ratio_tolerance()) as Int;
