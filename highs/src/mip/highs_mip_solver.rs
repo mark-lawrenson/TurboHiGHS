@@ -556,8 +556,11 @@ impl HighsMipSolver {
         self.profiling().unwrap().stop(kMipClockInit as HighsInt);
         self.profiling().unwrap().start(kMipClockRunPresolve as HighsInt, false);
         data.merge_columns = !self.submip && self.options().mip_merge_columns;
-        // PORT-LATER: early search. C++ starts it here with
-        // mip_heuristic_run_early_search, which is off by default
+        // PORT-LATER: early search. C++ starts it here in the first solve of the main MIP
+        // if there is more than one worker, presolve is on, no solution is given and
+        // the matrix has a size in its range (kMinNonzeros to kMaxNonzeros), unless
+        // mip_heuristic_run_early_search is set to false. Its default is
+        // true: HighsOptions.h starts the field at false, but its record sets it
         if !self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit) {
             data = self.data_without_aggregator(&data, whole);
             self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit);

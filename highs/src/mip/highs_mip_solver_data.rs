@@ -3556,9 +3556,11 @@ impl HighsMipSolverData {
         if self.num_restarts == 0 {
             max_rounds = max_rounds.min((ms.options().mip_root_sepa_rounds_factor * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
-        // PORT-LATER: lanes. C++ makes them here with mip_heuristic_run_lanes, which
-        // is off by default. Each separation round, root reduced cost and RENS then run
-        // beside them, and an incumbent ends the root's heuristics
+        // PORT-LATER: lanes. C++ makes them here if there is more than one worker and
+        // each has a thread of its own, unless mip_heuristic_run_lanes is set to false.
+        // Its default is true: HighsOptions.h starts the field at false, but its record
+        // sets it. Each separation round, root reduced cost and RENS then run beside
+        // them, and an incumbent ends the root's heuristics
         let policy = self.search_policy.clone();
         // Asked where the search would start the root again
         let policy_restarts = |md: &Self, ms: &HighsMipSolver, fixing_rate: f64| match &policy {
