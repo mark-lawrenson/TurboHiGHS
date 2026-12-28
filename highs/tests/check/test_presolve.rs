@@ -2885,7 +2885,6 @@ fn implied_bound_tolerance() {
 }
 
 #[test]
-#[ignore = "needs domain (C++ 5bd7c75ef)"]
 fn dual_fix_probing_slack() {
     // max -6x + 4y - z, x in {0..3}, y in {-3..0}, 0 <= z <= 9. The first row,
     // times 16, is 3x - 2y + z >= 12.000008. Dual-fix probing used to take it as
@@ -3170,7 +3169,6 @@ fn merge_columns_model() {
 }
 
 #[test]
-#[ignore = "needs pseudocost of rc-cuts (C++ 8b413fead)"]
 fn merge_columns_solve() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Arc;
