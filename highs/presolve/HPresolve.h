@@ -654,14 +654,21 @@ class HPresolve {
                                val1 * val2) == 0.0;
   }
 
-  // the error bound of a result once it is stored as a double. one that is
-  // rounded to an integer or a short value would count as exact with the error
-  // of a coefficient of the model
+  // the error bound of a value that isn't exact. one that is an integer or short
+  // would count as exact with the error of a coefficient of the model. the bound
+  // is between the limits of isExactInteger and isInexact, so that the rounding
+  // of a later scaling doesn't take it past either
+  static double errorOfInexact(double val, double error) {
+    return val == std::floor(val) || isShort(val)
+               ? std::max(error, 1.75 * kCoefficientError * std::abs(val))
+               : error;
+  }
+
+  // the error bound of a result once it is stored as a double
   static double errorOfStored(const HighsCDouble& val, double error) {
     const double stored = static_cast<double>(val);
-    return static_cast<double>(val - stored) != 0.0 &&
-                   (stored == std::floor(stored) || isShort(stored))
-               ? std::max(error, 2.0 * kCoefficientError * std::abs(stored))
+    return static_cast<double>(val - stored) != 0.0
+               ? errorOfInexact(stored, error)
                : error;
   }
 
@@ -700,8 +707,10 @@ class HPresolve {
         (isExactInteger(rounded1, error1) &&
          isExactInteger(rounded2, error2)) ||
         (isExactShort(rounded1, error1) && isExactShort(rounded2, error2));
-    return errorOfStored(val1 + val2, exact ? kCoefficientError * std::abs(sum)
-                                            : error1 + error2);
+    // the sum of a rounded value and another can be an integer without a rounding
+    // error of its own
+    return exact ? errorOfStored(val1 + val2, kCoefficientError * std::abs(sum))
+                 : errorOfInexact(sum, error1 + error2);
   }
 
   // adds a term with an error bound to the cost of a column. what may only be
@@ -729,10 +738,16 @@ class HPresolve {
   }
 
   // error bound of scale times coef, where scale has the relative error that
-  // substitutionError gives
+  // substitutionError gives. a decimal isn't exact: 1e7 times 0.3 is 3e6, but
+  // 1e7 times the double next to 0.3 is not
   static double errorOfScaled(const Coefficient& coef, double scale,
                               double scaleError) {
-    return std::abs(scale) * (coef.second + std::abs(coef.first) * scaleError);
+    const double error =
+        std::abs(scale) * (coef.second + std::abs(coef.first) * scaleError);
+    const bool exact =
+        scaleError == 0.0 && (isExactInteger(coef.first, coef.second) ||
+                              isExactShort(coef.first, coef.second));
+    return exact ? error : errorOfInexact(scale * coef.first, error);
   }
 
   // error bound of what the substitution of a column adds to a row: coef is the
@@ -869,6 +884,26 @@ class HPresolve {
   double roundingTolerance(HighsInt row, double scale = 1.0) const {
     return std::min(0.5,
                     std::max(primal_feastol, sideError(row) * std::abs(scale)));
+  }
+
+  // how far a row can be off by the errors of the coefficients that presolve has
+  // computed. a row of integer columns can miss an integer by that. a column
+  // without a bound doesn't count: its term would hide any miss, and the search
+  // need not end if the row has no solution
+  double computedTerms(HighsInt row) const {
+    double miss = 0.0;
+    const auto rowVector = getRowVector(row);
+    for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
+      const HighsInt pos = it.position();
+      const HighsInt col = Acol[pos];
+      if (Aerror[pos] <= 1.5 * kCoefficientError * std::abs(Avalue[pos]) ||
+          model->col_lower_[col] == -kHighsInf ||
+          model->col_upper_[col] == kHighsInf)
+        continue;
+      miss += Aerror[pos] * std::max(std::abs(model->col_lower_[col]),
+                                     std::abs(model->col_upper_[col]));
+    }
+    return miss;
   }
 
   // whether the rounding error of a row stays within the tolerance of the other

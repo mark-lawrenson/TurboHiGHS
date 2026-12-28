@@ -3238,14 +3238,17 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
 
     // the side must be a multiple of substcoef. if it misses one by no more
     // than what rounding the ratio hides over the bounds of the column, a point
-    // of the row can still exist
+    // of the row can still exist. the same goes for the errors of coefficients
+    // that presolve has computed
     const double roundRhs = std::round(rhs / substcoef) * substcoef;
     const double miss = std::fabs(rhs - roundRhs);
     const double hidden =
-        change == 0.0
-            ? 0.0
-            : std::fabs(change) * std::max(std::fabs(model->col_lower_[staycol]),
-                                           std::fabs(model->col_upper_[staycol]));
+        computedTerms(row) +
+        (change == 0.0
+             ? 0.0
+             : std::fabs(change) *
+                   std::max(std::fabs(model->col_lower_[staycol]),
+                            std::fabs(model->col_upper_[staycol])));
     if (miss > rowTolerance(row) + hidden) return Result::kPrimalInfeasible;
     if (miss > rowTolerance(row)) return keepRow();
     staycoef = roundCoef;
@@ -4133,7 +4136,16 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               rowCoefsInt, options->small_matrix_value,
               options->small_matrix_value);
 
-          if (intScale != 0.0 && intScale <= 1e3 && isIntegralRow(intScale)) {
+          // the errors of the coefficients can hide that the side is not one of
+          // an integral row
+          auto sideInDoubt = [&]() {
+            const double miss = fractionality(rowUpper * intScale) -
+                                roundingTolerance(row, intScale);
+            return miss > 0.0 && miss <= computedTerms(row) * intScale;
+          };
+
+          if (intScale != 0.0 && intScale <= 1e3 && isIntegralRow(intScale) &&
+              !sideInDoubt()) {
             // the scale magnifies the rounding error of the side as well
             double rhs = rowUpper * intScale;
             const double fraction = fractionality(rhs);

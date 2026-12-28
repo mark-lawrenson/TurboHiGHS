@@ -4444,4 +4444,54 @@ TEST_CASE("mip-coefficient-that-lost-digits", "[highs_test_presolve]") {
           "-0.000233058072840464092223555780947208404541015625\nBOUNDS\n"
           " UP BND x 8191999969.46752071380615234375\n UP BND y 2000000\n"
           "ENDATA\n") <= 1000000);
+  // The coefficient 2^24 of y, which is rounded, gets another 2^24, which is
+  // exact, and the sum counted as exact. So the equation 2^25 y - 2^25 w = side
+  // of integer columns had no solution. y = w = 1000000 is one
+  REQUIRE(optimum(
+      "NAME a\nROWS\n N obj\n E r1\n E r2\n E r3\nCOLUMNS\n x r1 1\n"
+      " x r2 4096.0000152587890625\n M 'MARKER' 'INTORG'\n y obj 1\n"
+      " y r1 -4095.9999847412109375\n y r2 16777216\n y r3 1\n"
+      " w r2 -33554432\n w r3 -1\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r2 -0.00023283064365386962890625\nBOUNDS\n"
+      " UP BND x 8192000000\n UP BND y 2000000\n UP BND w 2000000\n"
+      "ENDATA\n") <
+          kHighsInf);
+  // Here the product keeps many digits, and the sum with the coefficient of y
+  // is an integer without a rounding error of its own. y = w = 100000
+  REQUIRE(optimum(
+      "NAME a\nROWS\n N obj\n E r1\n E r2\n E r3\nCOLUMNS\n x r1 1\n"
+      " x r2 4096.00181293487548828125\n M 'MARKER' 'INTORG'\n y obj 1\n"
+      " y r1 -4096.01142787933349609375\n"
+      " y r2 0.7656042836606502532958984375\n y r3 1\n w r2 -16777271\n"
+      " w r3 -1\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r2 0.00016616468201391398906707763671875\nBOUNDS\n"
+      " UP BND x 819202285.57586669921875\n UP BND y 200000\n"
+      " UP BND w 200000\nENDATA\n") <
+          kHighsInf);
+}
+
+TEST_CASE("mip-decimal-coefficient-that-cancels", "[highs_test_presolve]") {
+  // max y + z,  x = 1e7 y,  0.3 x - 3000000 y + z = 3 with integer y and z. The
+  // coefficient that y keeps is zero. But 0.3 is a decimal, and 1e7 times its
+  // double is not 3000000. Presolve kept the difference as an exact coefficient,
+  // and then y = 0 was optimal. y = 100000 and z = 3
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME a\nROWS\n N obj\n E r1\n E r2\n L r3\nCOLUMNS\n x r1 1\n"
+          " x r2 0.3\n M 'MARKER' 'INTORG'\n y obj -1\n y r1 -10000000\n"
+          " y r2 -3000000\n y r3 1\n z obj -1\n z r2 1\n z r3 7\n"
+          " M 'MARKER' 'INTEND'\nRHS\n RHS r2 3\n RHS r3 100030\nBOUNDS\n"
+          " UP BND x 1000000000000\n UP BND y 100000\n UP BND z 9\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // The proof can take long, but the solution doesn't
+  h.setOptionValue("mip_max_nodes", 10);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 100003) < 1e-3);
+  h.resetThreadScheduler(true);
 }
