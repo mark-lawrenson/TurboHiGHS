@@ -238,6 +238,7 @@ class HighsTrialsAhead {
     }
     kernel_ = &kernel;
     cutoff_ = kernel.cutoff;
+    row_room_ = kernel.rowRoom;
     limit_ = limit;
     pools_.open();
     frozen_.store(true, std::memory_order_release);
@@ -464,6 +465,7 @@ class HighsTrialsAhead {
       if (over()) return;
       kernel.adopt(start_);
       kernel.cutoff = cutoff_;
+      kernel.rowRoom = row_room_;
       kernel.stop = &over_;
       helper->call = call_;
     }
@@ -548,6 +550,7 @@ class HighsTrialsAhead {
   nodelp::HighsNodeLp::Start start_;
   const nodelp::HighsNodeLp* kernel_ = nullptr;
   double cutoff_ = 0;
+  double row_room_ = 0;
   int limit_ = 0;
   std::atomic<bool> frozen_{false};
   std::atomic<bool> over_{false};

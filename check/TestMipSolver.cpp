@@ -12616,6 +12616,51 @@ TEST_CASE("node-lp-kernel-scaled-tolerance", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("node-lp-kernel-margin-of-tolerance", "[highs_test_mip_solver]") {
+  // min x subject to s x + s a z <= s 1.15, with 0 <= x <= 1 and z fixed at 1.
+  // With s = 1 and a margin of 1e-6 in a, as modellers write it, the row misses
+  // its side by 1.00000000014e-6 in doubles. With s = 1 / 64 the kernel scales
+  // the row, and then it misses its side by more than the tolerance only there.
+  // No ray proves these LPs infeasible, so the node LP kernel used to give them
+  // back. The last two have a larger tolerance and the miss that goes with it
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  const std::vector<HighsInt> index = {0, 1};
+  HighsBasis basis;
+  basis.valid = true;
+  basis.alien = false;
+  basis.useful = true;
+  basis.col_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kBasic};
+  struct Case {
+    double tolerance;
+    double scale;
+    double coefficient;
+    HighsModelStatus status;
+  };
+  for (const Case& test :
+       {Case{1e-6, 1, 1.150001, HighsModelStatus::kOptimal},
+        Case{1e-6, 1, 1.1500011, HighsModelStatus::kInfeasible},
+        Case{1e-6, 1.0 / 64, 1.15006, HighsModelStatus::kOptimal},
+        Case{1e-6, 1.0 / 64, 1.15007, HighsModelStatus::kInfeasible},
+        Case{1e-5, 1, 1.15001, HighsModelStatus::kOptimal},
+        Case{1e-5, 1, 1.150011, HighsModelStatus::kInfeasible}}) {
+    h.setOptionValue("primal_feasibility_tolerance", test.tolerance);
+    h.clearModel();
+    h.addCol(1, 0, 1, 0, {}, {});
+    h.addCol(0, 1, 1, 0, {}, {});
+    const std::vector<double> value = {test.scale,
+                                       test.scale * test.coefficient};
+    h.addRow(-kHighsInf, test.scale * 1.15, 2, index.data(), value.data());
+    REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+    NodeLpHook kernel;
+    INFO(test.tolerance << " " << test.scale << " " << test.coefficient);
+    REQUIRE(kernel.solve(h, 1, false));
+    REQUIRE(h.getModelStatus() == test.status);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("node-lp-kernel-ray-units", "[highs_test_mip_solver]") {
   // -8 x0 + 86.9 x1 <= 38779238752.1 and x1 >= 446251309, with integers
   // -2 <= x0 <= 0 and x1 >= 0. The point (0, 446251309) has no slack in the

@@ -2015,6 +2015,8 @@ class HighsNodeLp {
     }
     std::copy(x.begin() + n, x.end(), xb.begin() + CAP);
     std::fill(inf.begin() + CAP, inf.end(), 0.0);
+    if (loosened) std::copy(pt.begin() + n, pt.end(), ptb.begin() + CAP);
+    loosened = false;
     if (!s.feasible) {
       for (int p = 0; p < na; p++) setInf(p);
       for (int i = 0; i < m; i++)
@@ -2150,6 +2152,9 @@ class HighsNodeLp {
     return 0;
   }
   double shifted = 0;
+  // How far the caller lets a row be outside its sides, in the units of the LP
+  double rowRoom = 0;
+  bool loosened = false;  // whether a slack may have more room than pt
   void shift(int j) {
     c[j] -= d[j];
     d[j] = 0;
@@ -3360,11 +3365,24 @@ class HighsNodeLp {
                        a = mv[j] == 2 ? std::fabs(al) : al * mv[j];
           if (a > 1e-11 && a <= Ta) room += a * (up[j] - lo[j]);
         }
+        const int leaving = bv[r];
+        // A row that misses its side by no more than the caller accepts proves
+        // nothing. A margin of 1e-6 in a model gives such rows: with a
+        // coefficient of 1.150001 for 1.15 one misses its side by
+        // 1.00000000014e-6. Give the row that room. A column gets none: if its
+        // entries are large, then little of it is much in its rows
+        const double allowed = leaving < n ? 0.0 : rowRoom * srow[leaving - n];
+        if (slope > ptb[r] + room && slope <= allowed) {
+          ptb[r] = allowed;
+          loosened = true;
+          setInf(r);
+          rho.clear();
+          continue;
+        }
         if (slope > ptb[r] + room) {
           its++;
           cutRow = r;
           ray.assign(m, 0.0);
-          const int leaving = bv[r];
           rayUnit = leaving < n ? scol[leaving] : 1.0 / srow[leaving - n];
           for (int k = 0; k < rho.nz; k++) {
             const int i = rowOf[rho.ix[k]];

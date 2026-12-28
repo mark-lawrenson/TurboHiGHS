@@ -108,6 +108,11 @@ struct NodeLpHook {
 
  private:
   enum class Certificate { kOk, kPrimal, kDual, kGap, kBound, kRay, kBasis };
+  // How far the point of an optimum may be outside its bounds. The tolerance is
+  // as in HEkkDual, whose test is on scaled values
+  static double primalLimit(const HighsOptions& options) {
+    return options.primal_feasibility_tolerance * (1 + 1e-7);
+  }
 
   std::vector<double> cost_, row_activity_, y_, d_;
   std::vector<double> spread_;  // of each d_j: |c_j| + sum_i |a_ij y_i|
@@ -424,7 +429,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   const double* col_upper = lp.col_upper_.data();
   const double* row_lower = lp.row_lower_.data();
   const double* row_upper = lp.row_upper_.data();
-  const double at_bound = primal_tolerance * (1 + 1e-7);
+  const double at_bound = primalLimit(options);
   y_.resize(m);
   HighsLpProofSum terms(infeasible ? 0 : lp.offset_);
   const double* row_dual = infeasible ? K.ray.data() : K.od.data() + n;
@@ -567,8 +572,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   if (!optimal) {
     if (!(proven > options.objective_bound)) return Certificate::kBound;
   } else {
-    // The tolerance is as in HEkkDual, whose test is on scaled values
-    if (!(primal <= primal_tolerance * (1 + 1e-7))) return Certificate::kPrimal;
+    if (!(primal <= at_bound)) return Certificate::kPrimal;
     if (!(dual <= 10 * dual_tolerance)) return Certificate::kDual;
     if (!(gap <=
           0.5 * primal_tolerance * std::max(1.0, 1e-3 * std::fabs(objective))))
@@ -664,6 +668,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
   K.cutoff = highs.options_.objective_bound < kHighsInf
                  ? highs.options_.objective_bound
                  : nodelp::INF;
+  K.rowRoom = primalLimit(highs.options_);
   const int64_t iteration0 = K.its;
   const HighsInt limit = highs.options_.simplex_iteration_limit;
   const HighsInt first_limit = std::min(limit, HighsInt{kMaxIteration});
