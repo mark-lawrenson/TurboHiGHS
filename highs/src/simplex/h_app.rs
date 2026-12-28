@@ -74,6 +74,20 @@ pub fn return_from_solve_lp_simplex(
 }
 
 pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus {
+    solver_object.ekk_instance_.reset_if_incomplete();
+    let mut original_lp = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solve_lp_simplex_or_panic(solver_object, &mut original_lp)
+    }));
+    result.unwrap_or_else(|payload| {
+        // For example, a user callback panicked
+        solver_object.ekk_instance_.recover_lp(solver_object.lp_, original_lp);
+        std::panic::resume_unwind(payload)
+    })
+}
+
+/// If the LP is dualized, original_lp becomes a copy of it from before
+fn solve_lp_simplex_or_panic(solver_object: &mut HighsLpSolverObject, original_lp: &mut Option<crate::lp_data::highs_lp::HighsLp>) -> HighsStatus {
     let mut return_status = HighsStatus::kOk;
     let options = &*solver_object.options_;
     let incumbent_lp = &mut *solver_object.lp_;
@@ -167,6 +181,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
                     dualize_lp = false;
                 }
                 if dualize_lp {
+                    *original_lp = Some(ekk_instance.lp_.clone());
                     ekk_instance.dualize();
                 }
             }

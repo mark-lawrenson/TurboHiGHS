@@ -120,6 +120,9 @@ pub struct HEkk {
     /// Whether the LP is as the user passed it, and not from presolve
     pub exact_lp_: bool,
 
+    /// Whether a panic ended a solve, so that kept data may be incomplete
+    incomplete_: bool,
+
     // Data to be retained after computing primal or dual ray
     pub dual_ray_record_: HighsRayRecord,
     pub primal_ray_record_: HighsRayRecord,
@@ -351,6 +354,7 @@ impl Default for HEkk {
             proof_value_: Vec::new(),
             refused_infeasibility_: false,
             exact_lp_: false,
+            incomplete_: false,
             dual_ray_record_: HighsRayRecord::default(),
             primal_ray_record_: HighsRayRecord::default(),
             original_num_col_: 0,
@@ -907,6 +911,32 @@ impl HEkk {
         self.kept_matrix_value_.valid = self.kept_scale_is(&incumbent_lp.scale_);
         self.kept_matrix_value_.is_scaled = true;
         self.kept_matrix_value_.matrix_version = self.matrix_version_;
+    }
+
+    /// Give the LP back when a panic ends the solve. original_lp is a copy
+    /// from before the LP was dualized
+    pub fn recover_lp(&mut self, incumbent_lp: &mut HighsLp, original_lp: Option<HighsLp>) {
+        if let Some(original_lp) = original_lp {
+            *incumbent_lp = original_lp;
+            incumbent_lp.is_moved_ = false;
+        } else if incumbent_lp.is_moved_ {
+            *incumbent_lp = self.lp_.take_moved();
+            incumbent_lp.is_moved_ = false;
+        }
+        incumbent_lp.unapply_scale();
+        // Buffers that are kept from one solve to the next may be incomplete,
+        // so clear just the status values, and have reset_if_incomplete()
+        // drop everything before the next solve
+        self.status_ = HighsSimplexStatus::default();
+        self.clear_ray_records();
+        self.incomplete_ = true;
+    }
+
+    /// Start again with a new instance if recover_lp() has been called
+    pub fn reset_if_incomplete(&mut self) {
+        if self.incomplete_ {
+            *self = HEkk::default();
+        }
     }
 
     pub fn move_lp(

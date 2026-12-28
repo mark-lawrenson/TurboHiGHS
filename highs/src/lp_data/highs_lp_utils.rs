@@ -1024,11 +1024,23 @@ pub fn scale_lp(options: &HighsOptions, lp: &mut HighsLp, force_scaling: bool) {
         // Try scaling. Value of scaled_matrix indicates whether scaling was
         // considered valuable (and performed). If it's not valuable then
         // the matrix remains unscaled
-        let scaled_matrix = if equilibration_scaling {
-            equilibration_scale_matrix(options, lp, use_scale_strategy)
-        } else {
-            max_value_scale_matrix(options, lp, use_scale_strategy)
-        };
+        let scaled_matrix = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if equilibration_scaling {
+                equilibration_scale_matrix(options, lp, use_scale_strategy)
+            } else {
+                max_value_scale_matrix(options, lp, use_scale_strategy)
+            }
+        }))
+        .unwrap_or_else(|payload| {
+            // For example, a logging callback panicked. Leave the LP as it was,
+            // without scaling: has_scaling says whether the matrix has been
+            // scaled
+            if lp.scale_.has_scaling {
+                lp.a_matrix_.unapply_scale(&lp.scale_);
+            }
+            lp.clear_scale();
+            std::panic::resume_unwind(payload)
+        });
         if scaled_matrix {
             // Matrix is scaled, so scale the bounds and costs
             for i_col in 0..num_col as usize {
@@ -1214,6 +1226,7 @@ pub fn equilibration_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_
         sum_log_col_equilibration += col_equilibration.ln();
         max_col_equilibration = cpp_max(col_equilibration, max_col_equilibration);
     }
+    scale_.has_scaling = true;
 
     for i_row in 0..nr {
         let original_row_equilibration = 1.0 / (original_row_min_value[i_row] * original_row_max_value[i_row]).sqrt();
@@ -1341,6 +1354,7 @@ pub fn equilibration_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_
                 a_value[k] /= col_scale[i_col] * row_scale[i_row];
             }
         }
+        scale_.has_scaling = false;
         if options.log_dev_level != 0 {
             crate::highs_log_dev!(
                 log_options,
@@ -1488,6 +1502,7 @@ pub fn max_value_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_scal
             }
         }
     }
+    scale_.has_scaling = true;
     let matrix_value_ratio = matrix_max_value / matrix_min_value;
     let original_matrix_value_ratio = original_matrix_max_value / original_matrix_min_value;
     let matrix_value_ratio_improvement = original_matrix_value_ratio / matrix_value_ratio;
@@ -1505,6 +1520,7 @@ pub fn max_value_scale_matrix(options: &HighsOptions, lp: &mut HighsLp, use_scal
                 a_value[k] /= col_scale[i_col] * row_scale[i_row];
             }
         }
+        scale_.has_scaling = false;
         if options.log_dev_level != 0 {
             crate::highs_log_dev!(
                 log_options,

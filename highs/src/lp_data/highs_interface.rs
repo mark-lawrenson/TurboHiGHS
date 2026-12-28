@@ -986,6 +986,20 @@ impl Highs {
         status
     }
 
+    /// Undoes any user scaling that user_unscale() hasn't. For use when a panic
+    /// ends a solve, so checks nothing
+    pub fn user_unscale_model_and_solution(&mut self, data: &mut HighsUserScaleData) {
+        if !data.applied {
+            return;
+        }
+        data.user_objective_scale *= -1;
+        data.user_bound_scale *= -1;
+        crate::lp_data::highs_lp_utils::user_scale_lp(&mut self.model_.lp_, data, true);
+        crate::model::highs_hessian_utils::user_scale_hessian(&mut self.model_.hessian_, data, true);
+        self.user_scale_solution(data, false);
+        data.applied = false;
+    }
+
     pub fn user_scale_model(&mut self, data: &mut HighsUserScaleData) -> HighsStatus {
         use crate::lp_data::highs_lp_utils::{user_scale_lp, user_scale_status};
         use crate::model::highs_hessian_utils::user_scale_hessian;

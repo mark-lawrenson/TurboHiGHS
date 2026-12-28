@@ -185,6 +185,21 @@ pub fn form_simplex_lp_basis_and_factor(
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
     only_from_known_basis: bool,
 ) -> crate::lp_data::highs_status::HighsStatus {
+    solver_object.ekk_instance_.reset_if_incomplete();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        form_basis_and_factor(solver_object, only_from_known_basis)
+    }));
+    result.unwrap_or_else(|payload| {
+        // For example, a logging callback panicked
+        solver_object.ekk_instance_.recover_lp(solver_object.lp_, None);
+        std::panic::resume_unwind(payload)
+    })
+}
+
+fn form_basis_and_factor(
+    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+    only_from_known_basis: bool,
+) -> crate::lp_data::highs_status::HighsStatus {
     use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
     let mut return_status = HighsStatus::kOk;
     let lp = &mut *solver_object.lp_;

@@ -1193,12 +1193,26 @@ impl Highs {
         if self.user_scale(&mut user_scale_data) == HighsStatus::kError {
             return HighsStatus::kError;
         }
+        // A panic that leaves run() mustn't leave the incumbent model scaled,
+        // nor the options that are converted to the scaled units. Otherwise
+        // user_unscale() has done this already
+        let (target, abs_gap) = (self.options_.objective_target, self.options_.mip_abs_gap);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_user_scaled(&mut user_scale_data)));
+        result.unwrap_or_else(|payload| {
+            (self.options_.objective_target, self.options_.mip_abs_gap) = (target, abs_gap);
+            self.user_unscale_model_and_solution(&mut user_scale_data);
+            std::panic::resume_unwind(payload)
+        })
+    }
+
+    /// The part of run() for which user scaling is applied, and what follows it
+    fn run_user_scaled(&mut self, user_scale_data: &mut HighsUserScaleData) -> HighsStatus {
         // Ensure that the LP is column-wise
         self.model_.lp_.a_matrix_.ensure_colwise();
-        let mut requested = HighsUserScaleData { user_objective_scale: self.options_.user_objective_scale, ..user_scale_data };
+        let mut requested = HighsUserScaleData { user_objective_scale: self.options_.user_objective_scale, ..*user_scale_data };
         let mip = self.model_.is_mip() && !self.model_.is_qp() && !self.options_.solve_relaxation;
         if !mip || requested.user_objective_scale == user_scale_data.user_objective_scale {
-            crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &self.model_, &mut user_scale_data);
+            crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &self.model_, user_scale_data);
         } else {
             // user_scale raised the MIP objective exponent. Assess the costs the
             // user asked for, so the advice is what C++ gives.
@@ -1206,13 +1220,13 @@ impl Highs {
             let mut raise = HighsUserScaleData {
                 user_objective_scale: requested.user_objective_scale - user_scale_data.user_objective_scale,
                 user_bound_scale: 0,
-                ..user_scale_data
+                ..*user_scale_data
             };
             crate::lp_data::highs_lp_utils::user_scale_lp(&mut model.lp_, &mut raise, true);
             crate::lp_data::highs_solve::assess_excessive_objective_bound_scaling(&self.options_, &model, &mut requested);
         }
         // Check the model is valid
-        status = self.model_.assess(&self.options_);
+        let mut status = self.model_.assess(&self.options_);
         if status != HighsStatus::kOk {
             highs_log_user(
                 &self.options_.log_options,
@@ -1231,7 +1245,7 @@ impl Highs {
                 self.basis_.alien = true;
             }
             self.ekk_instance_.clear();
-            self.user_unscale(&mut user_scale_data);
+            self.user_unscale(user_scale_data);
             return HighsStatus::kError;
         }
         // The MIP model now measures objective values in the effective scaled
@@ -1246,7 +1260,7 @@ impl Highs {
         status = self.optimize_highs();
         (self.options_.objective_target, self.options_.mip_abs_gap) = (target, abs_gap);
         // Possibly remove any user scaling from the incumbent model
-        let unscale_status = self.user_unscale(&mut user_scale_data);
+        let unscale_status = self.user_unscale(user_scale_data);
         if status == HighsStatus::kError {
             return status;
         }
@@ -4813,7 +4827,17 @@ impl Highs {
     pub fn optimize_highs(&mut self) -> HighsStatus {
         self.log_header();
         if !self.multi_linear_objective_.is_empty() {
-            self.multiobjective_solve()
+            // Lexicographic optimization adds rows to the incumbent model. A
+            // panic must leave neither them, nor results that are for only
+            // some of the objectives
+            let num_row = self.model_.lp_.num_row_;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.multiobjective_solve()));
+            result.unwrap_or_else(|payload| {
+                self.model_.lp_.truncate_rows(num_row);
+                self.invalidate_solver_data();
+                self.clear_derived_model_properties();
+                std::panic::resume_unwind(payload)
+            })
         } else {
             self.optimize_model()
         }
@@ -4841,8 +4865,12 @@ impl Highs {
         status = self.optimize_model_try_catch(None);
         self.exact_incumbent_lp_ = exact_incumbent_lp;
         if !already_profiling {
-            self.report_profiling();
+            // A panic must not leave the profiling initialized
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.report_profiling()));
             self.profiling_.clear();
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
         }
         status
     }
@@ -4874,7 +4902,9 @@ impl Highs {
                     self.invalidate_solver_data();
                     let mut status = HighsStatus::kError;
                     self.optimize_model_undo_mods(&mut context, &mut status);
-                    self.clear_solver();
+                    // A logging callback may panic again: all that's lost is
+                    // memory that could have been freed
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.clear_solver()));
                     self.model_status_ = HighsModelStatus::kSolveError;
                     status
                 }
