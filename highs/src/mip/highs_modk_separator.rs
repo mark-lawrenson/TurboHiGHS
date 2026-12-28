@@ -138,10 +138,10 @@ impl Separator for HighsModkSeparator {
             inds.extend_from_slice(rowinds);
             vals.clear();
             if leq_row {
-                rhs = lp_relaxation.mip_row_upper(mipsolver, row as HighsInt);
+                rhs = lp_relaxation.row_upper(mipsolver, row as HighsInt);
                 vals.extend_from_slice(rowvals);
             } else {
-                rhs = -lp_relaxation.mip_row_lower(mipsolver, row as HighsInt);
+                rhs = -lp_relaxation.row_lower(mipsolver, row as HighsInt);
                 vals.extend(rowvals.iter().map(|&x| -x));
             }
 

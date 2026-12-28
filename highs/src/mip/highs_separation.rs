@@ -312,7 +312,7 @@ impl<'a> SeparationRound<'a> {
             None => LpDomain::Root(self.global),
         };
         round_view!(ms, self, solver);
-        let result = self.lp.resolve_lp(ms, self.cutpool, domain, ms.mipdata().progress.upper_limit);
+        let mut result = self.lp.resolve_lp(ms, self.cutpool, domain, ms.mipdata().progress.upper_limit);
         let serial = self.serial.as_mut().unwrap();
         let (SeparationInput::Serial(table), SeparationInput::Serial(implications)) =
             (&mut self.cliques, &mut self.implications) else { unreachable!() };
@@ -326,16 +326,19 @@ impl<'a> SeparationRound<'a> {
             progress: serial.progress, others: serial.others, redcost: self.redcost.as_deref_mut().unwrap(),
             integral_cols: self.integral_cols, rows, table, implications,
         };
-        if let Some((sol, obj, source)) = &result.candidate {
-            resources.publish(solver.serial(), self.global, Some(worker), self.cutpool.get_num_cuts(),
-                self.conflicts.get_num_conflicts(), sol, *obj, *source, true, false);
-        }
+        let candidate = result.candidate.take();
         let status = result.finish(self.global, Some(&mut resources));
+        if let Some((sol, obj, source)) = candidate {
+            resources.publish(solver.serial(), self.global, Some(worker), self.cutpool.get_num_cuts(),
+                self.conflicts.get_num_conflicts(), &sol, obj, source, true, false);
+        }
         updates.upper_limit = resources.updates.upper_limit;
         // C++ reads mipdata.upper_limit and the worker's limit live, so an
         // incumbent found by this resolve applies to the rest of the round.
         self.global_limit = serial.progress.upper_limit;
         self.upper_limit = worker.upper_limit;
+        round_view!(ms, self, solver);
+        self.lp.finish_objective_bound(ms, self.cutpool, self.global);
         status
     }
 
@@ -383,7 +386,6 @@ impl<'a> SeparationRound<'a> {
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
                 let propdomain = local.as_deref_mut().unwrap_or(self.global);
                 round_view!(mipsolver, self, solver);
-                // PORT-LATER: C++ passes the LP's proven `getObjectiveBound()`; `record_root_redcost` reads `get_objective()`
                 fixing.add_root_redcost_with_view(mipsolver, self.cutpool, self.lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.upper_limit != kHighsInf {
                     let state = self.implications.state(self.global_limit, self.serial.is_none());
@@ -459,9 +461,9 @@ impl<'a> SeparationRound<'a> {
         let lp = &mut *self.lp;
         if let Some(domain) = local.as_deref_mut() {
             round_view!(ms, self, mipsolver);
-            lp.compute_basic_degenerate_duals(ms, self.cutpool, feastol, Some(DualProofTargets {
+            lp.compute_basic_degenerate_duals(ms, self.cutpool, feastol, DualProofTargets {
                 local: domain, global: self.global, conflicts: self.conflicts, pseudocost: self.pc,
-            }));
+            });
         }
 
         let cuts = mipsolver.cuts(self.serial.as_ref());
@@ -489,7 +491,7 @@ impl<'a> SeparationRound<'a> {
             global: self.global, global_pool: self.global_pool.as_deref(), serial,
         };
 
-        HighsWorkClock::add(Cost::kSeparationEntry, lp.get_lp().a_matrix_.num_nz() as i64);
+        HighsWorkClock::add(Cost::kSeparationEntry, lp.num_nonzeros() as i64);
 
         // Mod-k cuts change the bound of a node round almost never once the node
         // has branching bounds, so at nodes the separator is skipped.
@@ -542,7 +544,6 @@ impl<'a> SeparationRound<'a> {
 
             // only for the master domain.
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
-                // PORT-LATER: C++ passes the LP's proven `getObjectiveBound()`; `record_root_redcost` reads `get_objective()`
                 fixing.add_root_redcost_with_view(mipsolver, self.cutpool, lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.global_limit != kHighsInf {
                     let ctx = self.implications.state(self.global_limit, self.serial.is_none()).with_cliques(&self.cliques);

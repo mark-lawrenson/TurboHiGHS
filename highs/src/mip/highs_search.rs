@@ -410,7 +410,7 @@ impl HighsSearch {
         if worker.get_upper_limit() != kHighsInf {
             let mut rhs = 0.0;
             let ul = worker.get_upper_limit();
-            if lp.compute_dual_proof(worker.context.view(&worker.context.inputs()), worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
+            if lp.compute_dual_proof(worker.context.view(&worker.context.inputs()), worker.cutpool, worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
                 if let Some(serial) = &mut worker.context.cliques {
                     serial.extract(worker.global, &self.inds, &self.vals, rhs);
                 }
@@ -885,12 +885,12 @@ impl HighsSearch {
                                 } else {
                                     kHighsInf
                                 };
-                                lp.compute_basic_degenerate_duals(solver, worker.cutpool, threshold, Some(DualProofTargets {
+                                lp.compute_basic_degenerate_duals(solver, worker.cutpool, threshold, DualProofTargets {
                                     local: &mut self.localdom, global: worker.global, conflicts: worker.conflicts, pseudocost: worker.pc,
-                                }));
+                                });
                             }
                             if limited {
-                                HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.conflicts, worker.pc, ul);
+                                HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.cutpool, worker.conflicts, worker.pc, ul);
                             }
                         }
                         if limited || !inheuristic {

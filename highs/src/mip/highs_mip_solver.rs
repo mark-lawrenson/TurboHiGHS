@@ -48,7 +48,6 @@ use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker};
 use crate::mip::highs_primal_heuristics::HighsPrimalHeuristics;
 use crate::mip::highs_separation::{RoundSolver, SeparationRound};
 use crate::mip::highs_search::{HighsSearch, NodeResult};
-use crate::mip::highs_tree_search::{HighsTreeSearch, Outcome};
 use crate::mip::mip_timer::*;
 use crate::parallel::highs_task_executor::HighsTaskExecutor;
 use crate::util::highs_c_double::std_ldexp;

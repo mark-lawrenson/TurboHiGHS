@@ -142,7 +142,7 @@ impl RowInput<'_> {
     #[inline]
     fn ub(&self, col: HighsInt) -> f64 {
         let slack_offset = self.lp.num_cols();
-        if col < slack_offset { self.dom.col_upper_[col as usize] } else { self.lp.slack_upper(col - slack_offset, self.dom) }
+        if col < slack_offset { self.dom.col_upper_[col as usize] } else { self.lp.slack_upper(self.mip, col - slack_offset, self.dom) }
     }
 
     #[inline]
@@ -342,7 +342,7 @@ impl HighsTransformedLp {
         for row in 0..num_lp_row {
             let slack_index = (index_offset + row) as usize;
             let r = row as usize;
-            let bestub = lprelaxation.slack_upper(row, globaldom);
+            let bestub = lprelaxation.slack_upper(mip, row, globaldom);
             let bestlb = lprelaxation.slack_lower(mip, local, row, globaldom);
 
             if bestlb == bestub {
@@ -1002,7 +1002,7 @@ impl HighsTransformedLp {
                         self.vectorsum.add(col, -vals[i]);
                     } else {
                         let row = col - slack_offset;
-                        tmp_rhs -= vals[i] * lprelaxation.slack_upper(row, globaldom);
+                        tmp_rhs -= vals[i] * lprelaxation.slack_upper(mip, row, globaldom);
                         vals[i] = -vals[i];
 
                         let (rowinds, rowvals) = lprelaxation.get_row(mip, local, row);
@@ -1090,7 +1090,7 @@ impl HighsTransformedLp {
 /// `computeLpRowTerms`
 fn compute_lp_row_terms(input: RowInput<'_>, row: HighsInt) -> f64 {
     let RowInput { mip, local, lp, dom } = input;
-    let mut terms = rounded_terms(1.0, lp.slack_lower(mip, local, row, dom), lp.slack_upper(row, dom));
+    let mut terms = rounded_terms(1.0, lp.slack_lower(mip, local, row, dom), lp.slack_upper(mip, row, dom));
     // a side of the model can be what is left of larger ones
     if row < mip.num_row() {
         terms += mip.plan().row_magnitude[row as usize];

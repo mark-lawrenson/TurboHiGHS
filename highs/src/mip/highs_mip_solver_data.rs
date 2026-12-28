@@ -3362,11 +3362,11 @@ impl HighsMipSolverData {
         macro_rules! resolve {
             () => {
                 |lp: &mut HighsLpRelaxation| -> LpStatus {
-                    let result = lp.resolve_lp(
+                    let mut result = lp.resolve_lp(
                         MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
                         LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
                     );
-                    if let Some((inds, vals, rhs)) = result.proof {
+                    for (inds, vals, rhs) in result.proofs() {
                         let mut updates = CliqueUpdates {
                             parallel: false,
                             upper_limit: self.progress.upper_limit,
@@ -3379,7 +3379,7 @@ impl HighsMipSolverData {
                             self.num_clique_entries_after_presolve, inds, vals, rhs,
                         );
                     }
-                    let (status, candidate) = (result.status, result.candidate);
+                    let (status, candidate) = (result.status, result.candidate.take());
                     if let Some((sol, obj, source)) = candidate {
                         let updates = CliqueUpdates {
                             parallel: false,
@@ -3396,6 +3396,7 @@ impl HighsMipSolverData {
                         cliques.publish(ms, &mut self.domains[0], None, self.cutpools[0].get_num_cuts(),
                             self.conflictpools[0].get_num_conflicts(), &sol, obj, source, true, false);
                     }
+                    lp.finish_objective_bound(MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &self.domains[0]);
                     status
                 }
             };
