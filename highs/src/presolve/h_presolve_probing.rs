@@ -118,7 +118,8 @@ impl HPresolve<'_> {
             {
                 break;
             }
-            // PORT-LATER: early search. C++ calls mipsolver->reportEarlySolution() here
+            let mip = self.input.solver();
+            mip.solver.report_early_solution(mip.mipdata());
             let mut changes = 0;
             let before = table.num_cliques();
             let data = self.input.solver_mut().mipdata_mut();

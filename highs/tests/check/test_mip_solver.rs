@@ -15908,3 +15908,164 @@ fn mip_limit_in_solve_without_small_terms() {
         }
     }
 }
+
+/// `mip-early-search`: what its sections share
+struct EarlySearch {
+    h: Highs,
+    num_col: HighsInt,
+    waited: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    reported: Arc<Mutex<Vec<f64>>>,
+}
+
+const EARLY_SEARCH_MACHINES: HighsInt = 8;
+
+fn early_search() -> EarlySearch {
+    // Generalised assignment: every job goes to one machine with enough room
+    let (num_job, num_machine) = (400, EARLY_SEARCH_MACHINES);
+    let num_col = num_job * num_machine;
+    let mut random = HighsRandom::new(1);
+    Highs::reset_thread_scheduler(true);
+    let mut h = Highs::new();
+    h.set_option_value("log_to_console", DEV_RUN);
+    h.set_option_value("threads", 4);
+    h.set_option_value("parallel", kHighsOnString);
+    let mut size = Vec::new();
+    let mut sum = 0.;
+    for i in 0..num_col {
+        h.add_var(0., 1.);
+        h.change_col_integrality(i, HighsVarType::kInteger);
+        let of_job = random.integer_min_sup(5, 26) as f64;
+        size.push(of_job);
+        h.change_col_cost(i, 30. - of_job + random.integer_min_sup(0, 10) as f64);
+        sum += of_job / num_machine as f64;
+    }
+    for job in 0..num_job {
+        let index: Vec<HighsInt> = (0..num_machine).map(|k| num_machine * job + k).collect();
+        h.add_row(1., 1., num_machine, &index, &vec![1.; num_machine as usize]);
+    }
+    for k in 0..num_machine {
+        let index: Vec<HighsInt> = (0..num_job).map(|job| num_machine * job + k).collect();
+        let value: Vec<f64> = index.iter().map(|&i| size[i as usize]).collect();
+        h.add_row(-kHighsInf, (sum / num_machine as f64).floor(), num_job, &index, &value);
+    }
+    // The search starts before the first message of presolve, and here has a second
+    // alone
+    let (waited, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let (seen, end, solution) = (waited.clone(), stop.clone(), reported.clone());
+    h.set_callback(move |kind, message, data_out, _| {
+        if kind == kCallbackMipImprovingSolution {
+            solution.lock().unwrap().clone_from(&data_out.mip_solution);
+        }
+        if seen.load(Relaxed) || !message.contains("Presolving model") {
+            return;
+        }
+        seen.store(true, Relaxed);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if end.load(Relaxed) {
+            panic!("test exception");
+        }
+    });
+    h.start_callback(kCallbackLogging);
+    EarlySearch { h, num_col, waited, stop, reported }
+}
+
+#[test]
+fn mip_early_search_limit_in_presolve_returns_the_solution() {
+    let EarlySearch { mut h, num_col, waited, .. } = early_search();
+    h.set_option_value("time_limit", 0.5);
+    for early in [false, true] {
+        waited.store(false, Relaxed);
+        h.clear_solver();
+        h.set_option_value("mip_heuristic_run_early_search", early);
+        assert_eq!(h.run(), HighsStatus::kWarning);
+        assert!(waited.load(Relaxed));
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kTimeLimit);
+        let info = h.get_info();
+        let status = if early { kSolutionStatusFeasible } else { kSolutionStatusNone };
+        assert_eq!(info.primal_solution_status, status);
+        if !early {
+            continue;
+        }
+        let objective: f64 =
+            (0..num_col as usize).map(|i| h.get_lp().col_cost_[i] * h.get_solution().col_value[i]).sum();
+        assert!((info.objective_function_value - objective).abs() < 1e-9);
+        assert_eq!(info.max_integrality_violation, 0.);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn mip_early_search_dives_and_repair_chains_leave_the_mip_search() {
+    let EarlySearch { mut h, waited, .. } = early_search();
+    h.set_option_value("mip_max_nodes", 1);
+    let mut without = None;
+    for (early, chains) in [(false, false), (true, false), (true, true)] {
+        waited.store(false, Relaxed);
+        h.clear_solver();
+        h.set_option_value("mip_heuristic_run_early_search", early);
+        h.set_option_value("mip_heuristic_run_repair_chains", chains);
+        assert_ne!(h.run(), HighsStatus::kError);
+        assert!(waited.load(Relaxed));
+        let info = h.get_info();
+        let path = (info.simplex_iteration_count, info.mip_dual_bound);
+        let Some(without) = without else {
+            without = Some(path);
+            continue;
+        };
+        assert_eq!(info.primal_solution_status, kSolutionStatusFeasible);
+        assert_eq!(info.max_integrality_violation, 0.);
+        assert!(info.objective_function_value >= info.mip_dual_bound - 1e-6);
+        assert_eq!(path, without);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn mip_early_search_ends_with_an_exception() {
+    let EarlySearch { mut h, waited, stop, .. } = early_search();
+    stop.store(true, Relaxed);
+    h.set_option_value("mip_heuristic_run_early_search", true);
+    assert_eq!(h.run(), HighsStatus::kError);
+    assert!(waited.load(Relaxed));
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn mip_early_search_limit_with_bounded_semi_variable_is_no_error() {
+    // The best value is the bound of 1e5 that HiGHS sets for the solve, and a
+    // solution there is an error
+    let EarlySearch { mut h, num_col, waited, .. } = early_search();
+    h.add_var(1., kHighsInf);
+    h.change_col_cost(num_col, -1.);
+    h.change_col_integrality(num_col, HighsVarType::kSemiInteger);
+    h.set_option_value("mip_heuristic_run_early_search", true);
+    h.set_option_value("time_limit", 0.5);
+    assert_eq!(h.run(), HighsStatus::kWarning);
+    assert!(waited.load(Relaxed));
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kTimeLimit);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn mip_early_search_returns_the_last_solution_reported() {
+    // Without costs the MIP search ends with another one that is no better, as
+    // presolve leaves out the columns fixed at zero
+    let EarlySearch { mut h, num_col, waited, reported, .. } = early_search();
+    for i in 0..num_col {
+        h.change_col_cost(i, 0.);
+    }
+    for job in 0..50 {
+        h.change_col_bounds(EARLY_SEARCH_MACHINES * job, 0., 0.);
+    }
+    h.start_callback(kCallbackMipImprovingSolution);
+    h.set_option_value("mip_heuristic_run_early_search", true);
+    assert_eq!(h.run(), HighsStatus::kOk);
+    assert!(waited.load(Relaxed));
+    let returned = &h.get_solution().col_value;
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), returned.len());
+    assert!(reported.iter().zip(returned).all(|(a, b)| (a - b).abs() < 1e-5));
+    Highs::reset_thread_scheduler(true);
+}

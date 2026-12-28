@@ -393,7 +393,10 @@ impl HPresolve<'_> {
 
     /// `checkTimeLimit`
     pub(super) fn check_time_limit(&self) -> Result {
-        // PORT-LATER: early search. C++ calls mipsolver->reportEarlySolution() here
+        if self.input.is_mip() {
+            let mip = self.input.solver();
+            mip.solver.report_early_solution(mip.mipdata());
+        }
         if self.options.time_limit < kHighsInf && self.read_timer() >= self.options.time_limit {
             Result::kStopped
         } else {
