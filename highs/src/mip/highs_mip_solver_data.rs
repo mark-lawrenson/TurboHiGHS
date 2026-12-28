@@ -4511,10 +4511,13 @@ fn unresolved_root_preserves_the_bound() {
             // A successful run on an empty child cannot solve this two-column LP.
             data.get_lp_mut().get_lp_solver_mut().clear_model();
         }
+        // The set-up of the root has met the time limit if that is zero
+        let status = if limit == 0. { HighsModelStatus::kTimeLimit } else { HighsModelStatus::kNotset };
+        assert_eq!(solver.modelstatus_.get(), status);
         let before = data.progress.lower_bound;
         assert_eq!(data.evaluate_root_lp(&solver), LpStatus::kError);
-        // The status is left to the caller, which goes on or meets the limit itself
-        assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kNotset);
+        // A failed LP is left to the caller, which goes on or meets the limit itself
+        assert_eq!(solver.modelstatus_.get(), status);
         assert_eq!(data.progress.lower_bound, before);
         assert_eq!(data.progress.num_leaves, 0);
         assert!(data.progress.incumbent.is_empty());

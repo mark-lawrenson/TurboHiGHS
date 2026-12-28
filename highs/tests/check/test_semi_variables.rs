@@ -451,24 +451,52 @@ fn semi_model0(lp: &mut HighsLp) {
 fn t_3015() {
     let filename = crate::instance("3015.mps");
     let optimal_objective_value: f64 = -1407973.679417;
-    let mut highs = Highs::new();
-    highs.set_option_value("output_flag", DEV_RUN);
-    // Disable Fourier-Motzkin presolve so that the semi-variable
-    // infeasibility is still triggered with default mip_feasibility_tolerance
-    highs.set_option_value("presolve_rule_off", 1 << kPresolveRuleFourierMotzkin);
-    highs.read_model(&filename);
-    let mut status: HighsStatus = highs.run();
-    assert!(status == HighsStatus::kError);
-    assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
+    for node_lp_kernel in [false, true] {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        // With the default gap, how far the final point is from the optimum
+        // depends on the number of threads
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        assert!(highs.set_option_value("mip_node_lp_kernel", node_lp_kernel) == HighsStatus::kOk);
+        // Disable Fourier-Motzkin presolve so that the semi-variable
+        // infeasibility is still triggered with default mip_feasibility_tolerance
+        highs.set_option_value("presolve_rule_off", 1 << kPresolveRuleFourierMotzkin);
+        assert!(highs.read_model(&filename) == HighsStatus::kOk);
 
-    assert!(highs.set_option_value("mip_feasibility_tolerance", 7e-08) == HighsStatus::kOk);
-    status = highs.run();
-    let objective_value: f64 = highs.get_objective_value();
-    let abs_gap: f64 = (objective_value - optimal_objective_value).abs();
-    let rel_gap: f64 = abs_gap / optimal_objective_value.abs();
-    assert!(rel_gap < 1e-4);
-    assert!(status == HighsStatus::kOk);
-    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        // An optimal claim needs a point that respects the semi-variables, and the
+        // optimum
+        let require_optimum = |highs: &Highs| {
+            assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+            let lp = highs.get_lp();
+            let value = &highs.get_solution().col_value;
+            let mut max_semi_violation: f64 = 0.0;
+            for i in 0..lp.num_col_ as usize {
+                if !matches!(lp.integrality_[i], HighsVarType::kSemiContinuous | HighsVarType::kSemiInteger) {
+                    continue;
+                }
+                let from_range = (lp.col_lower_[i] - value[i]).max(value[i] - lp.col_upper_[i]);
+                max_semi_violation = max_semi_violation.max(value[i].abs().min(from_range));
+            }
+            assert!(max_semi_violation <= 1e-6);
+            assert!((highs.get_info().objective_function_value - optimal_objective_value).abs() < 1e-4);
+        };
 
-    Highs::reset_thread_scheduler(true);
+        // With the default tolerance, the point that the search ends with depends
+        // on the LP solutions that it meets. It can miss the bound of a
+        // semi-variable by 1.5e-5, and must then not be called optimal
+        let status = highs.run();
+        if status == HighsStatus::kError {
+            assert!(*highs.get_model_status() == HighsModelStatus::kSolveError);
+        } else {
+            assert!(status == HighsStatus::kOk);
+            require_optimum(&highs);
+        }
+
+        assert!(highs.set_option_value("mip_feasibility_tolerance", 7e-08) == HighsStatus::kOk);
+        assert!(highs.run() == HighsStatus::kOk);
+        require_optimum(&highs);
+
+        Highs::reset_thread_scheduler(true);
+    }
 }

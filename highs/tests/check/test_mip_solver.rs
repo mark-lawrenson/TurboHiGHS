@@ -3811,6 +3811,7 @@ fn strengthen_coefs_fractional_bound() {
     assert_eq!(h.read_model(&crate::instance("strengthen-coefs-fractional-bound.mps")), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
     assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(h.get_info().mip_solved_again, 0);
     assert!((h.get_info().objective_function_value - 239.25).abs() < 1e-6);
     Highs::reset_thread_scheduler(true);
 }
