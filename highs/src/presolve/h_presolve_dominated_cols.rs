@@ -565,8 +565,12 @@ impl HPresolve<'_> {
         }
 
         // finally check the column vectors
-        let entries: Vec<(HighsInt, f64)> = self.get_column_vector(j as usize).map(|nz| (nz.index(), nz.value())).collect();
-        for (row, val) in entries {
+        // (find_nonzero() rearranges the trees of the rows, not the lists of the columns)
+        let mut next = self.colhead[j as usize];
+        while next != -1 {
+            let pos = next as usize;
+            let (row, val) = (self.a_row[pos], self.a_value[pos]);
+            next = self.a_next[pos];
             st.work += 1;
             let ak_pos = self.find_nonzero(row as usize, k);
             let ak = match ak_pos {
@@ -579,8 +583,11 @@ impl HPresolve<'_> {
         }
 
         // check row only occurring in the column vector of k
-        let entries: Vec<(HighsInt, f64)> = self.get_column_vector(k as usize).map(|nz| (nz.index(), nz.value())).collect();
-        for (row, val) in entries {
+        let mut next = self.colhead[k as usize];
+        while next != -1 {
+            let pos = next as usize;
+            let (row, val) = (self.a_row[pos], self.a_value[pos]);
+            next = self.a_next[pos];
             st.work += 1;
             // only rows in which aj does not occur are left to check
             if self.find_nonzero(row as usize, j).is_some() {
