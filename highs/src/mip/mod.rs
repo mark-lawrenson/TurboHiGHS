@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod feasibilityjump;
+pub mod highs_box;
+pub mod highs_box_search;
 pub mod highs_clique_table;
 pub mod highs_conflict_pool;
 pub mod highs_cut_generation;
@@ -13,7 +15,9 @@ pub mod highs_dynamic_row_matrix;
 pub mod highs_feasibility_jump;
 pub mod highs_g_fk_solve;
 pub mod highs_implications;
+pub mod highs_lane;
 pub mod highs_lp_aggregator;
+pub mod highs_lp_proof;
 pub mod highs_lp_relaxation;
 pub mod highs_machine_sched_separator;
 pub mod highs_mip_solver;
@@ -29,7 +33,9 @@ pub mod highs_path_separator;
 pub mod highs_primal_heuristics;
 pub mod highs_pseudocost;
 pub mod highs_redcost_fixing;
+pub mod highs_round_end;
 pub mod highs_search;
+pub mod highs_search_control;
 pub mod highs_separation;
 pub mod highs_separator;
 pub mod highs_tableau_separator;

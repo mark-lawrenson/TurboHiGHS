@@ -1687,7 +1687,7 @@ pub struct HighsNodeLp {
     pub densA: f64,
     pub densT: f64,
     pub densB: f64,
-    rng: u64,
+    pub rng: u64,
     // Boxes, so that a snapshot moves from one list to the next as a pointer
     pub snaps: Vec<Box<Snap>>,
     freeSnaps: Vec<Box<Snap>>,
