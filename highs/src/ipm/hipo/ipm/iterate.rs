@@ -11,6 +11,21 @@ fn max_cpp(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
 }
 
+/// `Iterate::getReg`: extract into `total_reg` the regularisation that
+/// `solver_reg` writes, which is that of the normal equations or of the augmented
+/// system of m rows and n columns
+pub fn get_reg(total_reg: &mut Vec<f64>, m: usize, n: usize, normal_equations: bool, solver_reg: impl FnOnce(&mut [f64])) {
+    total_reg.resize(if normal_equations { m } else { m + n }, 0.);
+    solver_reg(total_reg);
+    // The solver reports what it added to each pivot. The primal block of the
+    // augmented system is -(Theta^-1 + Q + Rp), so Rp is what was subtracted
+    if !normal_equations {
+        for reg in &mut total_reg[..n] {
+            *reg = -*reg;
+        }
+    }
+}
+
 pub type NewtonDir = PreprocessorPoint;
 impl NewtonDir {
     pub fn new(m: usize, n: usize) -> Self {

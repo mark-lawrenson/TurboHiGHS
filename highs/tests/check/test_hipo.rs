@@ -321,12 +321,12 @@ fn test_hipo_empty_ranged_row_infeas() {
 fn test_hipo_ray_stalls() {
     // An unbounded LP, maximised, on which HiPO and IPX both stall with the
     // primal residual stuck: their iterates move along no ray. A ray of the LP
-    // is found by minimising c^T d over the directions that keep every bound.
+    // is found by minimising c^T d over the directions that keep every bound,
+    // and the point at which they stall is feasible.
     let mut highs = Highs::default();
     highs.set_option_value("threads", 1);
     highs.set_option_value(kRunCrossoverString, kHighsOffString);
-    highs.set_option_value("allow_unbounded_or_infeasible", true);
-    run_hipo_test(&mut highs, "hipo-ray-stalls.mps", 0.0, HighsModelStatus::kUnboundedOrInfeasible, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-ray-stalls.mps", 0.0, HighsModelStatus::kUnbounded, kHighsOffString);
     Highs::reset_thread_scheduler(true);
 }
 
@@ -354,6 +354,18 @@ fn test_hipo_elastic_infeasible_equality() {
     highs.set_option_value("hipo_system", kHipoAugmentedString);
     highs.set_option_value(kRunCrossoverString, kHighsOffString);
     run_hipo_test(&mut highs, "hipo-elastic-infeasible-equality.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_raised_pivots_infeasible() {
+    // An LP that misses feasibility by 3.8e-6 in one row. Its multipliers grow by
+    // that miss divided by the row's pivot in each iteration. With the pivots of
+    // the normal equations raised, they grew too slowly to certify infeasibility.
+    let mut highs = Highs::default();
+    highs.set_option_value("threads", 1);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    run_hipo_test(&mut highs, "hipo-raised-pivots.mps", 0.0, HighsModelStatus::kInfeasible, kHighsOffString);
     Highs::reset_thread_scheduler(true);
 }
 
@@ -415,6 +427,91 @@ fn test_hipo_normaleq_stalls() {
         assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
         assert!((highs.get_objective_value() - 243.5).abs() < 1e-6);
     }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_broken_predictor() {
+    // Near the optimum of this LP, of 140.25, the up-looking factorisation of the
+    // normal equations gives a predictor that is finite but broken, with entries
+    // up to 1e289. The right-hand side of the corrector is built from it and is
+    // nan. HiPO switched the linear solver but solved that same system again, so
+    // every solver failed, and it stopped with no answer. Seen on OpenBLAS
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    for system in [kHighsChooseString, kHipoNormalEqString] {
+        highs.set_option_value("hipo_system", system);
+        highs.read_model(&crate::instance("hipo-broken-predictor.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_objective_value() - 140.25).abs() < 1e-6);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_invalid_pivot() {
+    // Just past the optimum of this LP, of 283.625, HiPO stagnates on the
+    // up-looking factorisation of the augmented system and switches to
+    // FactorHighs, which rejects a pivot that is nan. No linear solver is left,
+    // and HiPO ended with an error although its best iterate is optimal. Seen on
+    // OpenBLAS
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.read_model(&crate::instance("hipo-invalid-pivot.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_objective_value() - 283.625).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_scaling_overflow() {
+    // At the optimum of this LP, of 173.875, rounding keeps the gap above its
+    // tolerance. HiPO took full steps with mu 100 times smaller in each, past the
+    // point where the scaling of a bound overflows, and never stopped. Seen on
+    // OpenBLAS
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("ipm_iteration_limit", 1000);
+    for crossover in [kHighsOnString, kHighsOffString] {
+        highs.set_option_value(kRunCrossoverString, crossover);
+        highs.read_model(&crate::instance("hipo-scaling-overflow.mps"));
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_objective_value() - 173.875).abs() < 1e-6);
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn test_hipo_far_ray() {
+    // This LP is unbounded. HiPO stops at a point of size 1e8, which keeps every
+    // row and bound. But the row values it reported were its own, not those of the
+    // point, and at that size rounding alone sets them more than the tolerance
+    // apart, so HiGHS could only call the LP infeasible or unbounded
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("solver", kHipoString);
+    highs.set_option_value("threads", 1);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value(kRunCrossoverString, kHighsOffString);
+    highs.set_option_value("hipo_system", kHipoAugmentedString);
+    highs.read_model(&crate::instance("hipo-far-ray.mps"));
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kUnbounded);
     Highs::reset_thread_scheduler(true);
 }
 
@@ -954,6 +1051,33 @@ fn test_hipo_linear_solver() {
 }
 
 #[test]
+fn test_hipo_factorise_error() {
+    // HiPO goes on after a pivot that is nan and ends with an error after any
+    // other failure, so the two must differ
+    use highs::ipm::hipo::factorhighs::return_values::*;
+    let (n, nz): (Int, Int) = (2, 3);
+    let (ptr, rows): ([Int; 3], [Int; 3]) = ([0, 2, 3], [0, 1, 1]);
+    let (signs, perm): ([Int; 2], [Int; 2]) = ([1, 1], [0, 1]);
+    let (vals, nan_vals) = ([4., 1., 3.], [4., f64::NAN, 3.]);
+    if factor_highs_initialise(1) != 0 {
+        return;
+    }
+    for parallel in [false, true] {
+        let mut s = highs::ipm::hipo::factorhighs::symbolic::Symbolic::default();
+        let mut fh = FHsolver::default();
+        fh.set_parallel(parallel, parallel);
+        assert_eq!(fh.analyse(&mut s, n, nz, &rows, &ptr, &signs, &perm), kRetOk);
+        let s = std::sync::Arc::new(s);
+        assert_eq!(fh.factorise(&s, n, nz, &rows, &ptr, &nan_vals), kRetInvalidPivot);
+        fh.set_stop_callback(Some(std::sync::Arc::new(|| 1)));
+        assert_eq!(fh.factorise(&s, n, nz, &rows, &ptr, &nan_vals), kRetGeneric);
+        fh.set_stop_callback(None);
+        assert_eq!(fh.factorise(&s, n, nz, &rows, &ptr, &vals), kRetOk);
+    }
+    factor_highs_terminate();
+}
+
+#[test]
 fn parallel_branches_share_a_separator() {
     // Eight dense branches meet in the final column. Form b = A * 1
     // independently, including the contributions to the separator.
@@ -1049,4 +1173,159 @@ fn test_hipo_dense_kernel_nan() {
         dense_fact_k(b'U', n, &mut a, n, &mut sign, 1e-8, &mut totalreg, &mut swaps, &mut pivot_2x2, &data, &options),
         kRetInvalidPivot
     );
+}
+
+/// The dense kernel on a small matrix, stored by columns with only its upper
+/// triangle used. The pivots of D and the regularisation that made them
+struct DenseKernelTest {
+    a: Vec<f64>,
+    totalreg: Vec<f64>,
+    pivot_2x2: Vec<f64>,
+    sign: Vec<Int>,
+    swaps: Vec<Int>,
+}
+
+impl DenseKernelTest {
+    /// `reg` is (reg_p, reg_d, reg_d_test)
+    fn new(matrix: &[f64], signs: &[Int], reg: (f64, f64, f64), pivoting: bool, thresh: f64) -> Self {
+        use highs::ipm::hipo::factorhighs::{
+            data_collector::DataCollector, dense_fact_kernel::dense_fact_k, factor_highs_options::FHoptions,
+            return_values::kRetOk,
+        };
+        let n = signs.len();
+        let mut t = DenseKernelTest {
+            a: matrix.to_vec(),
+            totalreg: vec![0.0; n],
+            pivot_2x2: vec![0.0; n],
+            sign: signs.to_vec(),
+            swaps: vec![0; n],
+        };
+        let options = FHoptions { reg_p: reg.0, reg_d: reg.1, reg_d_test: reg.2, pivoting, ..Default::default() };
+        let status = dense_fact_k(
+            b'U', n as Int, &mut t.a, n as Int, &mut t.sign, thresh, &mut t.totalreg, &mut t.swaps, &mut t.pivot_2x2,
+            &DataCollector::default(), &options,
+        );
+        assert_eq!(status, kRetOk);
+        t
+    }
+    /// the kernel stores the inverse of a 1x1 pivot
+    fn pivot(&self, j: usize) -> f64 {
+        1.0 / self.a[j + j * self.sign.len()]
+    }
+}
+
+/// Catch's `Approx`
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() <= f32::EPSILON as f64 * 100.0 * b.abs()
+}
+
+/// The refinement solves the system with the regularisation that the kernel
+/// reports. The kernel added the static regularisation to a 1x1 pivot twice and
+/// reported it once, without what it had added to a pivot that was too small
+#[test]
+fn test_hipo_dense_kernel_regularises_once() {
+    let reg = 0.25;
+    for pivoting in [true, false] {
+        let one = DenseKernelTest::new(&[2.0], &[1], (reg, reg, 0.0), pivoting, 1e-8);
+        assert_eq!(one.pivot(0), 2.0 + reg);
+        assert_eq!(one.totalreg[0], reg);
+    }
+    // a pivot below the threshold is raised to it
+    let small = DenseKernelTest::new(&[0.0], &[1], (reg, reg, 0.0), true, 0.5);
+    assert_eq!(small.pivot(0), 0.5);
+    assert_eq!(small.totalreg[0], 0.5);
+}
+
+/// The normal equations test a pivot with a larger regularisation than they add,
+/// so this one is not too small and keeps what was added
+#[test]
+fn test_hipo_dense_kernel_pivot_test() {
+    let reg = 0.25;
+    let kept = DenseKernelTest::new(&[0.0], &[1], (reg, reg, 0.75), true, 0.5);
+    assert_eq!(kept.pivot(0), reg);
+    assert_eq!(kept.totalreg[0], reg);
+}
+
+/// Pivots with positive expected sign take +reg_d and those with negative
+/// expected sign -reg_p. The kernel had them exchanged
+#[test]
+fn test_hipo_dense_kernel_regularisation_rule() {
+    let (reg_p, reg_d) = (0.5, 0.25);
+    for pivoting in [true, false] {
+        let positive = DenseKernelTest::new(&[2.0], &[1], (reg_p, reg_d, 0.0), pivoting, 1e-8);
+        assert_eq!(positive.pivot(0), 2.0 + reg_d);
+        assert_eq!(positive.totalreg[0], reg_d);
+
+        let negative = DenseKernelTest::new(&[-2.0], &[-1], (reg_p, reg_d, 0.0), pivoting, 1e-8);
+        assert_eq!(negative.pivot(0), -2.0 - reg_p);
+        assert_eq!(negative.totalreg[0], -reg_p);
+    }
+}
+
+/// A pivot that the search swaps in brings its expected sign along. The kernel
+/// regularised it by the sign of the column that it replaced
+#[test]
+fn test_hipo_dense_kernel_swapped_sign() {
+    let (reg_p, reg_d) = (0.02, 0.01);
+    // Column 2 is the largest off-diagonal of column 0. Neither diagonal is large
+    // enough to be a pivot alone, so columns 0 and 2 make a 2x2 pivot
+    let matrix = [0.1, 0.0, 0.0, 0.0, 0.05, 0.0, 100.0, 0.0, -0.03];
+    let pair = DenseKernelTest::new(&matrix, &[1, 1, -1], (reg_p, reg_d, 0.0), true, 1e-8);
+    assert_eq!(pair.swaps[1], 2);
+    assert!(pair.pivot_2x2[0] != 0.0);
+    assert_eq!(pair.sign, [1, -1, 1]);
+    assert!(approx(pair.totalreg[0], reg_d));
+    assert!(approx(pair.totalreg[1], -reg_p));
+    assert!(approx(pair.totalreg[2], reg_d));
+
+    // Here -0.05 - 1.5 is large enough alone, so column 1 replaces column 0
+    let alone = DenseKernelTest::new(&[0.1, 0.0, 100.0, -0.05], &[1, -1], (1.5, reg_d, 0.0), true, 1e-8);
+    assert_eq!(alone.swaps[0], 1);
+    assert!(approx(alone.totalreg[0], -1.5));
+    assert!(approx(alone.pivot(0), -1.55));
+}
+
+/// An exact solution of the regularised system has no residual. The refinement
+/// took the primal regularisation with the wrong sign, so it saw one of 2 R dx.
+/// The system is the augmented system [-R 1; 1 S] of one free column and one row,
+/// with the regularisation R = 0.5 and S = 0.25 that the factorisation adds
+#[test]
+fn test_hipo_refinement_primal_regularisation() {
+    use highs::ipm::hipo::ipm::{iterate::{Iterate, get_reg}, model::Model, parameters::Regularisation};
+    use highs::model::highs_hessian::HighsHessian;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 1;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![1.0];
+    lp.col_lower_ = vec![-kHighsInf];
+    lp.col_upper_ = vec![kHighsInf];
+    lp.row_lower_ = vec![1.0];
+    lp.row_upper_ = vec![1.0];
+    lp.a_matrix_.num_col_ = 1;
+    lp.a_matrix_.num_row_ = 1;
+    lp.a_matrix_.start_ = vec![0, 1];
+    lp.a_matrix_.index_ = vec![0];
+    lp.a_matrix_.value_ = vec![1.0];
+
+    let mut model = Model::default();
+    assert!(model.init(&lp, &HighsHessian::default()) == 0);
+    assert_eq!((model.n_, model.m_), (1, 1));
+    let mut it = Iterate::new(&model);
+    it.data.append();
+    it.res.r4 = vec![3.0];
+    it.res.r1 = vec![5.0];
+
+    get_reg(&mut it.total_reg, 1, 1, false, |reg| reg.copy_from_slice(&[-0.5, 0.25]));
+    let (a, d) = (-0.5, 0.25);
+    let det = a * d - 1.0;
+    let mut dir = it.delta.clone();
+    dir.x = vec![(d * 3.0 - 5.0) / det];
+    dir.y = vec![(a * 5.0 - 3.0) / det];
+    assert!(dir.x[0].abs() > 1.0);
+    // the model bounds a free column, and the slacks move with it
+    dir.xl = dir.x.clone();
+    dir.xu = vec![-dir.x[0]];
+    assert!(it.residuals6x6(&model, &dir, &Regularisation::default()) < 1e-14);
+    assert!(it.ires.r1[0].abs() < 1e-14);
+    assert!(it.ires.r4[0].abs() < 1e-14);
 }

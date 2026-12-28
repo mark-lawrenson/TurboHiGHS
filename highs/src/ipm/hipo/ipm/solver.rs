@@ -4,7 +4,7 @@ use super::{
     control::Control,
     factor_highs_solver::FactorHighsSolver,
     info::Info,
-    iterate::{Iterate, NewtonDir},
+    iterate::{Iterate, NewtonDir, get_reg},
     linear_solver::*,
     model::Model,
     options::*,
@@ -350,16 +350,7 @@ impl<'a> Solver<'a> {
             if info.error != 0 {
                 return;
             }
-            it.total_reg.resize(ls.kkt_.n() as usize, 0.);
-            ls.get_reg(&mut it.total_reg);
-            // The solver reports what it added to each pivot. The primal block
-            // of the augmented system is -(Theta^-1 + Q + Rp), so Rp is what was
-            // subtracted
-            if !ne {
-                for reg in &mut it.total_reg[..self.n_] {
-                    *reg = -*reg;
-                }
-            }
+            get_reg(&mut it.total_reg, self.m_, self.n_, ne, |reg| ls.get_reg(reg));
         }
         info.error = ls.solve(&res7, rhs_y, &mut d.x, &mut d.y, info, &mut it.data);
         if info.error != 0 {
