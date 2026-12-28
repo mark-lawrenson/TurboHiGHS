@@ -50,6 +50,7 @@ mod test_lp_modification;
 mod test_lp_orientation;
 mod test_lp_solvers;
 mod test_lp_validation;
+mod test_mip_search;
 mod test_mip_solver;
 mod test_model_properties;
 mod test_multi_objective;
