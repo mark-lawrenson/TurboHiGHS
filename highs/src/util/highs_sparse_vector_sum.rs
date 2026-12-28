@@ -26,17 +26,16 @@ impl HighsSparseVectorSum {
     #[inline]
     pub fn add(&mut self, index: HighsInt, value: impl Into<HighsCDouble>) {
         let value = value.into();
-        let i = index as usize;
-        debug_assert!(index >= 0 && i < self.values.len());
-        if self.values[i] != 0.0 {
-            self.values[i] += value;
+        let sum = &mut self.values[index as usize];
+        if *sum != 0.0 {
+            *sum += value;
         } else {
-            self.values[i] = value;
+            *sum = value;
             self.nonzeroinds.push(index);
         }
 
-        if self.values[i] == 0.0 {
-            self.values[i] = HighsCDouble::new(f64::MIN_POSITIVE);
+        if *sum == 0.0 {
+            *sum = HighsCDouble::new(f64::MIN_POSITIVE);
         }
     }
 

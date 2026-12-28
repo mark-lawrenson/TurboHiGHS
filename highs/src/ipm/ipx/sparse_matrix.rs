@@ -1,6 +1,7 @@
 //! Port of `highs/ipm/ipx/sparse_matrix.cc`, `sparse_matrix.h`: compressed
 //! column storage with a queue for building a column.
 
+use crate::mip::highs_node_sure::{Sure, SureMut};
 use super::ipx_internal::*;
 use super::utils;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
@@ -266,8 +267,13 @@ pub fn remove_diagonal(A: &mut SparseMatrix, mut diag: Option<&mut [f64]>) -> In
 }
 
 #[inline]
+/// The row indices of a SparseMatrix are below rows(), which is what makes the loops below safe
+#[allow(unsafe_code)]
 pub fn dot_column(A: &SparseMatrix, j: Int, rhs: &[f64]) -> f64 {
     let mut d = 0.0;
+    assert!(rhs.len() >= A.rows() as usize);
+    // SAFETY: as above
+    let rhs = unsafe { Sure::<usize, _>::new(rhs) };
     let column = A.begin(j) as usize..A.end(j) as usize;
     for (&i, &a) in A.rowidx_[column.clone()].iter().zip(&A.values_[column]) {
         d += rhs[i as usize] * a;
@@ -276,7 +282,11 @@ pub fn dot_column(A: &SparseMatrix, j: Int, rhs: &[f64]) -> f64 {
 }
 
 #[inline]
+#[allow(unsafe_code)]
 pub fn scatter_column(A: &SparseMatrix, j: Int, alpha: f64, lhs: &mut [f64]) {
+    assert!(lhs.len() >= A.rows() as usize);
+    // SAFETY: see dot_column()
+    let mut lhs = unsafe { SureMut::<usize, _>::new(lhs) };
     let column = A.begin(j) as usize..A.end(j) as usize;
     for (&i, &a) in A.rowidx_[column.clone()].iter().zip(&A.values_[column]) {
         lhs[i as usize] += alpha * a;
@@ -318,11 +328,15 @@ pub fn add_normal_product(A: &SparseMatrix, D: Option<&[f64]>, rhs: &[f64], lhs:
 /// Triangular solve with A or A' (trans 't'/'T'). uplo starts with 'u'/'U'
 /// for upper. If unitdiag is 0, the diagonal entry is the last (upper) or
 /// first (lower) of each column.
+#[allow(unsafe_code)]
 pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, unitdiag: i32) {
     let ncol = A.cols();
     let Ap = &A.colptr_;
     let Ai = &A.rowidx_;
     let Ax = &A.values_;
+    assert!(x.len() >= std::cmp::max(A.rows(), ncol) as usize);
+    // SAFETY: see dot_column()
+    let mut x = unsafe { SureMut::<usize, _>::new(x) };
     let upper = matches!(uplo.as_bytes()[0], b'u' | b'U');
     let ud = unitdiag != 0;
     if trans == b't' || trans == b'T' {

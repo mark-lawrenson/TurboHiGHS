@@ -825,9 +825,9 @@ impl HighsTransformedLp {
         }
 
         if !vectorsum.get_nonzeros().is_empty() {
-            for i in 0..num_nz as usize {
-                if vals[i] != 0.0 {
-                    vectorsum.add(inds[i], vals[i]);
+            for (&col, &val) in inds[..num_nz as usize].iter().zip(&vals[..num_nz as usize]) {
+                if val != 0.0 {
+                    vectorsum.add(col, val);
                 }
             }
 
@@ -841,10 +841,8 @@ impl HighsTransformedLp {
             inds.extend_from_slice(vectorsum.get_nonzeros());
             num_nz = inds.len() as HighsInt;
 
-            vals.resize(num_nz as usize, 0.0);
-            for j in 0..num_nz as usize {
-                vals[j] = vectorsum.get_value(inds[j]);
-            }
+            vals.clear();
+            vals.extend(inds.iter().map(|&col| vectorsum.get_value(col)));
 
             vectorsum.clear();
         } else {
@@ -1004,8 +1002,9 @@ impl HighsTransformedLp {
 
                         let (rowinds, rowvals) = lprelaxation.get_row(mip, local, row);
 
-                        for j in 0..rowinds.len() {
-                            self.vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
+                        let val = vals[i];
+                        for (&rowcol, &rowval) in rowinds.iter().zip(rowvals) {
+                            self.vectorsum.add(rowcol, val * rowval);
                         }
                     }
                 }
@@ -1020,8 +1019,9 @@ impl HighsTransformedLp {
 
                         let (rowinds, rowvals) = lprelaxation.get_row(mip, local, row);
 
-                        for j in 0..rowinds.len() {
-                            self.vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
+                        let val = vals[i];
+                        for (&rowcol, &rowval) in rowinds.iter().zip(rowvals) {
+                            self.vectorsum.add(rowcol, val * rowval);
                         }
                     }
                 }
@@ -1082,17 +1082,11 @@ impl HighsTransformedLp {
 
         inds.clear();
         inds.extend_from_slice(self.vectorsum.get_nonzeros());
-        let num_nz = inds.len();
-        vals.resize(num_nz, 0.0);
-
+        vals.clear();
         if integral {
-            for i in 0..num_nz {
-                vals[i] = self.vectorsum.get_value(inds[i]).quick_round();
-            }
+            vals.extend(inds.iter().map(|&col| self.vectorsum.get_value(col).quick_round()));
         } else {
-            for i in 0..num_nz {
-                vals[i] = self.vectorsum.get_value(inds[i]);
-            }
+            vals.extend(inds.iter().map(|&col| self.vectorsum.get_value(col)));
         }
         self.vectorsum.clear();
 
@@ -1537,6 +1531,7 @@ impl ScreenStore {
 /// rounding_fits() does this for terms given by coefficient and fraction, and
 /// returns whether the row, whose activity is by `slack` below its right hand
 /// side at the LP solution, is exceeded by no more than sigma on average.
+#[allow(unsafe_code)]
 fn rounding_fits(
     terms: &mut [(f64, f64)], slack: f64, sigma: f64, max_abs: f64, parts: &mut Vec<Part>, raised: &mut Vec<Part>,
 ) -> bool {
@@ -1570,7 +1565,13 @@ fn rounding_fits(
     // are at the end
     parts.resize(kMaxParts + 1, Part::default());
     raised.resize(kMaxParts + 1, Part::default());
-    let (parts, raised) = (&mut parts[..kMaxParts + 1], &mut raised[..kMaxParts + 1]);
+    // SAFETY: there are 1 to kMaxParts parts when a term begins, and it raises each of them at most once. What it
+    // raises goes back on top of the others, which adds at most the one that it has split
+    let (mut parts, mut raised) = unsafe {
+        (
+            SureMut::<usize, _>::new(&mut parts[..kMaxParts + 1]), SureMut::<usize, _>::new(&mut raised[..kMaxParts + 1]),
+        )
+    };
     parts[0] = Part { activity: 0.0, size: 1.0 };
     let mut num_parts = 1;
 

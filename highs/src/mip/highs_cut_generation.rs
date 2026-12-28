@@ -7,6 +7,7 @@
 //! the C++ repoints `vals` at the copy, the vectors are swapped. The data every
 //! step reads and writes is the same as in the C++.
 
+use crate::lp_data::h_const::HighsVarType;
 use crate::mip::highs_node_sure::Sure;
 use crate::util::highs_integers::QuickRound;
 use crate::util::highs_integers::truncated;
@@ -1379,6 +1380,7 @@ impl HighsCutGeneration<'_> {
         let isintegral = &mut self.isintegral[..rowlen];
         let complementation = &mut self.complementation;
         let rhs = &mut self.rhs;
+        let col_types = &mipsolver.model().integrality_[..];
         for i in 0..rowlen {
             // we do not want to have integral variables with small coefficients as
             // this may lead to numerical instabilities during cut generation
@@ -1389,7 +1391,11 @@ impl HighsCutGeneration<'_> {
             // variables they will be complemented so that their solution value is
             // closest to zero and then will be relaxed if their value is positive
             // or their maximal contribution is below feasibility tolerance.
-            isintegral[i] = lp_relaxation.is_col_integral(mipsolver, cutpool, inds[i]) && vals[i].abs() > 10. * feastol;
+            isintegral[i] = vals[i].abs() > 10. * feastol
+                && match col_types.get(inds[i] as usize) {
+                    Some(&col_type) => col_type != HighsVarType::kContinuous,
+                    None => lp_relaxation.is_col_integral(mipsolver, cutpool, inds[i]),
+                };
 
             if !isintegral[i] {
                 // complement non-integer variable (cmir separation heuristic
@@ -1877,10 +1883,13 @@ impl HighsCutGeneration<'_> {
         debug_assert!(self.upper[i] != kHighsInf);
 
         // flip complementation
-        self.complementation[i] = !self.complementation[i];
-        self.solval[i] = self.upper[i] - self.solval[i];
-        self.rhs -= self.upper[i] * self.vals[i];
-        self.vals[i] = -self.vals[i];
+        let upper = self.upper[i];
+        self.complementation[i] ^= true;
+        let sol = &mut self.solval[i];
+        *sol = upper - *sol;
+        let val = &mut self.vals[i];
+        self.rhs -= upper * *val;
+        *val = -*val;
     }
 
     fn remove_complementation(&mut self) {
@@ -1958,16 +1967,9 @@ impl HighsCutGeneration<'_> {
             // compute violation and squared norm
             let mut violation = -d(self.rhs);
             let mut sqrnorm = 0.0;
-            for i in 0..self.rowlen {
-                update_violation_and_norm(
-                    &self.solval,
-                    &self.upper,
-                    self.feastol,
-                    i,
-                    self.vals[i as usize],
-                    &mut violation,
-                    &mut sqrnorm,
-                );
+            let (solval, upper) = (&self.solval[..rowlen], &self.upper[..rowlen]);
+            for (i, &val) in self.vals[..self.rowlen as usize].iter().enumerate() {
+                update_violation_and_norm(solval, upper, self.feastol, i as HighsInt, val, &mut violation, &mut sqrnorm);
             }
 
             // compute efficacy (distance cut off)

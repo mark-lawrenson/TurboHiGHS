@@ -536,6 +536,7 @@ const PLACES: [[u32; 4]; 16] = {
 
 /// zeroes the values of a with |value| <= TINY and lists the other positions in
 /// ascending order; returns how many. ix has room for all
+#[allow(unsafe_code)]
 pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
     let ix = &mut ix[..a.len()];
     let mut nz = 0;
@@ -555,7 +556,8 @@ pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
             bits |= ((keep[l] != 0) as usize) << l;
         }
         // nz <= p, so all four stay inside ix, also those that don't count
-        let out: &mut [Pos; 4] = (&mut ix[nz..nz + 4]).try_into().unwrap();
+        // SAFETY: that is, nz + 4 <= p + 4 <= a.len(), the length of ix
+        let out = unsafe { &mut *ix.get_unchecked_mut(nz..nz + 4).as_mut_ptr().cast::<[Pos; 4]>() };
         let first = p as u32;
         *out = PLACES[bits].map(|l| Pos::new((first + l) as usize));
         nz += bits.count_ones() as usize;
@@ -3768,6 +3770,7 @@ impl HighsNodeLp {
         if num == 0 {
             return nk;
         }
+        let (er, einv, etype) = (&f.er[..num], &f.einv[..num], &f.etype[..num]);
         // Whole blocks of eight updates: a loop that ends anywhere costs a branch
         // miss. What the blocks add to the sums from e on is never read
         let blocks = num.div_ceil(8);
@@ -3778,14 +3781,14 @@ impl HighsNodeLp {
             add_lines(G, row(l, blocks), a[l]);
         }
         for e in (0..num).rev() {
-            let r = f.er[e];
+            let r = er[e];
             let before = e.div_ceil(8);
             let old = a[r];
             let s = G[e >> 3].0[e & 7];
             if old == 0.0 && s == 0.0 {
                 continue;
             }
-            let mut nw = (old - s) * f.einv[e];
+            let mut nw = (old - s) * einv[e];
             if nw.abs() <= TINY {
                 nw = 0.0;
             }
@@ -3793,7 +3796,7 @@ impl HighsNodeLp {
             nk += (old == 0.0) as usize;
             a[r] = if nw == 0.0 { MARK } else { nw };
             add_lines(&mut G[..before], row(r, before), nw - old);
-            if f.etype[e] != 0 && nw != 0.0 {
+            if etype[e] != 0 && nw != 0.0 {
                 for (l, v) in joined.part(range(&f.ers, e)) {
                     let dv = -v * nw;
                     let y = &mut a[l];

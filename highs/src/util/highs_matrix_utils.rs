@@ -203,7 +203,7 @@ pub fn assess_matrix_partitioned(
     let mut num_duplicate: HighsInt = 0;
     let illegal_el: HighsInt = -1;
     let use_highs_hash = !sum_duplicates;
-    let mut highs_hash: HashSet<HighsInt> = HashSet::new();
+    let mut highs_hash: crate::util::highs_hash::IndexSet<HighsInt> = Default::default();
     let mut index_el_map: HashMap<HighsInt, HighsInt> = HashMap::new();
 
     let mut ok_matrix_value_magnitude = |value: f64,

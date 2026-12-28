@@ -125,7 +125,7 @@ fn pair_less(a: (f64, u64), b: (f64, u64)) -> bool {
 
 /// `HeuristicNeighbourhood`: the fixing rate of a local domain.
 struct HeuristicNeighbourhood {
-    fixed_cols: HashSet<HighsInt>,
+    fixed_cols: crate::util::highs_hash::IndexSet<HighsInt>,
     start_checked_changes: usize,
     n_checked_changes: usize,
     num_total: HighsInt,
@@ -148,7 +148,7 @@ impl HeuristicNeighbourhood {
         }
         let num_total = integral_cols.len() as HighsInt - num_fixed;
         HeuristicNeighbourhood {
-            fixed_cols: HashSet::new(),
+            fixed_cols: Default::default(),
             start_checked_changes: start,
             n_checked_changes: start,
             num_total,

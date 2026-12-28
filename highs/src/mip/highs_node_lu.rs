@@ -20,6 +20,7 @@
 //! pivot, so that the basis is singular in the end. This stops at once.
 
 use crate::lp_data::h_const::kHighsTiny;
+use crate::mip::highs_node_sure::SureMut;
 use crate::mip::highs_node_index::{entries, Col, Cut, CutMut, OpenRow, Place, Pos, Row, Table, Var};
 use crate::util::h_factor_const::{kDefaultPivotThreshold, kDefaultPivotTolerance};
 use std::ops::Range;
@@ -413,6 +414,7 @@ impl NodeLu {
         true
     }
 
+    #[allow(unsafe_code)]
     fn kernel(
         &mut self,
         start: Cut<Col, i32>,
@@ -518,6 +520,9 @@ impl NodeLu {
         let stamp = &mut stamp_[..nk];
         multiplier.fill(0.0);
         stamp.fill(0);
+        // SAFETY: the entries of an open column in ci_, and those of L in l_open, are open rows, numbered below nk
+        let (mut multiplier, mut stamp) =
+            unsafe { (SureMut::<usize, _>::new(multiplier), SureMut::<usize, _>::new(stamp)) };
         let mut step = 0i32;
 
         for left in (0..nk).rev() {

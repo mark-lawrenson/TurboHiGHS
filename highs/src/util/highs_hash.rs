@@ -885,3 +885,23 @@ impl<K: HighsHashable + Default + Clone> HighsHashTable<K, ()> {
         self.find(key).is_some()
     }
 }
+
+/// For the standard hash tables of indices: one product instead of SipHash, whose guard against chosen keys isn't needed
+#[derive(Clone, Copy, Default)]
+pub struct IndexHasher(u64);
+impl std::hash::Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_i32(byte as i32);
+        }
+    }
+    #[inline]
+    fn write_i32(&mut self, index: i32) {
+        // the table reads the lowest and the highest bits
+        self.0 = (self.0 ^ index as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(32);
+    }
+}
+pub type IndexSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<IndexHasher>>;
