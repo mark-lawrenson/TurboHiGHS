@@ -361,7 +361,10 @@ impl HEkkDualRow {
                     }
                 }
             }
-            if self.work_data[i_max_final as usize].1 > final_compare {
+            // A group can be empty. The C++ then reads the entry before the first,
+            // where the allocator keeps a size that is tiny as a double, so
+            // it goes on to the next group
+            if i_max_final >= 0 && self.work_data[i_max_final as usize].1 > final_compare {
                 *break_index = i_max_final;
                 *break_group = i_group;
                 break;
@@ -495,5 +498,22 @@ impl HEkkDualRow {
                 self.computed_edge_weight += pv * pv;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last group of candidates is empty, so the pivot is of the one before
+    #[test]
+    fn large_alpha_skips_an_empty_group() {
+        let mut row = HEkkDualRow::new();
+        row.work_data = vec![(4, 2.0), (7, 3.0)];
+        row.work_count = 2;
+        row.work_group = vec![0, 2, 2];
+        let (mut break_index, mut break_group) = (-1, -1);
+        row.choose_final_large_alpha(&mut HEkk::default(), &mut break_index, &mut break_group);
+        assert_eq!((break_index, break_group), (1, 0));
     }
 }
