@@ -22,7 +22,6 @@
 #include "mip/HighsNetworkCutSeparator.h"
 #include "mip/HighsPathSeparator.h"
 #include "mip/HighsRoundEnd.h"
-#include "mip/HighsSubtourSeparator.h"
 #include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
 #include "mip/HighsWorkClock.h"
@@ -46,11 +45,7 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
   modkSeparator = separators.back().get();
   separators.emplace_back(new HighsMachineSchedSeparator(mipsolver));
   separators.emplace_back(new HighsNetworkCutSeparator(mipsolver));
-  if (mipsolver.options_mip_->mip_subtour_cuts)
-    subtourSeparator.reset(new HighsSubtourSeparator());
 }
-
-HighsSeparation::~HighsSeparation() = default;
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
                                           HighsLpRelaxation::Status& status) {
@@ -177,17 +172,15 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   // Subtour rows say things about the whole tour that no row of the LP does,
   // and one LP solution shows few of them. So all of them come first, and the
   // other separators work on an LP that has them
-  if (subtourSeparator) {
-    const HighsInt maxRounds = 100;
-    for (HighsInt round = 0; round < maxRounds; ++round) {
-      if (!subtourSeparator->separate(*lp, mipworker_.getCutPool())) break;
-      HighsRoundEnd::publishWorkClock();
-      const HighsInt before = ncuts;
-      if (!addPoolCuts()) return 0;
-      if (!lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
-        return ncuts;
-      if (ncuts == before) break;
-    }
+  const HighsInt maxSubtourRounds = 100;
+  for (HighsInt round = 0; round < maxSubtourRounds; ++round) {
+    if (!subtourSeparator.separate(*lp, mipworker_.getCutPool())) break;
+    HighsRoundEnd::publishWorkClock();
+    const HighsInt before = ncuts;
+    if (!addPoolCuts()) return 0;
+    if (!lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
+      return ncuts;
+    if (ncuts == before) break;
   }
 
   if (&propdomain != &mipworker_.getGlobalDomain())

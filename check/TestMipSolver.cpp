@@ -20777,9 +20777,8 @@ struct OrderedPlaces {
             add({{time(k, j), 1}, {time(k, i), -1}, {arc(k, i, j), -double(n)}},
                 1 - n, kHighsInf);
   }
-  void solve(Highs& h, bool subtour_cuts, HighsInt max_nodes) const {
+  void solve(Highs& h, HighsInt max_nodes) const {
     h.setOptionValue("output_flag", dev_run);
-    h.setOptionValue("mip_subtour_cuts", subtour_cuts);
     h.setOptionValue("mip_max_nodes", max_nodes);
     h.setOptionValue("mip_rel_gap", 0);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -20820,7 +20819,7 @@ TEST_CASE("mip-subtour-cuts", "[highs_test_mip_solver]") {
     }
     model.order(1);
     Highs h;
-    model.solve(h, true, 1);
+    model.solve(h, 1);
     REQUIRE(h.getInfo().mip_dual_bound >= 400);
     h.resetThreadScheduler(true);
   }
@@ -20845,15 +20844,13 @@ TEST_CASE("mip-subtour-cuts", "[highs_test_mip_solver]") {
                 1);
   }
   model.order(0);
-  for (const bool subtour_cuts : {false, true}) {
-    Highs h;
-    h.setOptionValue("mip_heuristic_effort", 0.0);
-    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
-    model.solve(h, subtour_cuts, kHighsIInf);
-    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-    REQUIRE(std::fabs(h.getInfo().objective_function_value - 13) < 1e-6);
-    h.resetThreadScheduler(true);
-  }
+  Highs h;
+  h.setOptionValue("mip_heuristic_effort", 0.0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  model.solve(h, kHighsIInf);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 13) < 1e-6);
+  h.resetThreadScheduler(true);
 }
 
 TEST_CASE("mip-cut-with-coefficient-rounded-up", "[highs_test_mip_solver]") {

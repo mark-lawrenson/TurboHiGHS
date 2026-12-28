@@ -540,7 +540,6 @@ struct HighsOptionsStruct {
   bool mip_root_presolve_only;
   bool mip_merge_columns;
   bool mip_solve_parts;
-  bool mip_subtour_cuts;
   bool mip_root_lp_handoff;
   double mip_root_lp_handoff_work;
   HighsInt mip_lifting_for_probing;
@@ -748,7 +747,6 @@ struct HighsOptionsStruct {
         mip_root_presolve_only(false),
         mip_merge_columns(true),
         mip_solve_parts(true),
-        mip_subtour_cuts(true),
         mip_root_lp_handoff(true),
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
@@ -1296,13 +1294,6 @@ class HighsOptions : public HighsOptionsStruct {
         "Whether the MIP solver solves each part of a model that shares no row "
         "with the rest alone, if no part has more than half of the columns",
         advanced, &mip_solve_parts, true);
-    records.push_back(record_bool);
-
-    record_bool = new OptionRecordBool(
-        "mip_subtour_cuts",
-        "Whether the MIP root separates subtour rows for tours and routes that "
-        "the model orders by times",
-        advanced, &mip_subtour_cuts, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
