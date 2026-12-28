@@ -119,6 +119,10 @@ class HighsDomain {
     void pushQueue(std::set<LocalDomChg>::iterator domchgPos);
     std::set<LocalDomChg>::iterator popQueue();
     void clearQueue();
+
+    // Whether what explains a bound change or an infeasibility is too long to
+    // learn from
+    bool explanationTooLong() const;
     HighsInt queueSize() const;
     bool resolvable(HighsInt domChgPos) const;
 
@@ -215,13 +219,9 @@ class HighsDomain {
 
     void markPropagateCut(HighsInt cut);
 
-    void updateActivityLbChange(HighsInt col, double oldbound, double newbound,
-                                bool threshold, bool activity,
-                                bool infeasdomain);
-
-    void updateActivityUbChange(HighsInt col, double oldbound, double newbound,
-                                bool threshold, bool activity,
-                                bool infeasdomain);
+    template <bool kLower>
+    void updateActivity(HighsInt col, double oldbound, double newbound,
+                        bool threshold, bool activity, bool infeasdomain);
   };
 
   struct ConflictPoolPropagation {
@@ -594,12 +594,6 @@ class HighsDomain {
   void updateActivityLbChange(HighsInt col, double oldbound, double newbound);
 
   void updateActivityUbChange(HighsInt col, double oldbound, double newbound);
-
-  void updateThresholdLbChange(HighsInt col, double newbound, double val,
-                               double& threshold) const;
-
-  void updateThresholdUbChange(HighsInt col, double newbound, double val,
-                               double& threshold) const;
 
   // Goes over a row or a cut once before it is propagated. Returns its capacity
   // threshold, and puts the positions of the entries that do not fit in the
@@ -1043,7 +1037,7 @@ class HighsDomain {
       HighsPseudocost& pseudocost, ProofActivity* sharedActivity = nullptr);
 
   void tightenCoefficients(HighsInt* inds, double* vals, HighsInt len,
-                           double& rhs) const;
+                           HighsCDouble& rhs) const;
 
   double getMinActivity(HighsInt row) const {
     return activitymininf_[row] == 0 ? static_cast<double>(activitymin_[row])

@@ -1175,6 +1175,10 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                                   options.primal_feasibility_tolerance);
   }
   HighsLp& mip = has_semi_variables ? use_lp : lp;
+  // A solution at an upper bound that HiGHS has set for a semi-variable is an
+  // error, and the early search doesn't know these bounds
+  if (!lp.mods_.save_tightened_semi_variable_upper_bound_index.empty())
+    options_undo.set(options.mip_heuristic_run_early_search, false);
   // For issue-3726-mip unit test, the following lines ensure that
   // solving the MIP yields HighsModelStatus::kOptimal with objective
   // of 13, but without them it yields HighsModelStatus::kInfeasible
@@ -1217,29 +1221,71 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // whatever ends that solve, HiGHS returns its status and bounds. So an
         // exception from here on must not return the bound of the first solve
         solver.global_lower_bound_ = -kHighsInf;
+        // The first solve leaves out the small matrix values of columns without
+        // a bound, so a second one has to have them. It is a solve like any
+        // other, but the solution of the first is returned if it is better.
+        // If the second claims that there is none, one of them is wrong
+        // The values can also leave the reduced model a ray that the model does
+        // not have. Only a solve without presolve checks a ray against the rows
+        // of the model, so one that denies an optimal solution needs that solve
+        bool optimal_without_values = false;
+        int64_t extra_nodes = 0;
+        if (solver.droppedTermsCanCount()) {
+          solved_again = true;
+          optimal_without_values =
+              solver.modelstatus_ == HighsModelStatus::kOptimal &&
+              options.presolve != kHighsOffString;
+          highsLogUser(options.log_options, HighsLogType::kInfo,
+                       "MIP solver ended with \"%s\" without small matrix "
+                       "values that can matter. Solving the MIP again with "
+                       "them\n",
+                       utilModelStatusToString(solver.modelstatus_).c_str());
+          solver.keeps_small_terms_ = true;
+          // With the values, a node can leave an integer column free however
+          // often the search branches on it. A search that takes many more
+          // nodes than the first has no result, and is in doubt like any other
+          // then
+          if (solver.modelstatus_ == HighsModelStatus::kOptimal) {
+            extra_nodes = 10 * solver.node_count_ + 5000;
+            solver.node_budget_ = solver.node_count_ + extra_nodes;
+          }
+          solver.run(true);
+          solver.global_lower_bound_ = -kHighsInf;
+        }
         const HighsModelStatus status = solver.modelstatus_;
-        const bool infeasible_in_doubt = solver.infeasibleInDoubt();
+        const bool infeasible_in_doubt =
+            solver.denies_start_solution_ ? options.presolve != kHighsOffString
+                                          : solver.infeasibleInDoubt();
+        const bool ray_in_doubt =
+            optimal_without_values &&
+            (status == HighsModelStatus::kUnbounded ||
+             status == HighsModelStatus::kUnboundedOrInfeasible);
         // A solution from the search beside presolve can show that the result
         // is wrong
         const bool denied = solver.earlySolutionDeniesResult();
-        solved_again = infeasible_in_doubt || solver.resultInDoubt();
-        if (!solved_again) {
+        if (!infeasible_in_doubt && !ray_in_doubt && !solver.resultInDoubt()) {
           warnIfDroppedBetter();
           return HighsStatus::kOk;
         }
-        highsLogUser(options.log_options, HighsLogType::kWarning,
-                     "MIP solver ended with \"%s\" after %s. Solving the MIP "
-                     "again without presolve\n",
-                     utilModelStatusToString(status).c_str(),
-                     status == HighsModelStatus::kPresolveError
-                         ? "an error in presolve"
-                     : infeasible_in_doubt ? "presolve, which is in doubt"
-                     : denied
-                         ? "the search beside presolve found a better solution"
-                     : status == HighsModelStatus::kUnknown
-                         ? "it left a part of the search tree without a proof"
-                         : "it dropped a solution that violates the MIP");
+        solved_again = true;
+        highsLogUser(
+            options.log_options, HighsLogType::kWarning,
+            "MIP solver ended with \"%s\" after %s. Solving the MIP "
+            "again without presolve\n",
+            utilModelStatusToString(status).c_str(),
+            status == HighsModelStatus::kPresolveError ? "an error in presolve"
+            : ray_in_doubt ? "an optimal solve without small matrix values"
+            : solver.denies_start_solution_
+                ? "it denied the solution that it started with"
+            : infeasible_in_doubt ? "presolve, which is in doubt"
+            : denied ? "the search beside presolve found a better solution"
+            : status == HighsModelStatus::kUnknown
+                ? "it left a part of the search tree without a proof"
+                : "it dropped a solution that violates the MIP");
         options_undo.set(options.presolve, kHighsOffString);
+        solver.solves_again_ = true;
+        // The count of nodes goes on from the solves before
+        if (extra_nodes) solver.node_budget_ = solver.node_count_ + extra_nodes;
         solver.run(true);
         // A solution that violates the model is not returned
         if (!solver.haveFeasibleSolution())

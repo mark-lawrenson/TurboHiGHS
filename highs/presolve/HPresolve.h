@@ -161,6 +161,11 @@ class HPresolve {
   // flags to skip repeated single-equation handling (dual fixing) on unchanged
   // rows
   std::vector<HighsBool> singleEquationChecked;
+  // whether a column may be in a row with that flag. A change of a column
+  // without this mark need not walk the column to clear the flags of its rows.
+  // The mark can be out of date, but is never missing: a row that gets another
+  // column is changed itself, and loses its flag
+  std::vector<HighsBool> colInCheckedEquation;
 
   // HighsHashHelpers::sparse_monomial of each index, computed once for the
   // hashes of parallel row and column detection
@@ -175,10 +180,6 @@ class HPresolve {
   // counters for number of deleted rows and columns
   HighsInt numDeletedRows;
   HighsInt numDeletedCols;
-
-  // number of rows with singleEquationChecked set, so that marking a changed
-  // column can skip clearing the flags of its rows when none is set
-  HighsInt numSingleEquationChecked;
 
   // store old problem sizes to compute percentage reductions in
   // presolve loop
@@ -240,8 +241,6 @@ class HPresolve {
   void markChangedRow(HighsInt row);
 
   void markChangedCol(HighsInt col);
-
-  bool resetSingleEquationChecked(HighsInt row);
 
   double getMaxAbsColVal(HighsInt col) const;
 
@@ -815,9 +814,19 @@ class HPresolve {
   // whether the rounding error of a row stays within the tolerance of the other
   // rows of column col, and in a MIP of the objective, if the row is used to
   // substitute the column there. val is the coefficient of the column in the
-  // row. sides that presolve has not changed are exact
+  // row. sides that presolve has not changed are exact, but the values of the
+  // other columns are rounded. if val is small, the objective can multiply that
+  // beyond the tolerance
   bool rowErrorFits(HighsInt row, HighsInt col, double val) const {
-    if (rowMagnitude[row] == 0.0) return true;
+    if (rowMagnitude[row] == 0.0) {
+      if (mipsolver == nullptr || model->col_cost_[col] == 0.0) return true;
+      const double rounding =
+          std::numeric_limits<double>::epsilon() *
+          std::max(sideMagnitude(row),
+                   termErrors(row).coefficients / kCoefficientError) /
+          std::abs(val);
+      return std::abs(model->col_cost_[col]) * rounding <= primal_feastol;
+    }
     const double error = sideError(row) / std::abs(val);
     if (mipsolver != nullptr && error > primal_feastol &&
         std::abs(model->col_cost_[col]) * error > primal_feastol)

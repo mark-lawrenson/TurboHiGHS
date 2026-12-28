@@ -26,21 +26,26 @@ class HighsLpRelaxation;
 
 class HighsNodeQueue {
  public:
-  // The open nodes that change one bound of a column, in no particular order
+  // The open nodes that change one bound of a column. Which they are is only in
+  // the nodes themselves: a list for each column took three times their memory,
+  // and more time to keep than the few searches through all nodes take
   struct BoundNodes {
-    struct Entry {
-      double boundval;
-      int64_t node;
-      int64_t linkId;
-    };
-    // Entries of nodes that left the queue stay until the vector is full
-    std::vector<Entry> entries;
     int64_t numNodes = 0;
     // No open node has a tighter bound: an upper limit of the lower bounds in
     // colLowerNodes, and a lower limit of the upper bounds in colUpperNodes
     double tightest;
+    // Where findLoosestBounds last found a change that is no tighter than the
+    // global bound, or else the loosest change: an open node and the position
+    // in its domchgstack. The next search starts at this node
+    int64_t loosestNode = 0;
+    HighsInt loosestPos = 0;
+    // Whether a search through all nodes looks at this bound. After
+    // findLoosestBounds: whether all open nodes have a tighter bound than the
+    // global one, and the loosest of them
+    bool check = false;
+    double loosest = 0.0;
 
-    explicit BoundNodes(double loosest) : tightest(loosest) {}
+    explicit BoundNodes(double unchanged) : tightest(unchanged) {}
   };
 
   struct OpenNode {
@@ -83,9 +88,6 @@ class HighsNodeQueue {
     OpenNode(const OpenNode&) = delete;
   };
 
-  void checkGlobalBounds(HighsInt col, double lb, double ub, double feastol,
-                         HighsCDouble& treeweight);
-
  private:
   class NodeLowerRbTree;
   class NodeHybridEstimRbTree;
@@ -97,10 +99,8 @@ class HighsNodeQueue {
 
   std::vector<BoundNodes> colLowerNodes;
   std::vector<BoundNodes> colUpperNodes;
-  // By position in nodes: a number that is new each time a node is linked, or
-  // -1 for a free position. Tells the entries of open nodes from older ones.
-  std::vector<int64_t> linkIds;
-  int64_t numLinked = 0;
+  // By position in nodes: whether an open node is there
+  std::vector<HighsBool> isLinked;
   int64_t lowerRoot = -1;
   int64_t lowerMin = -1;
   int64_t hybridEstimRoot = -1;
@@ -128,16 +128,29 @@ class HighsNodeQueue {
 
   void unlink_suboptimal(int64_t node);
 
-  bool isOpen(const BoundNodes::Entry& entry) const {
-    return linkIds[entry.node] == entry.linkId;
+  static double loosestBound(HighsBoundType type) {
+    return type == HighsBoundType::kLower ? -kHighsInf : kHighsInf;
+  }
+
+  BoundNodes& boundNodes(HighsBoundType type, HighsInt col) {
+    return type == HighsBoundType::kLower ? colLowerNodes[col]
+                                          : colUpperNodes[col];
+  }
+
+  BoundNodes& boundNodes(const HighsDomainChange& domchg) {
+    return boundNodes(domchg.boundtype, domchg.column);
   }
 
   void link_domchgs(int64_t node);
 
   void unlink_domchgs(int64_t node);
 
-  template <class F>
-  bool allTighten(BoundNodes& boundNodes, int64_t numOpen, F&& isTighter);
+  // Prunes the nodes with a bound beyond the opposite global one
+  void pruneNodesBeyond(const HighsDomain& globaldomain, double feastol,
+                        HighsCDouble& treeweight);
+
+  // Finds the bounds that are tighter than the global ones in all open nodes
+  void findLoosestBounds(const HighsDomain& globaldomain);
 
   double link(int64_t node);
 

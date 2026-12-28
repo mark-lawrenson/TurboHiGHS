@@ -526,6 +526,7 @@ struct HighsOptionsStruct {
   bool mip_heuristic_run_shifting;
   bool mip_heuristic_run_lanes;
   bool mip_heuristic_run_early_search;
+  bool mip_heuristic_run_repair_chains;
   bool mip_find_analytic_centre;
   double mip_min_logging_interval;
   std::string mip_lp_solver;
@@ -538,6 +539,7 @@ struct HighsOptionsStruct {
   std::string mip_improving_solution_file;
   bool mip_root_presolve_only;
   bool mip_merge_columns;
+  bool mip_solve_parts;
   bool mip_root_lp_handoff;
   double mip_root_lp_handoff_work;
   HighsInt mip_lifting_for_probing;
@@ -731,6 +733,7 @@ struct HighsOptionsStruct {
         mip_heuristic_run_shifting(false),
         mip_heuristic_run_lanes(false),
         mip_heuristic_run_early_search(false),
+        mip_heuristic_run_repair_chains(false),
         mip_find_analytic_centre(false),
         mip_min_logging_interval(0.0),
         mip_lp_solver(""),
@@ -743,6 +746,7 @@ struct HighsOptionsStruct {
         mip_improving_solution_file(""),
         mip_root_presolve_only(false),
         mip_merge_columns(true),
+        mip_solve_parts(true),
         mip_root_lp_handoff(true),
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
@@ -758,7 +762,7 @@ struct HighsOptionsStruct {
         // clang-format off
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
-        mip_root_sepa_rounds_factor(2.0),
+        mip_root_sepa_rounds_factor(1.0),
         mip_root_sepa_stall_rounds(3),
         mip_node_sepa_max_rounds(kHighsIInf),
         mip_node_sepa_progress_factor(1.01),
@@ -1286,6 +1290,13 @@ class HighsOptions : public HighsOptionsStruct {
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
+        "mip_solve_parts",
+        "Whether the MIP solver solves each part of a model that shares no row "
+        "with the rest alone, if no part has more than half of the columns",
+        advanced, &mip_solve_parts, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
         "mip_root_lp_handoff",
         "Whether the first root LP of a MIP, solved without a basis, moves "
         "from simplex to IPM with crossover when it reaches "
@@ -1416,7 +1427,15 @@ class HighsOptions : public HighsOptionsStruct {
         "while it is presolved. They are reported, and returned if a limit "
         "stops the MIP search before it has a better one, but the search does "
         "not use them",
-        advanced, &mip_heuristic_run_early_search, false);
+        advanced, &mip_heuristic_run_early_search, true);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "mip_heuristic_run_repair_chains",
+        "Let the early search improve a solution by moving one column and "
+        "repairing the rows that this breaks by moving others, as long as that "
+        "gains more than dives do",
+        advanced, &mip_heuristic_run_repair_chains, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
@@ -1443,7 +1462,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_root_sepa_rounds_factor",
         "Before the first restart, the root runs at most this factor times "
         "the square root of log2 of the estimated tree size in cut rounds",
-        advanced, &mip_root_sepa_rounds_factor, 0.0, 2.0, kHighsInf);
+        advanced, &mip_root_sepa_rounds_factor, 0.0, 1.0, kHighsInf);
     records.push_back(record_double);
 
     record_int = new OptionRecordInt(

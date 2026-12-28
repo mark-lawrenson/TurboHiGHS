@@ -766,23 +766,38 @@ void HighsImplications::rebuild(HighsInt ncols,
 void HighsImplications::buildFrom(const HighsImplications& init) {
   // todo check if this should be done
   HighsInt numcol = mipsolver.numCol();
+  const HighsDomain& domain = mipsolver.mipdata_->getDomain();
+  // init is that of the model as a whole if this model is a part of one, and
+  // has the same columns and rows otherwise
+  const HighsMipSolver::Whole* const whole = mipsolver.whole_;
+  auto ownCol = [&](HighsInt col) {
+    return whole ? whole->parts.colInPart(whole->part, col) : col;
+  };
+  auto ownRow = [&](HighsInt row) {
+    return whole && row >= 0 ? whole->rowInPart(row) : row;
+  };
 
   for (HighsInt i = 0; i != numcol; ++i) {
-    init.vubs[i].for_each([&](HighsInt vubCol, VarBound vub) {
-      if (!mipsolver.mipdata_->getDomain().isBinary(vubCol)) return;
-      addVUB(i, vubCol, vub.coef, vub.constant, vub.origin);
+    const HighsInt initcol = whole ? whole->parts.col(whole->part, i) : i;
+    init.vubs[initcol].for_each([&](HighsInt vubCol, VarBound vub) {
+      vubCol = ownCol(vubCol);
+      if (vubCol == -1 || !domain.isBinary(vubCol)) return;
+      addVUB(i, vubCol, vub.coef, vub.constant, ownRow(vub.origin));
     });
 
-    init.vlbs[i].for_each([&](HighsInt vlbCol, VarBound vlb) {
-      if (!mipsolver.mipdata_->getDomain().isBinary(vlbCol)) return;
-      addVLB(i, vlbCol, vlb.coef, vlb.constant, vlb.origin);
+    init.vlbs[initcol].for_each([&](HighsInt vlbCol, VarBound vlb) {
+      vlbCol = ownCol(vlbCol);
+      if (vlbCol == -1 || !domain.isBinary(vlbCol)) return;
+      addVLB(i, vlbCol, vlb.coef, vlb.constant, ownRow(vlb.origin));
     });
 
-    if (mipsolver.mipdata_->getDomain().isBinary(i)) {
+    if (domain.isBinary(i)) {
       for (HighsInt val = 0; val != 2; val++) {
-        init.implications[ImplIdx{i, val}].for_each(
+        init.implications[ImplIdx{initcol, val}].for_each(
             [&](HighsInt implCol, Implication implic) {
-              addImplication(ImplIdx{i, val}, implCol, implic);
+              implCol = ownCol(implCol);
+              if (implCol != -1)
+                addImplication(ImplIdx{i, val}, implCol, implic);
             });
       }
     }

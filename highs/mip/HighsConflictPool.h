@@ -56,6 +56,11 @@ class HighsConflictPool {
   std::pair<HighsInt, HighsInt> allocateConflict(HighsInt conflictLen);
 
  public:
+  // The pool keeps no longer conflict. Its other limit is on their number, and
+  // on a model with 80,000 integer columns they had 4,000 bounds on average and
+  // took 4 GB
+  static constexpr HighsInt kMaxConflictLen = 1000;
+
   HighsConflictPool(HighsInt agelim, HighsInt softlimit)
       : agelim_(agelim),
         softlimit_(softlimit),
@@ -75,11 +80,13 @@ class HighsConflictPool {
     ageDistribution_.resize(agelim_ + 1);
   }
 
-  void addConflictCut(const HighsDomain& domain,
+  // Whether the conflict was short enough to be added
+  bool addConflictCut(const HighsDomain& domain,
                       const std::set<HighsDomain::ConflictSet::LocalDomChg>&
                           reasonSideFrontier);
 
-  void addReconvergenceCut(
+  // Whether the conflict was short enough to be added
+  bool addReconvergenceCut(
       const HighsDomain& domain,
       const std::set<HighsDomain::ConflictSet::LocalDomChg>&
           reconvergenceFrontier,

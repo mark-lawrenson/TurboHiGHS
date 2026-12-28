@@ -640,6 +640,10 @@ bool HighsTreeSearch::runHeuristics(const HighsInt i, bool& infeasible) {
     return false;
   }
 
+  // Once the time is up, a heuristic would still load an LP of its own and
+  // factorize its basis before it ends
+  if (worker.search_ptr_->outOfTime()) return false;
+
   if (!mipdata_->parallelLockActive())
     profiling_->start(kMipClockDivePrimalHeuristics);
   if (mipdata_->incumbent.empty()) {
@@ -823,7 +827,10 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
           if (suboptimal || stop) break;
         }
         considerHeuristics = false;
-        if (worker.getGlobalDomain().infeasible()) {
+        // Once the time is up, no dive starts either. Its first LP would be
+        // loaded and factorized as well
+        if (worker.getGlobalDomain().infeasible() ||
+            worker.search_ptr_->outOfTime()) {
           stop = true;
           break;
         }
@@ -939,8 +946,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   if (withLanes) longestWorkerOfLanes = roundEnd->longest();
 }
 
-bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
-                               std::vector<HighsInt>& stallNodesPerWorker) {
+bool HighsTreeSearch::endRound() {
   mipdata_->nodequeue.clearTaken();
   // Check if one worker sent an early global termination signal
   const int64_t stop =
@@ -1065,7 +1071,7 @@ bool HighsTreeSearch::endRound(std::vector<HighsInt>& search_indices,
   return true;
 }
 
-bool HighsTreeSearch::syncRound(std::vector<HighsInt>& search_indices) {
+bool HighsTreeSearch::syncRound() {
   // Sync global information
   profiling_->start(kMipClockDomainPropagate);
   syncPools(search_indices);
@@ -1113,7 +1119,8 @@ bool HighsTreeSearch::syncRound(std::vector<HighsInt>& search_indices) {
   return true;
 }
 
-HighsTreeSearch::Outcome HighsTreeSearch::run() {
+void HighsTreeSearch::start() {
+  started = true;
   master_worker.resetSearch();
   master_worker.resetSepa();
   master_worker.upper_bound = mipdata_->upper_bound;
@@ -1123,17 +1130,25 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
   mipdata_->debugSolution.registerDomain(
       master_worker.search_ptr_->getLocalDomain());
 
+  search_indices.assign(1, 0);
+  search_indices.reserve(max_num_workers);
+  workerRestartVotes.assign(max_num_workers, RestartVote::kNoCheck);
+  stallNodesPerWorker.assign(max_num_workers, 0);
+  nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
+}
+
+HighsTreeSearch::Outcome HighsTreeSearch::run() {
+  if (!started) start();
+
   profiling_->start(kMipClockSearch);
 
   // Main solve loop
-  std::vector<HighsInt> search_indices(1, 0);
-  search_indices.reserve(max_num_workers);
-  std::vector<RestartVote> workerRestartVotes(max_num_workers,
-                                              RestartVote::kNoCheck);
-  std::vector<HighsInt> stallNodesPerWorker(max_num_workers);
-  bool root_node = true;  // Don't separate the root node again
-  HighsInt nodeLim = max_num_workers > 1 ? 1 : maxNodesPerWorkerLim;  // ramp-up
   while (!mipdata_->nodequeue.empty()) {
+    if (mipsolver.isTimeToPause()) {
+      profiling_->stop(kMipClockSearch);
+      return Outcome::kPause;
+    }
+
     // Possibly query existence of an external solution
     if (!submip) {
       mipdata_->queryExternalSolution(
@@ -1180,11 +1195,11 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
 
     root_node = false;
 
-    if (!endRound(search_indices, stallNodesPerWorker)) break;
+    if (!endRound()) break;
 
     assert(!nodesInstalled());
 
-    if (!syncRound(search_indices)) break;
+    if (!syncRound()) break;
     mipdata_->updateTelemetry();
 
     if (nodeLim == maxNodesPerWorkerLim &&

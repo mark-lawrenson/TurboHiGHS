@@ -79,6 +79,8 @@ class HighsTransformedLp {
     double coef;
   };
   std::vector<ScreenKind> screenKinds;
+  // whether an integer is away from the bound that it is shifted to
+  std::vector<uint8_t> screenAway;
   std::unique_ptr<ScreenTerm[]> screenTerms;
   std::unique_ptr<ScreenVarBound[]> screenVarBounds;
   std::vector<HighsInt> screenCutSlacks;
@@ -128,6 +130,12 @@ class HighsTransformedLp {
   /// still find a cut that is violated by the LP solution
   Screen screen(const std::vector<HighsInt>& inds,
                 const std::vector<double>& vals, double rhs);
+
+  /// checks without transforming a base row whether HighsCutGeneration is
+  /// certain to give it up because more than maxTerms of its terms can't be
+  /// dropped, those of integers that are not at the bound they are shifted to
+  bool isSurelyTooLong(const std::vector<HighsInt>& inds,
+                       const std::vector<double>& vals, HighsInt maxTerms);
 
   /// bounds the right hand side that transform() gives a row of a path with
   /// enforceSameBds, whatever bounds the rows before it use. Returns false if

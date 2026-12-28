@@ -152,6 +152,9 @@ class HighsLpRelaxation {
   // during a call of strong branching for which threads can solve LPs ahead
   HighsTrialsAhead* trialsAhead = nullptr;
   bool solveNodeLp();
+  // Limits the next solve to the time that the MIP has left. The LP solver's
+  // clock runs only while it solves, so a limit set earlier is too late
+  void passTimeLeft();
   // Whether removeWorkerSpecificRows has left this LP, or the LP that this is a
   // copy of, unsolved. The worker of the LP itself solves it when it installs
   // its first node, beside the other workers. The worker of a copy would only
@@ -407,12 +410,16 @@ class HighsLpRelaxation {
 
   double maxRowActivity(HighsInt row, const HighsDomain& globaldom) const;
 
+  // The sides that go with getRow(). Those of the LP go with its own matrix,
+  // which lacks the coefficients that the LP solver drops: see passLp()
   double rowLower(HighsInt row) const {
-    return lpsolver.getLp().row_lower_[row];
+    return row < getNumModelRows() ? mipsolver.rowLower(row)
+                                   : lpsolver.getLp().row_lower_[row];
   }
 
   double rowUpper(HighsInt row) const {
-    return lpsolver.getLp().row_upper_[row];
+    return row < getNumModelRows() ? mipsolver.rowUpper(row)
+                                   : lpsolver.getLp().row_upper_[row];
   }
 
   double colLower(HighsInt col, const HighsDomain& globaldom) const {
@@ -481,14 +488,17 @@ class HighsLpRelaxation {
   // reduced cost is a rounding error, and not if a later exchange gives the
   // column or the row another one.
   //
+  // There can be many exchanges, and in a large LP one can take a tenth of a
+  // second. So there are none after the time limit of mip. What the multipliers
+  // prove then still holds.
+  //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
-  static std::vector<double> repairMultipliers(Highs& solver,
-                                               std::vector<double>& col_lower,
-                                               std::vector<double>& col_upper,
-                                               double max_loss, bool ray,
-                                               std::vector<double>& multipliers,
-                                               std::vector<double>& row_values);
+  static std::vector<double> repairMultipliers(
+      const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
+      std::vector<double>& col_upper, double max_loss, bool ray,
+      std::vector<double>& multipliers, std::vector<double>& row_values,
+      const std::vector<double>& cost_errors = {});
 
   // The part of an objective of this size that doesn't matter
   double objectiveTolerance(double obj) const;
@@ -498,10 +508,16 @@ class HighsLpRelaxation {
     return getObjectiveBound() >= objective - objectiveTolerance(objective);
   }
 
-  // Whether the ray of an unbounded LP improves the objective and keeps to
-  // every row and bound, up to rounding errors. At a basis that is nearly
-  // singular simplex can take a ray that leaves a row slowly
+  // Whether a ray improves the objective and keeps to every row and bound of
+  // the MIP, up to rounding errors: that of the unbounded LP, or else another
   bool rayProven();
+
+  // Whether the ray of the unbounded LP does. At a basis that is nearly
+  // singular simplex can take a ray that leaves a row slowly
+  bool lpRayProven();
+
+  // Whether the MIP itself has such a ray, found by an LP of its own
+  bool mipHasRay() const;
 
   // Whether the objective of the last LP exceeds a limit that the bound which
   // its duals prove does not exceed

@@ -79,6 +79,10 @@ class HighsCutGeneration {
 
   bool postprocessCut(const HighsDomain& globaldom);
 
+  double tightenCut(const HighsDomain& globaldom);
+  // the most terms that preprocessBaseInequality() leaves in a row
+  HighsInt maxRowLen() const;
+
   bool preprocessBaseInequality(bool& hasUnboundedInts, bool& hasGeneralInts,
                                 bool& hasContinuous);
 

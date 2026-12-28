@@ -1730,6 +1730,13 @@ void HEkkDual::chooseColumn(HVector* row_ep) {
   analysis->simplexTimerStart(Chuzc5Clock);
   dualRow.deleteFreemove();
   analysis->simplexTimerStop(Chuzc5Clock);
+  // No candidate is left. The pivots were too small, or the row has no entries
+  // once it is more accurate. Without an entering column the iteration can't go
+  // on
+  if (dualRow.workPivot < 0) {
+    rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
+    return;
+  }
   // Record values for basis change, checking for numerical problems and update
   // of dual variables
   variable_in = dualRow.workPivot;  // Index of the column entering the basis

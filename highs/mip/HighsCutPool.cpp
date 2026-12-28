@@ -8,7 +8,9 @@
 
 #include "mip/HighsCutPool.h"
 
+#include <algorithm>
 #include <cassert>
+#include <memory>
 #include <numeric>
 #include <tuple>
 
@@ -30,6 +32,72 @@ static uint64_t compute_cut_hash(const HighsInt* Rindex, const double* Rvalue,
   return HighsHashHelpers::vector_hash(Rindex, Rlen) ^
          (HighsHashHelpers::vector_hash(valueHashCodes.data(), Rlen) >> 32);
 }
+
+namespace {
+
+// The cuts that separate() has chosen, by column. Most of them share no column
+// with a candidate, and going through its columns finds those that do
+class ChosenCuts {
+ public:
+  explicit ChosenCuts(HighsInt num_col) : entries_(num_col) {}
+
+  void add(const HighsCutPool& pool, HighsInt cut) {
+    HighsInt len;
+    const HighsInt* index;
+    const double* value;
+    pool.getCut(cut, len, index, value);
+    const HighsInt number = static_cast<HighsInt>(product_.size());
+    for (HighsInt i = 0; i != len; ++i)
+      entries_[index[i]].emplace_back(number, value[i]);
+    normalization_.push_back(pool.getRowNormalization(cut));
+    product_.push_back(0.0);
+  }
+
+  // The number of entries that the chosen cuts have in the columns of a cut
+  int64_t numShared(const HighsCutPool& pool, HighsInt cut) const {
+    HighsInt len;
+    const HighsInt* index;
+    const double* value;
+    pool.getCut(cut, len, index, value);
+    int64_t num_shared = 0;
+    for (HighsInt i = 0; i != len; ++i) num_shared += entries_[index[i]].size();
+    return num_shared;
+  }
+
+  // Whether getParallelism() of a chosen cut and this one is above the limit.
+  // The products are summed up in the same order as there
+  bool anyParallel(const HighsCutPool& pool, HighsInt cut, double limit) {
+    HighsInt len;
+    const HighsInt* index;
+    const double* value;
+    pool.getCut(cut, len, index, value);
+    for (HighsInt i = 0; i != len; ++i)
+      for (const std::pair<HighsInt, double>& entry : entries_[index[i]]) {
+        double& product = product_[entry.first];
+        if (product == 0.0) met_.push_back(entry.first);
+        product += entry.second * value[i];
+      }
+    const double normalization = pool.getRowNormalization(cut);
+    bool parallel = false;
+    for (const HighsInt number : met_) {
+      if (product_[number] * normalization_[number] * normalization > limit)
+        parallel = true;
+      product_[number] = 0.0;
+    }
+    met_.clear();
+    return parallel;
+  }
+
+ private:
+  // For each column, the numbers of the chosen cuts and their coefficients
+  std::vector<std::vector<std::pair<HighsInt, double>>> entries_;
+  std::vector<double> normalization_;
+  // Zero for all cuts between two calls of anyParallel()
+  std::vector<double> product_;
+  std::vector<HighsInt> met_;
+};
+
+}  // namespace
 
 #if 0
 static void printCut(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
@@ -394,21 +462,45 @@ void HighsCutPool::separate(const std::vector<double>& sol,
   HighsInt origselectednnz = cutset.ARindex_.size();
   HighsInt selectednnz = origselectednnz;
 
+  // To compare each candidate with every cut chosen before it can take half a
+  // minute if there are 200,000 of them. So once that has gone over more
+  // entries than it takes to sort the chosen cuts by column, a candidate is
+  // only compared with those that share a column, wherever that is less work
+  std::unique_ptr<ChosenCuts> chosen;
+  const HighsInt numCol = static_cast<HighsInt>(domain.col_lower_.size());
+  int64_t numCompared = 0;
+
   for (const HighsCutCandidate& c : candidates) {
     HighsCutPool& pool = cutpools[c.pool];
+    const HighsInt numChosen = cutset.numCuts();
+    if (!chosen && numCompared > 4 * (int64_t{numCol} + selectednnz)) {
+      chosen.reset(new ChosenCuts(numCol));
+      for (HighsInt i = 0; i != numChosen; ++i)
+        chosen->add(cutpools[cutset.cutpools[i]], cutset.cutindices[i]);
+    }
+    // The entries of the candidate and of an average chosen cut
+    const int64_t numEntries = pool.getRowLength(c.cut) +
+                               selectednnz / std::max(numChosen, HighsInt{1});
+    // The candidate can be parallel to one of the first, so go through as many
+    // cuts one by one as take the work of the columns
+    HighsInt numFirst = numChosen;
+    if (chosen)
+      numFirst = static_cast<HighsInt>(std::min(
+          int64_t{numChosen}, 1 + chosen->numShared(pool, c.cut) / numEntries));
     bool discard = false;
     double maxpar = 0.1;
-    for (HighsInt i = 0; i != static_cast<HighsInt>(cutset.cutindices.size());
-         ++i) {
+    HighsInt i = 0;
+    while (i != numFirst && !discard) {
       // Warning: This assumes the cuts in the pool are not changing during,
       // this query, i.e., the worker's pool and the global pool.
       // Currently safe, but doesn't generalise to all designs.
-      if (cutpools[cutset.cutpools[i]].getParallelism(cutset.cutindices[i],
-                                                      c.cut, pool) > maxpar) {
-        discard = true;
-        break;
-      }
+      discard = cutpools[cutset.cutpools[i]].getParallelism(
+                    cutset.cutindices[i], c.cut, pool) > maxpar;
+      ++i;
     }
+    numCompared += i * numEntries;
+    if (!discard && i != numChosen)
+      discard = chosen->anyParallel(pool, c.cut, maxpar);
 
     if (discard) continue;
 
@@ -417,6 +509,7 @@ void HighsCutPool::separate(const std::vector<double>& sol,
     cutset.cutindices.push_back(c.cut);
     cutset.cutpools.push_back(c.pool);
     selectednnz += pool.getRowLength(c.cut);
+    if (chosen) chosen->add(pool, c.cut);
   }
 
   cutset.resize(selectednnz);

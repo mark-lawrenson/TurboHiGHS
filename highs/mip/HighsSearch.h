@@ -297,7 +297,8 @@ class HighsSearch {
 
   NodeResult branch();
 
-  /// backtrack one level in DFS manner
+  /// backtrack one level in DFS manner. Without recoverBasis, as in
+  /// stashOpenNodes, it goes no further once the time is up
   bool backtrack(bool recoverBasis = true);
 
   /// backtrack until the next node (DFS manner) that can be worthwhile
@@ -340,6 +341,8 @@ class HighsSearch {
                    const char* message = "MIP check limits") const;
 
   bool checkLocalLimits() const;
+
+  bool outOfTime() const;
 
   HighsSymmetries& getSymmetries() const;
 

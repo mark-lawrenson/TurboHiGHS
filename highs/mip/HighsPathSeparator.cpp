@@ -175,6 +175,8 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   std::vector<double> aggregatedPathRhs;
   std::vector<double> aggregatedPathTerms;
   std::array<double, 2> scales;
+  // Entries of aggregated rows since the clock was last read
+  size_t numEntries = 0;
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     switch (rowtype[i]) {
       case RowType::kUnusuable:
@@ -304,6 +306,18 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs,
                                            false);
         HighsInt baseRowLen = baseRowInds.size();
+
+        // If many paths reach a long row, then they can take hours. The cuts
+        // found so far stay
+        numEntries += baseRowLen;
+        if (numEntries >= 1000000) {
+          numEntries = 0;
+          if (mip.timer_.read() >= mip.options_mip_->time_limit) {
+            lpAggregator.clear();
+            return;
+          }
+        }
+
         bool addedSubstitutionRows = false;
 
         HighsInt bestOutArcCol = -1;

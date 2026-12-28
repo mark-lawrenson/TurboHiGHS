@@ -1038,34 +1038,6 @@ void HighsPostsolveStack::DuplicateColumn::undoFix(
   double x_v = mergeValue;
   double y_v = -kHighsInf;
 
-  auto checkIntVar = [](double z_lo, double z_up, double& z_0, double& z_d,
-                        double& z_1, bool& z_free) {
-    const double value_max = 1000;
-    z_0 = 0;
-    z_d = 0;
-    z_1 = 0;
-    z_free = false;
-    if (z_lo <= -kHighsInf) {
-      if (z_up >= kHighsInf) {
-        // z is free
-        z_free = true;
-        z_0 = 0;
-        z_d = 1.0;
-        z_1 = value_max;
-      } else {
-        // z is (-int, u]
-        z_0 = z_up;
-        z_d = -1.0;
-        z_1 = -value_max;
-      }
-    } else {
-      // z is [l, u] or [l, inf) respectively
-      z_0 = z_lo;
-      z_d = 1.0;
-      z_1 = z_up >= kHighsInf ? value_max : z_up;
-    }
-  };
-
   auto computeValue = [mergeValue, scale](double value) {
     return static_cast<double>((static_cast<HighsCDouble>(mergeValue) - value) /
                                scale);
@@ -1076,19 +1048,44 @@ void HighsPostsolveStack::DuplicateColumn::undoFix(
                                static_cast<HighsCDouble>(value) * scale);
   };
 
-  auto findValue = [&](double& z_value, double z_0, double z_1, double z_delta,
-                       double& other_value, double other_lower,
-                       double other_upper, bool other_int) {
-    const double eps = 1e-8;
-    for (z_value = z_0;; z_value += z_delta) {
-      other_value = computeValue(z_value);
-      if (isFeasible(other_lower, other_value, other_upper) &&
-          (!other_int || isInteger(other_value)))
-        return true;
-      if (z_delta > 0 && z_value + z_delta >= z_1 + eps) return false;
-      if (z_delta < 0 && z_value + z_delta <= z_1 - eps) return false;
+  // Finds the first value of the integer column x or y, counted from its finite
+  // bound or from zero, that puts the other column in its bounds. The range of
+  // the integer column can be far too large to try one value after the other
+  auto findValue = [&](const bool find_x) {
+    const double lower = find_x ? x_lo : y_lo;
+    const double upper = find_x ? x_up : y_up;
+    const double other_lower =
+        (find_x ? y_lo : x_lo) - primal_feasibility_tolerance;
+    const double other_upper =
+        (find_x ? y_up : x_up) + primal_feasibility_tolerance;
+    auto valueOf = [&](const double other) {
+      return find_x ? computeInvValue(other) : computeValue(other);
+    };
+    auto otherOf = [&](const double value) {
+      return find_x ? computeValue(value) : computeInvValue(value);
+    };
+    // The least and the largest value for which the other column is in its
+    // bounds. If the scale is positive, one falls as the other grows
+    const double at_first = scale > 0 ? other_upper : other_lower;
+    const double at_last = scale > 0 ? other_lower : other_upper;
+    const double first =
+        std::fabs(at_first) < kHighsInf ? valueOf(at_first) : -kHighsInf;
+    const double last =
+        std::fabs(at_last) < kHighsInf ? valueOf(at_last) : kHighsInf;
+    const bool up = lower > -kHighsInf || (upper >= kHighsInf && last >= 0);
+    double value =
+        up ? std::max(std::ceil(first), lower > -kHighsInf ? lower : 0.0)
+           : std::min(std::floor(last), upper < kHighsInf ? upper : 0.0);
+    double other = otherOf(value);
+    if (find_x && y_int && !isInteger(other)) {
+      // The scale is integer, so the next integer value of y gives one of x
+      other = up == (scale > 0) ? std::floor(other) : std::ceil(other);
+      value = std::round(valueOf(other));
+      other = otherOf(value);
     }
-    return false;
+    // No negative zeros
+    x_v = (find_x ? value : other) + 0.0;
+    y_v = (find_x ? other : value) + 0.0;
   };
 
   auto setXValue = [&](double value) {
@@ -1101,32 +1098,8 @@ void HighsPostsolveStack::DuplicateColumn::undoFix(
     x_v = computeInvValue(value);
   };
 
-  if (x_int) {
-    double x_0;
-    double x_d;
-    double x_1;
-    bool x_free;
-    checkIntVar(x_lo, x_up, x_0, x_d, x_1, x_free);
-    // x is integer, so look through its possible values to find a
-    // suitable y
-    if (x_free && debug_report) printf("DuplicateColumn::undo x is free\n");
-    if (debug_report)
-      printf("DuplicateColumn::undo Using x (%g; %g; %g)\n", x_0, x_d, x_1);
-    bool found_y = findValue(x_v, x_0, x_1, x_d, y_v, y_lo, y_up, y_int);
-    if (allow_assert) assert(found_y);
-  } else if (y_int) {
-    double y_0;
-    double y_d;
-    double y_1;
-    bool y_free;
-    checkIntVar(y_lo, y_up, y_0, y_d, y_1, y_free);
-    // y is integer, so look through its possible values to find a
-    // suitable x
-    if (y_free && debug_report) printf("DuplicateColumn::undo y is free\n");
-    if (debug_report)
-      printf("DuplicateColumn::undo Using y (%g; %g; %g)\n", y_0, y_d, y_1);
-    bool found_x = findValue(y_v, y_0, y_1, y_d, x_v, x_lo, x_up, x_int);
-    if (allow_assert) assert(found_x);
+  if (x_int || y_int) {
+    findValue(x_int);
   } else {
     // x and y are both continuous
     double v_m_a_ylo = 0;

@@ -2348,6 +2348,56 @@ TEST_CASE("test-clique-merging-fixes-member", "[highs_test_presolve_rules]") {
   HighsTaskExecutor::shutdown(true);
 }
 
+TEST_CASE("test-clique-merging-size-two-rows", "[highs_test_presolve_rules]") {
+  // A row on two binaries is redundant only if another clique has both. The
+  // other size-two cliques of its members are no subsets of it.
+  //   row 0: x0 + x1 <= 1
+  //   row 1: x1 + x2 <= 1
+  //   rows 2 and 3: x3 + x4 <= 1
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.sense_ = ObjSense::kMinimize;
+  lp.col_cost_.assign(5, -1.0);
+  lp.col_lower_.assign(5, 0.0);
+  lp.col_upper_.assign(5, 1.0);
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_.assign(4, -kHighsInf);
+  lp.row_upper_.assign(4, 1.0);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.num_col_ = 5;
+  lp.a_matrix_.num_row_ = 4;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 3, 4, 3, 4};
+  lp.a_matrix_.value_.assign(8, 1.0);
+  lp.a_matrix_.ensureColwise();
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = 1e-6;
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  HighsCliqueTable& cliquetable = mipsolver.mipdata_->cliquetable;
+  const HighsCliqueTable::CliqueVar cliques[][2] = {
+      {{0, 1}, {1, 1}}, {{1, 1}, {2, 1}}, {{3, 1}, {4, 1}}, {{3, 1}, {4, 1}}};
+  for (HighsInt row = 0; row != 4; ++row)
+    cliquetable.doAddClique(cliques[row], 2, false, row);
+  cliquetable.runCliqueMerging(mipsolver.mipdata_->getDomain());
+
+  REQUIRE(cliquetable.getDeletedRows() == std::vector<HighsInt>{2});
+  REQUIRE(cliquetable.numCliques() == 3);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-substitute-zero-scale", "[highs_test_presolve_rules]") {
   // issue #3633: substituting x0 = 0 x1 + 2 fixes x0 = 2, so no zero
   // coefficients of x1 must be added to the rows of x0

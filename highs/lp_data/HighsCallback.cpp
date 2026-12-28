@@ -223,6 +223,8 @@ HighsStatus HighsCallbackInput::repairSolution() {
     // solve another MIP after fixing variables
     Highs clone;
     clone.setOptionValue("output_flag", false);
+    // The solution must not depend on the time that the early search had
+    clone.setOptionValue("mip_heuristic_run_early_search", false);
     clone.passModel(highs->getModel());
 
     HighsVarType vtype = HighsVarType::kContinuous;

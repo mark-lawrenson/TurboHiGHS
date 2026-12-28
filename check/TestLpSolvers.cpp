@@ -806,6 +806,50 @@ TEST_CASE("primal-cycling-across-phases", "[highs_lp_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("primal-loop-through-both-phases", "[highs_lp_solver]") {
+  // The upper bound of 1e15 and the row side of 6e15 are so large that the
+  // primal simplex solver goes back to phase 1 from phase 2, and then comes to
+  // the same bases again. The record of the bases visited was cleared each time
+  // the phase changed, so nothing saw the loop. It ended after 5000 iterations,
+  // when the factor was computed afresh, and other LPs never got out
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 1, 0, 0};
+  lp.col_lower_ = {0, 0, 16, 0, 0};
+  lp.col_upper_ = {1000000000000010, 0, 61, 36, 11};
+  lp.row_lower_ = {-kHighsInf, 80, 193, -kHighsInf};
+  lp.row_upper_ = {6000000000000050, kHighsInf, 195, 116};
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 7, 10, 11};
+  lp.a_matrix_.index_ = {0, 0, 3, 0, 1, 2, 3, 0, 2, 3, 3};
+  lp.a_matrix_.value_ = {6, 1, 1, 0.1, 5, 2, 4, -0.1, 4, -5, 1};
+  HighsBasis basis;
+  basis.col_status = {HighsBasisStatus::kLower, HighsBasisStatus::kLower,
+                      HighsBasisStatus::kBasic, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kLower};
+  basis.row_status = {HighsBasisStatus::kUpper, HighsBasisStatus::kBasic,
+                      HighsBasisStatus::kBasic, HighsBasisStatus::kLower};
+  basis.valid = true;
+  basis.alien = false;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  h.setOptionValue("random_seed", 1);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.setBasis(basis) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  // From rows 1 and 2, with x3 <= 36
+  REQUIRE(h.getInfo().objective_function_value == Approx(24.5));
+  REQUIRE(h.getInfo().simplex_iteration_count < 1000);
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("primal-ratio-test-large-side", "[highs_lp_solver]") {
   // max x + y,  3 x + 2 y <= 1e12,  x >= 0,  y >= 0
   // The distance of 1e12 to the side doesn't change when the feasibility
@@ -881,6 +925,40 @@ TEST_CASE("primal-phase-1-large-leaving-value", "[highs_lp_solver]") {
     REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(highs.getInfo().objective_function_value == Approx(-1e13));
   }
+}
+
+TEST_CASE("dual-simplex-no-entering-column", "[highs_lp_solver]") {
+  // Rows 3 and 4 are nearly multiples of each other, so the dual simplex gets
+  // to a basis that is singular but for rounding. The pivot of the entering
+  // column is too small then, and the more accurate row has no entries. The
+  // iteration went on with column -1, and wrote before the start of the basis
+  // arrays.
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 1, 0};
+  lp.col_lower_ = {2, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {2, 34795485002, 9325189982, 24618501549, 1, 1, 1855759200};
+  lp.row_lower_ = {0, 0, 0, 504214794115.6, 6050577529387.2};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0, 1, 3, 5, 8, 10, 12, 14};
+  lp.a_matrix_.index_ = {0, 0, 1, 1, 2, 2, 3, 4, 3, 4, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {-6959097000, 0.8,      -0.67,     2.5,
+                         -3.3,        1.25,     41,        492,
+                         2310159,     27721908, 927879600, 11134555200.000002,
+                         -1,          -12};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("solver", kSimplexString);
+  h.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  h.setOptionValue("primal_feasibility_tolerance", 1e-6);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+
+  h.resetThreadScheduler(true);
 }
 
 TEST_CASE("limit-basic-point-feasibility", "[highs_lp_solver]") {
@@ -1346,6 +1424,47 @@ TEST_CASE("infeasibility-proof-large-bounds", "[highs_lp_solver]") {
   check(lp);
 }
 
+TEST_CASE("infeasibility-proof-better-than-optimum", "[highs_lp_solver]") {
+  // With a row that asks for a solution better than the optimum, the LP is
+  // infeasible. The multipliers that prove it are rounded, so columns without
+  // an upper bound had a coefficient of about 1e-12 where it is zero. This was
+  // charged as if they could reach 1e10, which was more than the gap. So the
+  // proof was refused, and the status was kUnknown
+  for (const std::string& model : {"bandm", "e226"}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    const std::string filename =
+        std::string(HIGHS_DIR) + "/check/instances/" + model + ".mps";
+    REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    const HighsLp lp = highs.getLp();
+    REQUIRE(lp.sense_ == ObjSense::kMinimize);
+    const double optimum = highs.getInfo().objective_function_value;
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      if (!lp.col_cost_[iCol]) continue;
+      index.push_back(iCol);
+      value.push_back(lp.col_cost_[iCol]);
+    }
+    for (const double improvement : {1e-4, 1e-5, 1e-6}) {
+      const double upper =
+          optimum - lp.offset_ - improvement * std::fabs(optimum);
+      for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+        REQUIRE(highs.clear() == HighsStatus::kOk);
+        highs.setOptionValue("output_flag", dev_run);
+        highs.setOptionValue("presolve", presolve);
+        REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(highs.addRow(-kHighsInf, upper,
+                             static_cast<HighsInt>(index.size()), index.data(),
+                             value.data()) == HighsStatus::kOk);
+        REQUIRE(highs.run() == HighsStatus::kOk);
+        REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+      }
+    }
+  }
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where
@@ -1431,4 +1550,105 @@ TEST_CASE("simplex-singular-basis-again", "[highs_lp_solver]") {
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   highs.run();
   REQUIRE(highs.getModelStatus() != HighsModelStatus::kIterationLimit);
+}
+
+TEST_CASE("primal-simplex-flips-without-end", "[highs_lp_solver]") {
+  // Some columns are near 1e13 to 1e16, where a rounding error can exceed the
+  // tolerance. A variable flipped from one bound to the other and back without
+  // end, and a flip is neither a basis change nor an iteration
+  const double inf = kHighsInf;
+  const HighsBasisStatus lower = HighsBasisStatus::kLower;
+  const HighsBasisStatus upper = HighsBasisStatus::kUpper;
+  const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  const auto solve = [](HighsLp& lp, const HighsBasis& start,
+                        const HighsInt scale, const HighsInt seed) {
+    lp.num_col_ = lp.col_cost_.size();
+    lp.num_row_ = lp.row_lower_.size();
+    HighsBasis basis = start;
+    basis.valid = true;
+    basis.alien = false;
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("solver", kSimplexString);
+    highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+    highs.setOptionValue("simplex_scale_strategy", scale);
+    highs.setOptionValue("random_seed", seed);
+    highs.setOptionValue("primal_feasibility_tolerance", 1e-6);
+    highs.setOptionValue("time_limit", 10.0);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    highs.run();
+    if (highs.getModelStatus() == HighsModelStatus::kOptimal)
+      REQUIRE(highs.getInfo().max_primal_infeasibility <= 1e-6);
+    return std::make_pair(highs.getModelStatus(),
+                          highs.getInfo().objective_function_value);
+  };
+  HighsLp lp;
+  HighsBasis basis;
+
+  // Once x1 has left the basis by the first row, the updated factor gives x2
+  // with an error of 16 or more, and another one at each bound of x1. So x1
+  // looked better at the other bound after each rebuild. A new factor gives the
+  // right values, and the optimum is at x1 = 17
+  lp.col_cost_ = {0, 0, -3};
+  lp.col_lower_ = {700000000000050, 17, 23};
+  lp.col_upper_ = {700000000000050, 32, 36};
+  lp.row_lower_ = {4900000000000347, 97};
+  lp.row_upper_ = {inf, 97};
+  lp.a_matrix_.start_ = {0, 1, 3, 4};
+  lp.a_matrix_.index_ = {0, 0, 1, 1};
+  lp.a_matrix_.value_ = {7, -0.02, 4, 1};
+  basis.col_status = {lower, basic, basic};
+  basis.row_status = {upper, lower};
+  auto result = solve(lp, basis, 0, 0);
+  REQUIRE(result.first == HighsModelStatus::kOptimal);
+  REQUIRE(result.second == Approx(-87));
+
+  // Here x1 + x2 = 39 can't hold, and the flips go on with a new factor. So any
+  // status without a claim will do as well
+  lp.col_cost_ = {0, 3, 2};
+  lp.col_lower_ = {700000000000001, 0, 4};
+  lp.col_upper_ = {700000000000001, 1, 21};
+  lp.row_lower_ = {-inf, 39};
+  lp.row_upper_ = {4900000000000006, 39};
+  lp.a_matrix_.value_ = {7, -0.02, 1, 1};
+  basis.col_status = {lower, basic, lower};
+  basis.row_status = {basic, upper};
+  result = solve(lp, basis, 2, 0);
+  REQUIRE((result.first == HighsModelStatus::kInfeasible ||
+           result.first == HighsModelStatus::kUnknown));
+
+  // The activity of the third row is at its side of 32000000000000396, which
+  // the sum with the tolerance rounds back to. So the row didn't limit the
+  // step, and the variable flipped back and forth without a rebuild. The LP is
+  // feasible
+  lp.col_cost_ = {0, 0, 1, -5, -2, 0};
+  lp.col_lower_ = {8000000000000088, 9, 27, 10, -4, 27};
+  lp.col_upper_ = {8000000000000090, 16, 45, 37, 6, 52};
+  lp.row_lower_ = {40000000000000448, 81, 32000000000000392, 156};
+  lp.row_upper_ = {inf, 94, 32000000000000396, 162};
+  lp.a_matrix_.start_ = {0, 2, 6, 9, 10, 11, 12};
+  lp.a_matrix_.index_ = {0, 2, 0, 1, 2, 3, 0, 1, 3, 1, 2, 3};
+  lp.a_matrix_.value_ = {5, 4, -0.05, -2, 4, 5, 0.01, 2, 2, 1, 1, 1};
+  basis.col_status = {upper, lower, basic, lower, lower, upper};
+  basis.row_status = {lower, basic, basic, basic};
+  result = solve(lp, basis, 0, 25);
+  REQUIRE((result.first == HighsModelStatus::kOptimal ||
+           result.first == HighsModelStatus::kUnknown));
+
+  // The flips led from phase 1 to phase 2 and back
+  lp.col_cost_ = {0, 2, 0, 1, 0, 0, 0};
+  lp.col_lower_ = {1000000000000033, 36, 21, 100000000000089, 16, -50, 31};
+  lp.col_upper_ = {1000000000000036, 82, 27, 100000000000092, 46, 13, 64};
+  lp.row_lower_ = {369, -7000000000000139, 7000000000000229, 9000000000000518};
+  lp.row_upper_ = {375, -7000000000000126, inf, 9000000000000533};
+  lp.a_matrix_.start_ = {0, 3, 4, 6, 6, 9, 10, 11};
+  lp.a_matrix_.index_ = {1, 2, 3, 0, 0, 2, 0, 1, 3, 1, 3};
+  lp.a_matrix_.value_ = {-7, 7, 9, 5, -2, -0.007, 5, 3, 0.1, -0.02, 5};
+  basis.col_status = {lower, basic, basic, upper, basic, upper, basic};
+  basis.row_status = {lower, lower, lower, upper};
+  result = solve(lp, basis, 2, 8);
+  REQUIRE((result.first == HighsModelStatus::kOptimal ||
+           result.first == HighsModelStatus::kUnknown));
 }

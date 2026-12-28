@@ -134,6 +134,9 @@ struct HighsMipSolverData {
   std::vector<double> rowShrinkage;
   // Bound on the rounding error of each cost of the model, see HPresolve
   std::vector<double> costError;
+  // The error of a cost itself. That of a cost that presolve hasn't changed is
+  // one rounding
+  double costRoundingError(size_t col) const;
   // For a presolve after a restart: rowMagnitude without what it has for the
   // errors of the column bounds, and those errors
   std::vector<double> presolveMagnitude;
@@ -141,6 +144,16 @@ struct HighsMipSolverData {
   std::vector<double> colUpperError;
   std::vector<double> colLowerValueError;
   std::vector<double> colUpperValueError;
+  // Whether this model is a part of one, and was presolved with the rest of it
+  // but not since
+  bool isPresolvedPart() const {
+    return mipsolver.whole_ != nullptr && numRestarts == 0;
+  }
+  // Whether presolve has worked on the model before. Its numbers have the
+  // rounding errors above then, and its rows may have lost small terms
+  bool presolvedBefore() const {
+    return numRestarts != 0 || mipsolver.whole_ != nullptr;
+  }
   std::vector<HighsBool> rowintegral;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;
@@ -200,6 +213,9 @@ struct HighsMipSolverData {
   // number, and the best objective of one (including the offset)
   HighsInt numDroppedSols;
   double dropped_objective;
+  // Matrix values of at most small_matrix_value that the first presolve dropped
+  // although their columns lack a bound
+  HighsInt numDroppedUnboundedTerms;
   // Whether the model has a bound that counts as infinite in the reduced model.
   // Then a ray of the reduced model does not show that the model is unbounded
   bool droppedBound;
@@ -226,8 +242,10 @@ struct HighsMipSolverData {
   HighsModelStatus feasibilityJump();
   HighsModelStatus trivialHeuristics();
 
-  // Passes an LP that is made from the MIP to a solver. False if it refuses it
-  bool passLp(HighsLp lp, Highs& solver) const;
+  // Passes an LP that is made from the MIP to a solver. False if it refuses it.
+  // The solver can drop small coefficients. If relax is set, then the LP is a
+  // relaxation without them: their rows have other sides than in the MIP
+  bool passLp(HighsLp lp, Highs& solver, bool relax = true) const;
   // Solves an LP that is made from the model itself, not from the reduced one.
   // If there is no feasible point, and presolve or scaling can be the reason,
   // solves it again without them. Returns the number of simplex iterations
@@ -262,6 +280,9 @@ struct HighsMipSolverData {
   double integralObjectiveTolerance() const {
     return feastol * std::max(1.0, 1.0 / objectiveFunction.integralScale());
   }
+  // The least gain that counts in an objective that is not integral. The parts
+  // of a model share it, because what each misses adds up
+  double leastGain() const;
   double computeNewUpperLimit(double upper_bound, double mip_abs_gap,
                               double mip_rel_gap) const;
   // Whether the heuristics have effort left, and whether they run: the same,
@@ -292,6 +313,12 @@ struct HighsMipSolverData {
   // have. If the final incumbent misses the model by more than rounding, take
   // the best point with its integers that doesn't, if it is as good
   void polishIncumbent();
+  // The first solve can use the tolerances where small matrix values are
+  // missing, and then its solution is better than the optimum. For the solve
+  // with these values, replaces the solution by the best one with the same
+  // integers that needs no tolerance in the model without them, or else in the
+  // model. Nothing changes if the solution needs none, or if there is no other
+  void giveBackTolerance();
   bool feasibleInOriginalSpace(const std::vector<double>& reduced_col_value,
                                double& transformed_solobj,
                                HighsSolution& original_space_solution,
@@ -300,9 +327,15 @@ struct HighsMipSolverData {
   // Whether an objective value (as used by the MIP solver in the reduced space)
   // is better than another one by more than the gap
   bool clearlyBetter(const double objective, const double other) const;
+  // What a solution of the original model can gain because it meets a row only
+  // with the room that the check leaves for the rounding errors of large terms.
+  // Zero if it does not need the room, or if the gain is within the gap that
+  // counts as closed. Infinite if it is not known
+  double roomPrice(const std::vector<double>& solution);
   double transformNewIntegerFeasibleSolution(
       const std::vector<double>& sol, const double solobj,
-      const bool possibly_store_as_new_incumbent = true);
+      const bool possibly_store_as_new_incumbent = true,
+      double* room_price = nullptr);
   double percentageInactiveIntegers() const;
   void performRestart();
   bool checkSolution(const std::vector<double>& solution) const;
@@ -389,7 +422,14 @@ struct HighsMipSolverData {
   HighsDomain& getDomain() { return domains[0]; }
   HighsConflictPool& getConflictPool() { return conflictpools[0]; }
   HighsCutPool& getCutPool() { return cutpools[0]; }
-  HighsLpRelaxation& getLp() { return lps[0]; }
+  // The LP relaxation comes with an LP solver, which takes longer to set up
+  // than presolve needs for a small model. So the first use creates it. That is
+  // in runSetup, before there are other threads
+  HighsLpRelaxation& getLp() {
+    if (lps.empty()) createLp();
+    return lps[0];
+  }
+  void createLp();
   HighsPseudocost& getPseudoCost() { return pseudocosts[0]; }
   const HighsDomain& getDomain() const { return domains[0]; }
   const HighsConflictPool& getConflictPool() const { return conflictpools[0]; }

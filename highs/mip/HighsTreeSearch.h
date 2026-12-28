@@ -26,10 +26,11 @@ struct HighsMipSolverData;
 // workers' data: other parts of the MIP solver read it there.
 class HighsTreeSearch {
  public:
-  enum class Outcome { kFinished, kRestart };
+  enum class Outcome { kFinished, kRestart, kPause };
 
   explicit HighsTreeSearch(HighsMipSolver& mipsolver);
 
+  // After kPause, another call goes on with the search
   Outcome run();
 
  private:
@@ -126,9 +127,17 @@ class HighsTreeSearch {
   // and checks the limits, and syncRound shares cuts, conflicts and bounds.
   int64_t numStallNodes = 0;
 
-  bool endRound(std::vector<HighsInt>& search_indices,
-                std::vector<HighsInt>& stallNodesPerWorker);
-  bool syncRound(std::vector<HighsInt>& search_indices);
+  // What a round needs from the ones before it
+  bool started = false;
+  std::vector<HighsInt> search_indices;
+  std::vector<RestartVote> workerRestartVotes;
+  std::vector<HighsInt> stallNodesPerWorker;
+  bool root_node = true;  // Don't separate the root node again
+  HighsInt nodeLim;
+
+  void start();
+  bool endRound();
+  bool syncRound();
 };
 
 #endif

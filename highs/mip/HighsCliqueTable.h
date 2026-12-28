@@ -20,6 +20,7 @@
 
 class HighsCutPool;
 class HighsDomain;
+class HighsIndependentParts;
 class HighsMipSolver;
 class HighsLp;
 
@@ -512,6 +513,10 @@ class HighsCliqueTable {
                const std::vector<HighsInt>& rIndex);
 
   void buildFrom(const HighsLp* origModel, const HighsCliqueTable& init);
+  // Takes the cliques of a part of a model from the table of the model
+  void buildFrom(const HighsCliqueTable& init,
+                 const HighsIndependentParts& parts, const HighsInt part,
+                 const HighsDomain& domain);
 
   HighsInt numCliques() const { return cliques.size() - freeslots.size(); }
 

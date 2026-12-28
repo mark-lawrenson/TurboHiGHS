@@ -49,7 +49,12 @@
     !defined(_WIN32)
 #define HIGHS_NODE_LP_WIDE __attribute__((target("avx2,popcnt")))
 #endif
-#if defined(__AVX2__) || defined(HIGHS_NODE_LP_WIDE)
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_WIN32)
+#define HIGHS_NODE_LP_FOUR
+#elif defined(HIGHS_NODE_LP_WIDE)
+#define HIGHS_NODE_LP_FOUR HIGHS_NODE_LP_WIDE
+#endif
+#if defined(__AVX2__) || defined(HIGHS_NODE_LP_FOUR)
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -124,7 +129,9 @@ class HighsNodeLp {
   int nnb = 0;
   double offset = 0, cutoff = INF, z = 0, dtol = 1e-7;
   bool perturbed = false;
-  std::function<bool()> outOfTime;  // asked at every INVERT: a solve then fails
+  // asked at every INVERT, and before every few of the weights that a start
+  // computes. The solve or the start then fails
+  std::function<bool()> outOfTime;
   // read at every pivot: a solve ends with kStopped, and restore() can follow
   const std::atomic<bool>* stop = nullptr;
   // basis by position
@@ -362,6 +369,9 @@ class HighsNodeLp {
 #endif
 #ifdef HIGHS_NODE_LP_WIDE
   bool wide = hasWide();
+  bool isWide() const { return wide; }
+#else
+  static bool isWide() { return true; }
 #endif
   // y += x * v. num is a multiple of eight, and y and v are aligned
   template <int Bytes>
@@ -436,6 +446,15 @@ class HighsNodeLp {
   double densA = 0.1, densT = 0.1, densB = 0.1, denseCut = 0.2;
   uint64_t rng = 88172645463325252ull;
 
+  // |v| > TINY from the bits of v, for loops that count. Compilers add the
+  // carry of a comparison of integers, while one of doubles first has to set a
+  // register to 0 or 1. Doubling drops the sign, and a NaN lies beyond infinity
+  static bool notTiny(uint64_t bits) {
+    uint64_t tiny, inf;
+    std::memcpy(&tiny, &TINY, 8);
+    std::memcpy(&inf, &INF, 8);
+    return 2 * bits - 2 * tiny - 1 < 2 * inf - 2 * tiny;
+  }
   static void setb(uint64_t* b, int s) { b[s >> 6] |= uint64_t{1} << (s & 63); }
   double rnd() {
     rng ^= rng << 13;
@@ -444,6 +463,21 @@ class HighsNodeLp {
     return (rng >> 11) * (1.0 / 9007199254740992.0);
   }
 
+  // exp2(round(log2(v))). The limit between two powers of two is a mantissa of
+  // sqrt(2), so that adding what is missing from there to 2 leaves the exponent
+  // of the right one. Next to the limit the rounding error of log2 decides, and
+  // zero, denormal, negative and infinite numbers and NaN are left to log2 too
+  static double nearestPower(double v) {
+    const uint64_t one = uint64_t{1} << 52, root = 0x6A09E667F3BCD;
+    const uint64_t near = uint64_t{1} << 20;
+    uint64_t bits;
+    std::memcpy(&bits, &v, 8);
+    if ((bits & (one - 1)) - root + near < 2 * near || bits - one >= 2046 * one)
+      return std::exp2(std::round(std::log2(v)));
+    bits = (bits + (one - root)) & ~(one - 1);
+    std::memcpy(&v, &bits, 8);
+    return v;
+  }
   // Geometric scaling by powers of two, only when the entries are spread as
   // HiGHS's test has it
   template <class Int>
@@ -483,13 +517,12 @@ class HighsNodeLp {
         scol[j] = b > 0 ? 1.0 / std::sqrt(a * b) : 1.0;
       }
     }
-    for (int i = 0; i < m; i++)
-      srow[i] = std::exp2(std::round(std::log2(srow[i])));
+    for (int i = 0; i < m; i++) srow[i] = nearestPower(srow[i]);
     for (int j = 0; j < n; j++) {
       double b = 0;
       for (Int k = st[j]; k < st[j + 1]; k++)
         b = std::max(b, std::fabs(val[k]) * srow[idx[k]]);
-      scol[j] = b > 0 ? std::exp2(std::round(std::log2(1.0 / b))) : 1.0;
+      scol[j] = b > 0 ? nearestPower(1.0 / b) : 1.0;
     }
   }
   template <class Int = int>
@@ -930,13 +963,38 @@ class HighsNodeLp {
   bool refactorNow() {
     if (!refactorBasis()) return false;
     computeDuals();
-    for (int j = 0; j < N; j++)
-      if (pos[j] == Z) {
-        x[j] = side(j);
-        setActive(j);
-      }
+    int* list = tj.data();
+    const int num = listMisplaced(list);
+    for (int k = 0; k < num; k++) {
+      const int j = list[k];
+      x[j] = side(j);
+      setActive(j);
+    }
     computePrimal();
     return true;
+  }
+  // Lists the nonbasic variables that side() would move, and the free ones, and
+  // returns how many. mv has the side of each variable and is zero for a fixed
+  // one, so a variable stays unless its dual value got the wrong sign, or
+  // primal() has moved it to a bound at infinity. That is rare but can't be
+  // foreseen for the others, hence no branch
+  int listMisplaced(int* list) const {
+    const double dir[4] = {-1, 0, 1, 0};
+    const double *dual = d.data(), *value = x.data(), *l = lo.data(),
+                 *u = up.data();
+    const int8_t* move = mv.data();
+    const int *at = pos.data(), none = Z, end = N;
+    size_t num = 0;
+    for (int j = 0; j < end; j++) {
+      const int64_t mj = move[j];
+      uint64_t bound, is;  // the bits, since a zero can have another sign
+      std::memcpy(&bound, (mj < 0 ? u : l) + j, 8);
+      std::memcpy(&is, value + j, 8);
+      list[num] = j;
+      num += (at[j] == none) & ((is != bound) | (std::fabs(value[j]) == INF) |
+                                (dual[j] * dir[mj + 1] < -dtol));
+    }
+    return (int)num;
   }
 
   // solve with the factor and the updates; right-hand side by position in v,
@@ -1113,11 +1171,11 @@ class HighsNodeLp {
 #pragma GCC unroll 4
       for (int64_t e = ss[p], z_ = se[p]; e < z_; e++) {
         const int i = row[e];
+        const double t = a[i] + val[e] * f;
         sb[ns] = i;
         uint64_t bits;  // no zero is negative here
         std::memcpy(&bits, a + i, 8);
         ns += bits == 0;
-        const double t = a[i] + val[e] * f;
         a[i] = Plain || t != 0 ? t : MARK;
       }
     }
@@ -1133,11 +1191,12 @@ class HighsNodeLp {
     size_t nz = 0;
     for (int k = 0; k < num; k++) {
       const int i = sb[k];
-      const double t = a[i];
+      uint64_t t;
+      std::memcpy(&t, a + i, 8);
       a[i] = 0;
       ix[nz] = i;
-      sl[nz] = t;
-      nz += std::fabs(t) > TINY;
+      std::memcpy(sl + nz, &t, 8);
+      nz += notTiny(t);
     }
     v.nz = v.nk + (int)nz;
   }
@@ -2156,7 +2215,10 @@ class HighsNodeLp {
     aq.nz = (int)num;
     double dn = 1;
     ftran(aq, dn);
-    slackRows(aq);
+    if (plainSums)
+      slackSums(aq, false);  // nobody needs the list of the rows
+    else
+      slackRows(aq);
     for (int k = 0; k < nil; k++) inl[il[k]] = 0;
     nil = 0;
     std::copy_n(a, na, xb.data());
@@ -2411,8 +2473,9 @@ class HighsNodeLp {
     for (const WeightRow& r : todo) todo2[count[r.place[by]]++] = r;
     todo.swap(todo2);
   }
-  // squared row norms of B^{-1} right after a refactorisation
-  void freshWeights() {
+  // squared row norms of B^{-1} right after a refactorisation. In a large LP
+  // they take seconds, so this returns false once the time is up
+  bool freshWeights() {
     // Rows that end in the same pivot of U have the way through L in common.
     // Among them, those from the same part of U are next to each other
     last.resize(CAP);
@@ -2470,13 +2533,16 @@ class HighsNodeLp {
     fillL = ls;
     terms.resize(urs[k0] + lrs[k0] + 1);
     stops.resize(2 * k0 + 1);
-    for (size_t k = 0; k < todo.size(); k += kGroup)
+    for (size_t k = 0; k < todo.size(); k += kGroup) {
+      if (outOfTime && outOfTime()) return false;
       weightGroup(&todo[k], (int)std::min<size_t>(kGroup, todo.size() - k));
+    }
     // slack rows with one basic column need no solve
     for (const WeightRow& r : ones) {
       const Term& e = rhs[r.begin];
       w[r.p] = 1 + e.v * e.v * w[e.at];
     }
+    return true;
   }
 
   // ---------------------------------------------------------------- starts
@@ -2525,8 +2591,7 @@ class HighsNodeLp {
       if (pos[j] == Z) x[j] = side(j);
     for (int j = 0; j < n; j++) setActive(j);
     computePrimal();
-    freshWeights();
-    const int status = solve(itlim);
+    const int status = freshWeights() ? solve(itlim) : (int)kFail;
 
     lo = lower;
     up = upper;
@@ -2543,6 +2608,7 @@ class HighsNodeLp {
   // activity
   bool cold(const uint8_t* stat, const double* cl, const double* cu,
             int itlim = 100000) {
+    if (outOfTime && outOfTime()) return false;
     keep();
     for (int j = 0; j < n; j++) {
       // bits, since a zero can change its sign
@@ -2595,9 +2661,7 @@ class HighsNodeLp {
     for (int j = 0; j < n; j++) setActive(j);
     computePrimal();
 
-    if (!wrongSigns) freshWeights();
-
-    return true;
+    return wrongSigns || freshWeights();
   }
   void hot(int nc, const int* idx, const double* nl, const double* nu) {
     bf.nz = 0;
@@ -2727,11 +2791,12 @@ class HighsNodeLp {
 #pragma GCC unroll 4
     for (size_t k = 0; k < num; k++) {
       const size_t j = from[k];
-      const double v = y[j];
+      uint64_t v;
+      std::memcpy(&v, y + j, 8);
       y[j] = 0;
       jx[nz] = (int)j;
-      va[nz] = v;
-      nz += std::fabs(v) > TINY;
+      std::memcpy(va + nz, &v, 8);
+      nz += notTiny(v);
     }
     // The slack of an active row is nonbasic, at Z, or at an active position,
     // below Z. The row of a leaving slack comes after rho.nk: that is basic
@@ -2747,6 +2812,149 @@ class HighsNodeLp {
     }
     nt = (int)nz;
   }
+  // The first part of the ratio test. The candidates have an alpha above Ta and
+  // a dual value that goes towards zero, both in the direction of mv. Puts
+  // those that the step may pass into cand, group by group: all within the
+  // largest step that keeps the dual values of the ones that are left above
+  // -dtol. Group g begins at grpv[g]. Takes groups until left is negative,
+  // which each candidate lowers by alpha times its range, and returns their
+  // number. If left is infinite, it is NaN after a candidate without a bound:
+  // that one can't be passed either
+  int groups(const double sg, const double Ta, double& left) {
+    double *a = ca.data(), *dj = cd.data();
+    int *var = cj.data(), *grp = grpv.data(), *hit = at.data();
+    Cand* C = cand.data();
+    grp[0] = 0;
+    if (fewTaken && firstGroup(sg, Ta, left)) {  // the same, but faster
+      fewTaken = grp[1] <= nt / 16;
+      return grp[1] > 0;
+    }
+    double slope = left;
+    int cn = 0, ng = 0;
+
+    // The candidates. The sign of alpha is as good as random, so that no
+    // branch depends on it
+    const double dir[4] = {-1, 0, 1, 1}, dirsg[4] = {-sg, 0, sg, sg};
+    int64_t nc = 0;
+    for (int64_t k = 0, z_ = nt; k < z_; k++) {
+      const int j = tj[k];
+      const int64_t mj = mv[j];
+      double al = ta[k] * dirsg[mj + 1], dual = d[j] * dir[mj + 1];
+      if (mj == 2) {
+        al = std::fabs(al);
+        dual = 0;
+      }
+      a[nc] = al;
+      dj[nc] = dual;
+      var[nc] = j;
+      nc += al > Ta;
+    }
+    int from = 0;  // hit[from..cn): where the last group was
+    for (int pass = 0; cn < nc && slope >= 0; pass++) {
+      double step = INF;
+      int kn = -1, num = cn;
+      for (int k = from; k < nc; k++) {
+        if (!(dj[k] <= step * a[k])) continue;
+        hit[num++] = k;  // the step only shrinks: all within it are here
+        const double rel = dj[k] + dtol;
+        if (rel < step * a[k]) {
+          step = rel / a[k];
+          kn = k;
+        }
+      }
+      if (kn < 0) break;
+      auto take = [&](int k) {
+        const int j = var[k];
+        C[cn] = {a[k], dj[k], up[j] - lo[j], j};
+        slope -= C[cn].range * C[cn].a;
+        hit[cn++] = k;
+        a[k] = NAN;  // no scan finds it again
+      };
+      if (pass == 0) {
+        for (int i = 0; i < num; i++)
+          if (dj[hit[i]] <= step * a[hit[i]]) take(hit[i]);
+      } else {
+        // The entries in front move to the places of the last group, as if
+        // swapped with it: their order decides ties. The one that set the
+        // step is taken even if rounding leaves it outside
+        for (; from < cn; from++) {
+          const int k = hit[from];
+          a[k] = a[from];
+          dj[k] = dj[from];
+          var[k] = var[from];
+          if (kn == from) kn = k;
+        }
+        for (int k = from; k < nc; k++)
+          if (dj[k] <= step * a[k] || k == kn) take(k);
+      }
+      if (cn > from) grp[++ng] = cn;
+    }
+    fewTaken = ng < 2 && cn <= nt / 16;
+    left = slope;
+    return ng;
+  }
+  // Most ratio tests end in the first group and take few candidates of many.
+  // The step only shrinks, so that few are within it when this scan meets them,
+  // and the others need no place in a list. If another group may follow, this
+  // returns false and leaves slope as it was. A test that takes many candidates
+  // or groups is slower this way: the next one then goes without this scan
+  bool fewTaken = true;
+  bool firstGroup(const double sg, const double Ta, double& slope) {
+    // A fixed variable is no candidate. A free one is at an alpha of any sign,
+    // with a dual value of zero
+    const double dir[4] = {-1, NAN, 1, 0};
+    double *a = ca.data(), *dj = cd.data();
+    int* var = cj.data();
+    int nc = 0;
+    // Not infinite, so that a product with zero is zero
+    double step = std::numeric_limits<double>::max();
+    auto meet = [&](int k) {
+      const int j = tj[k], mj = mv[j];
+      const double al = mj == 2 ? std::fabs(ta[k]) : ta[k] * dir[mj + 1] * sg,
+                   dual = d[j] * dir[mj + 1];
+      if (!(al > Ta) || !(dual <= step * al)) return;
+      a[nc] = al;
+      dj[nc] = dual;
+      var[nc++] = j;
+      const double rel = dual + dtol;
+      if (rel < step * al) step = rel / al;
+    };
+    int k = 0;
+#if defined(__SSE2__)
+    const int8_t* move = mv.data();
+    const int* col = tj.data();
+    const double *row = ta.data(), *dual = d.data(), *to = dir + 1;
+    __m128d limit = _mm_set1_pd(step * sg);
+    for (const int z_ = nt - 1; k < z_; k += 2) {
+      const int j0 = col[k], j1 = col[k + 1];
+      const __m128d side =
+                        _mm_loadh_pd(_mm_load_sd(to + move[j0]), to + move[j1]),
+                    dv = _mm_loadh_pd(_mm_load_sd(dual + j0), dual + j1),
+                    al = _mm_mul_pd(_mm_loadu_pd(row + k), side);
+      // true wherever meet() keeps one, and at a free variable: 0 <= 0
+      if (_mm_movemask_pd(
+              _mm_cmple_pd(_mm_mul_pd(dv, side), _mm_mul_pd(al, limit)))) {
+        meet(k);
+        meet(k + 1);
+        limit = _mm_set1_pd(step * sg);
+      }
+    }
+#endif
+    for (; k < nt; k++) meet(k);
+    double rest = slope;
+    int cn = 0;
+    for (k = 0; k < nc; k++)
+      if (dj[k] <= step * a[k]) {
+        const int j = var[k];
+        cand[cn] = {a[k], dj[k], up[j] - lo[j], j};
+        rest -= cand[cn].range * cand[cn].a;
+        cn++;
+      }
+    if (nc > 0 && !(rest < 0)) return false;
+    slope = rest;
+    grpv[1] = cn;
+    return true;
+  }
   // Where step() finds its numbers: at the places 0, 1, ..., or at those in a
   // list. where() gives zero where the column is zero, so that nothing changes
   // there, not even the sign of a zero
@@ -2758,6 +2966,18 @@ class HighsNodeLp {
     void set(double* a, int k, __m128d v) const { _mm_storeu_pd(a + k, v); }
     __m128d where(__m128d v, __m128d col) const {
       return _mm_and_pd(v, _mm_cmpneq_pd(col, _mm_setzero_pd()));
+    }
+#endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      return _mm256_loadu_pd(a + k);
+    }
+    HIGHS_NODE_LP_FOUR void setFour(double* a, int k, __m256d v) const {
+      _mm256_storeu_pd(a + k, v);
+    }
+    HIGHS_NODE_LP_FOUR __m256d whereFour(__m256d v, __m256d col) const {
+      return _mm256_and_pd(
+          v, _mm256_cmp_pd(col, _mm256_setzero_pd(), _CMP_NEQ_UQ));
     }
 #endif
   };
@@ -2775,6 +2995,17 @@ class HighsNodeLp {
     }
     __m128d where(__m128d v, __m128d) const { return v; }
 #endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      return _mm256_insertf128_pd(_mm256_castpd128_pd256(two(a, k)),
+                                  two(a, k + 2), 1);
+    }
+    HIGHS_NODE_LP_FOUR void setFour(double* a, int k, __m256d v) const {
+      set(a, k, _mm256_castpd256_pd128(v));
+      set(a, k + 2, _mm256_extractf128_pd(v, 1));
+    }
+    HIGHS_NODE_LP_FOUR __m256d whereFour(__m256d v, __m256d) const { return v; }
+#endif
   };
   // the same without tiny values
   struct NotTiny {
@@ -2790,7 +3021,54 @@ class HighsNodeLp {
       return _mm_and_pd(v, _mm_cmpgt_pd(size, _mm_set1_pd(TINY)));
     }
 #endif
+#ifdef HIGHS_NODE_LP_FOUR
+    HIGHS_NODE_LP_FOUR __m256d four(const double* a, int k) const {
+      const __m256d v = at.four(a, k),
+                    size = _mm256_andnot_pd(_mm256_set1_pd(-0.0), v);
+      return _mm256_and_pd(
+          v, _mm256_cmp_pd(size, _mm256_set1_pd(TINY), _CMP_GT_OQ));
+    }
+#endif
   };
+#ifdef HIGHS_NODE_LP_FOUR
+  // step() for four positions at a time, as far as they go. Returns how far
+  template <class At, class Col, class Tau>
+  HIGHS_NODE_LP_FOUR int stepFours(int num, At at, Col ofCol, const double* col,
+                                   Tau ofTau, const double* t, double thp,
+                                   double nw, double kai) {
+    const double *l_ = lb.data(), *u_ = ub.data(), *tol = ptb.data(),
+                 *min = least.data();
+    double *x_ = xb.data(), *w_ = w.data(), *f_ = inf.data();
+    uint8_t* listed = inl.data();
+    int *list = il.data(), end = nil, k = 0;
+    const __m256d thp4 = _mm256_set1_pd(thp), nw4 = _mm256_set1_pd(nw),
+                  kai4 = _mm256_set1_pd(kai);
+    for (; k + 4 <= num; k += 4) {
+      const __m256d v = ofCol.four(col, k);
+      const __m256d x = _mm256_sub_pd(
+          at.four(x_, k), at.whereFour(_mm256_mul_pd(thp4, v), v));
+      at.setFour(x_, k, x);
+      const __m256d by = _mm256_add_pd(_mm256_mul_pd(nw4, v),
+                                       _mm256_mul_pd(kai4, ofTau.four(t, k)));
+      at.setFour(
+          w_, k,
+          _mm256_max_pd(at.whereFour(at.four(min, k), v),
+                        _mm256_add_pd(at.four(w_, k), _mm256_mul_pd(v, by))));
+      const __m256d q = _mm256_max_pd(_mm256_sub_pd(x, at.four(u_, k)),
+                                      _mm256_sub_pd(at.four(l_, k), x));
+      const __m256d is = _mm256_cmp_pd(q, at.four(tol, k), _CMP_GT_OQ);
+      at.setFour(f_, k, _mm256_and_pd(_mm256_mul_pd(q, q), is));
+      for (unsigned out = _mm256_movemask_pd(is); out; out &= out - 1) {
+        const int p = at[k + __builtin_ctz(out)];
+        list[end] = p;
+        end += !listed[p];
+        listed[p] = 1;
+      }
+    }
+    nil = end;
+    return k;
+  }
+#endif
   // Values, weights and infeasibilities at the positions at[0..num) after a
   // step. The entries of the entering column are col, those of tau are t
   template <class At, class Col, class Tau>
@@ -2800,7 +3078,12 @@ class HighsNodeLp {
                  *min = least.data();
     double *x_ = xb.data(), *w_ = w.data(), *f_ = inf.data();
     uint8_t* listed = inl.data();
-    int *list = il.data(), end = nil, k = 0;
+    int k = 0;
+#ifdef HIGHS_NODE_LP_FOUR
+    if (isWide())
+      k = stepFours(num, at, ofCol, col, ofTau, t, thp, nw, kai);
+#endif
+    int *list = il.data(), end = nil;
     auto add = [&](int p) {
       list[end] = p;
       end += !listed[p];
@@ -3064,74 +3347,12 @@ class HighsNodeLp {
                    sg = below ? -1.0 : 1.0;
       price();
 
-      // The candidates: alpha and dual value, both in the direction of mv. The
-      // sign of alpha is as good as random, so that no branch depends on it
       const double Ta = nup < 10 ? 1e-9 : nup < 20 ? 3e-8 : 1e-6;
-      const double dir[4] = {-1, 0, 1, 1}, dirsg[4] = {-sg, 0, sg, sg};
-      double *a = ca.data(), *dj = cd.data();
-      int* var = cj.data();
-      int64_t nc = 0;
-      for (int64_t k = 0, z_ = nt; k < z_; k++) {
-        const int j = tj[k];
-        const int64_t mj = mv[j];
-        double al = ta[k] * dirsg[mj + 1], dual = d[j] * dir[mj + 1];
-        if (mj == 2) {
-          al = std::fabs(al);
-          dual = 0;
-        }
-        a[nc] = al;
-        dj[nc] = dual;
-        var[nc] = j;
-        nc += al > Ta;
-      }
-      // Group by group, those within the largest step that keeps the dual
-      // values of all that are left above -dtol
-      Cand* C = cand.data();
-      int *grp = grpv.data(), *hit = at.data();
       double slope = std::fabs(delta);
-      int cn = 0, ng = 0, from = 0;  // hit[from..cn): where the last group was
-      grp[0] = 0;                    // a step can pass any number of groups
-      for (int pass = 0; cn < nc && !(slope < 0); pass++) {
-        double step = INF;
-        int kn = -1, num = cn;
-        for (int k = from; k < nc; k++) {
-          if (!(dj[k] <= step * a[k])) continue;
-          hit[num++] = k;  // the step only shrinks: all within it are here
-          const double rel = dj[k] + dtol;
-          if (rel < step * a[k]) {
-            step = rel / a[k];
-            kn = k;
-          }
-        }
-        if (kn < 0) break;
-        auto take = [&](int k) {
-          const int j = var[k];
-          C[cn] = {a[k], dj[k], up[j] - lo[j], j};
-          slope -= C[cn].range * C[cn].a;
-          hit[cn++] = k;
-          a[k] = NAN;  // no scan finds it again
-        };
-        if (pass == 0) {
-          for (int i = 0; i < num; i++)
-            if (dj[hit[i]] <= step * a[hit[i]]) take(hit[i]);
-        } else {
-          // The entries in front move to the places of the last group, as if
-          // swapped with it: their order decides ties. The one that set the
-          // step is taken even if rounding leaves it outside
-          for (; from < cn; from++) {
-            const int k = hit[from];
-            a[k] = a[from];
-            dj[k] = dj[from];
-            var[k] = var[from];
-            if (kn == from) kn = k;
-          }
-          for (int k = from; k < nc; k++)
-            if (dj[k] <= step * a[k] || k == kn) take(k);
-        }
-        if (cn > from) grp[++ng] = cn;
-      }
-
-      if (nc == 0 || slope > ptb[r]) {
+      const int ng = groups(sg, Ta, slope), cn = grpv[ng];
+      const Cand* C = cand.data();
+      const int* grp = grpv.data();
+      if (cn == 0 || slope > ptb[r]) {
         double room = 0;
         for (int k = 0; k < nt; k++) {
           const int j = tj[k];
@@ -3252,10 +3473,10 @@ class HighsNodeLp {
       }
       {
         const int* col = tj.data();
-        const double* row = ta.data();
-        double* dual = d.data();
+        const double *row = ta.data(), f = -thd;
+        double* dual = d.data();  // d + x * -t has the bits of d - t * x
 #pragma GCC unroll 4
-        for (int64_t k = 0, z_ = nt; k < z_; k++) dual[col[k]] -= thd * row[k];
+        for (int64_t k = 0, z_ = nt; k < z_; k++) dual[col[k]] += row[k] * f;
       }
       d[q] = 0;
       d[bv[r]] = -thd;
@@ -3352,7 +3573,7 @@ class HighsNodeLp {
           tm = std::min(tm, (lb[p] - xb[p] - ptb[p]) / rt);
       }
       int r = -1;
-      double ba = 0, step = 0, alpha = 0;
+      double ba = 0, step = INF, alpha = 0;
       bool low = false;
       for (int k = 0; k < aq.nz; k++) {
         const int p = aq.ix[k];
@@ -3373,11 +3594,11 @@ class HighsNodeLp {
         }
       }
       const double range = up[q] - lo[q];
-      if (r < 0 && range == INF) {
+      if (step == INF && !(range < INF)) {  // a ray, even if it meets a row
         aq.clear();
         return -1;
       }
-      if (r < 0 || step >= range) {  // bound to bound
+      if (step >= range) {  // bound to bound
         for (int k = 0; k < aq.nz; k++) {
           const int p = aq.ix[k];
           xb[p] -= dir * range * aq.at(k);

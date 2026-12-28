@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <tuple>
 
 #include "HighsExternalApi.h"
@@ -424,10 +426,16 @@ void HighsLpRelaxation::loadModel() {
   HighsInt num_col = lpmodel.num_col_;
   lpsolver.clearSolver();
   lpsolver.clearModel();
-  const bool accepted =
-      mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver);
-  assert(accepted);
-  (void)accepted;
+  if (!mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver)) {
+    // Propagation can move a bound beyond what counts as infinite, and the LP
+    // solver refuses such an LP. With the bounds of the model it is still a
+    // relaxation. It must not stay empty: the search relies on its rows
+    lpmodel = *mipsolver.model_;
+    lpmodel.offset_ = 0;
+    lpmodel.integrality_.clear();
+    if (!mipsolver.mipdata_->passLp(std::move(lpmodel), lpsolver))
+      throw std::runtime_error("The LP solver refuses the LP relaxation");
+  }
   colLbBuffer.resize(num_col);
   colUbBuffer.resize(num_col);
 }
@@ -665,7 +673,7 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         const double val = sign * row_ep.array[iRow];
         if (val == 0) continue;
         // only this side proves a bound, however small the multiplier is
-        const double side = val > 0 ? lp.row_upper_[iRow] : lp.row_lower_[iRow];
+        const double side = val > 0 ? rowUpper(iRow) : rowLower(iRow);
         if (std::fabs(side) == kHighsInf) validProof = false;
         rhs += static_cast<HighsCDouble>(val) * side;
         roundingError += std::fabs(val) * rowRoundingError(iRow, globaldom);
@@ -712,7 +720,8 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       const double slack = val > 0 ? solution.row_value[iRow] - lb
                                    : ub - solution.row_value[iRow];
       const bool isLimit = slack > mipsolver.mipdata_->feastol;
-      const double side = (val > 0) != isLimit ? lb : ub;
+      const double side =
+          (val > 0) != isLimit ? rowLower(iRow) : rowUpper(iRow);
       const std::pair<HighsCDouble, double>& activity = rowActivity(iRow);
       const double miss = static_cast<double>(activity.first - side);
       error += std::fabs(val) * (std::fabs(miss) + activity.second);
@@ -907,6 +916,7 @@ void HighsLpRelaxation::solvePendingLp() {
   // The clock of the round leaves this solve out, as it is not for a node
   HighsWorkClock::Scope uncounted;
   mipsolver.profiling_->solveCall("LP0", mipsolver.submip);
+  passTimeLeft();
   if (!solveNodeLp()) lpsolver.optimizeLp();
   if (!isCopy) return;
   // As a copy of the solved LP: it has the basis and nothing else
@@ -1165,7 +1175,9 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
 
   rhs = std::ldexp(static_cast<double>(proofRhs), expShift);
 
-  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
+  HighsCDouble side = rhs;
+  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), side);
+  rhs = static_cast<double>(side);
 
   mipsolver.mipdata_->debugSolution.checkCut(inds.data(), vals.data(),
                                              inds.size(), rhs);
@@ -1188,14 +1200,14 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
     if (row_dual[i] > 0) {
       if (lp.row_lower_[i] != -kHighsInf)
         // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_lower_[i];
+        upper -= HighsCDouble::product(row_dual[i], lp.row_lower_[i]);
       else
         row_dual[i] = 0;
       // @FlipRowDual row_dual[i] > 0 became row_dual[i] < 0
     } else if (row_dual[i] < 0) {
       if (lp.row_upper_[i] != kHighsInf)
         // @FlipRowDual += became -=
-        upper -= static_cast<HighsCDouble>(row_dual[i]) * lp.row_upper_[i];
+        upper -= HighsCDouble::product(row_dual[i], lp.row_upper_[i]);
       else
         row_dual[i] = 0;
     }
@@ -1215,10 +1227,10 @@ bool HighsLpRelaxation::computeDualProof(const HighsDomain& globaldomain,
     HighsCDouble exactVal = lp.col_cost_[i];
 
     for (HighsInt j = start; j != end; ++j) {
-      if (row_dual[lp.a_matrix_.index_[j]] == 0) continue;
+      const double dual = row_dual[lp.a_matrix_.index_[j]];
+      if (dual == 0) continue;
       // @FlipRowDual += became -=
-      exactVal -= static_cast<HighsCDouble>(lp.a_matrix_.value_[j]) *
-                  row_dual[lp.a_matrix_.index_[j]];
+      exactVal -= HighsCDouble::product(lp.a_matrix_.value_[j], dual);
     }
 
     double val = static_cast<double>(exactVal);
@@ -1335,7 +1347,9 @@ double HighsLpRelaxation::tightenProof(const HighsDomain& globaldomain,
   for (size_t i = 0; i != inds.size(); ++i)
     terms += largestTerm(vals[i], globaldomain.col_lower_[inds[i]],
                          globaldomain.col_upper_[inds[i]]);
-  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), rhs);
+  HighsCDouble side = rhs;
+  globaldomain.tightenCoefficients(inds.data(), vals.data(), inds.size(), side);
+  rhs = static_cast<double>(side);
   return rhs + 1e-15 * terms;
 }
 
@@ -1401,11 +1415,11 @@ void HighsLpRelaxation::storeDualInfProof() {
         mipsolver.mipdata_->epsilon)
       continue;
     else if (weight > 0) {
-      if (lp.row_upper_[iRow] == kHighsInf) continue;
-      upper += static_cast<HighsCDouble>(weight) * lp.row_upper_[iRow];
+      if (rowUpper(iRow) == kHighsInf) continue;
+      upper += static_cast<HighsCDouble>(weight) * rowUpper(iRow);
     } else {
-      if (lp.row_lower_[iRow] == -kHighsInf) continue;
-      upper += static_cast<HighsCDouble>(weight) * lp.row_lower_[iRow];
+      if (rowLower(iRow) == -kHighsInf) continue;
+      upper += static_cast<HighsCDouble>(weight) * rowLower(iRow);
     }
 
     HighsInt len;
@@ -1828,10 +1842,18 @@ void HighsLpRelaxation::coverRowMoves() const {
 }
 
 bool HighsLpRelaxation::rayProven() {
+  // Where the LP solver has dropped a value, the ray of the LP can miss a row
+  // of the MIP although the MIP has a ray too
+  return lpRayProven() || mipHasRay();
+}
+
+bool HighsLpRelaxation::lpRayProven() {
   const HighsLp& lp = lpsolver.getLp();
   // Without nonzeros no simplex runs, and there is no ray to ask for. Then any
-  // column without a bound on the side of its cost is one
-  if (lp.num_row_ == 0 || lp.numNz() == 0) return true;
+  // column without a bound on the side of its cost is one, unless the LP solver
+  // has dropped the coefficients of the MIP
+  if (lp.num_row_ == 0 || lp.numNz() == 0)
+    return mipsolver.model_->a_matrix_.numNz() == 0;
   std::vector<double> ray(lp.num_col_);
   std::vector<HighsInt> basic_variables(lp.num_row_);
   bool has_ray = false;
@@ -1841,17 +1863,19 @@ bool HighsLpRelaxation::rayProven() {
     return false;
   std::vector<HighsCDouble> activity(lp.num_row_);
   std::vector<double> activity_size(lp.num_row_);
+  // The ray has to keep to the rows of the MIP. Where the LP solver has dropped
+  // a coefficient, the row of the LP can lack a side, see passLp()
   auto computeActivity = [&]() {
     std::fill(activity.begin(), activity.end(), 0.0);
     std::fill(activity_size.begin(), activity_size.end(), 0.0);
-    for (HighsInt i = 0; i != lp.num_col_; ++i) {
-      if (ray[i] == 0) continue;
-      for (HighsInt el = lp.a_matrix_.start_[i];
-           el != lp.a_matrix_.start_[i + 1]; ++el) {
-        const HighsInt row = lp.a_matrix_.index_[el];
-        const double value = lp.a_matrix_.value_[el];
-        activity[row] += HighsCDouble(value) * ray[i];
-        activity_size[row] += std::fabs(value * ray[i]);
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      HighsInt len;
+      const HighsInt* inds;
+      const double* vals;
+      getRow(i, len, inds, vals);
+      for (HighsInt j = 0; j != len; ++j) {
+        activity[i] += HighsCDouble(vals[j]) * ray[inds[j]];
+        activity_size[i] += std::fabs(vals[j] * ray[inds[j]]);
       }
     }
   };
@@ -1861,21 +1885,27 @@ bool HighsLpRelaxation::rayProven() {
            (upper == kHighsInf || change <= error);
   };
 
-  // Each entry is rounded to a double
+  // Each entry is rounded to a double, and presolve has left errors in the
+  // costs. A ray that gains no more than these can be one along which the
+  // objective of the model doesn't change
   const double rounding = std::numeric_limits<double>::epsilon();
   auto isRay = [&]() {
     HighsCDouble objective = 0.0;
     double objective_size = 0.0;
+    double objective_error = 0.0;
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       if (!keeps(lp.col_lower_[i], lp.col_upper_[i], ray[i], 0.0)) return false;
       objective += HighsCDouble(ray[i]) * lp.col_cost_[i];
       objective_size += std::fabs(ray[i] * lp.col_cost_[i]);
+      objective_error +=
+          std::fabs(ray[i]) * mipsolver.mipdata_->costRoundingError(i);
     }
     for (HighsInt i = 0; i != lp.num_row_; ++i)
-      if (!keeps(lp.row_lower_[i], lp.row_upper_[i],
-                 static_cast<double>(activity[i]), rounding * activity_size[i]))
+      if (!keeps(rowLower(i), rowUpper(i), static_cast<double>(activity[i]),
+                 rounding * activity_size[i]))
         return false;
-    return static_cast<double>(objective) < -rounding * objective_size;
+    return static_cast<double>(objective) <
+           -(rounding * objective_size + objective_error);
   };
 
   // The ray has the rounding errors of simplex. What is left of an entry that
@@ -1929,6 +1959,158 @@ bool HighsLpRelaxation::rayProven() {
   }
 }
 
+bool HighsLpRelaxation::mipHasRay() const {
+  const HighsLp& model = *mipsolver.model_;
+  const HighsSparseMatrix& matrix = model.a_matrix_;
+  const HighsInt num_row = model.num_row_;
+  // The LP for the shortest ray that keeps to every row and bound of the MIP
+  // and gains 1. A column can go up or down if it has no bound there, and its
+  // two directions are columns of their own. So no column moves without need.
+  // The last row is the objective
+  std::vector<HighsInt> cols;
+  std::vector<double> directions;
+  for (HighsInt i = 0; i != model.num_col_; ++i)
+    for (const double direction : {1.0, -1.0})
+      if ((direction > 0 ? model.col_upper_[i] : -model.col_lower_[i]) ==
+          kHighsInf) {
+        cols.push_back(i);
+        directions.push_back(direction);
+      }
+  const HighsInt num_col = cols.size();
+  // The LP solver drops small values. Scale them up by powers of two, which
+  // change neither a sign nor a relative error
+  std::vector<int> col_scale(num_col);
+  std::vector<int> row_scale(num_row + 1);
+  auto forEachEntry =
+      [&](const std::function<void(HighsInt, HighsInt, double)>& apply) {
+        for (HighsInt i = 0; i != num_col; ++i) {
+          const HighsInt col = cols[i];
+          for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1];
+               ++el)
+            if (matrix.value_[el] != 0)
+              apply(i, matrix.index_[el], directions[i] * matrix.value_[el]);
+          if (model.col_cost_[col] != 0)
+            apply(i, num_row, directions[i] * model.col_cost_[col]);
+        }
+      };
+  auto fitScale = [&](std::vector<int>& scale, const bool of_rows) {
+    std::vector<int> smallest(scale.size(), std::numeric_limits<int>::max());
+    std::vector<int> largest(scale.size(), std::numeric_limits<int>::min());
+    forEachEntry([&](const HighsInt col, const HighsInt row, double value) {
+      const HighsInt i = of_rows ? row : col;
+      const int size =
+          std::ilogb(value) + (of_rows ? col_scale[col] : row_scale[row]);
+      smallest[i] = std::min(smallest[i], size);
+      largest[i] = std::max(largest[i], size);
+    });
+    for (size_t i = 0; i != scale.size(); ++i)
+      if (smallest[i] <= largest[i]) scale[i] = -(smallest[i] + largest[i]) / 2;
+  };
+  for (int pass = 0; pass != 20; ++pass) {
+    fitScale(row_scale, true);
+    fitScale(col_scale, false);
+  }
+
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = num_row + 1;
+  lp.col_cost_.assign(num_col, 1.0);
+  lp.col_lower_.assign(num_col, 0.0);
+  lp.col_upper_.assign(num_col, kHighsInf);
+  for (HighsInt i = 0; i != num_row; ++i) {
+    lp.row_lower_.push_back(mipsolver.rowLower(i) == -kHighsInf ? -kHighsInf
+                                                                : 0.0);
+    lp.row_upper_.push_back(mipsolver.rowUpper(i) == kHighsInf ? kHighsInf
+                                                               : 0.0);
+  }
+  lp.row_lower_.push_back(-1.0);
+  lp.row_upper_.push_back(-1.0);
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.num_col_ = lp.num_col_;
+  lp.a_matrix_.num_row_ = lp.num_row_;
+  lp.a_matrix_.start_.assign(num_col + 1, 0);
+  forEachEntry([&](const HighsInt col, const HighsInt row, double value) {
+    lp.a_matrix_.index_.push_back(row);
+    lp.a_matrix_.value_.push_back(
+        std::ldexp(value, row_scale[row] + col_scale[col]));
+    lp.a_matrix_.start_[col + 1] = lp.a_matrix_.index_.size();
+  });
+  for (HighsInt i = 0; i != num_col; ++i)
+    lp.a_matrix_.start_[i + 1] =
+        std::max(lp.a_matrix_.start_[i], lp.a_matrix_.start_[i + 1]);
+
+  Highs solver;
+  solver.setProfiling(mipsolver.profiling_);
+  solver.setOptionValue("output_flag", false);
+  solver.setOptionValue("presolve", kHighsOffString);
+  solver.setOptionValue("solver", kSimplexString);
+  solver.setOptionValue("primal_feasibility_tolerance", kMinimumKktTolerance);
+  solver.setOptionValue(
+      "time_limit",
+      std::max(mipsolver.options_mip_->time_limit - mipsolver.timer_.read(),
+               0.0));
+  if (!mipsolver.mipdata_->passLp(lp, solver, false)) return false;
+
+  // The ray can be small, or have entries of very different size, so the
+  // tolerance of the LP solver says little. What the ray still misses the rows
+  // and bounds by is scaled up for the next solve, which corrects the ray. It
+  // counts only if it keeps to all of them up to the rounding of its entries
+  std::vector<double> ray(num_col);
+  double scale = 1.0;
+  for (int step = 0; step != 8; ++step) {
+    if (solver.optimizeLp() == HighsStatus::kError ||
+        solver.getModelStatus() != HighsModelStatus::kOptimal)
+      return false;
+    double largest_miss = 0.0;
+    std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+    std::vector<double> activity_size(lp.num_row_, 0.0);
+    double cost_error = 0.0;
+    for (HighsInt i = 0; i != num_col; ++i) {
+      ray[i] += solver.getSolution().col_value[i] / scale;
+      largest_miss = std::max(largest_miss, -ray[i]);
+      cost_error += std::ldexp(
+          std::fabs(ray[i]) * mipsolver.mipdata_->costRoundingError(cols[i]),
+          row_scale[num_row] + col_scale[i]);
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = lp.a_matrix_.index_[el];
+        activity[row] += HighsCDouble(lp.a_matrix_.value_[el]) * ray[i];
+        activity_size[row] += std::fabs(lp.a_matrix_.value_[el] * ray[i]);
+      }
+    }
+    const double rounding = std::numeric_limits<double>::epsilon();
+    if (!(static_cast<double>(activity[num_row]) <
+          -(rounding * activity_size[num_row] + cost_error)))
+      return false;
+    for (HighsInt i = 0; i != num_row; ++i) {
+      const double value = static_cast<double>(activity[i]);
+      if (!std::isfinite(value)) return false;
+      if ((lp.row_lower_[i] == 0 && value < -rounding * activity_size[i]) ||
+          (lp.row_upper_[i] == 0 && value > rounding * activity_size[i]))
+        largest_miss = std::max(largest_miss, std::fabs(value));
+    }
+    if (largest_miss == 0.0) return true;
+    scale = std::exp2(-std::ilogb(largest_miss));
+    if (!std::isfinite(scale)) return false;
+    // A larger bound could count as infinite
+    std::vector<double> lower(num_col);
+    for (HighsInt i = 0; i != num_col; ++i)
+      lower[i] = std::max(-ray[i] * scale, -1e15);
+    std::vector<double> row_lower(lp.row_lower_);
+    std::vector<double> row_upper(lp.row_upper_);
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      for (double* side : {&row_lower[i], &row_upper[i]})
+        if (std::fabs(*side) != kHighsInf)
+          *side = static_cast<double>(*side - activity[i]) * scale;
+    if (solver.changeColsBounds(0, num_col - 1, lower.data(),
+                                lp.col_upper_.data()) == HighsStatus::kError ||
+        solver.changeRowsBounds(0, num_row, row_lower.data(),
+                                row_upper.data()) == HighsStatus::kError)
+      return false;
+  }
+  return false;
+}
+
 double HighsLpRelaxation::objectiveTolerance(const double obj) const {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   return mipdata.objectiveFunction.isIntegral()
@@ -1946,9 +2128,10 @@ double HighsLpRelaxation::negligibleCharge(const double obj) const {
 }
 
 std::vector<double> HighsLpRelaxation::repairMultipliers(
-    Highs& solver, std::vector<double>& col_lower,
+    const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
-    std::vector<double>& multipliers, std::vector<double>& row_values) {
+    std::vector<double>& multipliers, std::vector<double>& row_values,
+    const std::vector<double>& cost_errors) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -2122,8 +2305,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   // its sign, together with the basic variables, in a model whose numbers are
   // those of the LP up to their rounding, and at no cost there. The reduced
   // cost is the slope of the objective. The errors of the coefficients of each
-  // column that moves count in it as much as those of the costs. Negative if a
-  // bound or a side is in the way
+  // column that moves count in it as much as those of the costs. Those that
+  // presolve has left in the costs can be larger than the costs show. Negative
+  // if a bound or a side is in the way
   auto freeSlope = [&](const HighsInt entry, const double reduced_cost,
                        const std::vector<double>& column,
                        const std::vector<double>& entered) {
@@ -2146,7 +2330,8 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         ++num_term[row];
       }
       slope_error += std::fabs(step) *
-                     HighsLpProofSum::reducedCostError(end - start, spread);
+                     (HighsLpProofSum::reducedCostError(end - start, spread) +
+                      (cost_errors.empty() ? 0.0 : cost_errors[var]));
       return true;
     };
     const double direction = reduced_cost > 0 ? -1.0 : 1.0;
@@ -2158,10 +2343,14 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       if (!move(entering[k], back * entered[k])) return -1.0;
     for (HighsInt row = 0; row != num_row; ++row) {
       const double step = static_cast<double>(activity[row]);
-      if (std::fabs(step) >
-              HighsLpProofSum::reducedCostError(num_term[row], size[row]) &&
-          std::fabs(step > 0 ? lp.row_upper_[row] : lp.row_lower_[row]) <
-              kHighsInf)
+      if (std::fabs(step) <=
+          HighsLpProofSum::reducedCostError(num_term[row], size[row]))
+        continue;
+      // A nonbasic row stays where it is. If it moves, then the step of a
+      // column was left out above, and a bound can stop that column
+      if (multipliers[row] != 0.0 && entry != lp.num_col_ + row) return -1.0;
+      if (std::fabs(step > 0 ? lp.row_upper_[row] : lp.row_lower_[row]) <
+          kHighsInf)
         return -1.0;
     }
     return slope_error;
@@ -2280,6 +2469,7 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         continue;
       if (std::fabs(d) <= negligible(var)) continue;
       if (static_cast<HighsInt>(entering.size()) == max_exchanges ||
+          mip.timer_.read() >= mip.options_mip_->time_limit ||
           (isCol(var)
                ? solver.getReducedColumn(var, column.data())
                : solver.getBasisInverseCol(var - lp.num_col_, column.data())) !=
@@ -2344,9 +2534,13 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
 HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
                                            const bool ray,
                                            std::vector<double>& row_values) {
-  std::vector<double> rest = repairMultipliers(
-      lpsolver, proof_col_lower, proof_col_upper,
-      std::numeric_limits<double>::max(), ray, multipliers, row_values);
+  std::vector<double> cost_errors(lpsolver.getNumCol());
+  for (size_t i = 0; i != cost_errors.size(); ++i)
+    cost_errors[i] = mipsolver.mipdata_->costRoundingError(i);
+  std::vector<double> rest =
+      repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
+                        std::numeric_limits<double>::max(), ray, multipliers,
+                        row_values, cost_errors);
   return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
 }
 
@@ -2354,6 +2548,7 @@ void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
                                     const std::vector<double>& row_values) {
   const HighsLp& lp = lpsolver.getLp();
   HighsSolution& solution = const_cast<HighsSolution&>(lpsolver.getSolution());
+  const double smallest = lpsolver.getOptions().small_matrix_value;
   for (HighsInt row = 0; row != lp.num_row_; ++row) {
     // a proof leaves out a dual on an infinite side, unless a value stands in
     double side = row_dual[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
@@ -2367,8 +2562,10 @@ void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,
     const HighsInt* inds;
     const double* vals;
     getRow(row, len, inds, vals);
+    // the LP solver has dropped the smaller ones
     for (HighsInt j = 0; j != len; ++j)
-      solution.col_dual[inds[j]] += change * vals[j];
+      if (std::fabs(vals[j]) > smallest)
+        solution.col_dual[inds[j]] += change * vals[j];
   }
 }
 
@@ -2630,14 +2827,13 @@ bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
   // istanbul-no-cutoff
   if (!root_handoff)
     ipm.setOptionValue("simplex_iteration_limit", simplex_iteration_count);
-  // The hand-off of the first root LP is the one IPM solve here that
-  // can be long, so it gets the time the MIP has left
-  if (root_handoff)
-    ipm.setOptionValue(
-        "time_limit",
-        std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
-                     mipsolver.timer_.read(),
-                 0.0));
+  // IPM, crossover and the simplex clean-up after it can each be long, so
+  // they get the time the MIP has left
+  ipm.setOptionValue(
+      "time_limit",
+      std::max(ipm.getRunTime() + mipsolver.options_mip_->time_limit -
+                   mipsolver.timer_.read(),
+               0.0));
   return use_hipo;
 }
 
@@ -2674,15 +2870,19 @@ void HighsLpRelaxation::optimizeIpm(Highs& ipm, const bool use_hipo,
   }
 }
 
+void HighsLpRelaxation::passTimeLeft() {
+  lpsolver.setOptionValue(
+      "time_limit",
+      std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -
+                   mipsolver.timer_.read(),
+               0.0));
+}
+
 HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
   assert(pendingSolve == PendingSolve::kNone);
   has_unproven_ray = false;
   const HighsInfo& info = lpsolver.getInfo();
-  const double this_time_limit =
-      std::max(lpsolver.getRunTime() + mipsolver.options_mip_->time_limit -
-                   mipsolver.timer_.read(),
-               0.0);
-  lpsolver.setOptionValue("time_limit", this_time_limit);
+  passTimeLeft();
   // lpsolver.setOptionValue("output_flag", true);
   const bool valid_basis = lpsolver.getBasis().valid;
 

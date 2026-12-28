@@ -235,6 +235,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okReserve(changedColIndices, model->num_col_)) return false;
     if (!okReserve(liftingOpportunities, model->num_row_)) return false;
     if (!okResize(singleEquationChecked, model->num_row_)) return false;
+    if (!okResize(colInCheckedEquation, model->num_col_)) return false;
     return true;
   };
 
@@ -247,9 +248,6 @@ bool HPresolve::okSetupPresolveDataStructures() {
   // call to shrinkProblem
   numDeletedCols = 0;
   numDeletedRows = 0;
-  // number of equations checked by the single-equation extension of dual
-  // fixing
-  numSingleEquationChecked = 0;
   // Need to reset current number of deleted rows and columns in logging
   analysis_.resetNumDeleted();
 
@@ -733,7 +731,7 @@ void HPresolve::markChangedRow(HighsInt row) {
     changedRowIndices.push_back(row);
     changedRowFlag[row] = true;
   }
-  resetSingleEquationChecked(row);
+  singleEquationChecked[row] = false;
 }
 
 void HPresolve::markChangedCol(HighsInt col) {
@@ -741,17 +739,10 @@ void HPresolve::markChangedCol(HighsInt col) {
     changedColIndices.push_back(col);
     changedColFlag[col] = true;
   }
+  if (!colInCheckedEquation[col]) return;
   for (const auto& nz : getColumnVector(col))
-    if (!resetSingleEquationChecked(nz.index())) break;
-}
-
-bool HPresolve::resetSingleEquationChecked(HighsInt row) {
-  // clears the flag of the row and returns whether any row is still flagged
-  if (singleEquationChecked[row]) {
-    singleEquationChecked[row] = false;
-    --numSingleEquationChecked;
-  }
-  return numSingleEquationChecked > 0;
+    singleEquationChecked[nz.index()] = false;
+  colInCheckedEquation[col] = false;
 }
 
 double HPresolve::getMaxAbsColVal(HighsInt col) const {
@@ -1625,6 +1616,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         if (have_col_names)
           model->col_names_[newColIndex[i]] = std::move(model->col_names_[i]);
         changedColFlag[newColIndex[i]] = changedColFlag[i];
+        colInCheckedEquation[newColIndex[i]] = colInCheckedEquation[i];
       }
     }
   }
@@ -1644,6 +1636,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   colsize.resize(model->num_col_);
   if (have_col_names) model->col_names_.resize(model->num_col_);
   changedColFlag.resize(model->num_col_);
+  colInCheckedEquation.resize(model->num_col_);
   numDeletedCols = 0;
   // Shrink the row data
   for (HighsInt i = 0; i != oldNumRow; ++i) {
@@ -2182,7 +2175,7 @@ void HPresolve::markRowDeleted(HighsInt row) {
   changedRowFlag[row] = true;
   rowDeleted[row] = true;
   ++numDeletedRows;
-  resetSingleEquationChecked(row);
+  singleEquationChecked[row] = false;
 }
 
 void HPresolve::markColDeleted(HighsInt col) {
@@ -3580,6 +3573,13 @@ HPresolve::Result HPresolve::singletonCol(HighsPostsolveStack& postsolve_stack,
     if (colDeleted[col]) return Result::kOk;
   };
 
+  // the reductions above can remove the other columns of the row. if its small
+  // coefficient then magnifies the rounding error of the side, only the rule
+  // for a row with one column has room for that
+  if (mipsolver != nullptr && rowsize[row] == 1 &&
+      sideError(row) > primal_feastol * std::abs(colCoef))
+    return singletonCol(postsolve_stack, col, timing);
+
   // update column implied bounds
   TermErrors errors;
   HPRESOLVE_TIMED_CHECKED_CALL_IF(
@@ -4519,11 +4519,33 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                               HighsCDouble& roundedRhs) {
             if (!canRoundSides(s)) return false;
             bool accept = false;
-            // round rhs (using feasibility tolerance)
             HighsCDouble scalar = static_cast<HighsCDouble>(s);
+            // round coefficients. one that is a little above an integer is
+            // rounded down, and what it loses counts over the bounds of its
+            // column
+            HighsCDouble lost = 0.0;
+            for (size_t i = 0; i < rowCoefs.size(); ++i) {
+              // coefficient sign has not been flipped for complemented
+              // variables; take absolute value of coefficient.
+              const HighsCDouble scaledCoef = std::abs(rowCoefs[i]) * scalar;
+              roundedRowCoefs[i] =
+                  static_cast<double>(ceil(scaledCoef - kHighsTiny));
+              const HighsCDouble excess = scaledCoef - roundedRowCoefs[i];
+              if (excess <= 0.0) continue;
+              const double range = model->col_upper_[rowIndex[i]] -
+                                   model->col_lower_[rowIndex[i]];
+              if (range != kHighsInf)
+                lost += excess * range;
+              else if (!HighsIntegers::isStorageError(
+                           static_cast<double>(excess),
+                           static_cast<double>(scaledCoef)))
+                return false;
+            }
+            // round rhs (using feasibility tolerance)
             roundedRhs =
-                ceil(rhs * scalar - std::max(roundingTolerance(row, s),
-                                             std::min(0.5, rowTermError * s)));
+                ceil(rhs * scalar - lost -
+                     std::max(roundingTolerance(row, s),
+                              std::min(0.5, rowTermError * s)));
             if (roundedRhs <= primal_feastol) return false;
             HighsCDouble rhsRatio = rhs / roundedRhs;
             // the most that a point of the rounded row can violate the original
@@ -4531,12 +4553,7 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             HighsCDouble maxViolation = 0.0;
 
             for (size_t i = 0; i < rowCoefs.size(); ++i) {
-              // coefficient sign has not been flipped for complemented
-              // variables; take absolute value of coefficient.
-              double absCoef = std::abs(rowCoefs[i]);
-              // round coefficient
-              roundedRowCoefs[i] =
-                  static_cast<double>(ceil(absCoef * scalar - kHighsTiny));
+              const double absCoef = std::abs(rowCoefs[i]);
               // compare "normalised" coefficients, i.e. coefficients divided by
               // corresponding rhs.
               double threshold =
@@ -5439,26 +5456,47 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   // the loader keeps the small matrix values of a MIP. remove those that are
   // negligible in their rows. a term within the rounding error of a side must
   // not decide at which bound a row forces a column, or whether the column is
-  // integral. also remove the smallest values if all that a row loses stays
-  // within the feasibility tolerance, because a solution can miss the row by
-  // that. a restart doesn't know what its rows have lost, so it keeps the rest.
+  // integral. also remove the others if the term is at most 1e-12 over the
+  // bounds of the column. a larger term must stay, even if it is within the
+  // feasibility tolerance: the row is relaxed by it, and another row or a cost
+  // can multiply that room, so that a solution within the tolerance is better
+  // than the optimum. a restart doesn't know what its rows have lost, so it
+  // keeps the rest.
+  //
+  // the term of a column without a bound has no limit, but a column at a usual
+  // value misses the row by far less than the tolerance. such a value is often
+  // left of a sum that cancels in the model. if it stayed, a row could fix or
+  // bound the column by it alone. so remove it as well, and solve the MIP again
+  // with it: see HighsMipSolver::droppedTermsCanCount.
+  //
   // the sides are relaxed for the terms, and that can make an equation a ranged
   // row. the LP or a cut would take the sides of an equation as they are and
   // divide the miss by another small coefficient
   if (mipsolver != nullptr) {
     std::vector<double> loss(model->num_row_, 0.0);
+    const bool first_presolve = !mipsolver->submip &&
+                                !mipsolver->keeps_small_terms_ &&
+                                !mipsolver->mipdata_->presolvedBefore();
+    HighsInt& num_unbounded = mipsolver->mipdata_->numDroppedUnboundedTerms;
+    HighsInt num_bounded = 0;
     for (HighsInt pos = 0; pos != static_cast<HighsInt>(Avalue.size()); ++pos) {
       const double size = std::abs(Avalue[pos]);
       if (size > options->small_matrix_value) continue;
       const HighsInt row = Arow[pos];
       const HighsInt col = Acol[pos];
+      if (first_presolve && (model->col_lower_[col] == -kHighsInf ||
+                             model->col_upper_[col] == kHighsInf)) {
+        unlink(pos);
+        reinsertEquation(row);
+        ++num_unbounded;
+        continue;
+      }
       const double miss =
           size * (model->col_upper_[col] - model->col_lower_[col]) +
           std::min(sideError(row), 0.1 * primal_feastol);
       if (!isCancelled(Avalue[pos], row, col, 0.0) &&
-          (size > kDefaultMipSmallMatrixValue ||
-           mipsolver->mipdata_->numRestarts != 0 ||
-           !isCancelled(Avalue[pos], col, 0.0, primal_feastol) ||
+          (mipsolver->mipdata_->presolvedBefore() ||
+           !isCancelled(Avalue[pos], col, 0.0, kDefaultMipSmallMatrixValue) ||
            loss[row] + miss > primal_feastol))
         continue;
       loss[row] += miss;
@@ -5469,13 +5507,25 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
         eqiters[row] = equations.end();
       }
       reinsertEquation(row);
+      ++num_bounded;
     }
+    if (!silentLog() && num_bounded + num_unbounded != 0)
+      highsLogUser(options->log_options, HighsLogType::kInfo,
+                   "Dropped %d matrix values of at most %g, %d of them of "
+                   "columns without a bound\n",
+                   int(num_bounded + num_unbounded),
+                   options->small_matrix_value, int(num_unbounded));
   }
 
   // initialize substitution opportunities
   analysis_.presolveTimerStart(kPresolveClockSetupSubstitutionOpportunities);
   setupSubstitutionOpportunities();
   analysis_.presolveTimerStop(kPresolveClockSetupSubstitutionOpportunities);
+
+  // another presolve would add rounding errors that the search of the model as
+  // a whole does not have
+  if (mipsolver != nullptr && mipsolver->mipdata_->isPresolvedPart())
+    return Result::kOk;
 
   if (options->presolve != kHighsOffString) {
     auto report = [&]() {
@@ -6187,7 +6237,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   // presolve data structures are not needed any more after that
   const bool allow_merge = mipsolver != nullptr &&
                            mipsolver->mipdata_->mergeColumns &&
-                           mipsolver->mipdata_->numRestarts == 0 &&
+                           !mipsolver->mipdata_->presolvedBefore() &&
                            allow_rule_[kPresolveRuleMergeColumns] &&
                            options->presolve != kHighsOffString &&
                            result == Result::kOk && hasPresolveDataStructures();
@@ -6231,8 +6281,9 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     // by the weight of the row. More room than about a unit in the last place
     // lets in points that don't fit in the original rows. The error of a column
     // bound is no error of the side. The bound has room for it if it is larger
-    // than the tolerance
+    // than the tolerance. The sides of a part have the room already
     for (HighsInt row = 0; row != model->num_row_; ++row) {
+      if (mipsolver->mipdata_->isPresolvedPart()) break;
       const double room = 2.5e-16 * rowMagnitude[row];
       if (room <= primal_feastol) continue;
       model->row_lower_[row] -= room;

@@ -15,6 +15,7 @@
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
+#include "mip/HighsIndependentParts.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HighsPostsolveStack.h"
@@ -492,16 +493,16 @@ void HighsCliqueTable::collectCliques(const std::vector<CliqueVar>& clique) {
 
 bool HighsCliqueTable::collectCliquesForSubsumption(
     const std::vector<CliqueVar>& clique) {
-  // With at least three members no size-two clique holds the set. One is a
-  // subset if its members in the set are its members not fixed to zero; with
-  // none fixed to zero that is both members. collectCliques meets it first
-  // at the member that comes first in the set, after the larger cliques of
-  // that member. So a member's size-two subsets that it meets first are the
+  // A size-two clique is a subset if its members in the set are its members
+  // not fixed to zero; with none fixed to zero that is both members, and it
+  // is the set itself if that has two. collectCliques meets it first at the
+  // member that comes first in the set, after the larger cliques of that
+  // member. So a member's size-two subsets that it meets first are the
   // cliques on its edges to later members, and edge lookups find them
   // without walking its cliques. Where they are two or more, their order is
   // that of the walk
   const HighsInt numVars = static_cast<HighsInt>(clique.size());
-  if (numVars < 3 || numSizeTwoZeroFixed != 0) return false;
+  if (numVars < 2 || numSizeTwoZeroFixed != 0) return false;
   if (subsetPos.size() < invertedHashList.size())
     subsetPos.resize(invertedHashList.size(), -1);
   HighsInt numSet = 0;
@@ -1640,12 +1641,10 @@ void HighsCliqueTable::extractCliquesFromCut(const HighsMipSolver& mipsolver,
 
     if (vals[i] > 0) {
       if (globaldom.col_lower_[inds[i]] == -kHighsInf) return;
-      minact +=
-          vals[i] * static_cast<HighsCDouble>(globaldom.col_lower_[inds[i]]);
+      minact += HighsCDouble::product(globaldom.col_lower_[inds[i]], vals[i]);
     } else {
       if (globaldom.col_upper_[inds[i]] == kHighsInf) return;
-      minact +=
-          vals[i] * static_cast<HighsCDouble>(globaldom.col_upper_[inds[i]]);
+      minact += HighsCDouble::product(globaldom.col_upper_[inds[i]], vals[i]);
     }
   }
 
@@ -3034,4 +3033,34 @@ void HighsCliqueTable::buildFrom(const HighsLp* origModel,
   newCliqueTable.colsubstituted = init.colsubstituted;
   newCliqueTable.substitutions = init.substitutions;
   *this = std::move(newCliqueTable);
+}
+
+void HighsCliqueTable::buildFrom(const HighsCliqueTable& init,
+                                 const HighsIndependentParts& parts,
+                                 const HighsInt part,
+                                 const HighsDomain& domain) {
+  std::vector<CliqueVar> clique;
+  // Each clique comes up at each of its literals, and is taken at the first
+  auto take = [&](const HighsInt cliqueid, const CliqueVar v) {
+    const Clique& from = init.cliques[cliqueid];
+    if (!(init.cliqueentries[from.start] == v)) return;
+    clique.clear();
+    for (HighsInt i = from.start; i != from.end; ++i) {
+      const CliqueVar entry = init.cliqueentries[i];
+      const HighsInt col = parts.colInPart(part, entry.col);
+      if (col != -1 && domain.isBinary(col) && !init.colDeleted[entry.col])
+        clique.emplace_back(col, entry.val);
+    }
+    const HighsInt size = static_cast<HighsInt>(clique.size());
+    doAddClique(clique.data(), size, from.equality && size == from.numActive(),
+                from.origin != kHighsIInf ? -1 : kHighsIInf);
+  };
+  for (HighsInt i = 0; i != parts.numCols(part); ++i)
+    for (HighsInt val = 0; val != 2; ++val) {
+      const CliqueVar v(parts.col(part, i), val);
+      init.invertedHashList[v.index()].for_each(
+          [&](HighsInt cliqueid, HighsInt) { take(cliqueid, v); });
+      init.invertedHashListSizeTwo[v.index()].for_each(
+          [&](HighsInt cliqueid, CliqueVar) { take(cliqueid, v); });
+    }
 }

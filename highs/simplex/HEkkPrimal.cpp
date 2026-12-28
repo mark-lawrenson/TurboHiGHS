@@ -140,6 +140,14 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
   // visited under other costs, in the other phase or by the dual simplex
   // before this solve, is no evidence of it
   HighsInt phase_of_visited_bases = kSolvePhaseUnknown;
+  // The solve can go round through both phases without end. It then starts a
+  // phase again from a basis that it has started this phase from before. If the
+  // factor has been updated, its errors can be the cause, so it is computed
+  // afresh. If the solve still goes round after that, the record goes on when
+  // the phase changes
+  HighsHashTable<uint64_t> phase_start_bases;
+  bool refactored = false;
+  bool restarted_phase = false;
   while (solve_phase) {
     HighsInt it0 = ekk_instance_.iteration_count_;
     // When starting a new phase the (updated) primal objective function
@@ -163,9 +171,20 @@ HighsStatus HEkkPrimal::solve(const bool pass_force_phase2) {
     }
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
     if (solve_phase != phase_of_visited_bases) {
-      ekk_instance_.visited_basis_.clear();
+      if (!phase_start_bases.insert(ekk_instance_.basis_.hash ^ solve_phase)) {
+        if (refactored || info.update_count == 0) {
+          restarted_phase = true;
+        } else {
+          refactored = true;
+          rebuild_reason = kRebuildReasonForceRefactor;
+          phase_start_bases.clear();
+        }
+      }
+      if (!restarted_phase) {
+        ekk_instance_.visited_basis_.clear();
+        ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
+      }
       ekk_instance_.visited_basis_.insert(ekk_instance_.basis_.hash);
-      ekk_instance_.previous_iteration_cycling_detected = -kHighsIInf;
       phase_of_visited_bases = solve_phase;
     }
     if (solve_phase == kSolvePhase1) {
@@ -403,6 +422,9 @@ void HEkkPrimal::initialiseSolve() {
   ekk_instance_.exit_algorithm_ = SimplexAlgorithm::kPrimal;
 
   rebuild_reason = kRebuildReasonNo;
+  num_flip_since_rebuild = 0;
+  rebuild_iteration_count = -1;
+  flipped_states.clear();
   if (!ekk_instance_.status_.has_dual_steepest_edge_weights) {
     // No dual weights to maintain, so ensure that the vectors are
     // assigned since they are used around factorization and when
@@ -455,9 +477,12 @@ void HEkkPrimal::solvePhase1() {
     // Rebuild
     //
     // solve_phase = kSolvePhaseError is set if the basis matrix is singular
+    // solve_phase = kSolvePhaseTabooBasis is set if flips alone lead back to
+    // an earlier state
     rebuild();
     if (solve_phase == kSolvePhaseError) return;
     if (solve_phase == kSolvePhaseUnknown) return;
+    if (solve_phase == kSolvePhaseTabooBasis) return;
     if (ekk_instance_.bailout()) return;
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
     //
@@ -557,9 +582,12 @@ void HEkkPrimal::solvePhase2() {
     // Rebuild
     //
     // solve_phase = kSolvePhaseError is set if the basis matrix is singular
+    // solve_phase = kSolvePhaseTabooBasis is set if flips alone lead back to
+    // an earlier state
     rebuild();
     if (solve_phase == kSolvePhaseError) return;
     if (solve_phase == kSolvePhaseUnknown) return;
+    if (solve_phase == kSolvePhaseTabooBasis) return;
     if (ekk_instance_.bailout()) return;
     assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
     //
@@ -667,6 +695,8 @@ void HEkkPrimal::cleanup() {
   if (!info.bounds_shifted && !info.bounds_perturbed) return;
   highsLogDev(ekk_instance_.options_->log_options, HighsLogType::kDetailed,
               "primal-cleanup-shift\n");
+  // The states that flips have led to had other bounds
+  flipped_states.clear();
   // Remove perturbation and don't permit further perturbation
   ekk_instance_.initialiseBound(SimplexAlgorithm::kPrimal, solve_phase, false);
   ekk_instance_.initialiseNonbasicValueAndMove();
@@ -730,8 +760,28 @@ void HEkkPrimal::rebuild() {
   }
 
   // Decide whether refactorization should be performed
-  const bool refactor_basis_matrix =
-      ekk_instance_.rebuildRefactor(rebuild_reason);
+  bool refactor_basis_matrix = ekk_instance_.rebuildRefactor(rebuild_reason);
+
+  // In exact arithmetic no sequence of flips leads back to an earlier state. So
+  // if one does, in one phase or by way of the other, rounding errors in the
+  // basic values exceed what the flips change. A flip is neither a basis change
+  // nor an iteration, so nothing else ends this. The errors can come from the
+  // updates of the factor. If there are none, no definitive statement about the
+  // LP can be made
+  bool flips_cycle = false;
+  if (ekk_instance_.iteration_count_ != rebuild_iteration_count) {
+    flipped_states.clear();
+  } else if (num_flip_since_rebuild > 0) {
+    const std::vector<int8_t>& move = ekk_instance_.basis_.nonbasicMove_;
+    uint64_t state = HighsHashHelpers::vector_hash(move.data(), move.size());
+    HighsHashHelpers::sparse_combine(state, num_tot, solve_phase);
+    if (!flipped_states.insert(state)) {
+      flips_cycle = info.update_count == 0;
+      refactor_basis_matrix = !flips_cycle;
+      flipped_states.clear();
+    }
+  }
+  rebuild_iteration_count = ekk_instance_.iteration_count_;
 
   // Take a local copy of the rebuild reason and then reset the global value
   const HighsInt local_rebuild_reason = rebuild_reason;
@@ -821,6 +871,7 @@ void HEkkPrimal::rebuild() {
   // Data are fresh from rebuild
   status.has_fresh_rebuild = true;
   assert(solve_phase == kSolvePhase1 || solve_phase == kSolvePhase2);
+  if (flips_cycle) solve_phase = kSolvePhaseTabooBasis;
 }
 
 void HEkkPrimal::iterate() {
@@ -1497,6 +1548,10 @@ void HEkkPrimal::update() {
     iterationAnalysis();
     localReportIter();
     num_flip_since_rebuild++;
+    // Without a basis change, more flips than variables are a sign of cycling,
+    // which rebuild() looks for
+    if (num_flip_since_rebuild > num_tot)
+      rebuild_reason = kRebuildReasonUpdateLimitReached;
     // Update the synthetic clock for UPDATE
     ekk_instance_.total_synthetic_tick_ += col_aq.synthetic_tick;
     return;
@@ -1561,6 +1616,7 @@ void HEkkPrimal::update() {
 
   // Update the iteration count
   ekk_instance_.iteration_count_++;
+  num_flip_since_rebuild = 0;
 
   // Reset the devex when there are too many errors
   if (edge_weight_mode == EdgeWeightMode::kDevex &&

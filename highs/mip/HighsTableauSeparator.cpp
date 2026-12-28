@@ -11,6 +11,7 @@
 #include "mip/HighsTableauSeparator.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsCutGeneration.h"
@@ -202,12 +203,71 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
   HighsInt numCuts = cutpool.getNumCuts();
   const double bestScoreFac[] = {0.0025, 0.01};
 
+  auto tooLong = [&](size_t numNonzeros) {
+    return 10 * numNonzeros > 10000 + static_cast<size_t>(mip.numCol());
+  };
+  std::vector<double> sums;
+  // Whether a row of the tableau is certain to be too long. Most are if the LP
+  // has long rows, and their first columns show it for a fraction of the work.
+  // It isn't worth trying if that takes more than a quarter of the columns at
+  // best, nor going on with more than half of them
+  const double mostNonzeros = 1000.0 + 0.1 * mip.numCol();
+  const double mostCols = 0.5 * numCol;
+  auto isSurelyTooLong = [&](const FractionalInteger& fracvar) {
+    if (mostNonzeros > 0.25 * numCol) return false;
+    double work = 0.0;
+    double maxTerm = 0.0;
+    for (const auto& rowWeight : fracvar.row_ep) {
+      work += lpRelaxation.getRowLen(rowWeight.first);
+      maxTerm =
+          std::max(maxTerm, std::abs(rowWeight.second) *
+                                lpRelaxation.getMaxAbsRowVal(rowWeight.first));
+    }
+    // getCurrentAggregation() keeps an entry above the drop tolerance. The sums
+    // here have larger rounding errors
+    const double terms = fracvar.row_ep.size() + 1.0;
+    const double least = 1.01 * mip.options_mip_->small_matrix_value +
+                         1.2e-16 * terms * terms * maxTerm;
+
+    // Take as many columns as are enough if the entries of the LP rows are
+    // spread evenly, and then as many as the entries so far ask for
+    double endCol = mostNonzeros / (1.0 - std::exp(-work / numCol));
+    size_t numNonzeros = 0;
+    for (HighsInt from = 0;;) {
+      endCol = 1.25 * endCol + 100.0;
+      if (!(endCol < mostCols)) return false;
+      const HighsInt to = static_cast<HighsInt>(endCol);
+      sums.assign(to - from, 0.0);
+      for (const auto& rowWeight : fracvar.row_ep) {
+        HighsInt len;
+        const HighsInt* inds;
+        const double* vals;
+        lpRelaxation.getRow(rowWeight.first, len, inds, vals);
+        HighsInt i = 0;
+        // the rows of the model are in the order of their columns
+        if (lpRelaxation.isModelRow(rowWeight.first)) {
+          i = std::lower_bound(inds, inds + len, from) - inds;
+          len = std::lower_bound(inds + i, inds + len, to) - inds;
+        }
+        for (; i < len; ++i)
+          if (inds[i] >= from && inds[i] < to)
+            sums[inds[i] - from] += rowWeight.second * vals[i];
+      }
+      for (const double sum : sums) numNonzeros += std::abs(sum) > least;
+      if (tooLong(numNonzeros)) return true;
+      from = to;
+      endCol = mostNonzeros * to / std::max<double>(numNonzeros, 1.0);
+    }
+  };
+
   for (const auto& fracvar : fractionalBasisvars) {
     if (cutpool.getNumCuts() - numCuts >= 1000) break;
 
     if (fracvar.score <
         bestScoreFac[cutpool.getNumCuts() - numCuts >= 50] * bestScore)
       break;
+
+    if (isSurelyTooLong(fracvar)) continue;
 
     assert(lpAggregator.isEmpty());
     for (const auto& rowWeight : fracvar.row_ep)
@@ -216,8 +276,7 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     double rhs;
     lpAggregator.getCurrentAggregation(baseRowInds, baseRowVals, rhs, false);
 
-    if (10 * (baseRowInds.size() - fracvar.row_ep.size()) >
-        10000 + static_cast<size_t>(mip.numCol())) {
+    if (tooLong(baseRowInds.size() - fracvar.row_ep.size())) {
       lpAggregator.clear();
       continue;
     }
