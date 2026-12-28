@@ -372,6 +372,10 @@ class HPresolve {
 
   StatusResult isImpliedInteger(HighsInt col) const;
 
+  // give the rows of a column that becomes an implied integer room for what its
+  // value can miss the integer by
+  void recordImpliedIntegerMiss(HighsInt col);
+
   StatusResult convertImpliedInteger(HighsInt col, HighsInt row = -1,
                                      bool skipInputChecks = false);
 

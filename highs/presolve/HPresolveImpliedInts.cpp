@@ -175,6 +175,51 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   return StatusResult(true);
 }
 
+void HPresolve::recordImpliedIntegerMiss(HighsInt col) {
+  // the value of the column will be taken as the integer that its row gives it
+  // within a tolerance. what it misses doesn't shrink with the value, so the
+  // rows of the column need room for that however small the value is. they have
+  // room for the error of storing their numbers already
+  double miss = 0.0;
+  bool onlyStored = true;
+  for (const HighsSliceNonzero& nz : getColumnVector(col)) {
+    const HighsInt row = nz.index();
+    if (rowsizeInteger[row] + rowsizeImplInt[row] < rowsize[row] - 1) continue;
+    const double val = nz.value();
+    if (!rowCoefficientsIntegral(row, 1.0 / val)) continue;
+    // what a number of the row misses the closest multiple of val by
+    auto missOf = [&](double number) {
+      const double multiple = std::round(number / val);
+      return std::abs(static_cast<double>(
+          (number - static_cast<HighsCDouble>(val) * multiple) / val));
+    };
+    double rowMiss = kHighsInf;
+    for (double side : {model->row_lower_[row], model->row_upper_[row]}) {
+      if (std::abs(side) == kHighsInf) continue;
+      double sideMiss = missOf(side);
+      if (sideMiss > primal_feastol) continue;
+      if (!HighsIntegers::isStorageError(sideMiss, side / val))
+        onlyStored = false;
+      if (!isShort(side)) sideMiss += kHighsMacheps * std::abs(side / val);
+      rowMiss = rowMiss == kHighsInf ? sideMiss : std::max(rowMiss, sideMiss);
+    }
+    if (rowMiss == kHighsInf) continue;
+    // as below, a small part of the error of the side covers it
+    rowMiss += 0.05 * kHighsTiny * rowMagnitude[row] / std::abs(val);
+    // the other coefficients can miss a multiple by the error of storing them
+    for (const HighsSliceNonzero& other : getRowVector(row))
+      if (other.index() != col)
+        rowMiss += missOf(other.value()) * largestValue(other.index());
+    miss = std::max(miss, rowMiss);
+  }
+  if (onlyStored) return;
+  // singletonRow takes a small part of the error of a row as room, since that
+  // is a multiple of the rounding error. the miss has to fit into that part
+  miss /= 0.05;
+  for (const HighsSliceNonzero& nz : getColumnVector(col))
+    increaseRowMagnitude(nz.index(), nz.value() * (miss / kHighsTiny));
+}
+
 HPresolve::StatusResult HPresolve::convertImpliedInteger(HighsInt col,
                                                          HighsInt row,
                                                          bool skipInputChecks) {
@@ -189,6 +234,8 @@ HPresolve::StatusResult HPresolve::convertImpliedInteger(HighsInt col,
     StatusResult impliedInteger = isImpliedInteger(col);
     if (!impliedInteger) return impliedInteger;
   }
+
+  recordImpliedIntegerMiss(col);
 
   // convert to implied integer
   model->integrality_[col] = HighsVarType::kImplicitInteger;
