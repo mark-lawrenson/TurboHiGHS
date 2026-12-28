@@ -243,7 +243,7 @@ impl<'a> SeparationRound<'a> {
         solver: &'a HighsMipSolver, md: &'a mut HighsMipSolverData, active: usize,
     ) -> impl Iterator<Item = (&'a mut HighsMipWorker, Self, NodeBatch<'a>, ParallelSearch<'a>)> {
         debug_assert!(md.parallel_lock_active());
-        let allowed = md.more_heuristics_allowed(solver.submip);
+        let allowed = md.heuristics_within_effort(solver.submip);
         let state = &md.heuristics;
         let basis = &md.firstrootbasis;
         let stop = &md.worker_lp_iterations_stop;

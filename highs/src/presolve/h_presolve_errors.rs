@@ -18,7 +18,7 @@ pub(super) const K_COEFFICIENT_ERROR: f64 = 1e-14;
 /// bound, see `pass_on_bound_error`. it is that of a hundred values
 const K_MAX_RELATIVE_BOUND_ERROR: f64 = 100.0 * K_COEFFICIENT_ERROR;
 /// the size of a rounding, for each `K_COEFFICIENT_ERROR` in an error bound
-pub(super) const K_ROUNDING_SHARE: f64 = 2.220446049250313e-16 / 1e-14;
+pub(crate) const K_ROUNDING_SHARE: f64 = 2.220446049250313e-16 / 1e-14;
 /// 2^53
 const K_LARGEST_INTEGER: f64 = 9007199254740992.0;
 

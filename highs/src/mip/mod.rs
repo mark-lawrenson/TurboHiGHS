@@ -12,6 +12,7 @@ pub mod highs_debug_sol;
 pub mod highs_domain;
 pub mod highs_domain_change;
 pub mod highs_dynamic_row_matrix;
+pub mod highs_early_search;
 pub mod highs_feasibility_jump;
 pub mod highs_g_fk_solve;
 pub mod highs_implications;

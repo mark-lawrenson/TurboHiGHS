@@ -7,7 +7,9 @@ use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::h_struct::HighsSolution;
+use crate::mip::highs_early_search::HighsEarlySolution;
 use crate::mip::highs_independent_parts::HighsIndependentParts;
+use crate::mip::highs_search_control::HighsSearchPolicy;
 use crate::mip::highs_clique_table::{CliqueUpdates, HighsCliqueTable};
 use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_mip_solver_data::{HeuristicBudget, HighsMipSolverData};
@@ -192,10 +194,13 @@ impl OriginalSolution {
 
 /// `HighsMipSolver::Whole`: where the model as a whole is, for the solve of one
 /// of its independent parts.
-/// PORT-LATER: the MIP solver keeps it (`whole_`, with the data of the whole) and
-/// passes it to the clique table and the implications of the part
+///
+/// C++ keeps a pointer to it (`whole_`). Here the solve of a part borrows it while
+/// its data are set up, which is all that reads the data of the whole, and keeps
+/// `part_least_gain_`.
 #[derive(Clone, Copy)]
 pub struct Whole<'a> {
+    pub mipdata: &'a HighsMipSolverData,
     pub parts: &'a HighsIndependentParts<'a>,
     pub part: HighsInt,
     /// The rows of the part there
@@ -226,6 +231,14 @@ pub struct HighsMipSolver {
     pub node_count_: i64,
     pub total_lp_iterations_: i64,
     pub primal_dual_integral_: f64,
+    pub discarded_nodes_: i64,
+    pub discarded_lp_iterations_: i64,
+    pub discarded_heuristic_lp_iterations_: i64,
+    pub discarded_sepa_lp_iterations_: i64,
+    /// The best lower bound proven for the whole problem, with the offset of the
+    /// model it was proven on. The lower bound of the data is that of the current
+    /// model, and a restart shifts it while presolve changes the model
+    pub global_lower_bound_: Cell<f64>,
 
     /// `FILE* improving_solution_file_`
     pub improving_solution_file_: Option<std::fs::File>,
@@ -234,10 +247,35 @@ pub struct HighsMipSolver {
     pub submip: bool,
     pub submip_level: HighsInt,
     pub max_submip_level: HighsInt,
-    /// Whether presolve keeps the matrix values that it would drop although their
-    /// columns lack a bound
-    // PORT-LATER: HighsSolve sets it for the solve that follows such a presolve
+    /// Changes decisions of the search
+    pub search_policy: Option<Arc<dyn HighsSearchPolicy>>,
+    /// `whole_ != nullptr`: what `leastGain` is for one of the independent parts
+    /// of a model, see `solve_parts`
+    pub(super) part_least_gain_: Option<f64>,
+
+    /// Once a solve has taken this many LP iterations, it stops before the next
+    /// round of its tree search, and `run` or `resume` returns without a result.
+    /// `resume` goes on from there as if nothing had been in between
+    pub pause_at_: i64,
+    pub paused_: bool,
+
+    /// Objective of the last improving solution that was reported
+    pub(super) reported_objective_: Cell<f64>,
+    /// Whether the MIP is solved again without presolve
+    pub solves_again_: bool,
+    /// Whether presolve keeps the small matrix values that the first solve drops
     pub keeps_small_terms_: bool,
+    /// The number of nodes at which a repeated solve ends without a result. The
+    /// small matrix values can make the search endless
+    pub node_budget_: i64,
+    /// The best solution of the search beside presolve. The MIP search never sees
+    /// it
+    // PORT-LATER: early search. Nothing sets it, so it never exists
+    pub early_solution_: HighsEarlySolution,
+    /// The solution that a repeated solve has from the one before
+    pub start_solution_: HighsEarlySolution,
+    /// Whether this solve claims that the MIP has no solution, although it has that
+    pub denies_start_solution_: bool,
     pub(super) pscostinit: Option<HighsPseudocostInitialization>,
 
     /// Standalone presolve or a completed solve. Search owns its data locally.
@@ -276,12 +314,27 @@ impl HighsMipSolver {
             node_count_: 0,
             total_lp_iterations_: 0,
             primal_dual_integral_: 0.0,
+            discarded_nodes_: 0,
+            discarded_lp_iterations_: 0,
+            discarded_heuristic_lp_iterations_: 0,
+            discarded_sepa_lp_iterations_: 0,
+            global_lower_bound_: Cell::new(-kHighsInf),
             improving_solution_file_: None,
             saved_objective_and_solution_: RwLock::default(),
             submip,
             submip_level,
             max_submip_level: 0,
+            search_policy: None,
+            part_least_gain_: None,
+            pause_at_: i64::MAX,
+            paused_: false,
+            reported_objective_: Cell::new(kHighsInf),
+            solves_again_: false,
             keeps_small_terms_: false,
+            node_budget_: i64::MAX,
+            early_solution_: HighsEarlySolution::default(),
+            start_solution_: HighsEarlySolution::default(),
+            denies_start_solution_: false,
             pscostinit: None,
             mipdata: None,
             termination_status_: OnceLock::new(),
@@ -328,6 +381,26 @@ impl HighsMipSolver {
         }
         s
     }
+    /// `isTimeToPause`: whether the tree search stops before its next round, see
+    /// `pause_at_`
+    pub(super) fn is_time_to_pause(&self, mipdata: &HighsMipSolverData) -> bool {
+        mipdata.progress.total_lp_iterations >= self.pause_at_
+    }
+
+    /// Whether there is a solution, and it does not violate the model
+    pub fn have_feasible_solution(&self) -> bool {
+        self.original_solution.read().unwrap().feasible(self.options.mip_feasibility_tolerance)
+    }
+
+    /// Whether tasks of the deterministic search can wait for each other, because
+    /// each of them gets a thread of its own: no other task may be open in the
+    /// scheduler, which holds when its first thread is here with no open task
+    // PORT-LATER: trials ahead | lanes. Both need this, and nothing else does. The
+    // scheduler here has no count of the open tasks, so it is never sure
+    pub(super) fn own_threads(&self) -> bool {
+        false
+    }
+
     pub(super) fn solution_objective(&self) -> f64 {
         self.original_solution.read().unwrap().objective
     }
@@ -1579,15 +1652,13 @@ impl PresolveMip<'_> {
     /// Whether this model is a part of one, and was presolved with the rest of it
     /// but not since
     pub fn is_presolved_part(&self) -> bool {
-        // PORT-LATER: mipsolver.whole_ != nullptr && numRestarts == 0 (MIP solver)
-        false
+        self.solver.part_least_gain_.is_some() && self.mipdata().num_restarts == 0
     }
 
     /// Whether presolve has worked on the model before. Its numbers have the
     /// rounding errors above then, and its rows may have lost small terms
     pub fn presolved_before(&self) -> bool {
-        // PORT-LATER: or mipsolver.whole_ != nullptr (MIP solver)
-        self.mipdata().num_restarts != 0
+        self.mipdata().num_restarts != 0 || self.solver.part_least_gain_.is_some()
     }
 
     pub fn model_and_data_mut(&mut self) -> (&mut HighsLp, &mut HighsMipSolverData) {
