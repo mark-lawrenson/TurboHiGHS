@@ -148,6 +148,13 @@ pub struct HighsMipSolverData {
     pub analytic_center_computed: bool,
     pub analytic_center_status: HighsModelStatus,
     pub detect_symmetries: bool,
+    /// set when presolve found that the aggregator loses the symmetry of the
+    /// model, and keeps the aggregator off, also after restarts
+    pub aggregator_loses_symmetry: bool,
+    /// whether presolve may merge interchangeable columns: not in a sub-MIP, and
+    /// not in `Highs::presolve`, since dual values and a basis can't be
+    /// postsolved
+    pub merge_columns: bool,
     pub num_restarts: HighsInt,
     pub num_restarts_root: HighsInt,
     pub num_clique_entries_after_presolve: HighsInt,
@@ -157,6 +164,35 @@ pub struct HighsMipSolverData {
     pub ar_index_: Vec<HighsInt>,
     pub ar_value_: Vec<f64>,
     pub max_abs_row_coef: Vec<f64>,
+    /// The largest side that each row of the model has had in presolve, or before
+    /// it if the row has a range that is not integral. Sides can almost cancel,
+    /// and then only this tells how large their rounding error is
+    pub row_magnitude: Vec<f64>,
+    /// The same without the errors of the coefficients that presolve has changed,
+    /// and the largest of these errors in each row, relative to the coefficient.
+    /// Domain propagation multiplies it by the terms at the bounds that it uses,
+    /// since a column at zero has no error
+    pub row_side_magnitude: Vec<f64>,
+    pub row_coef_error: Vec<f64>,
+    /// How far presolve has scaled each row of the model down, see `HPresolve`
+    pub row_shrinkage: Vec<f64>,
+    /// Bound on the rounding error of each cost of the model, see `HPresolve`
+    pub cost_error: Vec<f64>,
+    /// For a presolve after a restart: `row_magnitude` without what it has for the
+    /// errors of the column bounds, and those errors
+    pub presolve_magnitude: Vec<f64>,
+    pub col_lower_error: Vec<f64>,
+    pub col_upper_error: Vec<f64>,
+    pub col_lower_value_error: Vec<f64>,
+    pub col_upper_value_error: Vec<f64>,
+    /// Matrix values of at most `small_matrix_value` that the first presolve
+    /// dropped although their columns lack a bound
+    pub num_dropped_unbounded_terms: HighsInt,
+    /// Whether the model has a bound that counts as infinite in the reduced
+    /// model. Then a ray of the reduced model does not show that the model is
+    /// unbounded
+    // PORT-LATER: HighsMipSolver::statusWithRay reads it (MIP solver)
+    pub dropped_bound: bool,
     pub rowintegral: Vec<u8>,
     pub uplocks: Vec<HighsInt>,
     pub downlocks: Vec<HighsInt>,
@@ -498,6 +534,8 @@ impl HighsMipSolverData {
             analytic_center_computed: false,
             analytic_center_status: HighsModelStatus::kNotset,
             detect_symmetries: false,
+            aggregator_loses_symmetry: false,
+            merge_columns: false,
             num_restarts: 0,
             num_restarts_root: 0,
             num_clique_entries_after_presolve: 0,
@@ -506,6 +544,18 @@ impl HighsMipSolverData {
             ar_index_: Vec::new(),
             ar_value_: Vec::new(),
             max_abs_row_coef: Vec::new(),
+            row_magnitude: Vec::new(),
+            row_side_magnitude: Vec::new(),
+            row_coef_error: Vec::new(),
+            row_shrinkage: Vec::new(),
+            cost_error: Vec::new(),
+            presolve_magnitude: Vec::new(),
+            col_lower_error: Vec::new(),
+            col_upper_error: Vec::new(),
+            col_lower_value_error: Vec::new(),
+            col_upper_value_error: Vec::new(),
+            num_dropped_unbounded_terms: 0,
+            dropped_bound: false,
             rowintegral: Vec::new(),
             uplocks: Vec::new(),
             downlocks: Vec::new(),
@@ -860,7 +910,8 @@ impl HighsMipSolverData {
         }
         let mut detection = HighsSymmetryDetection::default();
         detection.load_model_as_graph(ms.model(), ms.options().small_matrix_value);
-        self.detect_symmetries = detection.initialize_detection();
+        // PORT-LATER: C++ passes the timer and the time limit here
+        self.detect_symmetries = detection.initialize_detection(None, f64::INFINITY);
         if !self.detect_symmetries {
             return None;
         }
@@ -1219,6 +1270,12 @@ impl HighsMipSolverData {
             );
         }
     }
+    /// presolve sets these. without it, only the sides themselves are known
+    fn resize_row_errors(&mut self, num_row: usize) {
+        self.row_magnitude.resize(num_row, 0.0);
+        self.row_side_magnitude.resize(num_row, 0.0);
+        self.row_coef_error.resize(num_row, 0.0);
+    }
     pub(super) fn setup_propagation_rows(&mut self, model: &HighsLp) {
         highs_sparse_transpose(
             model.num_row_,
@@ -1233,6 +1290,7 @@ impl HighsMipSolverData {
 
         // compute the maximal absolute coefficients to filter propagation
         let nrow = model.num_row_;
+        self.resize_row_errors(nrow as usize);
         self.max_abs_row_coef.resize(nrow as usize, 0.0);
         for i in 0..nrow as usize {
             let mut maxabsval = 0.0f64;
@@ -1599,6 +1657,7 @@ impl HighsMipSolverData {
         self.rowintegral.resize(ms.num_row() as usize, 0);
 
         // compute the maximal absolute coefficients to filter propagation
+        self.resize_row_errors(ms.num_row() as usize);
         self.max_abs_row_coef.resize(ms.num_row() as usize, 0.0);
         for i in 0..ms.num_row() as usize {
             let mut maxabsval = 0.0f64;

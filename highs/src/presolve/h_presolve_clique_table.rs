@@ -133,6 +133,7 @@ impl HPresolveCliqueTable {
                     continue;
                 }
                 q.num_zero_fixed += 1;
+                // PORT-LATER: table->markChangedClique(cliqueId) (clique table)
                 if q.num_active() <= 1 {
                     if q.equality {
                         if q.num_active() == 0 {
@@ -180,6 +181,7 @@ impl HPresolveCliqueTable {
                 continue;
             }
             q.num_zero_fixed += 1;
+            // PORT-LATER: table->markChangedClique(cliqueId) (clique table)
             q.origin = -1;
             q.equality = false;
             if q.num_active() <= 1 {

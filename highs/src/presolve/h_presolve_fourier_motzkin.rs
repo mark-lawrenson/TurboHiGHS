@@ -1,5 +1,6 @@
 //! Port of `highs/presolve/HPresolveFourierMotzkin.cpp`.
-use super::h_presolve::{HPresolve, Result};
+use super::h_presolve::{checked, HPresolve, Result};
+use super::h_presolve_errors::{error_of_sum, is_exact_short, is_short, std_max, std_min, K_COEFFICIENT_ERROR};
 use super::highs_postsolve_stack::{
     FmeAncestryEntry, FmeBlockStep, FmeNewRow, FmeRowData, FmeRowHeader, FmeStepHeader, HighsPostsolveStack, Nonzero,
 };
@@ -158,6 +159,25 @@ impl Pattern {
     }
 }
 
+/// `newRowEntry`
+struct Entry {
+    col: HighsInt,
+    val: HighsCDouble,
+    error: f64,
+}
+
+/// `newRow`
+struct NewRow {
+    entries: Vec<Entry>,
+    upper: f64,
+    /// the largest side that went into upper
+    magnitude: f64,
+    /// whether upper can have a rounding error
+    rounded: bool,
+    /// the plus and the minus row with their scales
+    parents: [(HighsInt, f64); 2],
+}
+
 #[derive(Default)]
 struct Block {
     steps: Vec<FmeBlockStep>,
@@ -244,6 +264,11 @@ impl HPresolve<'_> {
         lp.num_col_ += 1;
         lp.a_matrix_.num_col_ += 1;
         lp.col_cost_.push(1.);
+        self.cost_error.push(K_COEFFICIENT_ERROR);
+        self.col_lower_error.push(0.);
+        self.col_upper_error.push(0.);
+        self.col_lower_value_error.push(0.);
+        self.col_upper_value_error.push(0.);
         lp.col_lower_.push(-kHighsInf);
         lp.col_upper_.push(kHighsInf);
         lp.integrality_.push(HighsVarType::kContinuous);
@@ -260,6 +285,7 @@ impl HPresolve<'_> {
         self.col_upper_source.push(-1);
         self.impl_row_dual_source_by_col.push(Default::default());
         self.changed_col_flag.push(true);
+        self.col_in_checked_equation.push(false);
         self.num_probes.push(0);
         let num_col = lp.num_col_;
         self.implied_dual_row_bounds.set_num_sums(num_col);
@@ -267,17 +293,21 @@ impl HPresolve<'_> {
         let offset = lp.offset_;
         let mut indices = Vec::new();
         let mut values = Vec::new();
+        let mut errors = Vec::new();
         for c in 0..z as usize {
             if !self.col_deleted[c] && lp.col_cost_[c] != 0. {
                 indices.push(c as HighsInt);
                 values.push(lp.col_cost_[c]);
+                errors.push(self.cost_error[c]);
             }
             lp.col_cost_[c] = 0.;
+            self.cost_error[c] = 0.;
         }
         indices.push(z);
         values.push(-1.);
+        errors.push(K_COEFFICIENT_ERROR);
         lp.offset_ = 0.;
-        self.add_row_to_matrix(stack, -kHighsInf, -offset, &indices, &values);
+        self.add_row_to_matrix(stack, -kHighsInf, -offset, &indices, &values, Some(&errors));
         let costs = indices
             .into_iter()
             .zip(values)
@@ -287,10 +317,13 @@ impl HPresolve<'_> {
         self.input.model_mut().fme_obj_col_ = z;
         self.shrink_problem(stack);
     }
-    fn fm_row_data(&mut self, row: HighsInt, c: usize, mult: f64) -> (f64, f64, f64) {
+    /// `getRowData`: the size of the coefficient, its relative error, the
+    /// direction and the bound
+    fn fm_row_data(&mut self, row: HighsInt, c: usize, mult: f64) -> (f64, f64, f64, f64) {
         if row < 0 {
             return (
                 1.,
+                0.,
                 1.,
                 if mult > 0. {
                     self.model().col_upper_[c]
@@ -303,10 +336,85 @@ impl HPresolve<'_> {
         let p = self.find_nonzero(r, c as HighsInt).unwrap();
         let a = self.a_value[p];
         if mult * a > 0. {
-            (a.abs(), 1., self.model().row_upper_[r])
+            (a.abs(), self.relative_error(Some(p)), 1., self.model().row_upper_[r])
         } else {
-            (a.abs(), -1., -self.model().row_lower_[r])
+            (a.abs(), self.relative_error(Some(p)), -1., -self.model().row_lower_[r])
         }
+    }
+
+    /// `collectRowEntries`
+    fn fm_collect_row_entries(
+        &self,
+        row: HighsInt,
+        col: HighsInt,
+        scale: f64,
+        scale_error: f64,
+        entries: &mut Vec<Entry>,
+        mark: &mut [usize],
+    ) {
+        if row < 0 {
+            return;
+        }
+        // In the order of the tree, as in C++: it decides the order of the new
+        // row's entries
+        let mut it = self.get_row_vector(row as usize);
+        while it.next().is_some() {
+            let p = it.position() as usize;
+            let j = self.a_col[p];
+            if j == col {
+                continue;
+            }
+            let coef = self.a_value[p];
+            let val = scale * coef;
+            let exact = is_short(scale) && is_short(val) && is_exact_short(coef, self.a_error[p]);
+            let error = scale.abs() * (self.a_error[p] + if exact { 0.0 } else { coef.abs() * scale_error });
+            let mark = &mut mark[j as usize];
+            if *mark == usize::MAX {
+                *mark = entries.len();
+                entries.push(Entry { col: j, val: val.into(), error });
+            } else {
+                let entry = &mut entries[*mark];
+                entry.error = error_of_sum(entry.val.to_f64(), entry.error, val, error);
+                entry.val += val;
+            }
+        }
+    }
+
+    /// `checkNewRow`: whether the row is redundant
+    fn fm_new_row_is_redundant(&self, new_row: &NewRow) -> std::result::Result<bool, Result> {
+        let lp = self.model();
+        let mut implied = [HighsCDouble::from(0.); 2];
+        let mut finite = [true; 2];
+        for e in &new_row.entries {
+            let c = e.col as usize;
+            let mut bounds = [lp.col_lower_[c], lp.col_upper_[c]];
+            if !(e.val > 0.) {
+                bounds.swap(0, 1);
+            }
+            for i in 0..2 {
+                finite[i] = finite[i] && bounds[i].abs() != kHighsInf;
+                if finite[i] {
+                    implied[i] += e.val * bounds[i];
+                }
+            }
+            if !finite[0] && !finite[1] {
+                return Ok(false);
+            }
+        }
+        let lower = if finite[0] { implied[0].to_f64() } else { -kHighsInf };
+        let upper = if finite[1] { implied[1].to_f64() } else { kHighsInf };
+        // check for infeasibility
+        if lower > new_row.upper + std_max(self.primal_feastol, kHighsTiny * new_row.magnitude) {
+            return Err(Result::kPrimalInfeasible);
+        }
+        // check for redundancy
+        let mut tolerance = self.primal_feastol;
+        for (parent, scale) in new_row.parents {
+            if parent >= 0 && self.row_shrinkage[parent as usize] != 1.0 {
+                tolerance = std_min(tolerance, self.redundancy_tolerance(parent as usize) * scale.abs());
+            }
+        }
+        Ok(upper <= new_row.upper + tolerance)
     }
 
     pub(super) fn fourier_motzkin(&mut self, stack: &mut HighsPostsolveStack) -> Result {
@@ -322,7 +430,6 @@ impl HPresolve<'_> {
         let mut block = Block::default();
         let mut eliminated = 0;
         let mut mark = vec![usize::MAX; self.colsize.len()];
-        let mut entries: Vec<(HighsInt, HighsCDouble)> = Vec::new();
         while let Some(&(c, _)) = heap.entries.first() {
             heap.remove(c);
             if self.model().fme_obj_col_ == -1 && self.model().col_cost_[c] != 0. {
@@ -336,78 +443,84 @@ impl HPresolve<'_> {
             let col = c as HighsInt;
             let score = pattern.score(self, c, &obj);
             debug_assert!(score > (0, 0));
-            let mut indices = Vec::new();
-            let mut values = Vec::new();
-            let mut upper = Vec::new();
-            let mut origins = Vec::new();
+            // perform elimination: generate new rows
+            let mut candidate_rows = Vec::new();
             for &p in &pattern.rows[0] {
-                let (a, dp, bp) = self.fm_row_data(p, c, 1.);
+                let (a, a_error, dp, bp) = self.fm_row_data(p, c, 1.);
                 for &m in &pattern.rows[1] {
-                    let (b, dm, bm) = self.fm_row_data(m, c, -1.);
+                    let (b, b_error, dm, bm) = self.fm_row_data(m, c, -1.);
+                    // scale factor to preserve violation tolerances (see section 4.3):
                     let s = a * b / (a + b);
                     let sp = s / a;
                     let sm = s / b;
-                    entries.clear();
-                    for (row, scale) in [(p, dp * sp), (m, dm * sm)] {
-                        if row < 0 {
-                            continue;
-                        }
-                        for nz in self.get_row_vector(row as usize) {
-                            if nz.index() == col {
-                                continue;
-                            }
-                            let j = nz.index() as usize;
-                            let v = scale * nz.value();
-                            if mark[j] == usize::MAX {
-                                mark[j] = entries.len();
-                                entries.push((nz.index(), v.into()));
-                            } else {
-                                entries[mark[j]].1 += v;
-                            }
-                        }
+                    // collect row entries
+                    let scale_error = a_error + b_error;
+                    let mut entries = Vec::new();
+                    self.fm_collect_row_entries(p, col, dp * sp, scale_error, &mut entries, &mut mark);
+                    self.fm_collect_row_entries(m, col, dm * sm, scale_error, &mut entries, &mut mark);
+                    // reset marker before removing near-zeros
+                    for e in &entries {
+                        mark[e.col as usize] = usize::MAX;
                     }
-                    for &(j, _) in &entries {
-                        mark[j as usize] = usize::MAX;
+                    // remove zero entries
+                    entries.retain(|e| !self.is_cancelled_in_row(e.val.to_f64(), None, e.col as usize, e.error));
+                    let upper = (HighsCDouble::from(sp) * bp + HighsCDouble::from(sm) * bm).to_f64();
+                    // the sides can cancel, and then only their size still tells
+                    // how large the rounding error of the difference is
+                    let mut magnitude = std_max((sp * bp).abs(), (sm * bm).abs());
+                    if p >= 0 {
+                        magnitude = std_max(magnitude, sp * self.row_magnitude[p as usize]);
                     }
-                    entries.retain(|&(_, v)| v.abs() > options.small_matrix_value);
-                    let rhs = (HighsCDouble::from(sp) * bp + HighsCDouble::from(sm) * bm).to_f64();
-                    let lp = self.model();
-                    let (mut lo, mut hi) = (Some(HighsCDouble::from(0.)), Some(HighsCDouble::from(0.)));
-                    for &(j, v) in &entries {
-                        let j = j as usize;
-                        let (mut l, mut u) = (lp.col_lower_[j], lp.col_upper_[j]);
-                        if v < 0. {
-                            std::mem::swap(&mut l, &mut u);
-                        }
-                        if !l.is_finite() {
-                            lo = None;
-                        } else if let Some(x) = &mut lo {
-                            *x += v * l;
-                        }
-                        if !u.is_finite() {
-                            hi = None;
-                        } else if let Some(x) = &mut hi {
-                            *x += v * u;
-                        }
-                        if lo.is_none() && hi.is_none() {
-                            break;
-                        }
+                    if m >= 0 {
+                        magnitude = std_max(magnitude, sm * self.row_magnitude[m as usize]);
                     }
-                    if lo.is_some_and(|x| x.to_f64() > rhs + self.primal_feastol) {
-                        return Result::kPrimalInfeasible;
+                    // a bound of the column counts as a row, with its own error
+                    if p == UPPER {
+                        magnitude = std_max(magnitude, sp * self.col_upper_error[c] / kHighsTiny);
                     }
-                    if hi.is_some_and(|x| x.to_f64() <= rhs + self.primal_feastol) {
-                        continue;
+                    if m == LOWER {
+                        magnitude = std_max(magnitude, sm * self.col_lower_error[c] / kHighsTiny);
                     }
-                    let originals = block.merge([p, m], col);
-                    if originals.len() > eliminated + 2 {
-                        continue;
-                    }
-                    indices.push(entries.iter().map(|x| x.0).collect());
-                    values.push(entries.iter().map(|x| x.1.to_f64()).collect());
-                    upper.push(rhs);
-                    origins.push(([(p, dp * sp), (m, dm * sm)], originals));
+                    let rounded = !is_short(sp)
+                        || !is_short(sm)
+                        || !is_short(bp)
+                        || !is_short(bm)
+                        || !is_short(upper)
+                        || (p >= 0 && self.row_rounded[p as usize])
+                        || (m >= 0 && self.row_rounded[m as usize])
+                        || (p == UPPER && self.col_upper_error[c] != 0.0)
+                        || (m == LOWER && self.col_lower_error[c] != 0.0);
+                    candidate_rows.push(NewRow {
+                        entries,
+                        upper,
+                        magnitude,
+                        rounded,
+                        parents: [(p, dp * sp), (m, dm * sm)],
+                    });
                 }
+            }
+            // add new rows, filtering out redundant ones
+            let mut indices = Vec::new();
+            let mut values = Vec::new();
+            let mut errors = Vec::new();
+            let mut upper = Vec::new();
+            let mut origins = Vec::new();
+            for new_row in candidate_rows {
+                match self.fm_new_row_is_redundant(&new_row) {
+                    Err(result) => return result,
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                }
+                // Cernikov redundancy check
+                let originals = block.merge(new_row.parents.map(|parent| parent.0), col);
+                if originals.len() > eliminated + 2 {
+                    continue;
+                }
+                indices.push(new_row.entries.iter().map(|e| e.col).collect::<Vec<_>>());
+                values.push(new_row.entries.iter().map(|e| e.val.to_f64()).collect::<Vec<_>>());
+                errors.push(new_row.entries.iter().map(|e| e.error).collect::<Vec<_>>());
+                upper.push(new_row.upper);
+                origins.push((new_row.parents, new_row.magnitude, new_row.rounded, originals));
             }
             let lp = self.model();
             let parents = pattern.rows.each_ref().map(|rows| {
@@ -439,12 +552,18 @@ impl HPresolve<'_> {
                 num_minus: parents[1].len() as HighsInt,
             };
             let first = lp.num_row_;
-            if !self.add_rows_to_matrix(stack, &vec![-kHighsInf; upper.len()], &upper, &indices, &values) {
+            if !self.add_rows_to_matrix(stack, &vec![-kHighsInf; upper.len()], &upper, &indices, &values, &errors) {
                 break;
             }
             let mut new_rows = Vec::new();
-            for (k, (origin, originals)) in origins.into_iter().enumerate() {
+            for (k, (origin, magnitude, rounded, originals)) in origins.into_iter().enumerate() {
                 let row = first + k as HighsInt;
+                self.increase_row_magnitude(row as usize, magnitude, rounded);
+                for (parent, scale) in origin {
+                    if parent >= 0 {
+                        self.inherit_shrinkage(row as usize, parent as usize, scale);
+                    }
+                }
                 let mut idx = [-1; 2];
                 for (side, (parent, scale)) in origin.into_iter().enumerate() {
                     if parent < 0 {

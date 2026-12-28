@@ -132,6 +132,9 @@ impl HPresolve<'_> {
                         domain.change_bound_col(state.with_cliques(table), kUpper, col, 0., Reason::branching());
                         continue;
                     }
+                    // the cliques and bounds found here can outlive the rows
+                    // PORT-LATER: domain.setPropagateLooseRows(true) around the
+                    // propagation (domain)
                     domain.propagate(state.with_cliques(table));
                     if !domain.infeasible() {
                         if count == 0 {

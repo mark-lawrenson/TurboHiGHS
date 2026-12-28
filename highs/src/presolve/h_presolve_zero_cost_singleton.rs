@@ -37,7 +37,7 @@ impl HPresolve<'_> {
         self.change_row_lower(r, new_lower, false);
         self.change_row_upper(r, new_upper, false);
         if lower == upper && new_lower != new_upper {
-            self.equations.remove(&(self.rowsize[r], r));
+            self.erase_equation(r);
         }
         self.mark_col_deleted(c);
         self.unlink(p);

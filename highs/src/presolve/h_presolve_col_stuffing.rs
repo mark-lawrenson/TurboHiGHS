@@ -85,15 +85,20 @@ impl HPresolve<'_> {
         pdqsort_by(&mut candidates, |&(i, a), &(j, b)| {
             lp.col_cost_[i] / a < lp.col_cost_[j] / b
         });
+        // the tests have no tolerance: a slack below the feasibility tolerance
+        // still lets a column with a small coefficient move far. a comparison
+        // rounds both numbers to double, which can lose the side next to a large
+        // step or a small step next to the side. so compare the difference with
+        // zero
         for (j, val) in candidates {
             let (lo, hi) = (self.model().col_lower_[j], self.model().col_upper_[j]);
             if lo == -kHighsInf || hi == kHighsInf {
                 break;
             }
             let delta = val.abs() * (HighsCDouble::from(hi) - HighsCDouble::from(lo));
-            let lower = if finite[1] && delta - (direction * rhs - sums[1]) <= self.primal_feastol {
+            let lower = if finite[1] && sums[1] + delta - direction * rhs <= 0. {
                 Some(val < 0.)
-            } else if finite[0] && delta - (sums[0] - direction * rhs) <= self.primal_feastol {
+            } else if finite[0] && sums[0] - delta - direction * rhs >= 0. {
                 Some(val > 0.)
             } else {
                 None

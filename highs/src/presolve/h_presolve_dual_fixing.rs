@@ -1,11 +1,32 @@
 //! Port of `highs/presolve/HPresolveDualFixing.cpp`.
 use super::h_presolve::{checked, HPresolve, Result};
+use super::h_presolve_errors::{std_max, std_min};
 use super::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
+use crate::util::highs_matrix_slice::PreOrderCursor;
 
 impl HPresolve<'_> {
+    /// `roundingAllowance` lambda: allowance for rounding errors in a row side or
+    /// bound. it never exceeds the feasibility tolerance. a miss within that
+    /// tolerance must not count as redundant or implied here: fixing or
+    /// substituting a column on the strength of it can violate another row or bound
+    /// by far more
+    fn rounding_allowance(&self, value: f64) -> f64 {
+        std_min(self.primal_feastol, 5e-15 * std_max(1.0, value.abs()))
+    }
+
+    /// `isRedundantUpToRounding` lambda
+    fn is_redundant_up_to_rounding(&self, row: HighsInt) -> bool {
+        let lp = self.model();
+        let (lower, upper) = (lp.row_lower_[row as usize], lp.row_upper_[row as usize]);
+        (lower == -kHighsInf
+            || self.implied_row_bounds.get_sum_lower(row, 0.) >= lower - self.rounding_allowance(lower))
+            && (upper == kHighsInf
+                || self.implied_row_bounds.get_sum_upper(row, 0.) <= upper + self.rounding_allowance(upper))
+    }
+
     pub(super) fn dual_fixing(&mut self, stack: &mut HighsPostsolveStack, c: usize) -> Result {
         let on = self.start_rule(kPresolveRuleDualFixing as HighsInt);
         let result = self.dual_fixing_locks(stack, c);
@@ -62,11 +83,15 @@ impl HPresolve<'_> {
             };
             if equation_row != -1 && !self.single_equation_checked[equation_row as usize] {
                 let r = equation_row as usize;
-                let result = self.handle_single_equation(stack, r);
+                checked!(self.handle_single_equation(stack, r));
+                debug_assert!(!self.row_deleted[r]);
                 self.single_equation_checked[r] = true;
-                self.num_single_equation_checked += 1;
-                if result != Result::kOk || self.col_deleted[c] {
-                    return result;
+                let mut cursor = PreOrderCursor::new(self.rowroot[r]);
+                while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
+                    self.col_in_checked_equation[self.a_col[p] as usize] = true;
+                }
+                if self.col_deleted[c] {
+                    return Result::kOk;
                 }
             } else if self.input.is_mip() && lb != -kHighsInf && ub != kHighsInf {
                 // try substitution
@@ -84,19 +109,31 @@ impl HPresolve<'_> {
                 }
             }
         }
+        // try to strengthen bounds. the reductions above can have changed them
+        let lp = self.model();
+        let (lb, ub, cost) = (lp.col_lower_[c], lp.col_upper_[c], lp.col_cost_[c]);
         for dir in [1., -1.] {
             if dir * cost < 0. {
                 continue;
             }
             let current = if dir > 0. { ub } else { lb };
-            let mut bound = self.worst_case_bound(c, dir);
+            // compute worst-case bounds (dir = 1: lower bound, dir = -1: upper
+            // bound). once the bound reaches the current one within the tolerance
+            // below, no further row can make it tighter
+            let stop = dir * current - self.primal_feastol;
+            let col = c as HighsInt;
+            let mut bound = if dir > 0. {
+                self.compute_worst_case_lower_bound(col, -1, kHighsInf, 0, stop)
+            } else {
+                -self.compute_worst_case_upper_bound(col, -1, kHighsInf, 0, stop)
+            };
             if bound != -kHighsInf
                 && (bound >= dir * current - self.primal_feastol || bound.abs() > self.primal_feastol / kHighsTiny)
             {
                 continue;
             }
             let other = if dir > 0. { lb } else { -ub };
-            bound = bound.max(other);
+            bound = std_max(bound, other);
             if bound < dir * current - self.primal_feastol {
                 if bound == other {
                     return self.fix_col_to_bound(stack, c, dir > 0.);
@@ -122,13 +159,14 @@ impl HPresolve<'_> {
         other_col_bound: f64,
     ) -> Result {
         debug_assert!(self.model().col_lower_[col] != -kHighsInf && self.model().col_upper_[col] != kHighsInf);
+        // bounds that differ by a rounding error only are both implied up to
+        // rounding below. the binary could then move the column to the wrong one,
+        // and violate a row
+        if (col_bound - other_col_bound).abs() <= self.rounding_allowance(col_bound) {
+            return Result::kOk;
+        }
         const MAX_SUBST_ROW_SIZE: HighsInt = 1000;
-        // `rowsizeInteger[row]`: the number of columns of the row of type kInteger
-        let rowsize_integer = self
-            .get_row_vector(row)
-            .filter(|nz| self.model().integrality_[nz.index() as usize] == HighsVarType::kInteger)
-            .count();
-        if rowsize_integer == 0 || self.rowsize[row] > MAX_SUBST_ROW_SIZE {
+        if self.rowsize_integer[row] == 0 || self.rowsize[row] > MAX_SUBST_ROW_SIZE {
             return Result::kOk;
         }
         // check lhs and rhs for finiteness
@@ -214,7 +252,7 @@ impl HPresolve<'_> {
                     None,
                     -kHighsInf,
                     -kHighsInf,
-                ) > row_upper + self.primal_feastol)
+                ) > row_upper + self.rounding_allowance(row_upper))
                 || (lhs_finite
                     && self.implied_row_bounds.get_residual_sum_lower_orig(
                         row as HighsInt,
@@ -223,7 +261,7 @@ impl HPresolve<'_> {
                         None,
                         -kHighsInf,
                         -kHighsInf,
-                    ) < row_lower - self.primal_feastol)
+                    ) < row_lower - self.rounding_allowance(row_lower))
             {
                 continue;
             }
@@ -232,15 +270,18 @@ impl HPresolve<'_> {
             // set to its upper bound.
             let bin_upper = self.model().col_upper_[i];
             let best_bound = if direction > 0 {
-                self.compute_implied_bound(col, i, bin_upper, true)
+                self.compute_implied_lower_bound(col as HighsInt, index, bin_upper, 0)
             } else {
-                -self.compute_implied_bound(col, i, bin_upper, false)
+                -self.compute_implied_upper_bound(col as HighsInt, index, bin_upper, 0)
             };
             // check if lower / upper bound is implied
-            if best_bound >= direction as f64 * col_bound - self.primal_feastol {
+            if best_bound >= direction as f64 * col_bound - self.rounding_allowance(col_bound) {
                 // substitute variable
                 let offset = other_col_bound;
                 let scale = col_bound - other_col_bound;
+                if !self.substitution_is_accurate(col, i, offset, scale, None) {
+                    continue;
+                }
                 let (lower, upper) = (self.model().col_lower_[col], self.model().col_upper_[col]);
                 stack.doubleton_equation(
                     -1,
@@ -265,128 +306,6 @@ impl HPresolve<'_> {
         Result::kOk
     }
 
-    /// `computeImpliedLowerBound(col, boundCol, boundColValue)` (`lower`) or
-    /// `computeImpliedUpperBound(...)`, with `boundColCoeffPattern = 0`: the
-    /// part of `computeColBounds` they use.
-    fn compute_implied_bound(&mut self, col: usize, bound_col: usize, bound_col_value: f64, lower: bool) -> f64 {
-        debug_assert!(!self.col_deleted[col] && !self.col_deleted[bound_col] && col != bound_col);
-        // skip non-zeros that do not yield the requested bound
-        let yields_implied_lower = |h: &Self, row: HighsInt, val: f64| {
-            (val < 0.0 && h.model().row_upper_[row as usize] != kHighsInf)
-                || (val > 0.0 && h.model().row_lower_[row as usize] != -kHighsInf)
-        };
-        let skip_non_zero =
-            |h: &Self, row: HighsInt, val: f64| !if lower { yields_implied_lower(h, row, val) } else { yields_implied_lower(h, row, -val) };
-
-        // store triplets (row, nonzero, nonzero)
-        let mut nzs: Vec<(HighsInt, f64, f64)> = Vec::with_capacity(self.colsize[col] as usize);
-        if self.colsize[col] < self.colsize[bound_col] {
-            let entries: Vec<(HighsInt, f64)> = self.get_column_vector(col).map(|nz| (nz.index(), nz.value())).collect();
-            for (row, jval) in entries {
-                if skip_non_zero(self, row, jval) {
-                    continue;
-                }
-                let Some(pos) = self.find_nonzero(row as usize, bound_col as HighsInt) else { continue };
-                nzs.push((row, jval, self.a_value[pos]));
-            }
-        } else {
-            let entries: Vec<(HighsInt, f64)> =
-                self.get_column_vector(bound_col).map(|nz| (nz.index(), nz.value())).collect();
-            for (row, kval) in entries {
-                let Some(pos) = self.find_nonzero(row as usize, col as HighsInt) else { continue };
-                let jval = self.a_value[pos];
-                if skip_non_zero(self, row, jval) {
-                    continue;
-                }
-                nzs.push((row, jval, kval));
-            }
-        }
-
-        let mut bound = if lower { -kHighsInf } else { kHighsInf };
-        let col_bounds = self.var_bounds(col as HighsInt);
-        let bound_col_bounds = self.var_bounds(bound_col as HighsInt);
-        let compute_bound = |h: &Self, (row, jval, kval): (HighsInt, f64, f64), rhs: f64, direction: f64| {
-            let residual = if direction > 0.0 {
-                let r = h.implied_row_bounds.get_residual_sum_lower_orig(
-                    row,
-                    col_bounds,
-                    jval,
-                    Some(bound_col_bounds),
-                    kval,
-                    bound_col_value,
-                );
-                if r == -kHighsInf {
-                    return kHighsInf.copysign(jval);
-                }
-                r
-            } else {
-                let r = h.implied_row_bounds.get_residual_sum_upper_orig(
-                    row,
-                    col_bounds,
-                    jval,
-                    Some(bound_col_bounds),
-                    kval,
-                    bound_col_value,
-                );
-                if r == kHighsInf {
-                    return -kHighsInf.copysign(jval);
-                }
-                r
-            };
-            let mut b = ((HighsCDouble::from(rhs) - residual) / jval).to_f64();
-            if h.model().integrality_[col] != HighsVarType::kContinuous {
-                b = if lower { (b - h.primal_feastol).ceil() } else { (b + h.primal_feastol).floor() };
-            }
-            b
-        };
-        for triplet in nzs {
-            // right-hand side (direction = 1) and left-hand side (direction = -1)
-            for (rhs, direction) in [(self.model().row_upper_[triplet.0 as usize], 1.0), (self.model().row_lower_[triplet.0 as usize], -1.0)] {
-                if direction * rhs == kHighsInf {
-                    continue;
-                }
-                if (direction * triplet.1 < 0.0) == lower {
-                    let b = compute_bound(self, triplet, rhs, direction);
-                    bound = if lower { bound.max(b) } else { bound.min(b) };
-                }
-            }
-        }
-        bound
-    }
-
-    fn worst_case_bound(&self, c: usize, dir: f64) -> f64 {
-        let lp = self.model();
-        let mut bound = -kHighsInf;
-        for nz in self.get_column_vector(c) {
-            let (row, val) = (nz.index(), nz.value());
-            let lhs = dir * val > 0.;
-            let side = if lhs {
-                lp.row_lower_[row as usize]
-            } else {
-                lp.row_upper_[row as usize]
-            };
-            if side.abs() == kHighsInf {
-                continue;
-            }
-            let residual = if lhs {
-                self.implied_row_bounds
-                    .get_residual_sum_lower(row, self.var_bounds(c as HighsInt), val, None, -kHighsInf, 0.)
-            } else {
-                self.implied_row_bounds
-                    .get_residual_sum_upper(row, self.var_bounds(c as HighsInt), val, None, -kHighsInf, 0.)
-            };
-            if residual.abs() == kHighsInf {
-                return kHighsInf;
-            }
-            let mut b = dir * ((HighsCDouble::from(side) - HighsCDouble::from(residual)) / val).to_f64();
-            if lp.integrality_[c] != HighsVarType::kContinuous {
-                b = (b - self.primal_feastol / val.abs().max(1.)).ceil();
-            }
-            bound = bound.max(b);
-        }
-        bound
-    }
-
     fn handle_single_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
         let lp = self.model();
         let check_column = |c: usize, d: f64| {
@@ -398,12 +317,11 @@ impl HPresolve<'_> {
                 if i == r {
                     continue;
                 }
-                let (lo, hi) = (lp.row_lower_[i], lp.row_upper_[i]);
-                if self.implied_row_bounds.get_sum_lower(nz.index(), 0.) >= lo - self.primal_feastol
-                    && self.implied_row_bounds.get_sum_upper(nz.index(), 0.) <= hi + self.primal_feastol
-                {
+                // skip redundant rows
+                if self.is_redundant_up_to_rounding(nz.index()) {
                     continue;
                 }
+                let (lo, hi) = (lp.row_lower_[i], lp.row_upper_[i]);
                 if lo != -kHighsInf && hi != kHighsInf {
                     return false;
                 }
@@ -443,7 +361,8 @@ impl HPresolve<'_> {
                 }
                 activity[sc as usize] += HighsCDouble::from(v) * bound;
             }
-            if d * (activity[0] + activity[1]) > d * lp.row_lower_[r] + self.primal_feastol {
+            let side = lp.row_lower_[r];
+            if d * (activity[0] + activity[1]) > d * side + self.rounding_allowance(side) {
                 continue;
             }
             for &(c, v, m) in &entries {

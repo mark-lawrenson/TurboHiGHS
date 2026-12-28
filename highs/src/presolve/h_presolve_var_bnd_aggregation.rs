@@ -1,14 +1,26 @@
 //! Port of `highs/presolve/HPresolveVarBndAggregation.cpp`.
 use super::h_presolve::HPresolve;
+use super::h_presolve_errors::{std_max, std_min, K_COEFFICIENT_ERROR};
+use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::lp_data::h_const::*;
 use crate::mip::highs_clique_table::CliqueVar;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
 
+// PORT-LATER: HighsDomain::looseRowShift, which rc-domain ports
+/// How far a bound that a row implies for a column moves out so that it holds
+/// also for points that violate the row by the tolerance.
+fn loose_row_shift(is_integral: bool, change: f64, val: f64, feastol: f64) -> f64 {
+    if !is_integral && val.abs() * change >= 1000.0 * feastol {
+        return 0.0;
+    }
+    feastol / val.abs()
+}
+
 impl HPresolve<'_> {
-    pub(super) fn extract_var_bounds(&mut self, r: usize) {
-        if !self.input.is_mip() || self.rowsize[r] <= 1 {
+    pub(super) fn extract_var_bounds(&mut self, stack: &HighsPostsolveStack, r: usize) {
+        if !self.input.is_mip() || self.rowsize[r] <= 1 || self.rowsize_integer[r] == 0 {
             return;
         }
         let lp = self.model();
@@ -34,11 +46,8 @@ impl HPresolve<'_> {
         let Some((bin, b)) = binary else {
             return;
         };
-        let origin = if self.rowsize[r] == 2 && (lp.row_lower_[r] == -kHighsInf || lp.row_upper_[r] == kHighsInf) {
-            row
-        } else {
-            -1
-        };
+        let row_error = std_max(self.side_error(r), self.term_error(r, -1));
+        let feastol = self.primal_feastol;
         let mut cursor = crate::util::highs_matrix_slice::PreOrderCursor::new(self.rowroot[r]);
         while let Some(p) = cursor.next(&self.ar_left, &self.ar_right) {
             let lp = self.model();
@@ -63,17 +72,42 @@ impl HPresolve<'_> {
                     rhs = nl == 0;
                 }
             }
+            // a small coefficient magnifies the rounding errors of the row. they
+            // must not move the bound of an integer column past an integer
+            let error = row_error / a.abs();
+            let relax = error > feastol;
+            if relax {
+                lo -= error;
+                hi += error;
+            }
+            // switch sign if continuous variable has a negative coefficient
             if a < 0. {
                 (lo, hi) = (-hi, -lo);
             }
+            // compute coefficient for binary variable
+            let coef = -b / a;
             let int = lp.integrality_[c] != HighsVarType::kContinuous;
             let (lower, upper) = (lp.col_lower_[c], lp.col_upper_[c]);
+            // a variable bound can outlive the row, which is removed if no point
+            // violates it by more than the tolerance. what the row says about the
+            // column can be due to the binary or to the bound of the column, which
+            // may be loose so far
+            let lo_shift =
+                loose_row_shift(int, std_min(lo + std_max(coef, 0.) - lower, coef.abs()), a, feastol);
+            let hi_shift =
+                loose_row_shift(int, std_min(upper - hi - std_min(coef, 0.), coef.abs()), a, feastol);
+            // only record origin for size-2 one-sided rows that can be safely
+            // rewritten. a cut row cannot, since the row that replaces rows of the
+            // model must stay, and neither can a row that says more than its bound
+            let rewritable = self.rowsize[r] == 2 && !self.is_ranged_row(r) && !stack.is_cut_row(row) && !relax;
+            let max_shift = if int { feastol } else { 0. };
+            let origin = |shift: f64| if rewritable && shift <= max_shift { row } else { -1 };
             let imp = &mut self.input.solver_mut().mipdata_mut().implications;
             if lo != -kHighsInf {
-                imp.add_vlb_bound(col, bin, -b / a, lo, lower, int, origin);
+                imp.add_vlb_bound(col, bin, coef, lo - lo_shift, lower, int, origin(lo_shift));
             }
             if hi != kHighsInf {
-                imp.add_vub_bound(col, bin, -b / a, hi, upper, int, origin);
+                imp.add_vub_bound(col, bin, coef, hi + hi_shift, upper, int, origin(hi_shift));
             }
             if !lhs && !rhs {
                 break;
@@ -91,7 +125,7 @@ impl HPresolve<'_> {
             let c = col as usize;
             let lp = self.model();
             let (mut lb, mut ub) = (lp.col_lower_[c], lp.col_upper_[c]);
-            if self.col_deleted[c] || lp.integrality_[c] != HighsVarType::kContinuous && lb == 0. && ub == 1. {
+            if self.col_deleted[c] || lp.integrality_[c] == HighsVarType::kInteger && lb == 0. && ub == 1. {
                 continue;
             }
             imp.get_vlbs(col).for_each(|&j, v| {
@@ -200,14 +234,14 @@ impl HPresolve<'_> {
                     for p in self.get_row_positions(r) {
                         self.unlink(p);
                     }
-                    self.add_to_matrix(row, col, 1.);
+                    self.add_to_matrix(row, col, 1., K_COEFFICIENT_ERROR);
                     let mut bound = HighsCDouble::from(base);
                     for var in clique {
                         let a = map.find(&var.col()).unwrap().1;
                         if var.val() == 1 {
-                            self.add_to_matrix(row, var.col(), -dir * a);
+                            self.add_to_matrix(row, var.col(), -dir * a, K_COEFFICIENT_ERROR * a.abs());
                         } else {
-                            self.add_to_matrix(row, var.col(), dir * a);
+                            self.add_to_matrix(row, var.col(), dir * a, K_COEFFICIENT_ERROR * a.abs());
                             bound += dir * a;
                         }
                     }

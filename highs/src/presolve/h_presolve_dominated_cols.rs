@@ -1,5 +1,7 @@
-//! Port of `highs/presolve/HPresolveDominatedCols.cpp`.
+//! Port of `highs/presolve/HPresolveDominatedCols.cpp`, and of `computeColBounds`
+//! and `detectDominatedCol` of `highs/presolve/HPresolve.cpp`.
 use super::h_presolve::{checked, HPresolve, Result};
+use super::h_presolve_errors::{std_max, std_min};
 use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::*;
@@ -7,24 +9,6 @@ use crate::mip::highs_clique_table::CliqueVar;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::HighsInt;
-
-/// `std::min(a, b)`: `b` only if it is smaller (keeps `a` on ties and NaN).
-fn std_min(a: f64, b: f64) -> f64 {
-    if b < a {
-        b
-    } else {
-        a
-    }
-}
-
-/// `std::max(a, b)`: `b` only if it is larger (keeps `a` on ties and NaN).
-fn std_max(a: f64, b: f64) -> f64 {
-    if a < b {
-        b
-    } else {
-        a
-    }
-}
 
 /// `DominationRows` of `dominatedColumns`: the two shortest rows of a column
 /// that the columns it dominates must also appear in.
@@ -127,16 +111,12 @@ impl HPresolve<'_> {
 
     /// `isLowerImplied(col)`.
     pub(super) fn is_lower_implied(&self, col: HighsInt) -> bool {
-        let c = col as usize;
-        let lower = self.model().col_lower_[c];
-        lower == -kHighsInf || self.impl_col_lower[c] >= lower - self.primal_feastol
+        self.is_lower_implied_by(col, self.impl_col_lower[col as usize])
     }
 
     /// `isUpperImplied(col)`.
     pub(super) fn is_upper_implied(&self, col: HighsInt) -> bool {
-        let c = col as usize;
-        let upper = self.model().col_upper_[c];
-        upper == kHighsInf || self.impl_col_upper[c] <= upper + self.primal_feastol
+        self.is_upper_implied_by(col, self.impl_col_upper[col as usize])
     }
 
     /// `isBinary(col)`.
@@ -160,7 +140,9 @@ impl HPresolve<'_> {
     /// `computeColBounds`. The C++ output pointers are the `requested` flags
     /// (lower, upper, worst-case lower, worst-case upper); the bounds are
     /// returned in that order, and a bound that was not requested is left at
-    /// its initial value.
+    /// its initial value. If a worst-case bound is requested alone, any value may
+    /// be returned that is at least `worst_case_stop` (lower) or at most
+    /// `-worst_case_stop` (upper), and finite in the direction of the stop.
     fn compute_col_bounds(
         &mut self,
         col: HighsInt,
@@ -168,6 +150,7 @@ impl HPresolve<'_> {
         bound_col_value: f64,
         bound_col_coeff_pattern: HighsInt,
         requested: [bool; 4],
+        worst_case_stop: f64,
     ) -> [f64; 4] {
         debug_assert!(!self.col_deleted[col as usize]);
         debug_assert!(bound_col == -1 || !self.col_deleted[bound_col as usize]);
@@ -273,15 +256,42 @@ impl HPresolve<'_> {
                 }
                 r
             };
-            let mut bound = ((HighsCDouble::from(rhs) - HighsCDouble::from(residual)) / jval).to_f64();
-            // round bounds on integer columns (see the C++ for the tolerance
-            // of worst-case bounds)
+            let numerator = HighsCDouble::from(rhs) - HighsCDouble::from(residual);
+            let mut bound = h.remove_quotient_error((numerator / jval).to_f64(), numerator, jval);
+            // round bounds on integer columns. implied bounds hold for every
+            // feasible solution, so they are rounded with the primal feasibility
+            // tolerance. a small coefficient magnifies the rounding error of the
+            // row, so an integer that misses the row by at most 1e-9 must not be
+            // cut off either, as in compute_singleton_row_bounds, nor one that
+            // misses it by the rounding error of a large side. worst-case bounds
+            // are values at which the row is satisfied for any values of the
+            // other columns, and solutions beyond them are given up for one at
+            // the bound. if that one misses the row, even within the tolerance, a
+            // later reduction can cut it off, and then both are lost. so allow for
+            // rounding errors only.
             if integral {
-                let tol = if is_worst_case_bound {
-                    h.primal_feastol / 1.0f64.max(jval.abs())
+                let r = row as usize;
+                let abs_val = jval.abs();
+                let mut tol = std_max(
+                    std_max(h.primal_feastol, std_min(1e-9 / abs_val, 1e-2)),
+                    h.side_error(r) / abs_val,
+                );
+                if is_worst_case_bound {
+                    let magnitude = std_max(std_max(1.0, rhs.abs()), residual.abs());
+                    tol = std_min(h.primal_feastol / std_max(1.0, abs_val), 5e-15 * magnitude / abs_val);
                 } else {
-                    h.primal_feastol
-                };
+                    let magnitude = std_max(std_max(rhs.abs(), residual.abs()), h.row_magnitude[r]);
+                    tol = std_max(tol, kHighsTiny * magnitude / abs_val);
+                    // a row can have many columns. so look at its terms only if
+                    // the bound is tighter than that of the column
+                    if if is_lower_bound {
+                        (bound - tol).ceil() > h.model().col_lower_[col as usize]
+                    } else {
+                        (bound + tol).floor() < h.model().col_upper_[col as usize]
+                    } {
+                        tol = std_max(tol, h.term_error(r, col) / abs_val);
+                    }
+                }
                 bound = if is_lower_bound {
                     (bound - tol).ceil()
                 } else {
@@ -315,6 +325,13 @@ impl HPresolve<'_> {
             }
         };
 
+        // a worst-case bound requested alone only grows (lower) or shrinks
+        // (upper) over the rows, so stop once it is finite on the side of
+        // worst_case_stop (lower) or -worst_case_stop (upper) where the caller
+        // stops
+        let only_worst_case_lower = !want_lower && !want_upper && !want_wc_upper;
+        let only_worst_case_upper = !want_lower && !want_upper && !want_wc_lower;
+
         // compute bounds
         for triplet in nzs {
             // compute bounds using right-hand side (direction = 1) and
@@ -323,28 +340,33 @@ impl HPresolve<'_> {
                 (self.model().row_upper_[triplet.0 as usize], self.model().row_lower_[triplet.0 as usize]);
             update_bounds(self, &mut bounds, triplet, row_upper, 1);
             update_bounds(self, &mut bounds, triplet, row_lower, -1);
+            if (only_worst_case_lower && bounds[2] >= worst_case_stop && bounds[2] != -kHighsInf)
+                || (only_worst_case_upper && bounds[3] <= -worst_case_stop && bounds[3] != kHighsInf)
+            {
+                break;
+            }
         }
         bounds
     }
 
     /// `computeImpliedLowerBound`.
-    fn compute_implied_lower_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
-        self.compute_col_bounds(col, bound_col, value, pattern, [true, false, false, false])[0]
+    pub(super) fn compute_implied_lower_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
+        self.compute_col_bounds(col, bound_col, value, pattern, [true, false, false, false], kHighsInf)[0]
     }
 
     /// `computeImpliedUpperBound`.
-    fn compute_implied_upper_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
-        self.compute_col_bounds(col, bound_col, value, pattern, [false, true, false, false])[1]
+    pub(super) fn compute_implied_upper_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
+        self.compute_col_bounds(col, bound_col, value, pattern, [false, true, false, false], kHighsInf)[1]
     }
 
     /// `computeWorstCaseLowerBound`.
-    fn compute_worst_case_lower_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
-        self.compute_col_bounds(col, bound_col, value, pattern, [false, false, true, false])[2]
+    pub(super) fn compute_worst_case_lower_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt, stop: f64) -> f64 {
+        self.compute_col_bounds(col, bound_col, value, pattern, [false, false, true, false], stop)[2]
     }
 
     /// `computeWorstCaseUpperBound`.
-    fn compute_worst_case_upper_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt) -> f64 {
-        self.compute_col_bounds(col, bound_col, value, pattern, [false, false, false, true])[3]
+    pub(super) fn compute_worst_case_upper_bound(&mut self, col: HighsInt, bound_col: HighsInt, value: f64, pattern: HighsInt, stop: f64) -> f64 {
+        self.compute_col_bounds(col, bound_col, value, pattern, [false, false, false, true], stop)[3]
     }
 
     /// `dominatedColumns`: see section 6.4 "Dominated columns", Achterberg et
@@ -482,15 +504,33 @@ impl HPresolve<'_> {
         Result::kOk
     }
 
+    /// `isRounding` lambda: whether coefficient or cost a of column j differs from
+    /// b of column k by a rounding error only. a difference that is tiny next to
+    /// them can still count over the distance that the columns are moved against
+    /// each other. that is at most the smaller of their ranges, and what it adds up
+    /// to must be negligible
+    fn is_rounding(&self, a: f64, b: f64, j: HighsInt, k: HighsInt) -> bool {
+        let diff = (a - b).abs();
+        if diff > 1e-12 * std_max(a.abs(), b.abs()) {
+            return false;
+        }
+        let lp = self.model();
+        let range = |col: HighsInt| {
+            let c = col as usize;
+            std_min(lp.col_upper_[c], self.impl_col_upper[c]) - std_max(lp.col_lower_[c], self.impl_col_lower[c])
+        };
+        diff * std_max(1.0, std_min(range(j), range(k))) <= self.options.small_matrix_value
+    }
+
     /// `checkDominationNonZero` lambda.
-    fn check_domination_non_zero(&self, row: HighsInt, mut aj: f64, mut ak: f64) -> bool {
+    fn check_domination_non_zero(&self, row: HighsInt, j: HighsInt, mut aj: f64, k: HighsInt, mut ak: f64) -> bool {
+        if aj == ak {
+            return true;
+        }
         if self.is_ranged(row) {
             // the row is an equality or ranged row, therefore the coefficients
             // must be parallel
-            if (aj - ak).abs() > self.options.small_matrix_value {
-                return false;
-            }
-            return true;
+            return self.is_rounding(aj, ak, j, k);
         }
 
         // normalize row to a <= constraint
@@ -501,10 +541,7 @@ impl HPresolve<'_> {
 
         // the coefficient of the dominating column needs to be smaller than or
         // equal to the coefficient of the dominated column
-        if aj > ak + self.options.small_matrix_value {
-            return false;
-        }
-        true
+        aj <= ak || self.is_rounding(aj, ak, j, k)
     }
 
     /// `checkDomination` lambda.
@@ -521,9 +558,9 @@ impl HPresolve<'_> {
 
         // the dominating columns cost must be smaller or equal to the dominated
         // columns cost
-        if scalj as f64 * self.model().col_cost_[j as usize]
-            > scalk as f64 * self.model().col_cost_[k as usize] + self.options.small_matrix_value
-        {
+        let cj = scalj as f64 * self.model().col_cost_[j as usize];
+        let ck = scalk as f64 * self.model().col_cost_[k as usize];
+        if cj > ck && !self.is_rounding(cj, ck, j, k) {
             return false;
         }
 
@@ -536,7 +573,7 @@ impl HPresolve<'_> {
                 None => 0.0,
                 Some(p) => self.a_value[p],
             };
-            if !self.check_domination_non_zero(row, scalj as f64 * val, scalk as f64 * ak) {
+            if !self.check_domination_non_zero(row, j, scalj as f64 * val, k, scalk as f64 * ak) {
                 return false;
             }
         }
@@ -549,7 +586,7 @@ impl HPresolve<'_> {
             if self.find_nonzero(row as usize, j).is_some() {
                 continue;
             }
-            if !self.check_domination_non_zero(row, 0.0, scalk as f64 * val) {
+            if !self.check_domination_non_zero(row, j, 0.0, k, scalk as f64 * val) {
                 return false;
             }
         }
@@ -605,7 +642,7 @@ impl HPresolve<'_> {
                 // (v) if c_j <= 0, then x_j >= min{colBound,
                 //                                  MINU^k_j(otherColBound)}
                 let worst_case_upper =
-                    self.compute_worst_case_upper_bound(col, other_col, other_col_bound, other_col_coeff_pattern);
+                    self.compute_worst_case_upper_bound(col, other_col, other_col_bound, other_col_coeff_pattern, kHighsInf);
                 lower_bound = std_max(lower_bound, std_min(col_bound, worst_case_upper));
             }
         } else {
@@ -620,7 +657,7 @@ impl HPresolve<'_> {
                 // (vi) if c_k >= 0, then x_k <= max{colBound,
                 //                                   MAXU^j_k(otherColBound)}
                 let worst_case_lower =
-                    self.compute_worst_case_lower_bound(col, other_col, other_col_bound, other_col_coeff_pattern);
+                    self.compute_worst_case_lower_bound(col, other_col, other_col_bound, other_col_coeff_pattern, kHighsInf);
                 upper_bound = std_min(upper_bound, std_max(col_bound, worst_case_lower));
             }
         }
@@ -796,7 +833,9 @@ impl HPresolve<'_> {
                 // check the coefficients in this row in advance
                 if !self.check_domination_non_zero(
                     row,
+                    col,
                     direction as f64 * rows.coef_shortest_row,
+                    k,
                     (multiplier * direction) as f64 * self.a_value[pos],
                 ) {
                     continue;
@@ -813,7 +852,9 @@ impl HPresolve<'_> {
                         Some(p) => {
                             if !self.check_domination_non_zero(
                                 second_row,
+                                col,
                                 direction as f64 * rows.coef_second_shortest_row,
+                                k,
                                 (multiplier * direction) as f64 * self.a_value[p],
                             ) {
                                 continue;
@@ -918,6 +959,8 @@ impl HPresolve<'_> {
             st.check_rowpositions.push(pos);
         }
     }
+
+    /// `detectDominatedCol`
     pub(super) fn detect_dominated_col(
         &mut self,
         stack: &mut HighsPostsolveStack,
@@ -929,15 +972,6 @@ impl HPresolve<'_> {
         // get bounds on column dual
         let col_dual_upper = -self.implied_dual_row_bounds.get_sum_lower(col, -cost);
         let col_dual_lower = -self.implied_dual_row_bounds.get_sum_upper(col, -cost);
-        // compute dynamism
-        let mut min_abs_coef = kHighsInf;
-        let mut max_abs_coef = -kHighsInf;
-        for nz in self.get_column_vector(c) {
-            let abs_coef = nz.value().abs();
-            min_abs_coef = std_min(min_abs_coef, abs_coef);
-            max_abs_coef = std_max(max_abs_coef, abs_coef);
-        }
-        let dynamism = HighsCDouble::from(max_abs_coef) / HighsCDouble::from(min_abs_coef);
         let tol = self.options.dual_feasibility_tolerance;
 
         // dominatedCol(col, dualBound, bound, direction)
@@ -959,9 +993,11 @@ impl HPresolve<'_> {
         }
 
         if self.allow_rule_[kPresolveRuleWeaklyDominatedCol as usize] {
-            // weaklyDominatedCol(col, dualBound, bound, otherBound, dynamism, direction)
+            // weaklyDominatedCol(col, dualBound, bound, otherBound, direction)
             for (dual_bound, lower, direction) in [(col_dual_lower, true, 1.), (col_dual_upper, false, -1.)] {
-                if direction * dual_bound < -tol {
+                // there is no tolerance: a bound with the wrong sign costs its value
+                // times the distance the column is moved, which can be large
+                if direction * dual_bound < 0. {
                     continue;
                 }
                 let lp = self.model();
@@ -981,7 +1017,11 @@ impl HPresolve<'_> {
                     } else {
                         -self.implied_dual_row_bounds.get_sum_lower_orig(col, -cost)
                     };
-                    if bound_on_col_dual.abs() <= std_max((tol / dynamism).to_f64(), f64::EPSILON) {
+                    // the bound must be zero up to rounding errors: a column with a
+                    // small cost can take a large value once its rows are
+                    // removed, so dropping the cost may cut off the optimal
+                    // solution
+                    if bound_on_col_dual.abs() <= kHighsTiny {
                         let integral = self.model().integrality_[c] == HighsVarType::kInteger;
                         let on = self.start_rule(kPresolveRuleForcingCol as HighsInt);
                         stack.forcing_column(

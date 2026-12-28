@@ -20,6 +20,7 @@ pub fn compute_singleton_row_bounds(
     col_upper: f64,
     primal_feastol: f64,
     is_integral: bool,
+    side_error: f64,
 ) -> SingletonRowResult {
     use SingletonRowResult::*;
     let (min_col, max_col) = if val > 0.0 {
@@ -47,19 +48,33 @@ pub fn compute_singleton_row_bounds(
         }
     }
     let bound_tol = (primal_feastol / val.abs().max(1.0)).max(f64::EPSILON);
+
+    // a rounding error in a small coefficient moves the bound by the error
+    // divided by the coefficient, so an integer that is this close to the bound
+    // and misses the row by at most 1e-9, or the rounding error of its sides if
+    // that is larger, must not be cut off. beyond the feasibility tolerance the
+    // error gives room for the nearest integer, or a tenth of the error: side_error
+    // is a generous bound, and a tenth of it is still several units in the last
+    // place of the largest side
+    let integral_tol = bound_tol
+        .max((1e-9 / val.abs()).min(1e-2))
+        .max(side_error.min(primal_feastol) / val.abs())
+        .max((side_error / val.abs()).min(0.5))
+        .max(0.1 * side_error / val.abs());
+
     let mut lower_tightened = lb > col_lower + bound_tol;
     let mut upper_tightened = ub < col_upper - bound_tol;
     if !lower_tightened {
         lb = col_lower;
     } else if is_integral {
-        lb = (lb - bound_tol).ceil();
+        lb = col_lower.max((lb - integral_tol).ceil());
     }
     if !upper_tightened {
         ub = col_upper;
     } else if is_integral {
-        ub = (ub + bound_tol).floor();
+        ub = col_upper.min((ub + integral_tol).floor());
     }
-    if ub < lb - primal_feastol {
+    if ub < lb - primal_feastol.max(side_error / val.abs()) {
         return kPrimalInfeasible;
     }
     // Only snap crossed bounds. Snapping a positive gap moves other rows (#3768).
