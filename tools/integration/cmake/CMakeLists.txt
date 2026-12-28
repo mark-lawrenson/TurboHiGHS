@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.15)
+project(consumer LANGUAGES C)
+find_package(highs CONFIG REQUIRED)
+get_target_property(location highs::highs IMPORTED_LOCATION)
+message(STATUS "highs at ${location}")
+add_executable(consumer ../small.c)
+target_link_libraries(consumer PRIVATE highs::highs m)

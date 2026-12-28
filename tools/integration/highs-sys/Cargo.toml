@@ -1,0 +1,16 @@
+# A Rust program over the C API through crates.io's highs-sys, linked to this port's
+# libhighs.so with pkg-config instead of the C++ sources that the crate can build.
+[package]
+name = "highs-sys-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "consumer"
+path = "main.rs"
+
+[dependencies]
+highs-sys = { version = "=1.16.1", default-features = false, features = ["discover"] }

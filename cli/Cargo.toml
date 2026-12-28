@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "highs-rs-probe"
 path = "src/probe.rs"
 
+[[bin]]
+name = "highs-rs-callbacks"
+path = "src/callbacks.rs"
+
 [dependencies]
 highs = { path = "../highs" }
 
