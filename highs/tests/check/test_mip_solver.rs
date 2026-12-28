@@ -4900,6 +4900,100 @@ fn round_row_small_coefficient_difference() {
     check_optimum_of_presolve(&lp, 19635.0, false, 1e-6, false);
 }
 
+/// presolve scales a row and rounds its coefficients to integers. What that
+/// changes in the activity depends on the bounds of the columns
+#[test]
+fn scale_row_to_integers() {
+    let two = || {
+        let mut lp = HighsLp { num_col_: 2, num_row_: 1, ..Default::default() };
+        lp.integrality_ = vec![HighsVarType::kInteger; 2];
+        lp.row_lower_ = vec![-kHighsInf];
+        lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+        lp.a_matrix_.start_ = vec![0, 2];
+        lp.a_matrix_.index_ = vec![0, 1];
+        lp
+    };
+
+    // Negative column: min -7 x + y,  59250000000000 x - 100 y <= -177750000000000
+    // The scale 1/100 is not a double. It used to be infeasible, since the
+    // side was rounded to one unit below x = -3.
+    let mut lp = two();
+    lp.col_cost_ = vec![-7.0, 1.0];
+    lp.col_lower_ = vec![-3.0, -2.0];
+    lp.col_upper_ = vec![0.0, 0.0];
+    lp.row_upper_ = vec![-177750000000000.0];
+    lp.a_matrix_.value_ = vec![59250000000000.0, -100.0];
+    check_optimum_of_presolve(&lp, 21.0, false, 1e-6, false);
+
+    // Small difference on a wide column: min -7 x + 8 y,  3.0000000005 x - 2 y <= -21837.0000036395
+    // The difference to 3 used to be ignored, though it counts 3.6e-6 at the
+    // optimum x = -7279. It used to end at 50960, with presolve off too: the
+    // setup of the MIP solver rounded the side alike.
+    let mut lp = two();
+    lp.col_cost_ = vec![-7.0, 8.0];
+    lp.col_lower_ = vec![-10000.0, 0.0];
+    lp.col_upper_ = vec![0.0, 4.0];
+    lp.row_upper_ = vec![-21837.0000036395];
+    lp.a_matrix_.value_ = vec![3.0000000005, -2.0];
+    check_optimum_of_presolve(&lp, 50953.0, false, 1e-6, false);
+
+    // Multiple of an integral row on unbounded columns: 15 x + 21 y - 27 z <= 143
+    // is 3 times 5 x + 7 y - 9 z <= 47.67, so the side can be rounded to 47,
+    // although the scale 1/3 is not a double and no column has an upper bound.
+    // The row x >= 1 only makes presolve return a reduced model.
+    let mut lp = two();
+    lp.num_col_ = 3;
+    lp.num_row_ = 5;
+    lp.col_cost_ = vec![3.0, 4.0, 6.0];
+    lp.col_lower_ = vec![0.0; 3];
+    lp.col_upper_ = vec![kHighsInf; 3];
+    lp.integrality_ = vec![HighsVarType::kInteger; 3];
+    lp.row_lower_ = vec![-kHighsInf, 5.0, 11.0, 13.0, 1.0];
+    lp.row_upper_ = vec![143.0, kHighsInf, kHighsInf, kHighsInf, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 3, 6, 9, 12, 13];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0];
+    lp.a_matrix_.value_ = vec![15.0, 21.0, -27.0, 4.0, -3.0, 7.0, -2.0, 9.0, 5.0, 7.0, 3.0, -5.0, 1.0];
+    // 0.5 x + 0.7 y - 0.9 z <= 4.76 gives the same row, although 0.7 and 0.9
+    // are not exact as doubles
+    for decimal in [false, true] {
+        if decimal {
+            lp.row_upper_[0] = 4.76;
+            lp.a_matrix_.value_[..3].copy_from_slice(&[0.5, 0.7, -0.9]);
+        }
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", DEV_RUN);
+        assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(h.presolve() == HighsStatus::kOk);
+        assert_eq!(h.get_presolved_lp().row_upper_.iter().filter(|&&upper| upper == 47.0).count(), 1);
+        Highs::reset_thread_scheduler(true);
+    }
+
+    // Integral row beyond the integers of a double: min -7 x + 10 y + 2 z,  -1e14 y - 480.47 z <= 99999999999519.53
+    // Times 100, the side is 9999999999951953. The nearest double is one less,
+    // which cut off y = -1 with z = 1. The optimum is -15 and used to be -13.
+    let mut lp = two();
+    lp.num_col_ = 3;
+    lp.col_cost_ = vec![-7.0, 10.0, 2.0];
+    lp.col_lower_ = vec![0.0, -3.0, 0.0];
+    lp.col_upper_ = vec![1.0, -1.0, 3.0];
+    lp.integrality_ = vec![HighsVarType::kInteger; 3];
+    lp.row_upper_ = vec![99999999999519.53];
+    lp.a_matrix_.index_ = vec![1, 2];
+    lp.a_matrix_.value_ = vec![-1e14, -480.47];
+    check_optimum_of_presolve(&lp, -15.0, false, 1e-6, false);
+
+    // Integral row weaker than the original one: min -8 x - 3 y,  3.0000000015 x + 2 y <= 161408.000001
+    // The row used to become 3 x + 2 y <= 161408, which allows points that
+    // violate the original one by 8e-5. It used to end at -430414.
+    let mut lp = two();
+    lp.col_cost_ = vec![-8.0, -3.0];
+    lp.col_lower_ = vec![0.0, 0.0];
+    lp.col_upper_ = vec![100000.0, 4.0];
+    lp.row_upper_ = vec![161408.000001];
+    lp.a_matrix_.value_ = vec![3.0000000015, 2.0];
+    check_optimum_of_presolve(&lp, -430416.0, false, 1e-6, false);
+}
+
 #[test]
 fn strengthen_inequalities_tiny_cover_ratio() {
     // The third row is -x - 1e14 y - 100 z <= 99999999999407.75. All other
