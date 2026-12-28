@@ -4821,3 +4821,111 @@ TEST_CASE("swamped-coefficient-of-free-column", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() != HighsModelStatus::kUnboundedOrInfeasible);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("cancelled-coefficient-of-far-column", "[highs_test_presolve]") {
+  // The coefficients of f_1 are a multiple of those of f_0 up to their last
+  // digits, so taking f_0 out of two rows leaves about 1e-13 of f_1. Presolve
+  // dropped that, but f_1 can be so large that the term matters
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  double optimum = -3;
+
+  SECTION("Fourier-Motzkin") {
+    // f = (-93264193264599.88, -18652838652920), b = (3, 0) is optimal
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1, 1};
+    lp.col_lower_ = {-kHighsInf, -kHighsInf, 0, 0};
+    lp.col_upper_ = {kHighsInf, kHighsInf, 3, 1};
+    lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                       HighsVarType::kInteger, HighsVarType::kContinuous};
+    lp.row_lower_ = {-kHighsInf, -kHighsInf};
+    lp.row_upper_ = {1.6640602182419, -0.7268258804838};
+    lp.a_matrix_.start_ = {0, 3, 7};
+    lp.a_matrix_.index_ = {0, 1, 3, 0, 1, 2, 3};
+    lp.a_matrix_.value_ = {-1.664130331,     8.3206516549999, 1, 0.7269661060,
+                           -3.6348305299998, 0.96,            1};
+  }
+
+  SECTION("parallel rows") {
+    // About f = (1.2e12, 9.6e10), b = 1 is optimal. The two equations were
+    // taken as parallel, and their sides contradicted each other
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1};
+    lp.col_lower_ = {-2244844021570, -179587521734, 0};
+    lp.col_upper_ = {2244844021570, 179587521734, 1};
+    lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                       HighsVarType::kInteger};
+    lp.row_lower_ = {-2.167410649912414, 2463.915564484828};
+    lp.row_upper_ = {-2.167410649912414, 2463.915564484828};
+    lp.a_matrix_.start_ = {0, 3, 6};
+    lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2};
+    lp.a_matrix_.value_ = {-0.633536006239, 7.919200077987503,  1,
+                           492.690865410,   -6158.635817625006, 1};
+    optimum = -1;
+  }
+
+  SECTION("Fourier-Motzkin, coefficient kept") {
+    // What is left of f_1 is larger than its error, so it stays. The error
+    // still counts at 1e13, and the new row looked infeasible
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1};
+    lp.col_lower_ = {-kHighsInf, -11112294633697, 3};
+    lp.col_upper_ = {kHighsInf, 11112294633697, 6};
+    lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                       HighsVarType::kInteger};
+    lp.row_lower_ = {-kHighsInf, -kHighsInf};
+    lp.row_upper_ = {2.498269, -135.46728819701136};
+    lp.a_matrix_.start_ = {0, 3, 5};
+    lp.a_matrix_.index_ = {0, 1, 2, 0, 1};
+    lp.a_matrix_.value_ = {1.1303108441, 2.23287119821, 1, -2.076982345980761,
+                           -4.102972278576943};
+  }
+
+  SECTION("Fourier-Motzkin, terms that add up") {
+    // Taking out g_0, h and g_1 loses a term of each f. Each is below the
+    // tolerance, but not their sum, and b has a small coefficient. The columns
+    // are g_0, h, g_1, f_0 to f_3 and b
+    lp.num_col_ = 8;
+    lp.num_row_ = 4;
+    lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, -1};
+    lp.col_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -68093982,
+                     -10778565,  -9251839,   -45531407,  0};
+    lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, 68093982,
+                     10778565,  9251839,   45531407,  3};
+    lp.integrality_.assign(8, HighsVarType::kContinuous);
+    lp.integrality_[7] = HighsVarType::kInteger;
+    lp.row_lower_.assign(4, -kHighsInf);
+    lp.row_upper_ = {-2.33553, 0, 2.448248, -0.538025176297431};
+    lp.a_matrix_.start_ = {0, 4, 8, 12, 15};
+    lp.a_matrix_.index_ = {0, 3, 4, 7, 0, 1, 3, 4, 1, 2, 5, 6, 2, 5, 6};
+    lp.a_matrix_.value_ = {1.7044622646,
+                           -1.614940513566,
+                           -7.778896355386,
+                           0.001,
+                           -1.300973435012565,
+                           1,
+                           1.2326437204920984,
+                           5.937437115657304,
+                           -1,
+                           2.6761164343,
+                           -7.899097405997,
+                           4.550984526907,
+                           -2.17065423830585,
+                           6.40712378704956,
+                           -3.691399120449359};
+  }
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_abs_gap", 0);
+  h.setOptionValue("mip_max_nodes", 1);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_dual_bound < optimum + 1e-5);
+  h.resetThreadScheduler(true);
+}

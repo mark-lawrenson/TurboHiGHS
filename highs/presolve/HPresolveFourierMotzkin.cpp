@@ -322,10 +322,15 @@ HPresolve::Result HPresolve::fourierMotzkin(
     HighsCDouble impliedUpper = 0;
     bool lowerFinite = true;
     bool upperFinite = true;
+    // as termErrors has it once the row is in the matrix
+    double termError = 0.0;
     isRedundant = false;
     for (const auto& e : nr.entries) {
       double lb = model->col_lower_[e.col];
       double ub = model->col_upper_[e.col];
+      termError = std::max(
+          {termError, e.error * largestValue(e.col),
+           std::abs(static_cast<double>(e.val)) * usedBoundError(e.col)});
       if (e.val > 0) {
         lowerFinite = lowerFinite && lb != -kHighsInf;
         if (lowerFinite) impliedLower += e.val * lb;
@@ -344,7 +349,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
     double upper = upperFinite ? static_cast<double>(impliedUpper) : kHighsInf;
 
     // check for infeasibility
-    if (lower > nr.upper + std::max(primal_feastol, kHighsTiny * nr.magnitude))
+    if (lower > nr.upper + std::max({primal_feastol, termError,
+                                     kHighsTiny * nr.magnitude}))
       return Result::kPrimalInfeasible;
 
     // check for redundancy
@@ -719,6 +725,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
 
     // perform elimination: generate new rows
     newRows.clear();
+    bool losesTerm = false;
     for (HighsInt pRow : iPlus) {
       double pCoefAbs;
       double pCoefError;
@@ -728,6 +735,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
                  pBound);
 
       for (HighsInt mRow : iMinus) {
+        // nothing is left of a ranged row minus itself
+        if (mRow == pRow) continue;
         double mCoefAbs;
         double mCoefError;
         double mBound;
@@ -750,12 +759,22 @@ HPresolve::Result HPresolve::fourierMotzkin(
         // reset marker before removing near-zeros
         for (const auto& e : newRowEntries) newRowMark[e.col] = -1;
 
-        // remove zero entries
+        // remove zero entries. in a MIP the terms that the row loses count as
+        // an error of its side, and add up, see relaxRowForTerm
+        double lostTerms = 0.0;
         newRowEntries.erase(
             std::remove_if(newRowEntries.begin(), newRowEntries.end(),
                            [&](const newRowEntry& e) {
-                             return isCancelled(static_cast<double>(e.val),
-                                                HighsInt{-1}, e.col, e.error);
+                             const double val = static_cast<double>(e.val);
+                             if (!isCancelled(val, HighsInt{-1}, e.col,
+                                              e.error))
+                               return false;
+                             if (mipsolver == nullptr) return true;
+                             if (canLose(e.col, val, e.error))
+                               lostTerms += largestTerm(e.col, val, e.error);
+                             else if (!isAccurate(e.col, val, e.error))
+                               losesTerm = true;
+                             return true;
                            }),
             newRowEntries.end());
 
@@ -764,23 +783,19 @@ HPresolve::Result HPresolve::fourierMotzkin(
             static_cast<double>(static_cast<HighsCDouble>(pScale) * pBound +
                                 static_cast<HighsCDouble>(mScale) * mBound);
         // the sides can cancel, and then only their size still tells how large
-        // the rounding error of the difference is
+        // the rounding error of the difference is. a bound of the column counts
+        // as a row, with its own error. the errors of the two rows add up
+        const double pMagnitude =
+            pRow >= 0 ? rowMagnitude[pRow] : colUpperError[col] / kHighsTiny;
+        const double mMagnitude =
+            mRow >= 0 ? rowMagnitude[mRow] : colLowerError[col] / kHighsTiny;
         double magnitude =
-            std::max(std::abs(pScale * pBound), std::abs(mScale * mBound));
-        if (pRow >= 0)
-          magnitude = std::max(magnitude, pScale * rowMagnitude[pRow]);
-        if (mRow >= 0)
-          magnitude = std::max(magnitude, mScale * rowMagnitude[mRow]);
-        // a bound of the column counts as a row, with its own error
-        if (pRow == kUpperBoundRow)
-          magnitude =
-              std::max(magnitude, pScale * colUpperError[col] / kHighsTiny);
-        if (mRow == kLowerBoundRow)
-          magnitude =
-              std::max(magnitude, mScale * colLowerError[col] / kHighsTiny);
+            std::max({std::abs(pScale * pBound), std::abs(mScale * mBound),
+                      pScale * pMagnitude + mScale * mMagnitude});
+        magnitude += lostTerms / kHighsTiny;
         const bool rounded =
-            !isShort(pScale) || !isShort(mScale) || !isShort(pBound) ||
-            !isShort(mBound) || !isShort(new_upper) ||
+            lostTerms != 0.0 || !isShort(pScale) || !isShort(mScale) ||
+            !isShort(pBound) || !isShort(mBound) || !isShort(new_upper) ||
             (pRow >= 0 && rowRounded[pRow]) ||
             (mRow >= 0 && rowRounded[mRow]) ||
             (pRow == kUpperBoundRow && colUpperError[col] != 0.0) ||
@@ -791,6 +806,12 @@ HPresolve::Result HPresolve::fourierMotzkin(
         // clear vector
         newRowEntries.clear();
       }
+    }
+
+    // the column stays, and nothing has changed yet
+    if (losesTerm) {
+      affectedCols.clear();
+      continue;
     }
 
     // add new rows, filtering out redundant ones

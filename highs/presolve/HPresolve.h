@@ -775,12 +775,27 @@ class HPresolve {
   // must not count over the bounds of the column. else the reduction isn't done
   bool isAccurate(HighsInt col, double val, double error) const;
 
-  // whether a term of the column has a limit. if not, a row can't get room for
-  // a coefficient that is dropped, however small that is
+  // whether a term of the column has a limit
   bool hasBothBounds(HighsInt col) const {
     return model->col_lower_[col] != -kHighsInf &&
            model->col_upper_[col] != kHighsInf;
   }
+
+  // the largest term of the column with the coefficient val. a small part of
+  // the error bound covers the rounding error of val
+  double largestTerm(HighsInt col, double val, double error) const {
+    const double size = std::abs(val) + 0.05 * error;
+    return size == 0.0 ? 0.0
+                       : size * std::max(std::abs(model->col_lower_[col]),
+                                         std::abs(model->col_upper_[col]));
+  }
+
+  // whether a row still holds within the feasibility tolerance, at each value
+  // of the column, if it loses the coefficient val. however small that is, its
+  // term can have any size if the column has no bound, and counts if a bound is
+  // far out. a sub-MIP needs only bounds: the MIP checks each point it gets
+  // from there, and trusts nothing else of it
+  bool canLose(HighsInt col, double val, double error = 0.0) const;
 
   // whether the coefficient stays accurate if val is added to it once the row
   // has its old unit back. val has to be computed as the reduction does it: a

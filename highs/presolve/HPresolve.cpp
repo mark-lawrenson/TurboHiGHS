@@ -918,6 +918,11 @@ bool HPresolve::isAccurate(HighsInt col, double val, double error) const {
          0.1 * primal_feastol;
 }
 
+bool HPresolve::canLose(HighsInt col, double val, double error) const {
+  if (mipsolver != nullptr && mipsolver->submip) return hasBothBounds(col);
+  return largestTerm(col, val, error) <= primal_feastol;
+}
+
 bool HPresolve::staysAccurate(HighsInt row, HighsInt col, HighsCDouble val,
                               double error) {
   const HighsInt pos = findNonzero(row, col);

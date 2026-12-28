@@ -113,8 +113,7 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
   // the row, and another row can multiply that. an LP allows it if it doesn't
   // count over the range of the column
   auto isEqual = [&](double diff, double coef, HighsInt col, double error) {
-    // the difference can have any size if the column has no bound
-    if (mipsolver != nullptr && !hasBothBounds(col) &&
+    if (mipsolver != nullptr && !canLose(col, diff) &&
         !isAccurate(col, 0.0, std::abs(diff)))
       return false;
     return isCancelled(diff, col, error, maxMiss) &&
