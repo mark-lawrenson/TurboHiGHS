@@ -1,4 +1,5 @@
 //! Port of `highs/presolve/HPresolveImpliedInts.cpp`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::std_max;
 use crate::lp_data::h_const::*;
@@ -54,7 +55,7 @@ impl HPresolve<'_> {
             let upper = self.model().row_upper_[r];
             if upper != kHighsInf {
                 // right-hand side: scale, round down and unscale again
-                let r_upper = nz.value().abs() * (upper * scale.abs() + self.rounding_tolerance(r, scale)).floor();
+                let r_upper = nz.value().abs() * (upper * scale.abs() + self.rounding_tolerance(r, scale)).quick_floor();
                 if (upper - r_upper).abs() > small {
                     self.change_row_upper(r, r_upper, false);
                 }
@@ -62,7 +63,7 @@ impl HPresolve<'_> {
             let lower = self.model().row_lower_[r];
             if lower != -kHighsInf {
                 // left-hand side: scale, round up and unscale again
-                let r_lower = nz.value().abs() * (lower * scale.abs() - self.rounding_tolerance(r, scale)).ceil();
+                let r_lower = nz.value().abs() * (lower * scale.abs() - self.rounding_tolerance(r, scale)).quick_ceil();
                 if (lower - r_lower).abs() > small {
                     self.change_row_lower(r, r_lower, false);
                 }
@@ -89,7 +90,7 @@ impl HPresolve<'_> {
         );
         let value = side * scale;
         let fraction = fractionality(value, None);
-        let miss = (HighsCDouble::from(side) - HighsCDouble::from(val) * value.round()).to_f64().abs();
+        let miss = (HighsCDouble::from(side) - HighsCDouble::from(val) * value.quick_round()).to_f64().abs();
         error * scale.abs() <= std_max(self.primal_feastol, error)
             && fraction <= self.primal_feastol
             && (fraction <= 1e-12 || HighsIntegers::is_storage_error(fraction, value))

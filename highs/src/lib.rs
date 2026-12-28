@@ -23,5 +23,4 @@ pub mod presolve;
 pub mod qpsolver;
 #[forbid(unsafe_code)]
 pub mod simplex;
-#[forbid(unsafe_code)]
 pub mod util;

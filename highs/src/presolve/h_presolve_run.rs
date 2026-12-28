@@ -1,5 +1,6 @@
 //! Port of the drivers of `highs/presolve/HPresolve.cpp`: `run`, `presolve`,
 //! the presolve loops, the limits, `moveCutsToPool` and `mergeColumns`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Input, Result};
 use super::h_presolve_errors::{std_max, std_min};
 use super::h_presolve_initial_sweep::HPresolveInitialSweep;
@@ -337,7 +338,7 @@ impl HPresolve<'_> {
             if self.row_magnitude[r] != 0.0 {
                 rhs += self.side_error(r);
                 if integral {
-                    rhs = (rhs + self.primal_feastol).floor();
+                    rhs = (rhs + self.primal_feastol).quick_floor();
                 }
             }
             let (model, data) = self.input.solver_mut().model_and_data_mut();
@@ -487,8 +488,8 @@ impl HPresolve<'_> {
         for c in 0..lp.num_col_ as usize {
             if mip && lp.integrality_[c] != HighsVarType::kContinuous {
                 // Perform integer rounding of bounds on integer variables
-                lp.col_lower_[c] = (lp.col_lower_[c] - feastol).ceil();
-                lp.col_upper_[c] = (lp.col_upper_[c] + feastol).floor();
+                lp.col_lower_[c] = (lp.col_lower_[c] - feastol).quick_ceil();
+                lp.col_upper_[c] = (lp.col_upper_[c] + feastol).quick_floor();
             }
             // Check for trivial primal infeasibility
             if lp.col_lower_[c] > lp.col_upper_[c] {

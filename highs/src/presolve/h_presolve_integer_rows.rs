@@ -1,5 +1,6 @@
 //! Port of the part of `HPresolve::rowPresolve` (`highs/presolve/HPresolve.cpp`)
 //! for inequalities and ranged rows with integer columns.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::{round_up, std_max, std_min, NonzeroChange};
 use super::highs_postsolve_stack::HighsPostsolveStack;
@@ -464,7 +465,7 @@ impl HPresolve<'_> {
         if self.model().integrality_[col as usize] == HighsVarType::kContinuous {
             return (lower, upper);
         }
-        ((lower - self.primal_feastol).ceil(), (upper + self.primal_feastol).floor())
+        ((lower - self.primal_feastol).quick_ceil(), (upper + self.primal_feastol).quick_floor())
     }
 
     /// `integralActivityBound`: the bound on the activity of the row (direction

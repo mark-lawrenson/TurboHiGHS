@@ -1,6 +1,7 @@
 //! Port of `mip/HighsCliqueTable.h` and `mip/HighsCliqueTable.cpp`.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::kHighsIInf;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -1877,13 +1878,13 @@ impl HighsCliqueTable {
             let implied_bound = (-minact + rhs) / vals[i];
             let bound_tol = dmax(globaldom.feastol(), globaldom.epsilon() / vals[i].abs());
             if vals[i] > 0.0 {
-                let bound_val = f64::from(implied_bound + globaldom.col_lower_[c] + bound_tol).floor();
+                let bound_val = f64::from(implied_bound + globaldom.col_lower_[c] + bound_tol).quick_floor();
                 globaldom.change_bound_col(state.with_cliques(self), HighsBoundType::kUpper, inds[i], bound_val, Reason::unspecified());
                 if globaldom.infeasible() {
                     return;
                 }
             } else {
-                let bound_val = f64::from(implied_bound + globaldom.col_upper_[c] - bound_tol).ceil();
+                let bound_val = f64::from(implied_bound + globaldom.col_upper_[c] - bound_tol).quick_ceil();
                 globaldom.change_bound_col(state.with_cliques(self), HighsBoundType::kLower, inds[i], bound_val, Reason::unspecified());
                 if globaldom.infeasible() {
                     return;
@@ -1960,7 +1961,7 @@ impl HighsCliqueTable {
                     if vj > 0.0 {
                         let mut implcolub = f64::from((implied_activity + HighsCDouble::from(globaldom.col_lower_[cu]) * vj) / vj);
                         if globaldom.variable_type(col) != HighsVarType::kContinuous {
-                            implcolub = (implcolub + feastol).floor();
+                            implcolub = (implcolub + feastol).quick_floor();
                         }
 
                         if implcolub < globaldom.col_upper_[cu] - feastol {
@@ -1984,7 +1985,7 @@ impl HighsCliqueTable {
                     } else {
                         let mut implcollb = f64::from((implied_activity + HighsCDouble::from(globaldom.col_upper_[cu]) * vj) / vj);
                         if globaldom.variable_type(col) != HighsVarType::kContinuous {
-                            implcollb = (implcollb - feastol).ceil();
+                            implcollb = (implcollb - feastol).quick_ceil();
                         }
 
                         if implcollb > globaldom.col_lower_[cu] + feastol {
@@ -2310,7 +2311,7 @@ impl HighsCliqueTable {
                 }
             }
 
-            rhs = (rhs + 0.5f64).floor();
+            rhs = (rhs + 0.5f64).quick_floor();
 
             cutpool.insert_cut(mipsolver.model(), md.debug_solution, mipsolver.parallel_master_cuts(), &mut inds, &mut vals, rhs, true, false, false);
         }
@@ -3714,7 +3715,7 @@ impl HighsCliqueTable {
                         feastol,
                     );
                     if is_integral {
-                        implcolub = HighsCDouble::from((f64::from(implcolub) + feastol).floor());
+                        implcolub = HighsCDouble::from((f64::from(implcolub) + feastol).quick_floor());
                     }
 
                     if implcolub < colub - feastol {

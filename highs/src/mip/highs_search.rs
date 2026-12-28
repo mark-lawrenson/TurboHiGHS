@@ -1,5 +1,6 @@
 //! Port of `mip/HighsSearch.h` and `mip/HighsSearch.cpp`.
 #![forbid(unsafe_code)]
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::{HighsModelStatus, kHighsIInf, kHighsInf, kHighsOffString, kHighsTiny};
 use crate::lp_data::h_struct::HighsSolution;
 use crate::lp_data::highs_lp_utils::{calculate_row_values_quad_solution, mip_row_feasible_in_lp};
@@ -310,7 +311,7 @@ impl HighsSearch {
             if ld.col_lower_[iu] == ld.col_upper_[iu] {
                 continue;
             }
-            let intval = (basesol[iu] + 0.5).floor();
+            let intval = (basesol[iu] + 0.5).quick_floor();
             if (relaxsol[iu] - intval).abs() < feastol {
                 if ld.col_lower_[iu] < intval {
                     let v = if ld.col_upper_[iu] < intval { ld.col_upper_[iu] } else { intval };
@@ -337,8 +338,8 @@ impl HighsSearch {
             if ld.col_lower_[iu] == ld.col_upper_[iu] {
                 continue;
             }
-            let downval = (lpsol[iu] + feastol).floor();
-            let upval = (lpsol[iu] - feastol).ceil();
+            let downval = (lpsol[iu] + feastol).quick_floor();
+            let upval = (lpsol[iu] - feastol).quick_ceil();
             if ld.col_lower_[iu] < downval {
                 let v = if ld.col_upper_[iu] < downval { ld.col_upper_[iu] } else { downval };
                 ld.change_bound_col(inputs.propagation(), HighsBoundType::kLower, i, v, Reason::unspecified());
@@ -726,9 +727,9 @@ impl HighsSearch {
                     return true;
                 }
                 let branch = if upside {
-                    HighsDomainChange::new(fracval.ceil(), col, HighsBoundType::kLower)
+                    HighsDomainChange::new(fracval.quick_ceil(), col, HighsBoundType::kLower)
                 } else {
-                    HighsDomainChange::new(fracval.floor(), col, HighsBoundType::kUpper)
+                    HighsDomainChange::new(fracval.quick_floor(), col, HighsBoundType::kUpper)
                 };
                 ahead.ask(branch, orbits.clone().filter(|_| self.orbits_valid_in_child_node(worker, &branch)))
             })
@@ -1136,12 +1137,12 @@ impl HighsSearch {
                 let cn = &mut self.nodestack[top];
                 if up {
                     cn.branchingdecision.boundtype = HighsBoundType::kLower;
-                    cn.branchingdecision.boundval = bp.ceil();
+                    cn.branchingdecision.boundval = bp.quick_ceil();
                     cn.other_child_lb = down_node_lb;
                     child_lb = up_node_lb;
                 } else {
                     cn.branchingdecision.boundtype = HighsBoundType::kUpper;
-                    cn.branchingdecision.boundval = bp.floor();
+                    cn.branchingdecision.boundval = bp.quick_floor();
                     cn.other_child_lb = up_node_lb;
                     child_lb = down_node_lb;
                 }
@@ -1219,7 +1220,7 @@ impl HighsSearch {
             ChildSelectionRule::kRootSol => {
                 let mut down_prio = pc.get_avg_inferences_down(col) + eps;
                 let mut up_prio = pc.get_avg_inferences_up(col) + eps;
-                let (down_val, up_val) = (bp.floor(), bp.ceil());
+                let (down_val, up_val) = (bp.quick_floor(), bp.quick_ceil());
                 let within = |rootsol: f64| {
                     if rootsol < down_val {
                         down_val
@@ -1321,7 +1322,7 @@ impl HighsSearch {
                 let lower = self.localdom.col_lower_[col as usize];
                 let upper = self.localdom.col_upper_[col as usize];
                 let value = lp_value[col as usize];
-                let nearest = smin(smax(value.round(), lower), upper);
+                let nearest = smin(smax(value.quick_round(), lower), upper);
                 let up = nearest == upper || (value < nearest && nearest > lower);
                 let currnode = self.nodestack.last_mut().unwrap();
                 currnode.branchingdecision =
@@ -1389,9 +1390,9 @@ impl HighsSearch {
 
             let value = if at_solution { lp.get_solution().col_value[iu] } else { 0.0 };
             let fracval = if at_solution && value >= lo && value <= hi {
-                (value + 0.5).floor() + if value + 0.5 < hi { 0.5 } else { -0.5 }
+                (value + 0.5).quick_floor() + if value + 0.5 < hi { 0.5 } else { -0.5 }
             } else if lo != -kHighsInf && hi != kHighsInf {
-                (0.5 * (lo + hi + 0.5)).floor() + 0.5
+                (0.5 * (lo + hi + 0.5)).quick_floor() + 0.5
             } else if lo != -kHighsInf {
                 lo + 0.5
             } else if hi != kHighsInf {
@@ -1400,7 +1401,7 @@ impl HighsSearch {
                 0.5
             };
             // Integers above 2^53 are not one apart, so there is nothing to split at
-            if fracval.floor() == fracval.ceil() {
+            if fracval.quick_floor() == fracval.quick_ceil() {
                 continue;
             }
 
@@ -1437,9 +1438,9 @@ impl HighsSearch {
                     col_lower_pos <= col_upper_pos
                 };
                 let (boundtype, boundval) = if branch_upwards {
-                    (HighsBoundType::kLower, fracval.ceil())
+                    (HighsBoundType::kLower, fracval.quick_ceil())
                 } else {
-                    (HighsBoundType::kUpper, fracval.floor())
+                    (HighsBoundType::kUpper, fracval.quick_floor())
                 };
                 let cn = self.nodestack.last_mut().unwrap();
                 cn.branching_point = boundval;
@@ -1465,8 +1466,8 @@ impl HighsSearch {
             }
             SplitHelps::HasPart { in_proof, ray } => {
                 (!ray && in_proof[col as usize])
-                    || self.changes_proof(worker, in_proof, HighsDomainChange::new(value.ceil(), col, HighsBoundType::kLower))
-                    || self.changes_proof(worker, in_proof, HighsDomainChange::new(value.floor(), col, HighsBoundType::kUpper))
+                    || self.changes_proof(worker, in_proof, HighsDomainChange::new(value.quick_ceil(), col, HighsBoundType::kLower))
+                    || self.changes_proof(worker, in_proof, HighsDomainChange::new(value.quick_floor(), col, HighsBoundType::kUpper))
             }
         }
     }
@@ -1513,7 +1514,7 @@ impl HighsSearch {
         let mut solution = HighsSolution::default();
         solution.col_value = lp_value[..ms.num_col() as usize].to_vec();
         for &i in inputs.integer_cols {
-            solution.col_value[i as usize] = solution.col_value[i as usize].round();
+            solution.col_value[i as usize] = solution.col_value[i as usize].quick_round();
         }
         solution.value_valid = true;
         inputs.progress.post_solve_stack.undo_primal_shared(ms.options(), &mut solution);
@@ -1552,7 +1553,7 @@ impl HighsSearch {
                 }
                 if ms.is_col_integral(i) {
                     let value = lp_value[i as usize];
-                    let change = (val * (value - value.round())).abs();
+                    let change = (val * (value - value.quick_round())).abs();
                     if change > max_change {
                         max_change = change;
                         col = i;
@@ -1835,10 +1836,10 @@ impl HighsSearch {
         let fallbackbranch = currnode.branchingdecision.boundval == currnode.branching_point;
         if currnode.branchingdecision.boundtype == HighsBoundType::kLower {
             currnode.branchingdecision.boundtype = HighsBoundType::kUpper;
-            currnode.branchingdecision.boundval = (currnode.branchingdecision.boundval - 0.5).floor();
+            currnode.branchingdecision.boundval = (currnode.branchingdecision.boundval - 0.5).quick_floor();
         } else {
             currnode.branchingdecision.boundtype = HighsBoundType::kLower;
-            currnode.branchingdecision.boundval = (currnode.branchingdecision.boundval + 0.5).ceil();
+            currnode.branchingdecision.boundval = (currnode.branchingdecision.boundval + 0.5).quick_ceil();
         }
         if fallbackbranch {
             currnode.branching_point = currnode.branchingdecision.boundval;
@@ -2119,8 +2120,8 @@ impl HighsSearch {
         let worker = &mut *playground.worker;
         let cu = candidate as usize;
         let (col, fracval) = fracints[cu];
-        let upval = fracval.ceil();
-        let downval = fracval.floor();
+        let upval = fracval.quick_ceil();
+        let downval = fracval.quick_floor();
 
         let mut inferences: i64 = -(self.localdom.get_domain_change_stack().len() as i64) - 1;
         let boundtype = if upbranch { HighsBoundType::kLower } else { HighsBoundType::kUpper };
@@ -2361,8 +2362,8 @@ impl HighsSearch {
                 continue;
             }
             let kc = kcol as usize;
-            let otherdownval = otherfracval.floor();
-            let otherupval = otherfracval.ceil();
+            let otherdownval = otherfracval.quick_floor();
+            let otherupval = otherfracval.quick_ceil();
             if sol[kc] <= otherdownval + feastol {
                 // Nothing new: the score cannot improve, or it is zero already and
                 // another sample of zero changes little
@@ -2587,10 +2588,10 @@ impl Strip {
         if scale == 0.0 {
             return false;
         }
-        let int0 = scale.round();
+        let int0 = scale.quick_round();
         let mut divisor: i64 = 0;
         for val in vals.iter_mut() {
-            let intval = (*val * scale).round();
+            let intval = (*val * scale).quick_round();
             if intval == 0.0
                 || intval.abs() > kMaxCoef
                 || (HighsCDouble::from(*val) * int0 - intval).to_f64().abs() > kHighsTiny * intval.abs()

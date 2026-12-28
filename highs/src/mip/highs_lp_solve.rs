@@ -3,6 +3,7 @@
 //! hand-off to IPM, strong branching, and the solves that go on from an optimal basis.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::highs_api::highs::Highs;
 use crate::io::highs_io::{c_format_g, highs_log_user};
 use crate::lp_data::h_const::{
@@ -337,7 +338,7 @@ impl HighsLpRelaxation {
                 continue;
             }
             let i = i as usize;
-            let nearest = point[i].round();
+            let nearest = point[i].quick_round();
             if (point[i] - nearest).abs() <= epsilon {
                 rounded[i] = nearest;
             }
@@ -719,15 +720,15 @@ impl HighsLpRelaxation {
                                 // round up
                                 let upper = lp.col_upper_[c];
                                 smin(
-                                    (val - feastol).ceil(),
-                                    if upper == kHighsInf { kHighsInf } else { (upper + feastol).floor() },
+                                    (val - feastol).quick_ceil(),
+                                    if upper == kHighsInf { kHighsInf } else { (upper + feastol).quick_floor() },
                                 )
                             } else {
                                 // round down
                                 let lower = lp.col_lower_[c];
                                 smax(
-                                    (val + feastol).floor(),
-                                    if lower == -kHighsInf { -kHighsInf } else { (lower - feastol).ceil() },
+                                    (val + feastol).quick_floor(),
+                                    if lower == -kHighsInf { -kHighsInf } else { (lower - feastol).quick_ceil() },
                                 )
                             };
                         };
@@ -770,7 +771,7 @@ impl HighsLpRelaxation {
                             } else if fix_sol[i] > lp.col_upper_[i] {
                                 fix_sol[i] = lp.col_upper_[i];
                             } else if ms.is_col_integral(i as HighsInt) {
-                                fix_sol[i] = fix_sol[i].round();
+                                fix_sol[i] = fix_sol[i].quick_round();
                             }
                         }
 

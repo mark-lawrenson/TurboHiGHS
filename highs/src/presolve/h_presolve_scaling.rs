@@ -1,6 +1,7 @@
 //! Port of the scaling of rows and columns of `highs/presolve/HPresolve.cpp`:
 //! `scaleMIP`, `transformColumn`, `roundSidesToMultiples`, `scaleToIntegral`,
 //! `restoreUnit` and `scaleStoredRow`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::{is_exact_integer, is_short, std_max, std_min, K_COEFFICIENT_ERROR};
 use crate::lp_data::h_const::*;
@@ -14,7 +15,7 @@ use crate::util::highs_integers::HighsIntegers;
 /// loaded, and a term that counts over a wide range is lost with it. So scale
 /// down only as far as min_abs_val stays above that value.
 fn compute_scale(min_abs_val: f64, max_abs_val: f64, max_scale: f64, small: f64) -> f64 {
-    let mut scale = std_min(max_scale, (-max_abs_val.log2()).round().exp2());
+    let mut scale = std_min(max_scale, (-max_abs_val.log2()).quick_round().exp2());
     while scale < 1.0 && min_abs_val * scale <= small {
         scale *= 2.0;
     }
@@ -29,7 +30,7 @@ impl HPresolve<'_> {
     /// known to have, such as a term that was dropped, exceed half of that
     /// tolerance
     fn max_scale_of_row(&self, r: usize, magnitude: f64) -> f64 {
-        let mut max_scale = std_max(0.0, 30.0 - std_max(1.0, magnitude).log2().ceil()).exp2();
+        let mut max_scale = std_max(0.0, 30.0 - std_max(1.0, magnitude).log2().quick_ceil()).exp2();
         while max_scale > 1.0 && kHighsTiny * self.row_magnitude[r] * max_scale > 0.5 * self.primal_feastol {
             max_scale *= 0.5;
         }
@@ -162,7 +163,7 @@ impl HPresolve<'_> {
         lp.offset_ += cost * constant;
         let new_cost = cost * scale;
         lp.col_cost_[c] = new_cost;
-        let exact_cost = scale == scale.floor() && is_exact_integer(cost, self.cost_error[c]);
+        let exact_cost = scale == scale.quick_floor() && is_exact_integer(cost, self.cost_error[c]);
         self.cost_error[c] *= scale.abs();
         if !exact_cost {
             self.cost_error[c] += K_COEFFICIENT_ERROR * new_cost.abs();
@@ -230,7 +231,7 @@ impl HPresolve<'_> {
             if val.abs() > K_MAX_INTEGER || !self.is_integral(self.a_value[p], scale) {
                 return;
             }
-            gcd = HighsIntegers::gcd(gcd, val.round() as i64);
+            gcd = HighsIntegers::gcd(gcd, val.quick_round() as i64);
         }
         scale /= gcd as f64;
         // the multiple next to a side must be known in spite of the error
@@ -245,7 +246,7 @@ impl HPresolve<'_> {
             if side.abs() == kHighsInf {
                 continue;
             }
-            let multiple = (*side * scale).round() / scale;
+            let multiple = (*side * scale).quick_round() / scale;
             if (multiple - *side).abs() > error {
                 return;
             }
@@ -271,8 +272,8 @@ impl HPresolve<'_> {
             return;
         }
         let mut unit = std_max(1.0, self.row_unit[r] / scale.abs());
-        if HighsIntegers::is_storage_error(unit - unit.round(), unit) {
-            unit = unit.round();
+        if HighsIntegers::is_storage_error(unit - unit.quick_round(), unit) {
+            unit = unit.quick_round();
         }
         self.row_unit[r] = unit;
     }
@@ -353,7 +354,7 @@ impl HPresolve<'_> {
             if self.is_equation_row(row) {
                 // the side is integral within its rounding error. both sides must
                 // get the same value, since an equation has to stay one
-                let side = self.model().row_upper_[r].round();
+                let side = self.model().row_upper_[r].quick_round();
                 self.change_row_upper(r, side, false);
                 self.change_row_lower(r, side, false);
                 return;
@@ -361,11 +362,11 @@ impl HPresolve<'_> {
             let tolerance = self.rounding_tolerance(r, 1.0);
             let upper = self.model().row_upper_[r];
             if upper != kHighsInf {
-                self.change_row_upper(r, (upper + tolerance).floor(), false);
+                self.change_row_upper(r, (upper + tolerance).quick_floor(), false);
             }
             let lower = self.model().row_lower_[r];
             if lower != -kHighsInf {
-                self.change_row_lower(r, (lower - tolerance).ceil(), false);
+                self.change_row_lower(r, (lower - tolerance).quick_ceil(), false);
             }
         }
     }

@@ -4,6 +4,7 @@
 //! supported operations. Every operation is the C++ one, in the same order of
 //! floating-point operations: Rust never contracts `a * b + c` into an fma.
 
+use crate::util::highs_integers::QuickRound;
 use std::cmp::Ordering;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
@@ -148,8 +149,8 @@ impl HighsCDouble {
             }
             return HighsCDouble::new(-1.0);
         }
-        let floor_x = x.to_f64().floor();
-        let (hi, lo) = Self::two_sum(floor_x, (x - floor_x).to_f64().floor());
+        let floor_x = x.to_f64().quick_floor();
+        let (hi, lo) = Self::two_sum(floor_x, (x - floor_x).to_f64().quick_floor());
         HighsCDouble { hi, lo }
     }
 
@@ -161,8 +162,8 @@ impl HighsCDouble {
             }
             return HighsCDouble::new(1.0);
         }
-        let ceil_x = x.to_f64().ceil();
-        let (hi, lo) = Self::two_sum(ceil_x, (x - ceil_x).to_f64().ceil());
+        let ceil_x = x.to_f64().quick_ceil();
+        let (hi, lo) = Self::two_sum(ceil_x, (x - ceil_x).to_f64().quick_ceil());
         HighsCDouble { hi, lo }
     }
 

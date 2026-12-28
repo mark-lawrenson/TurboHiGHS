@@ -1,4 +1,5 @@
 //! Port of `highs/presolve/HPresolveVarBndAggregation.cpp`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::HPresolve;
 use super::h_presolve_errors::{std_max, std_min, K_COEFFICIENT_ERROR};
 use super::highs_postsolve_stack::HighsPostsolveStack;
@@ -130,8 +131,8 @@ impl HPresolve<'_> {
                 }
             });
             if lp.integrality_[c] != HighsVarType::kContinuous {
-                lb = (lb - data.progress.feastol).ceil();
-                ub = (ub + data.progress.feastol).floor();
+                lb = (lb - data.progress.feastol).quick_ceil();
+                ub = (ub + data.progress.feastol).quick_floor();
             }
             if lb >= ub || lb <= -kHighsInf && ub >= kHighsInf {
                 continue;

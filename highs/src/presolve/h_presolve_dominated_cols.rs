@@ -1,5 +1,6 @@
 //! Port of `highs/presolve/HPresolveDominatedCols.cpp`, and of `computeColBounds`
 //! and `detectDominatedCol` of `highs/presolve/HPresolve.cpp`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::{std_max, std_min};
 use super::highs_postsolve_stack::HighsPostsolveStack;
@@ -285,17 +286,17 @@ impl HPresolve<'_> {
                     // a row can have many columns. so look at its terms only if
                     // the bound is tighter than that of the column
                     if if is_lower_bound {
-                        (bound - tol).ceil() > h.model().col_lower_[col as usize]
+                        (bound - tol).quick_ceil() > h.model().col_lower_[col as usize]
                     } else {
-                        (bound + tol).floor() < h.model().col_upper_[col as usize]
+                        (bound + tol).quick_floor() < h.model().col_upper_[col as usize]
                     } {
                         tol = std_max(tol, h.term_error(r, col) / abs_val);
                     }
                 }
                 bound = if is_lower_bound {
-                    (bound - tol).ceil()
+                    (bound - tol).quick_ceil()
                 } else {
-                    (bound + tol).floor()
+                    (bound + tol).quick_floor()
                 };
             }
             bound

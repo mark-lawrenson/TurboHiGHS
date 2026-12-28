@@ -5,6 +5,7 @@
 //! `h_presolve_rows.rs`, `h_presolve_integer_rows.rs`, `h_presolve_cols.rs`,
 //! `h_presolve_dominated_cols.rs` (`computeColBounds`, `detectDominatedCol`)
 //! and `h_presolve_run.rs` (the drivers).
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve_analysis::HPresolveAnalysis;
 use super::h_presolve_clique_table::HPresolveCliqueTable;
 use super::h_presolve_errors::{error_of_sum, std_max, std_min, stored_bound_error, TermErrors, K_COEFFICIENT_ERROR};
@@ -1470,9 +1471,9 @@ impl<'a> HPresolve<'a> {
                 // missing by a large coefficient
                 if mip && !is_continuous {
                     bound = if is_upper {
-                        std_max(bound, (bound + feastol).floor())
+                        std_max(bound, (bound + feastol).quick_floor())
                     } else {
-                        std_min(bound, (bound - feastol).ceil())
+                        std_min(bound, (bound - feastol).quick_ceil())
                     };
                 }
                 bound
@@ -1998,7 +1999,7 @@ impl<'a> HPresolve<'a> {
         self.col_upper_error[c] = if is_continuous { stored_bound_error(new_upper, error) } else { 0.0 };
         self.col_upper_value_error[c] = if is_continuous { value_error } else { 0.0 };
         if !is_continuous {
-            new_upper = (new_upper + self.primal_feastol).floor();
+            new_upper = (new_upper + self.primal_feastol).quick_floor();
             if new_upper == self.model().col_upper_[c] {
                 return Result::kOk;
             }
@@ -2035,7 +2036,7 @@ impl<'a> HPresolve<'a> {
         self.col_lower_error[c] = if is_continuous { stored_bound_error(new_lower, error) } else { 0.0 };
         self.col_lower_value_error[c] = if is_continuous { value_error } else { 0.0 };
         if !is_continuous {
-            new_lower = (new_lower - self.primal_feastol).ceil();
+            new_lower = (new_lower - self.primal_feastol).quick_ceil();
             if new_lower == self.model().col_lower_[c] {
                 return Result::kOk;
             }

@@ -1,6 +1,7 @@
 //! Port of `mip/HighsImplications.h` and `mip/HighsImplications.cpp`.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::kHighsInf;
 use crate::lp_data::h_struct::HighsSolution;
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -490,10 +491,10 @@ impl HighsImplications {
         let mut loosened = false;
         let mut round = |bound: HighsCDouble| {
             let value = f64::from(m * bound);
-            let mut rounded = (value + self.rules.feastol).floor();
+            let mut rounded = (value + self.rules.feastol).quick_floor();
             // from 1e9 on the rounding error of a division can be more than the
             // tolerance, and it must not cut off the integer that the bound allows
-            let nearest = value.round();
+            let nearest = value.quick_round();
             if HighsIntegers::is_storage_error(nearest - value, value) {
                 rounded = max_f(rounded, nearest);
             }
@@ -1266,8 +1267,8 @@ impl HighsImplications {
                     // it, so that the cut below has integral coefficients and right
                     // hand side, as tryAddCut tells the cut pool it does.
                     if !ms.is_col_continuous(impl_col) {
-                        implic.lb = (implic.lb - feastol).ceil();
-                        implic.ub = (implic.ub + feastol).floor();
+                        implic.lb = (implic.lb - feastol).quick_ceil();
+                        implic.ub = (implic.ub + feastol).quick_floor();
                     }
                     // Each cut below takes the global bound of implCol as its big-M,
                     // so it exists only where that bound is finite. At an infinite

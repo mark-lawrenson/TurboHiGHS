@@ -1,4 +1,5 @@
 //! Port of `highs/presolve/HPresolveStrengthenIneq.cpp`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::{round_up, std_max, NonzeroChange};
 use super::highs_postsolve_stack::HighsPostsolveStack;

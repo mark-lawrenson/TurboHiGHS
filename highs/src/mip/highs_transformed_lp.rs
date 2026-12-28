@@ -1,6 +1,7 @@
 //! Port of `highs/mip/HighsTransformedLp.cpp`, `highs/mip/HighsTransformedLp.h`.
-#![forbid(unsafe_code)]
 
+use crate::mip::highs_node_sure::{Sure, SureMut};
+use crate::util::highs_integers::QuickRound;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -1041,7 +1042,7 @@ impl HighsTransformedLp {
                 debug_assert!(col < mip.num_col());
                 val.abs() < 0.5
             });
-            *rhs = f64::from(tmp_rhs).round();
+            *rhs = f64::from(tmp_rhs).quick_round();
         } else {
             let mut abort = false;
             // A dropped coefficient relaxes the right hand side, however small its
@@ -1086,7 +1087,7 @@ impl HighsTransformedLp {
 
         if integral {
             for i in 0..num_nz {
-                vals[i] = self.vectorsum.get_value(inds[i]).round();
+                vals[i] = self.vectorsum.get_value(inds[i]).quick_round();
             }
         } else {
             for i in 0..num_nz {
@@ -1138,7 +1139,15 @@ struct ScreenRow {
 impl ScreenRow {
     /// The C++ lambda `addInteger`
     #[inline]
-    fn add_integer(&mut self, terms: &[ScreenTerm], fractions: &mut [(f64, f64)], col: HighsInt, val: f64, epsilon: f64, num_touched: usize) {
+    fn add_integer(
+        &mut self,
+        terms: Sure<'_, usize, ScreenTerm>,
+        fractions: &mut SureMut<'_, usize, (f64, f64)>,
+        col: HighsInt,
+        val: f64,
+        epsilon: f64,
+        num_touched: usize,
+    ) {
         let c = 2 * col as usize;
         let abs_val = val.abs();
         if abs_val <= epsilon {
@@ -1195,10 +1204,8 @@ impl ScreenStore {
         let range = ub - lb;
         let c = col as usize;
         let first = 2 * c;
-        self.kinds[first] = ScreenKind::kOther;
-        self.kinds[first + 1] = ScreenKind::kOther;
-        self.away[first] = false;
-        self.away[first + 1] = false;
+        self.kinds[first..first + 2].fill(ScreenKind::kOther);
+        self.away[first..first + 2].fill(false);
         if input.is_cut_slack(col) {
             self.cut_slacks.push(col);
         }
@@ -1239,7 +1246,7 @@ impl ScreenStore {
             }
             for k in 0..2 {
                 let value = if k == 0 { lb_dist } else { ub_dist };
-                let mut fraction = value - value.floor();
+                let mut fraction = value - value.quick_floor();
                 if fraction <= epsilon || fraction >= 1.0 - epsilon {
                     fraction = 0.0;
                 }
@@ -1327,8 +1334,9 @@ impl ScreenStore {
         let mut num_others: HighsInt = 0; // that it can take for terms to drop
         for i in 0..len {
             let k = position(self, i);
-            let is_integer = self.kinds[k] == ScreenKind::kInteger;
-            if !is_integer && self.kinds[k] != ScreenKind::kContinuous {
+            let kind = self.kinds[k];
+            let is_integer = kind == ScreenKind::kInteger;
+            if !is_integer && kind != ScreenKind::kContinuous {
                 return false;
             }
             if is_integer && vals[i].abs() > least {
@@ -1340,7 +1348,16 @@ impl ScreenStore {
         num_terms - num_others > max_terms
     }
 
+    /// The number of columns. It is that of every array here, and those of a row are below it
+    fn check_columns(&self, inds: &[HighsInt]) -> usize {
+        let dim = self.sums.len();
+        assert!([self.kinds.len(), self.away.len(), self.terms.len(), self.var_bounds.len()] == [2 * dim; 4]);
+        assert!(inds.iter().fold(true, |inside, &col| inside & ((col as u32 as usize) < dim)));
+        dim
+    }
+
     /// `screen` after the refresh
+    #[allow(unsafe_code)]
     fn screen(&mut self, input: RowInput<'_>, bounds: Bounds<'_>, inds: &[HighsInt], vals: &[f64], rhs: f64) -> Screen {
         let feastol = input.mip.progress().feastol;
         let epsilon = input.mip.progress().epsilon;
@@ -1350,6 +1367,8 @@ impl ScreenStore {
             self.touched.resize(len, 0);
             self.fractions.resize(len, (0.0, 0.0));
         }
+        self.check_columns(inds);
+        assert!(vals.len() == len && self.touched.len() >= len && self.fractions.len() >= len);
 
         let mut row = ScreenRow {
             b: rhs,
@@ -1371,12 +1390,23 @@ impl ScreenStore {
         let mut i = 0;
         loop {
             let mut kind = ScreenKind::kUnknown;
+            // SAFETY: check_columns() has checked the lengths by column and the columns of the row, and set_terms()
+            // changes no length. i is below len, and each entry adds a place to at most one of positions and touched.
+            // set_terms() stores only variable bounds whose column it has found in kinds
+            let (inds, vals, kinds, terms, var_bounds, mut sums, mut positions, mut touched) = unsafe {
+                (
+                    Sure::<usize, _>::new(inds), Sure::<usize, _>::new(vals), Sure::<usize, _>::new(&self.kinds),
+                    Sure::<usize, _>::new(&self.terms), Sure::<usize, _>::new(&self.var_bounds),
+                    SureMut::<usize, _>::new(&mut self.sums), SureMut::<usize, _>::new(&mut self.positions),
+                    SureMut::<usize, _>::new(&mut self.touched),
+                )
+            };
             while i != len {
                 let val = vals[i];
                 let k = 2 * inds[i] as usize + (val < 0.) as usize;
-                kind = self.kinds[k];
+                kind = kinds[k];
                 if kind == ScreenKind::kInteger {
-                    self.positions[num_integers] = i as HighsInt;
+                    positions[num_integers] = i as HighsInt;
                     num_integers += 1;
                     i += 1;
                     continue;
@@ -1385,13 +1415,13 @@ impl ScreenStore {
                     break;
                 }
                 if kind == ScreenKind::kVariable {
-                    let vbd = self.var_bounds[k];
-                    let sum = &mut self.sums[vbd.col as usize];
-                    self.touched[num_touched] = vbd.col;
+                    let vbd = var_bounds[k];
+                    let sum = &mut sums[vbd.col as usize];
+                    touched[num_touched] = vbd.col;
                     num_touched += (*sum == 0.0) as usize;
                     *sum += val * vbd.coef;
                 }
-                let term = &self.terms[k];
+                let term = &terms[k];
                 let abs_val = val.abs();
                 let constant = val * term.constant;
                 row.b -= constant;
@@ -1417,6 +1447,14 @@ impl ScreenStore {
         }
 
         let ScreenStore { terms, sums, touched, positions, fractions, parts, raised, .. } = self;
+        // SAFETY: as above. The positions are places in the row. The columns that are added, those of positions and of
+        // touched, are at most len, so that there is room in fractions
+        let (terms, mut sums, inds, vals, mut fractions_) = unsafe {
+            (
+                Sure::<usize, _>::new(terms), SureMut::<usize, _>::new(sums), Sure::<usize, _>::new(inds),
+                Sure::<usize, _>::new(vals), SureMut::<usize, _>::new(fractions),
+            )
+        };
         if !row.open {
             for &position in &positions[..num_integers] {
                 let col = inds[position as usize];
@@ -1425,14 +1463,14 @@ impl ScreenStore {
                     val += sums[col as usize];
                     sums[col as usize] = 0.0;
                 }
-                row.add_integer(terms, fractions, col, val, epsilon, num_touched);
+                row.add_integer(terms, &mut fractions_, col, val, epsilon, num_touched);
             }
         }
         for &col in &touched[..num_touched] {
             let sum = sums[col as usize];
             sums[col as usize] = 0.0;
             if sum != 0.0 {
-                row.add_integer(terms, fractions, col, sum, epsilon, num_touched);
+                row.add_integer(terms, &mut fractions_, col, sum, epsilon, num_touched);
             }
         }
         if row.open {

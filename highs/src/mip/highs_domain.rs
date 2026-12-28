@@ -7,8 +7,9 @@
 //! A domain owns its propagation state and pool subscriptions. The C++ copy
 //! constructor is [`HighsDomain::clone_boxed`], and `operator=` is
 //! [`HighsDomain::assign_from`]. Both create independent subscriptions.
-#![forbid(unsafe_code)]
 
+use crate::mip::highs_node_sure::{Sure, SureMut};
+use crate::util::highs_integers::QuickRound;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::highs_lp_utils::kRowRoundingError;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsMacheps, kHighsTiny};
@@ -1723,6 +1724,13 @@ impl HighsDomain {
         self.dual_fix_probing_propagation.end_probing();
     }
 
+    /// The bounds in two slices that have one length also for the compiler, so that a column is checked once for both
+    #[inline(always)]
+    fn bounds(&self) -> (&[f64], &[f64]) {
+        let num_col = self.col_lower_.len();
+        (&self.col_lower_[..num_col], &self.col_upper_[..num_col])
+    }
+
     pub fn compute_min_activity(
         &self,
         start: HighsInt,
@@ -1750,11 +1758,10 @@ impl HighsDomain {
                 }
             }
         } else {
-            for j in start..end {
-                let col = ARindex[j as usize] as usize;
-                let val = ARvalue[j as usize];
-                debug_assert!(col < self.col_lower_.len());
-                let contributionmin = activity_contribution_min(val, self.col_lower_[col], self.col_upper_[col]);
+            let entries = start as usize..end as usize;
+            let (lower, upper) = self.bounds();
+            for (&col, &val) in ARindex[entries.clone()].iter().zip(&ARvalue[entries]) {
+                let contributionmin = activity_contribution_min(val, lower[col as usize], upper[col as usize]);
                 if contributionmin == -kHighsInf {
                     *ninfmin += 1;
                 } else {
@@ -1792,11 +1799,10 @@ impl HighsDomain {
                 }
             }
         } else {
-            for j in start..end {
-                let col = ARindex[j as usize] as usize;
-                let val = ARvalue[j as usize];
-                debug_assert!(col < self.col_lower_.len());
-                let contribution = activity_contribution_max(val, self.col_lower_[col], self.col_upper_[col]);
+            let entries = start as usize..end as usize;
+            let (lower, upper) = self.bounds();
+            for (&col, &val) in ARindex[entries.clone()].iter().zip(&ARvalue[entries]) {
+                let contribution = activity_contribution_max(val, lower[col as usize], upper[col as usize]);
                 if contribution == kHighsInf {
                     *ninfmax += 1;
                 } else {
@@ -2355,7 +2361,7 @@ impl HighsDomain {
         self.propagateinds_.reserve(nrow);
 
         self.global_activities_ = GlobalActivities {
-            exact: self.model.a_matrix_.value_.iter().all(|&val| val.abs() <= (1 << 20) as f64 && val == val.floor()),
+            exact: self.model.a_matrix_.value_.iter().all(|&val| val.abs() <= (1 << 20) as f64 && val == val.quick_floor()),
             ..Default::default()
         };
 
@@ -2403,7 +2409,7 @@ impl HighsDomain {
         let prev_pos;
         if boundchg.boundtype == HighsBoundType::kLower {
             if self.variable_type(boundchg.column) != HighsVarType::kContinuous {
-                boundchg.boundval = (boundchg.boundval - self.feastol()).ceil();
+                boundchg.boundval = (boundchg.boundval - self.feastol()).quick_ceil();
             }
             if boundchg.boundval <= self.col_lower_[c] {
                 if reason.type_ != Reason::kBranching {
@@ -2430,7 +2436,7 @@ impl HighsDomain {
             self.col_lower_pos_[c] = self.domchgstack_.len() as HighsInt;
         } else {
             if self.variable_type(boundchg.column) != HighsVarType::kContinuous {
-                boundchg.boundval = (boundchg.boundval + self.feastol()).floor();
+                boundchg.boundval = (boundchg.boundval + self.feastol()).quick_floor();
             }
             if boundchg.boundval >= self.col_upper_[c] {
                 if reason.type_ != Reason::kBranching {
@@ -2621,7 +2627,7 @@ impl HighsDomain {
     fn store_global_activities(&mut self) {
         let is_exact = |activity: &HighsCDouble| {
             let val = f64::from(*activity);
-            val.abs() <= 1e15 && val == val.floor() && activity.hi.to_bits() == val.to_bits() && activity.lo.to_bits() == 0
+            val.abs() <= 1e15 && val == val.quick_floor() && activity.hi.to_bits() == val.to_bits() && activity.lo.to_bits() == 0
         };
         let global = &mut self.global_activities_;
         global.min.clone_from(&self.activitymin_);
@@ -3109,18 +3115,20 @@ impl HighsDomain {
         let len = inds.len();
         let mut maxactivity = HighsCDouble::from(0.0);
 
-        for i in 0..len {
-            let c = inds[i] as usize;
-            if vals[i] > 0.0 {
-                if self.col_upper_[c] == kHighsInf {
+        let vals = &mut vals[..len];
+        let (lower, upper_) = self.bounds();
+        for (&col, &val) in inds.iter().zip(&*vals) {
+            let c = col as usize;
+            if val > 0.0 {
+                if upper_[c] == kHighsInf {
                     return;
                 }
-                maxactivity += HighsCDouble::product(self.col_upper_[c], vals[i]);
+                maxactivity += HighsCDouble::product(upper_[c], val);
             } else {
-                if self.col_lower_[c] == -kHighsInf {
+                if lower[c] == -kHighsInf {
                     return;
                 }
-                maxactivity += HighsCDouble::product(self.col_lower_[c], vals[i]);
+                maxactivity += HighsCDouble::product(lower[c], val);
             }
         }
 
@@ -3129,22 +3137,22 @@ impl HighsDomain {
             let mut upper = *rhs;
             let mut tightened: HighsInt = 0;
             let mac = f64::from(maxabscoef);
-            for i in 0..len {
-                if self.variable_type(inds[i]) == HighsVarType::kContinuous {
+            for (&col, val) in inds.iter().zip(vals) {
+                // few coefficients are too large, and the type is read only for them
+                if !(val.abs() > mac) || self.variable_type(col) == HighsVarType::kContinuous {
                     continue;
                 }
-                let c = inds[i] as usize;
-                if vals[i] > mac {
-                    let delta = vals[i] - maxabscoef;
-                    upper -= delta * self.col_upper_[c];
-                    vals[i] = mac;
-                    tightened += 1;
-                } else if vals[i] < -mac {
-                    let delta = -vals[i] - maxabscoef;
-                    upper += delta * self.col_lower_[c];
-                    vals[i] = -mac;
-                    tightened += 1;
+                let c = col as usize;
+                if *val > mac {
+                    let delta = *val - maxabscoef;
+                    upper -= delta * upper_[c];
+                    *val = mac;
+                } else {
+                    let delta = -*val - maxabscoef;
+                    upper += delta * lower[c];
+                    *val = -mac;
                 }
+                tightened += 1;
             }
 
             if tightened != 0 {
@@ -3242,13 +3250,13 @@ impl HighsDomain {
         if domchg.boundtype == HighsBoundType::kLower {
             let mut flipped = bound - self.feastol();
             if is_integral {
-                flipped = flipped.ceil() - 1.0;
+                flipped = flipped.quick_ceil() - 1.0;
             }
             return HighsDomainChange::new(dmin(flipped, bound.next_down()), domchg.column, HighsBoundType::kUpper);
         }
         let mut flipped = bound + self.feastol();
         if is_integral {
-            flipped = flipped.floor() + 1.0;
+            flipped = flipped.quick_floor() + 1.0;
         }
         HighsDomainChange::new(dmax(flipped, bound.next_up()), domchg.column, HighsBoundType::kLower)
     }
@@ -3317,13 +3325,15 @@ impl HighsDomain {
     /// Goes over a row or a cut once before it is propagated. Returns its capacity
     /// threshold, and puts the positions of the entries that do not fit in the
     /// room, see `fits_in_row`, into `large_entries`
+    #[allow(unsafe_code)]
     fn scan_row(&self, Rindex: &[HighsInt], Rvalue: &[f64], room: f64, large_entries: &mut Vec<HighsInt>) -> f64 {
         large_entries.clear();
         let tolerance = self.feastol();
-        let first_free = Rindex
-            .iter()
-            .position(|&col| self.col_upper_[col as usize] != self.col_lower_[col as usize])
-            .unwrap_or(Rindex.len());
+        let (lower, upper) = self.bounds();
+        // SAFETY: Rindex is a row of the model or a cut, whose columns are those of the model
+        let (lower, upper) = unsafe { (Sure::<usize, _>::new(lower), Sure::<usize, _>::new(upper)) };
+        let first_free =
+            Rindex.iter().position(|&col| upper[col as usize] != lower[col as usize]).unwrap_or(Rindex.len());
 
         // Only a column with a larger product of coefficient and range can raise
         // the threshold, because bound_range() is never more than the range. In a
@@ -3335,8 +3345,8 @@ impl HighsDomain {
         let start = if room < 0.0 { 0 } else { first_free };
         for (i, (&col, &value)) in Rindex.iter().zip(Rvalue).enumerate().skip(start) {
             let val = value.abs();
-            let lb = self.col_lower_[col as usize];
-            let ub = self.col_upper_[col as usize];
+            let lb = lower[col as usize];
+            let ub = upper[col as usize];
             let range = val * (ub - lb);
             if range <= limit {
                 continue;
@@ -3398,6 +3408,7 @@ impl HighsDomain {
     /// one of its bounds and marks the rows that may now propagate. Returns the end
     /// of the entries that were visited: all of them, or those up to a row that has
     /// become infeasible.
+    #[allow(unsafe_code)]
     fn update_row_activities_with<const LOWER: bool, const FLIP: bool, const TRACK_REDUNDANCY: bool>(
         &mut self,
         col: HighsInt,
@@ -3427,6 +3438,17 @@ impl HighsDomain {
         let end = model.a_matrix_.start_[col as usize + 1];
         let range_of = start as usize..end as usize;
         let entries = model.a_matrix_.index_[range_of.clone()].iter().zip(&model.a_matrix_.value_[range_of]);
+        let num_row = min_act.len();
+        assert!([max_act.len(), min_inf.len(), max_inf.len(), threshold.len(), marked.len()] == [num_row; 5]);
+        assert!(model.row_lower_.len() == num_row && model.row_upper_.len() == num_row);
+        // SAFETY: the rows of a column of the model are below the number of its rows
+        let (mut min_act, mut max_act, mut min_inf, mut max_inf, mut threshold, mut marked, row_lower, row_upper) = unsafe {
+            (
+                SureMut::<usize, _>::new(min_act), SureMut::<usize, _>::new(max_act), SureMut::<usize, _>::new(min_inf),
+                SureMut::<usize, _>::new(max_inf), SureMut::<usize, _>::new(threshold), SureMut::<usize, _>::new(marked),
+                Sure::<usize, _>::new(&model.row_lower_), Sure::<usize, _>::new(&model.row_upper_),
+            )
+        };
 
         // An activity changes by the coefficient times step. Fixing or releasing a
         // binary column (FLIP) changes it by exactly the coefficient.
@@ -3467,8 +3489,8 @@ impl HighsDomain {
 
         for (k, (&row, &val)) in entries.enumerate() {
             let r = row as usize;
-            let lower = model.row_lower_[r];
-            let upper = model.row_upper_[r];
+            let lower = row_lower[r];
+            let upper = row_upper[r];
             let is_min = (val > 0.0) == LOWER;
             let (act, ninf) = if is_min { (&mut min_act[r], &mut min_inf[r]) } else { (&mut max_act[r], &mut max_inf[r]) };
             if FLIP {
@@ -3479,12 +3501,12 @@ impl HighsDomain {
             }
             let (act, ninf) = (*act, *ninf);
 
-            let lower_redundant = |min_act: &[HighsCDouble], min_inf: &[HighsInt]| lower == -kHighsInf || (min_inf[r] == 0 && lower - min_act[r] <= tol);
-            let upper_redundant = |max_act: &[HighsCDouble], max_inf: &[HighsInt]| upper == kHighsInf || (max_inf[r] == 0 && max_act[r] - upper <= tol);
+            let lower_redundant = |min_act: &SureMut<'_, usize, HighsCDouble>, min_inf: &SureMut<'_, usize, HighsInt>| lower == -kHighsInf || (min_inf[r] == 0 && lower - min_act[r] <= tol);
+            let upper_redundant = |max_act: &SureMut<'_, usize, HighsCDouble>, max_inf: &SureMut<'_, usize, HighsInt>| upper == kHighsInf || (max_inf[r] == 0 && max_act[r] - upper <= tol);
 
             if record_rows && (lower != -kHighsInf) == is_min && (upper == kHighsInf) == is_min {
                 // `updateRedundantRows`
-                if lower_redundant(min_act, min_inf) && upper_redundant(max_act, max_inf) {
+                if lower_redundant(&min_act, &min_inf) && upper_redundant(&max_act, &max_inf) {
                     redundant_rows_.insert_key(row);
                 } else {
                     // row that was found to be redundant should not be non-redundant
@@ -3537,7 +3559,7 @@ impl HighsDomain {
             let near = ninf == 1 || room <= threshold[r];
             let near_upper = if is_min { near } else { upper != kHighsInf && (min_inf[r] == 1 || upper - min_act[r] <= threshold[r]) };
             let near_lower = if is_min { lower != -kHighsInf && (max_inf[r] == 1 || max_act[r] - lower <= threshold[r]) } else { near };
-            if (near_lower && !lower_redundant(min_act, min_inf)) || (near_upper && !upper_redundant(max_act, max_inf)) {
+            if (near_lower && !lower_redundant(&min_act, &min_inf)) || (near_upper && !upper_redundant(&max_act, &max_inf)) {
                 propagateinds_.push(row);
                 marked[r] = 1;
             }
@@ -4835,54 +4857,54 @@ impl<'a> ConflictSet<'a> {
         self.resolve_buffer.clear();
         let nodequeue = self.inputs.nodequeue;
         let mut m = HighsCDouble::from(minAct);
-        for i in 0..inds.len() {
-            let col = inds[i];
+        let (global_lower, global_upper) = gd.bounds();
+        for (i, (&col, &val)) in inds.iter().zip(vals).enumerate() {
             let cu = col as usize;
-            global_terms += (vals[i] * if vals[i] > 0.0 { gd.col_lower_[cu] } else { gd.col_upper_[cu] }).abs();
+            global_terms += (val * if val > 0.0 { global_lower[cu] } else { global_upper[cu] }).abs();
             if col == domchg.domchg.column {
-                domchg_val = vals[i];
+                domchg_val = val;
                 continue;
             }
             let exact_bound = ld.variable_type(col) != HighsVarType::kContinuous;
             let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
-            if vals[i] > 0.0 {
+            if val > 0.0 {
                 let lb = ld.get_col_lower_pos(col, domchg.pos, &mut cand.bound_pos);
-                terms += HighsDomain::term_error(vals[i], lb, exact_bound);
-                if gd.col_lower_[cu] >= lb || cand.bound_pos == -1 {
+                terms += HighsDomain::term_error(val, lb, exact_bound);
+                if global_lower[cu] >= lb || cand.bound_pos == -1 {
                     continue;
                 }
                 if let Some(it) = current_frontier.get(&cand.bound_pos) {
                     cand.base_bound = it.boundval;
-                    if cand.base_bound != gd.col_lower_[cu] {
-                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_lower_[cu]);
+                    if cand.base_bound != global_lower[cu] {
+                        m += val * (HighsCDouble::from(cand.base_bound) - global_lower[cu]);
                     }
                     if cand.base_bound >= lb {
                         continue;
                     }
                 } else {
-                    cand.base_bound = gd.col_lower_[cu];
+                    cand.base_bound = global_lower[cu];
                 }
-                cand.delta = vals[i] * (lb - cand.base_bound);
-                cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
+                cand.delta = val * (lb - cand.base_bound);
+                cand.prio = compute_prio(val, lb, global_lower[cu], nodequeue.num_nodes_up(col));
             } else {
                 let ub = ld.get_col_upper_pos(col, domchg.pos, &mut cand.bound_pos);
-                terms += HighsDomain::term_error(vals[i], ub, exact_bound);
-                if gd.col_upper_[cu] <= ub || cand.bound_pos == -1 {
+                terms += HighsDomain::term_error(val, ub, exact_bound);
+                if global_upper[cu] <= ub || cand.bound_pos == -1 {
                     continue;
                 }
                 if let Some(it) = current_frontier.get(&cand.bound_pos) {
                     cand.base_bound = it.boundval;
-                    if cand.base_bound != gd.col_upper_[cu] {
-                        m += vals[i] * (HighsCDouble::from(cand.base_bound) - gd.col_upper_[cu]);
+                    if cand.base_bound != global_upper[cu] {
+                        m += val * (HighsCDouble::from(cand.base_bound) - global_upper[cu]);
                     }
                     if cand.base_bound <= ub {
                         continue;
                     }
                 } else {
-                    cand.base_bound = gd.col_upper_[cu];
+                    cand.base_bound = global_upper[cu];
                 }
-                cand.delta = vals[i] * (ub - cand.base_bound);
-                cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
+                cand.delta = val * (ub - cand.base_bound);
+                cand.prio = compute_prio(val, ub, global_upper[cu], nodequeue.num_nodes_down(col));
             }
             self.resolve_buffer.push(cand);
         }
@@ -5769,14 +5791,14 @@ fn relaxed_bound(needed: HighsCDouble, boundtype: HighsBoundType, is_continuous:
     let mut bound = f64::from(needed);
     if boundtype == HighsBoundType::kLower {
         if !is_continuous {
-            bound = bound.ceil();
+            bound = bound.quick_ceil();
         }
         if needed - bound > feastol {
             bound = dmax(bound + step, bound.next_up());
         }
     } else {
         if !is_continuous {
-            bound = bound.floor();
+            bound = bound.quick_floor();
         }
         if bound - needed > feastol {
             bound = dmin(bound - step, bound.next_down());

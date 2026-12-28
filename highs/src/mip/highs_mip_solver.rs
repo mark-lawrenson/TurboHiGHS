@@ -1,4 +1,5 @@
 //! Port of `mip/HighsMipSolver.h` and `mip/HighsMipSolver.cpp`.
+use crate::util::highs_integers::QuickRound;
 use crate::io::highs_io::HighsLogOptions;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::lp_data::h_const::{kCallbackMipDefineLazyConstraints, kCallbackMipInterrupt, kCallbackMipUserSolution, kHighsTiny, HighsModelStatus, HighsPresolveStatus, HighsVarType, kHighsInf, kHighsOffString, kNoThreadInstance};
@@ -1098,7 +1099,7 @@ impl HighsMipSolver {
             let point: Vec<f64> = (0..lp.num_col_ as usize)
                 .map(|i| {
                     let value = solution.values[i];
-                    let value = if lp.integrality_[i] == HighsVarType::kInteger { value.round() } else { value };
+                    let value = if lp.integrality_[i] == HighsVarType::kInteger { value.quick_round() } else { value };
                     min_f(max_f(value, lp.col_lower_[i]), lp.col_upper_[i])
                 })
                 .collect();
@@ -1512,7 +1513,7 @@ impl HighsMipSolver {
         // of the model before it, and the lower bound has the offset after it
         if progress.objective_function.is_integral() && !matches!(self.modelstatus_.get(), kSolveError | kPresolveError) {
             let scale = progress.objective_function.integral_scale();
-            let rounded_lower_bound = ((progress.lower_bound - progress.integral_objective_tolerance()) * scale).ceil() / scale;
+            let rounded_lower_bound = ((progress.lower_bound - progress.integral_objective_tolerance()) * scale).quick_ceil() / scale;
             self.dual_bound_ = max_f(self.dual_bound_, rounded_lower_bound);
         }
         self.dual_bound_ += offset;
@@ -2212,13 +2213,13 @@ fn propagation_proves_infeasible(lp: &HighsLp, tolerance: f64) -> bool {
     // integer column is within the tolerance of an integer
     let widest_lower = |col: usize, mut value: f64| {
         if lp.integrality_[col] == HighsVarType::kInteger {
-            value = (value - room(value.abs())).ceil();
+            value = (value - room(value.abs())).quick_ceil();
         }
         value - room(value.abs())
     };
     let widest_upper = |col: usize, mut value: f64| {
         if lp.integrality_[col] == HighsVarType::kInteger {
-            value = (value + room(value.abs())).floor();
+            value = (value + room(value.abs())).quick_floor();
         }
         value + room(value.abs())
     };

@@ -163,9 +163,11 @@ impl HighsLpRelaxation {
             }
         }
         let (inds, vals) = self.get_row(cx.ms.into(), cx.local, row as HighsInt);
+        let num_col = cx.global.col_lower_.len();
+        let (lower, upper) = (&cx.global.col_lower_[..num_col], &cx.global.col_upper_[..num_col]);
         for (&col, &val) in inds.iter().zip(vals) {
-            add(val, cx.global.col_lower_[col as usize]);
-            add(val, cx.global.col_upper_[col as usize]);
+            add(val, lower[col as usize]);
+            add(val, upper[col as usize]);
         }
         1e-15 * largest
     }

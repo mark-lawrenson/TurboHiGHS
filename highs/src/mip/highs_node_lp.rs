@@ -37,6 +37,7 @@
 //! - `f` is the factor in force. A snapshot's factor is swapped with it whole.
 //! - `s` has the work space of the solves with it.
 
+use crate::util::highs_integers::QuickRound;
 use std::hint::cold_path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -122,7 +123,7 @@ pub fn nearest_power(v: f64) -> f64 {
     if (bits & (ONE - 1)).wrapping_sub(ROOT).wrapping_add(NEAR) < 2 * NEAR
         || bits.wrapping_sub(ONE) >= 2046 * ONE
     {
-        return v.log2().round().exp2();
+        return v.log2().quick_round().exp2();
     }
     f64::from_bits((bits + (ONE - ROOT)) & !(ONE - 1))
 }

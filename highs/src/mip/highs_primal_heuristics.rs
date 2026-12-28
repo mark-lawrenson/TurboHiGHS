@@ -1,6 +1,7 @@
 //! Port of `highs/mip/HighsPrimalHeuristics.cpp`, `highs/mip/HighsPrimalHeuristics.h`.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::{kHighsOffString, kHighsOnString, HighsModelStatus};
 use crate::mip::highs_cut_generation::HighsCutGeneration;
@@ -187,15 +188,15 @@ fn calc_fix_val(plan: &SearchPlan<'_>, model: &HighsLp, col: HighsInt, fracval: 
     // otherwise take the direction where the objective gets worse
     // if objective is zero round to nearest integer
     if rootchange >= 0.4 {
-        fracval.ceil()
+        fracval.quick_ceil()
     } else if rootchange <= -0.4 {
-        fracval.floor()
+        fracval.quick_floor()
     } else if cost > 0.0 {
-        fracval.ceil()
+        fracval.quick_ceil()
     } else if cost < 0.0 {
-        fracval.floor()
+        fracval.quick_floor()
     } else {
-        (fracval + 0.5).floor()
+        (fracval + 0.5).quick_floor()
     }
 }
 
@@ -726,8 +727,8 @@ impl HighsPrimalHeuristics {
                     return;
                 }
 
-                let mut downval = (relaxationsol[iu] + feastol).floor();
-                let mut upval = (relaxationsol[iu] - feastol).ceil();
+                let mut downval = (relaxationsol[iu] + feastol).quick_floor();
+                let mut upval = (relaxationsol[iu] - feastol).quick_ceil();
 
                 downval = min_f(downval, heur.localdom.col_upper_[iu]);
                 upval = max_f(upval, heur.localdom.col_lower_[iu]);
@@ -931,7 +932,7 @@ impl HighsPrimalHeuristics {
                 let mut fixval;
                 if fixtolpsol {
                     // RINS neighbourhood (with extension)
-                    fixval = (relaxationsol[c] + 0.5).floor();
+                    fixval = (relaxationsol[c] + 0.5).quick_floor();
                 } else {
                     // reinforce direction of this solution away from root
                     // solution if the change is at least 0.4
@@ -1190,7 +1191,7 @@ impl HighsPrimalHeuristics {
                     return;
                 }
                 let iu = i as usize;
-                let mut intval = (roundedsol[iu] + randgen!().real(0.4, 0.6)).floor();
+                let mut intval = (roundedsol[iu] + randgen!().real(0.4, 0.6)).quick_floor();
                 intval = max_f(intval, localdom.col_lower_[iu]);
                 intval = min_f(intval, localdom.col_upper_[iu]);
                 roundedsol[iu] = intval;
@@ -1209,9 +1210,9 @@ impl HighsPrimalHeuristics {
                     let flippos = randgen!().integer_sup(mipdata.integer_cols.len() as HighsInt) as usize;
                     let col = mipdata.integer_cols[flippos] as usize;
                     if roundedsol[col] > lpsol[col] {
-                        roundedsol[col] = lpsol[col].floor() as HighsInt as f64;
+                        roundedsol[col] = lpsol[col].quick_floor() as HighsInt as f64;
                     } else if roundedsol[col] < lpsol[col] {
-                        roundedsol[col] = lpsol[col].ceil() as HighsInt as f64;
+                        roundedsol[col] = lpsol[col].quick_ceil() as HighsInt as f64;
                     } else if roundedsol[col] < worker.global.col_upper_[col] {
                         roundedsol[col] = worker.global.col_upper_[col];
                     } else {
@@ -1389,18 +1390,18 @@ impl HighsPrimalHeuristics {
             for i in 0..numintcols {
                 let c = self.intcols[i] as usize;
                 if mipdata.uplocks[c] == 0 {
-                    roundedpoint[c] = (max_f(point1[c], point2[c]) - feastol).ceil();
+                    roundedpoint[c] = (max_f(point1[c], point2[c]) - feastol).quick_ceil();
                     continue;
                 }
 
                 if mipdata.downlocks[c] == 0 {
-                    roundedpoint[c] = (min_f(point1[c], point2[c]) + feastol).floor();
+                    roundedpoint[c] = (min_f(point1[c], point2[c]) + feastol).quick_floor();
                     continue;
                 }
 
                 let convexcomb = (1.0 - alpha) * point1[c] + alpha * point2[c];
-                let intpoint2 = (point2[c] + 0.5).floor();
-                roundedpoint[c] = (convexcomb + 0.5).floor();
+                let intpoint2 = (point2[c] + 0.5).quick_floor();
+                roundedpoint[c] = (convexcomb + 0.5).quick_floor();
 
                 if roundedpoint[c] == intpoint2 {
                     continue;
@@ -1446,12 +1447,12 @@ impl HighsPrimalHeuristics {
             let iu = i as usize;
             let mut intval;
             if mipdata.uplocks[iu] == 0 {
-                intval = (relaxationsol[iu] - feastol).ceil();
+                intval = (relaxationsol[iu] - feastol).quick_ceil();
             } else if mipdata.downlocks[iu] == 0 {
-                intval = (relaxationsol[iu] + feastol).floor();
+                intval = (relaxationsol[iu] + feastol).quick_floor();
             } else {
                 let randgen = if use_worker_randgen { &mut worker.state.randgen } else { &mut self.randgen };
-                intval = (relaxationsol[iu] + randgen.real(0.1, 0.9)).floor();
+                intval = (relaxationsol[iu] + randgen.real(0.1, 0.9)).quick_floor();
             }
 
             intval = min_f(localdom.col_upper_[iu], intval);
@@ -1633,7 +1634,7 @@ impl HighsPrimalHeuristics {
                     // (for not fractional integers)
                     if move_value_up {
                         if fractional_integers_reduced {
-                            current_relax_solution[jm] = (x_j_min - feastol).ceil();
+                            current_relax_solution[jm] = (x_j_min - feastol).quick_ceil();
                         } else {
                             if current_lp.integrality_[jm] == HighsVarType::kInteger {
                                 // variable is integer and not at the upper
@@ -1649,7 +1650,7 @@ impl HighsPrimalHeuristics {
                         }
                     } else {
                         if fractional_integers_reduced {
-                            current_relax_solution[jm] = (x_j_min + feastol).floor();
+                            current_relax_solution[jm] = (x_j_min + feastol).quick_floor();
                         } else {
                             if current_lp.integrality_[jm] == HighsVarType::kInteger {
                                 // variable is integer and not at the lower
@@ -1682,8 +1683,8 @@ impl HighsPrimalHeuristics {
 
                     // (xi, roundedval, direction): down-rounding, then up
                     let candidates = [
-                        (mipdata.uplocks[cu] as f64, (it.1 + feastol).floor(), -1 as HighsInt),
-                        (mipdata.downlocks[cu] as f64, (it.1 - feastol).ceil(), 1 as HighsInt),
+                        (mipdata.uplocks[cu] as f64, (it.1 + feastol).quick_floor(), -1 as HighsInt),
+                        (mipdata.downlocks[cu] as f64, (it.1 - feastol).quick_ceil(), 1 as HighsInt),
                     ];
                     for (xi, roundedval, direction) in candidates {
                         let c_min = current_lp.col_cost_[cu] * (roundedval - it.1);
@@ -1733,7 +1734,7 @@ impl HighsPrimalHeuristics {
 
         let mut current_relax_solution: Vec<f64> = relaxationsol.to_vec();
 
-        let zi = |x: f64| -> f64 { min_f((x - feastol).ceil() - x, x - (x + feastol).floor()) };
+        let zi = |x: f64| -> f64 { min_f((x - feastol).quick_ceil() - x, x - (x + feastol).quick_floor()) };
 
         let mut zi_total = HighsCDouble::from(0.0);
         for &i in &self.intcols {

@@ -1,5 +1,6 @@
 //! Port of `highs/mip/HighsBoxSearch.h`.
 
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::{HighsBasisStatus, kHighsInf};
 use crate::mip::highs_box::{HighsBox, HighsBoxModel};
 use crate::mip::highs_node_index::Col;
@@ -355,7 +356,7 @@ impl HighsBoxSearch {
             if d.abs() < 1e-7 {
                 continue;
             }
-            let room = (gap / d.abs() + model.feastol).floor();
+            let room = (gap / d.abs() + model.feastol).quick_floor();
             let (lower, upper) = (box_.lower()[j], box_.upper()[j]);
             if room >= upper - lower {
                 continue;
@@ -387,7 +388,7 @@ impl HighsBoxSearch {
                 continue;
             }
             let x = self.kernel_.ox[Col::new(j).var()];
-            let part = x - x.floor();
+            let part = x - x.quick_floor();
             if part <= feastol || part >= 1.0 - feastol {
                 continue;
             }
@@ -417,7 +418,7 @@ impl HighsBoxSearch {
             return;
         }
         let Some(level) = self.levels_.last() else { return };
-        let part = level.value - level.value.floor();
+        let part = level.value - level.value.quick_floor();
         let distance = if level.up { 1.0 - part } else { part };
         let gain = smax(0.0, objective - level.objective) / distance;
         let costs = if level.up { &mut self.up_ } else { &mut self.down_ };
@@ -432,9 +433,9 @@ impl HighsBoxSearch {
     fn enter(&mut self, level: &Level) -> bool {
         self.parent_ = level.objective;
         let (lower, upper) = if level.up {
-            (level.value.ceil(), kHighsInf)
+            (level.value.quick_ceil(), kHighsInf)
         } else {
-            (-kHighsInf, level.value.floor())
+            (-kHighsInf, level.value.quick_floor())
         };
         self.box_.restrict(&self.model_, level.col, lower, upper)
     }

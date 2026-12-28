@@ -1,4 +1,5 @@
 //! Port of `highs/presolve/HPresolveUtils.cpp`, `highs/presolve/HPresolveUtils.h`.
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::kHighsInf;
 
 pub enum SingletonRowResult {
@@ -67,12 +68,12 @@ pub fn compute_singleton_row_bounds(
     if !lower_tightened {
         lb = col_lower;
     } else if is_integral {
-        lb = col_lower.max((lb - integral_tol).ceil());
+        lb = col_lower.max((lb - integral_tol).quick_ceil());
     }
     if !upper_tightened {
         ub = col_upper;
     } else if is_integral {
-        ub = col_upper.min((ub + integral_tol).floor());
+        ub = col_upper.min((ub + integral_tol).quick_floor());
     }
     if ub < lb - primal_feastol.max(side_error / val.abs()) {
         return kPrimalInfeasible;

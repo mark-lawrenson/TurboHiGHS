@@ -1,4 +1,5 @@
 //! Port of `highs/presolve/HPresolveProbingUtil.cpp`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::K_COEFFICIENT_ERROR;
 use super::highs_postsolve_stack::{HighsPostsolveStack, RowType};

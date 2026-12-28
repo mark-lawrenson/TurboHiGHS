@@ -1,6 +1,7 @@
 //! Port of `highs/mip/HighsFeasibilityJump.cpp`.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::io::highs_io::highs_log_user;
 use crate::lp_data::h_const::{kHighsInf, HighsLogType, HighsModelStatus, HighsVarType};
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -68,8 +69,8 @@ impl HighsMipSolverData {
                 fj_var_type = VarType::Continuous;
             } else {
                 fj_var_type = VarType::Integer;
-                lower = (lower - self.progress.feastol).ceil();
-                upper = (upper + self.progress.feastol).floor();
+                lower = (lower - self.progress.feastol).quick_ceil();
+                upper = (upper + self.progress.feastol).quick_floor();
             }
 
             // presolve and domain propagation accept bounds that cross by up to

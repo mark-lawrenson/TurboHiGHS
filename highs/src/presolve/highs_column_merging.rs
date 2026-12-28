@@ -3,6 +3,7 @@
 //!
 //! The C++ class holds a reference to the model; here the methods that read or
 //! write the model take it as an argument.
+use crate::util::highs_integers::QuickRound;
 use super::highs_postsolve_stack::{HighsPostsolveStack, MergedClass, MergedMember};
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::{h_const::*, highs_lp::HighsLp};
@@ -36,7 +37,7 @@ fn value_code(value: f64) -> u64 {
 }
 
 fn is_whole(value: f64) -> bool {
-    value.is_infinite() || value == value.floor()
+    value.is_infinite() || value == value.quick_floor()
 }
 
 fn abs_if_finite(value: f64) -> f64 {

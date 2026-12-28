@@ -7,6 +7,7 @@
 //! Left out: the prefetches, and with them `prefetchColumn`, `prefetchEntries`
 //! and `prefetchRows`. They change no result.
 
+use crate::util::highs_integers::QuickRound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -287,7 +288,7 @@ impl HighsBox {
             self.fixed_.push(l == u);
             self.range_.push(Range::new(l, u));
             self.numFree_ += (data.lp.integrality_[c] == HighsVarType::kInteger && l != u) as HighsInt;
-            if !data.is_continuous(c) && (l != l.floor() || u != u.floor()) {
+            if !data.is_continuous(c) && (l != l.quick_floor() || u != u.quick_floor()) {
                 self.integralBounds_ = false;
             }
         }
@@ -657,9 +658,9 @@ impl HighsBox {
         let continuous = data.is_continuous(col);
         if !continuous {
             value = if is_upper {
-                (value + self.feastol_).floor()
+                (value + self.feastol_).quick_floor()
             } else {
-                (value - self.feastol_).ceil()
+                (value - self.feastol_).quick_ceil()
             };
         }
         // As HighsDomain does: small steps aren't worth their work, and two rows

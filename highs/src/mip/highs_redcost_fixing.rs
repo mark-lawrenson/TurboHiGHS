@@ -2,6 +2,7 @@
 //! reduced cost fixing using the current cutoff bound.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_domain::{HighsDomain, ProofActivity, Propagation, Reason};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};

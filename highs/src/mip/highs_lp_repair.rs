@@ -26,6 +26,7 @@
 //! still holds.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::highs_api::highs::Highs;
 use crate::lp_data::h_const::{kHighsInf, kHighsTiny};
 use crate::lp_data::highs_lp::HighsLp;
@@ -280,7 +281,7 @@ impl Repair<'_> {
                 } else {
                     let var = self.basic[i];
                     let wanted =
-                        if self.infeasible == Some(i) { self.reduced_cost(var).to_f64().round() } else { 0.0 };
+                        if self.infeasible == Some(i) { self.reduced_cost(var).to_f64().quick_round() } else { 0.0 };
                     self.residual(var, wanted, &mut done)
                 };
             }

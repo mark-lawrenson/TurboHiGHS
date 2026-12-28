@@ -1,4 +1,5 @@
 //! Port of `mip/HighsObjectiveFunction.h` and `mip/HighsObjectiveFunction.cpp`.
+use crate::util::highs_integers::QuickRound;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::kHighsTiny;
 use crate::mip::highs_clique_table::{CliqueVar, HighsCliqueTable};
@@ -132,7 +133,7 @@ impl HighsObjectiveFunction {
                 let mut miss = 0.0;
                 for (&col, &val) in self.objective_nonzeros.iter().zip(&self.objective_vals) {
                     let units = val * self.obj_int_scale;
-                    let ignored = units - units.round();
+                    let ignored = units - units.quick_round();
                     if HighsIntegers::is_storage_error(ignored, units) {
                         continue;
                     }

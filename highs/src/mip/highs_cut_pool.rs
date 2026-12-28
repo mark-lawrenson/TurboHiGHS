@@ -482,14 +482,16 @@ impl HighsCutPool {
             return None;
         }
         // Only entries away from minimal activity contribute to the norm.
+        let num_col = domprop.col_lower_.len();
+        let (sol, lower, upper) = (&sol[..num_col], &domprop.col_lower_[..num_col], &domprop.col_upper_[..num_col]);
         let mut rownorm = HighsCDouble::from(0.0);
         let mut num_active_nzs: HighsInt = 0;
         for (&col, &coef) in indices.iter().zip(values) {
             let c = col as usize;
             let active = if coef > 0.0 {
-                sol[c] > domprop.col_lower_[c] + feastol
+                sol[c] > lower[c] + feastol
             } else {
-                sol[c] < domprop.col_upper_[c] - feastol
+                sol[c] < upper[c] - feastol
             };
             if active {
                 rownorm += coef * coef;

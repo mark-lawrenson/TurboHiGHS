@@ -6,6 +6,7 @@
 //!
 //! The C++ templates over `HighsMatrixSlice<StorageFormat>` take any iterator
 //! of (index, value) pairs here.
+use crate::util::highs_integers::QuickRound;
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::io::highs_io::highs_log_user;
 use crate::lp_data::h_const::*;
@@ -1480,7 +1481,7 @@ impl ForcingColumn {
             // round solution value if column is integer-constrained
             if nonbasic_row != -1 && self.col_integral {
                 col_val_from_nonbasic_row =
-                    direction * (direction * col_val_from_nonbasic_row - options.mip_feasibility_tolerance).ceil();
+                    direction * (direction * col_val_from_nonbasic_row - options.mip_feasibility_tolerance).quick_ceil();
             }
         };
 
@@ -1910,9 +1911,9 @@ impl DuplicateColumn {
                 // value and force recalculation of col_value[col]
                 let round_up = (col_scale < 0.0) == (self.col_lower != -kHighsInf);
                 solution.col_value[duplicate_col] = if round_up {
-                    solution.col_value[duplicate_col].ceil()
+                    solution.col_value[duplicate_col].quick_ceil()
                 } else {
-                    solution.col_value[duplicate_col].floor()
+                    solution.col_value[duplicate_col].quick_floor()
                 };
                 recompute_col = true;
             }
@@ -1927,9 +1928,9 @@ impl DuplicateColumn {
                 // we split the values into an integral one for col
                 debug_assert!(!basis.valid);
                 solution.col_value[col] = if duplicate_col_at_upper == (col_scale > 0.0) {
-                    (solution.col_value[col] - options.mip_feasibility_tolerance).ceil()
+                    (solution.col_value[col] - options.mip_feasibility_tolerance).quick_ceil()
                 } else {
-                    (solution.col_value[col] + options.mip_feasibility_tolerance).floor()
+                    (solution.col_value[col] + options.mip_feasibility_tolerance).quick_floor()
                 };
                 solution.col_value[duplicate_col] = dbl((cd(merge_val) - solution.col_value[col]) / col_scale);
             }
@@ -2037,10 +2038,10 @@ impl DuplicateColumn {
         let scale = self.col_scale;
         let x_int = self.col_integral;
         let y_int = self.duplicate_col_integral;
-        let x_lo = if x_int { (self.col_lower - tolerance).ceil() } else { self.col_lower };
-        let x_up = if x_int { (self.col_upper + tolerance).floor() } else { self.col_upper };
-        let y_lo = if y_int { (self.duplicate_col_lower - tolerance).ceil() } else { self.duplicate_col_lower };
-        let y_up = if y_int { (self.duplicate_col_upper + tolerance).floor() } else { self.duplicate_col_upper };
+        let x_lo = if x_int { (self.col_lower - tolerance).quick_ceil() } else { self.col_lower };
+        let x_up = if x_int { (self.col_upper + tolerance).quick_floor() } else { self.col_upper };
+        let y_lo = if y_int { (self.duplicate_col_lower - tolerance).quick_ceil() } else { self.duplicate_col_lower };
+        let y_up = if y_int { (self.duplicate_col_upper + tolerance).quick_floor() } else { self.duplicate_col_upper };
         let x_len = x_up - x_lo;
         let y_len = y_up - y_lo;
         let mut ok_merge = true;
@@ -2095,10 +2096,10 @@ impl DuplicateColumn {
         let y_int = self.duplicate_col_integral;
         let x_ix = self.col as usize;
         let y_ix = self.duplicate_col as usize;
-        let x_lo = if x_int { (self.col_lower - mip_feasibility_tolerance).ceil() } else { self.col_lower };
-        let x_up = if x_int { (self.col_upper + mip_feasibility_tolerance).floor() } else { self.col_upper };
-        let y_lo = if y_int { (self.duplicate_col_lower - mip_feasibility_tolerance).ceil() } else { self.duplicate_col_lower };
-        let y_up = if y_int { (self.duplicate_col_upper + mip_feasibility_tolerance).floor() } else { self.duplicate_col_upper };
+        let x_lo = if x_int { (self.col_lower - mip_feasibility_tolerance).quick_ceil() } else { self.col_lower };
+        let x_up = if x_int { (self.col_upper + mip_feasibility_tolerance).quick_floor() } else { self.col_upper };
+        let y_lo = if y_int { (self.duplicate_col_lower - mip_feasibility_tolerance).quick_ceil() } else { self.duplicate_col_lower };
+        let y_up = if y_int { (self.duplicate_col_upper + mip_feasibility_tolerance).quick_floor() } else { self.duplicate_col_upper };
         if kAllowDeveloperAssert {
             assert!(scale != 0.0);
         }
@@ -2127,15 +2128,15 @@ impl DuplicateColumn {
             let last = if at_last.abs() < kHighsInf { value_of(at_last) } else { kHighsInf };
             let up = lower > -kHighsInf || (upper >= kHighsInf && last >= 0.0);
             let mut value = if up {
-                first.ceil().max(if lower > -kHighsInf { lower } else { 0.0 })
+                first.quick_ceil().max(if lower > -kHighsInf { lower } else { 0.0 })
             } else {
-                last.floor().min(if upper < kHighsInf { upper } else { 0.0 })
+                last.quick_floor().min(if upper < kHighsInf { upper } else { 0.0 })
             };
             let mut other = other_of(value);
             if find_x && y_int && !is_integer(other) {
                 // The scale is integer, so the next integer value of y gives one of x
-                other = if up == (scale > 0.0) { other.floor() } else { other.ceil() };
-                value = value_of(other).round();
+                other = if up == (scale > 0.0) { other.quick_floor() } else { other.quick_ceil() };
+                value = value_of(other).quick_round();
                 other = other_of(value);
             }
             // No negative zeros
@@ -2289,7 +2290,7 @@ impl MergedColumns {
             let mut sum = cd(0.0);
             for _ in 0..merged.size {
                 let value = primal_sol[member.next().unwrap().col as usize];
-                sum += if merged.integral { value.round() } else { value };
+                sum += if merged.integral { value.quick_round() } else { value };
             }
             primal_sol[merged.col as usize] = dbl(if merged.integral { sum } else { sum / merged.size as f64 });
         }
@@ -2323,7 +2324,7 @@ impl MergedColumns {
             first_member += merged.size as usize;
             let size = merged.size as f64;
             let value = solution.col_value[merged.col as usize];
-            let sum = value.round();
+            let sum = value.quick_round();
             if !merged.integral || (value - sum).abs() > options.mip_feasibility_tolerance {
                 // a fractional sum only occurs in a solution of the relaxation
                 let share = if merged.integral { value / size } else { value };
@@ -2332,7 +2333,7 @@ impl MergedColumns {
                 }
                 continue;
             }
-            let whole = (sum / size).floor();
+            let whole = (sum / size).quick_floor();
             let part = (sum - whole * size) / size;
             // what the sum misses the whole number by, within the tolerance, is shared
             // equally, so that the rows are not violated by more than before
@@ -2366,7 +2367,7 @@ impl MergedColumns {
 
         for node in 1..=num_node {
             let flow = dbl(net_flow[node]);
-            let part = flow.ceil() - flow;
+            let part = flow.quick_ceil() - flow;
             if part > kPartTolerance && part < 1.0 - kPartTolerance {
                 arcs.push(Arc { part, cost: 0.0, tail: node, head: 0, col: -1 });
             }
@@ -2441,8 +2442,8 @@ impl MergedColumns {
                     // the last arc is alone, so only rounding errors keep it from being
                     // whole
                     let part = &mut arcs[last].part;
-                    debug_assert!((*part - part.round()).abs() <= 1e-6);
-                    *part = part.round();
+                    debug_assert!((*part - part.quick_round()).abs() <= 1e-6);
+                    *part = part.quick_round();
                     let length = path_arcs.len() - 1;
                     shorten_path(length, &mut path_arcs, &mut path_nodes, &mut path_position);
                     continue;

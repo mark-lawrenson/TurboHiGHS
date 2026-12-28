@@ -3,6 +3,8 @@
 //! The logging of the C++ (`highsLogDev`) only prints; it is kept as calls to
 //! `logging`, which do nothing until the io area's log functions are wired in.
 
+use crate::util::highs_integers::QuickRound;
+use crate::mip::highs_node_sure::{Sure, SureMut};
 use crate::util::std_algo::{self, Mt19937};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,12 +123,17 @@ pub struct LhsModification {
 // Stores the MIP problem, an incumbent assignment, and the set of constraints
 // that are violated in the current incumbent assignment. This set is maintained
 // when changes are given to the incumbent assignment using `set_value`.
+//
+// Only add_var() and add_constraint() change what follows, so that it holds
+// between any two calls: the variables of a constraint are below vars.len(),
+// the constraints of a variable below constraints.len(), and
+// incumbent_assignment has a value for each variable.
 pub struct Problem {
     equality_tolerance: f64,
     violation_tolerance: f64,
-    pub vars: Vec<Var>,
-    pub constraints: Vec<Constraint>,
-    pub incumbent_assignment: Vec<f64>,
+    vars: Vec<Var>,
+    constraints: Vec<Constraint>,
+    incumbent_assignment: Vec<f64>,
     pub violated_constraints: Vec<u32>,
     pub used_relax_continuous: bool,
 
@@ -329,6 +336,7 @@ impl Problem {
 /// `var_idx` when its LHS changes. What does not depend on the variable is read
 /// before the loop.
 #[inline(always)]
+#[allow(unsafe_code)]
 fn modify_moves(
     problem: &Problem,
     moves: &mut [Move],
@@ -343,18 +351,28 @@ fn modify_moves(
     let rhs = constraint.rhs;
     let old_violation = violation(sense, m.old_lhs, rhs);
     let new_violation = violation(sense, m.new_lhs, rhs);
+    let num_vars = problem.vars.len();
+    assert!([problem.incumbent_assignment.len(), moves.len(), good_vars_set_idx.len()] == [num_vars; 3]);
+    // SAFETY: the variables of a constraint are below vars.len(), see Problem
+    let (assignment, mut moves_, mut set_idx) = unsafe {
+        (
+            Sure::<usize, _>::new(&problem.incumbent_assignment), SureMut::<usize, _>::new(moves),
+            SureMut::<usize, _>::new(good_vars_set_idx),
+        )
+    };
     for cell in &constraint.coeffs {
         if cell.idx == var_idx {
             continue;
         }
         let v = cell.idx as usize;
-        let mv = &mut moves[v];
-        let shift = cell.coeff * (mv.value - problem.incumbent_assignment[v]);
+        let mv = &mut moves_[v];
+        let shift = cell.coeff * (mv.value - assignment[v]);
         let old_term = weight * (old_violation - violation(sense, m.old_lhs + shift, rhs));
         let new_term = weight * (new_violation - violation(sense, m.new_lhs + shift, rhs));
         mv.score += new_term - old_term;
-        if (mv.score > 0.) == (good_vars_set_idx[v] == -1) {
-            update_good_moves(moves, good_vars_set, good_vars_set_idx, cell.idx as i32);
+        let is_good = mv.score > 0.;
+        if is_good == (set_idx[v] == -1) {
+            update_good_moves(is_good, good_vars_set, &mut set_idx, cell.idx);
         }
     }
 }
@@ -376,6 +394,7 @@ impl JumpMove {
         self.moves.resize(problem.vars.len(), Move::default());
     }
 
+    #[allow(unsafe_code)]
     pub fn update_value(&mut self, problem: &Problem, var_idx: u32) {
         let var = &problem.vars[var_idx as usize];
         let var_incumbent_value = problem.incumbent_assignment[var_idx as usize];
@@ -396,8 +415,10 @@ impl JumpMove {
         }
         let first_shift = buffer.len();
 
+        // SAFETY: the constraints of a variable are below constraints.len(), see Problem
+        let constraints = unsafe { Sure::<usize, _>::new(&problem.constraints) };
         for cell in &var.coeffs {
-            let constraint = &problem.constraints[cell.idx as usize];
+            let constraint = &constraints[cell.idx as usize];
             let weight = constraint.weight;
             // The value of the variable at which the constraint holds with equality
             let residual_incumbent = constraint.incumbent_lhs - cell.coeff * var_incumbent_value;
@@ -405,7 +426,7 @@ impl JumpMove {
 
             // The constraint is violated below the shift
             let valid_from = |current_slope: &mut f64, buffer: &mut Vec<(f64, f64)>| {
-                let value = if is_integer { (shift - tol).ceil() } else { shift };
+                let value = if is_integer { (shift - tol).quick_ceil() } else { shift };
                 if value > lower {
                     *current_slope -= weight;
                     if value < upper {
@@ -415,7 +436,7 @@ impl JumpMove {
             };
             // The constraint is violated above the shift
             let valid_up_to = |current_slope: &mut f64, buffer: &mut Vec<(f64, f64)>| {
-                let value = if is_integer { (shift + tol).floor() } else { shift };
+                let value = if is_integer { (shift + tol).quick_floor() } else { shift };
                 if value <= lower {
                     *current_slope += weight;
                 } else if value < upper {
@@ -492,19 +513,20 @@ fn best_move(moves: &[Move], var_idx: u32) -> Move {
     best
 }
 
+/// `is_good`: whether the variable's best move has a positive score
+#[inline]
 fn update_good_moves(
-    moves: &[Move],
+    is_good: bool,
     good_vars_set: &mut Vec<u32>,
-    good_vars_set_idx: &mut [i32],
-    var_idx: i32,
+    good_vars_set_idx: &mut SureMut<'_, usize, i32>,
+    var_idx: u32,
 ) {
     let v = var_idx as usize;
-    let any_good_moves = best_move(moves, var_idx as u32).score > 0.;
-    if any_good_moves && good_vars_set_idx[v] == -1 {
+    if is_good && good_vars_set_idx[v] == -1 {
         // Became good, add to good set.
         good_vars_set_idx[v] = good_vars_set.len() as i32;
-        good_vars_set.push(var_idx as u32);
-    } else if !any_good_moves && good_vars_set_idx[v] != -1 {
+        good_vars_set.push(var_idx);
+    } else if !is_good && good_vars_set_idx[v] != -1 {
         // Became bad, remove from good set.
         let last_set_idx = good_vars_set.len() - 1;
         let last_var_idx = good_vars_set[last_set_idx];
@@ -754,6 +776,7 @@ impl FeasibilityJumpSolver {
         self.rng_mod(self.problem.vars.len()) as u32
     }
 
+    #[allow(unsafe_code)]
     fn update_weights(&mut self) {
         // highsLogDev(kVerbose, "Reached a local minimum.")
         self.n_bumps += 1;
@@ -777,6 +800,15 @@ impl FeasibilityJumpSolver {
                     * (mv.value - problem.incumbent_assignment[var_idx]);
             }
         } else {
+            let num_vars = problem.vars.len();
+            assert!([problem.incumbent_assignment.len(), moves.len(), self.good_vars_set_idx.len()] == [num_vars; 3]);
+            // SAFETY: the variables of a constraint are below vars.len(), see Problem
+            let (assignment, mut moves, mut set_idx) = unsafe {
+                (
+                    Sure::<usize, _>::new(&problem.incumbent_assignment), SureMut::<usize, _>::new(moves),
+                    SureMut::<usize, _>::new(&mut self.good_vars_set_idx),
+                )
+            };
             for vi in 0..problem.violated_constraints.len() {
                 let c_idx = problem.violated_constraints[vi] as usize;
                 let constraint = &mut problem.constraints[c_idx];
@@ -791,15 +823,11 @@ impl FeasibilityJumpSolver {
                 for cell in &constraint.coeffs {
                     let mv = &mut moves[cell.idx as usize];
                     let candidate_lhs = constraint.incumbent_lhs
-                        + cell.coeff * (mv.value - problem.incumbent_assignment[cell.idx as usize]);
+                        + cell.coeff * (mv.value - assignment[cell.idx as usize]);
                     mv.score += self.weight_update_increment * (constraint.score(candidate_lhs) - old_score);
 
-                    update_good_moves(
-                        moves,
-                        &mut self.good_vars_set,
-                        &mut self.good_vars_set_idx,
-                        cell.idx as i32,
-                    );
+                    let is_good = mv.score > 0.;
+                    update_good_moves(is_good, &mut self.good_vars_set, &mut set_idx, cell.idx);
                 }
             }
         }
@@ -843,6 +871,7 @@ impl FeasibilityJumpSolver {
         self.reset_moves(var_idx);
     }
 
+    #[allow(unsafe_code)]
     fn reset_moves(&mut self, var_idx: u32) {
         let v = var_idx as usize;
         self.total_effort += self.problem.vars[v].coeffs.len();
@@ -857,18 +886,19 @@ impl FeasibilityJumpSolver {
             * (mv.value - problem.incumbent_assignment[v]);
 
         let delta = mv.value - problem.incumbent_assignment[v];
+        // SAFETY: the constraints of a variable are below constraints.len(), see Problem
+        let constraints = unsafe { Sure::<usize, _>::new(&problem.constraints) };
         for cell in &problem.vars[v].coeffs {
-            let constraint = &problem.constraints[cell.idx as usize];
+            let constraint = &constraints[cell.idx as usize];
             mv.score += constraint.weight
                 * constraint.score_change(constraint.incumbent_lhs, constraint.incumbent_lhs + cell.coeff * delta);
         }
 
-        update_good_moves(
-            &self.jump_move.moves,
-            &mut self.good_vars_set,
-            &mut self.good_vars_set_idx,
-            var_idx as i32,
-        );
+        let is_good = mv.score > 0.;
+        assert!(self.good_vars_set_idx.len() == problem.vars.len());
+        // SAFETY: var_idx has been checked above, and those in the set are variables
+        let mut set_idx = unsafe { SureMut::new(&mut self.good_vars_set_idx) };
+        update_good_moves(is_good, &mut self.good_vars_set, &mut set_idx, var_idx);
     }
 
     /// `user_terminate(callback, solution)`: `with_solution` stands for a

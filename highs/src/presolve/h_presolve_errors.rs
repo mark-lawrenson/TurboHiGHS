@@ -1,6 +1,7 @@
 //! Port of the rounding-error tracking of `highs/presolve/HPresolve.h` and
 //! `highs/presolve/HPresolve.cpp`: sizes and errors of the row sides, of the
 //! coefficients, the costs and the column bounds.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{HPresolve, Result};
 use crate::lp_data::h_const::*;
 use crate::util::highs_c_double::{std_frexp, HighsCDouble};
@@ -78,7 +79,7 @@ pub(super) fn is_short(val: f64) -> bool {
     if val.abs() == kHighsInf {
         return true;
     }
-    if val.abs() > K_LARGEST || val * K_DIGITS != (val * K_DIGITS).floor() {
+    if val.abs() > K_LARGEST || val * K_DIGITS != (val * K_DIGITS).quick_floor() {
         return false;
     }
     // what is left of val with 40 binary digits
@@ -88,7 +89,7 @@ pub(super) fn is_short(val: f64) -> bool {
 
 /// whether a coefficient is an integer that no rounding has touched
 pub(super) fn is_exact_integer(val: f64, error: f64) -> bool {
-    val == val.floor() && val.abs() <= K_LARGEST_INTEGER && error <= 1.5 * K_COEFFICIENT_ERROR * val.abs()
+    val == val.quick_floor() && val.abs() <= K_LARGEST_INTEGER && error <= 1.5 * K_COEFFICIENT_ERROR * val.abs()
 }
 
 /// the same for one with few binary digits, see `is_short`
@@ -109,7 +110,7 @@ pub(super) fn error_of_sum(val1: f64, error1: f64, val2: f64, error2: f64) -> f6
 
 /// the integer that val misses only because it was stored, or else val
 pub(super) fn without_storage_error(val: f64) -> f64 {
-    let integer = val.round();
+    let integer = val.quick_round();
     if HighsIntegers::is_storage_error(integer - val, integer) { integer } else { val }
 }
 
@@ -202,7 +203,7 @@ impl HPresolve<'_> {
     pub(super) fn error_of_multiple(&self, p: usize, scale: f64) -> f64 {
         let (val, val_error) = self.get_coefficient(p);
         let error = scale.abs() * val_error;
-        if (scale == scale.floor() && is_exact_integer(val, val_error))
+        if (scale == scale.quick_floor() && is_exact_integer(val, val_error))
             || (is_short(scale) && is_exact_short(val, val_error) && is_short(scale * val))
         {
             error
@@ -366,7 +367,7 @@ impl HPresolve<'_> {
     /// returns the bound num / den of a column without the rounding error of the
     /// division, if that error alone can keep it from being an integer
     pub(super) fn remove_quotient_error(&self, bound: f64, num: HighsCDouble, den: f64) -> f64 {
-        let integer = bound.round();
+        let integer = bound.quick_round();
         let error = (bound - integer).abs();
         if !self.input.is_mip()
             || !(error > self.primal_feastol)
@@ -488,7 +489,7 @@ impl HPresolve<'_> {
     ) -> f64 {
         // the scale is the ratio of the coefficients of the row, or a difference
         // of bounds
-        let integral = scale == scale.floor();
+        let integral = scale == scale.quick_floor();
         if let Some(r) = row {
             let subst_pos = self.find_nonzero(r, subst as HighsInt).unwrap();
             let stay_pos = self.find_nonzero(r, stay as HighsInt).unwrap();
@@ -501,7 +502,7 @@ impl HPresolve<'_> {
             }
             return K_COEFFICIENT_ERROR + self.relative_error(Some(subst_pos)) + self.relative_error(Some(stay_pos));
         }
-        if (integral && offset == offset.floor()) || (is_short(scale) && is_short(offset)) {
+        if (integral && offset == offset.quick_floor()) || (is_short(scale) && is_short(offset)) {
             return 0.0;
         }
         K_COEFFICIENT_ERROR * std_max(1.0, std_max(offset.abs(), (offset + scale).abs()) / scale.abs())
@@ -747,7 +748,7 @@ impl HPresolve<'_> {
             }
             let r = self.a_row[p] as usize;
             // propagation counts only the error of storing for an integer
-            if val == val.floor() {
+            if val == val.quick_floor() {
                 side_magnitudes[r] = std_max(
                     side_magnitudes[r],
                     self.a_error[p] * self.largest_value(self.a_col[p] as usize) / kHighsTiny,
@@ -809,9 +810,9 @@ impl HPresolve<'_> {
         // tolerance, a double of this size doesn't say whether the value is an
         // integer, unless it is a multiple or a quotient of integers
         if HighsIntegers::is_storage_error(self.primal_feastol, val) {
-            let divisor = (1.0 / scale).round();
-            return coef == coef.floor()
-                && (scale == scale.floor()
+            let divisor = (1.0 / scale).quick_round();
+            return coef == coef.quick_floor()
+                && (scale == scale.quick_floor()
                     || (HighsIntegers::is_storage_error(divisor * scale - 1.0, 1.0) && coef % divisor == 0.0));
         }
         true

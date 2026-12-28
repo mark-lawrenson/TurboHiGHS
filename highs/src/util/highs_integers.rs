@@ -3,6 +3,67 @@
 use crate::util::highs_c_double::{std_frexp, HighsCDouble};
 use crate::util::highs_int::HighsInt;
 
+/// `(int64_t)x`. `as` also gives a value beyond the range a meaning of its own, which takes three more instructions
+#[inline(always)]
+#[allow(unsafe_code)]
+pub fn truncated(x: f64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvttsd_si64, _mm_set_sd};
+        // SAFETY: every x86-64 processor has SSE2
+        unsafe { _mm_cvttsd_si64(_mm_set_sd(x)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        x as i64
+    }
+}
+
+/// `floor()` and the like with the same results, inline. Those of std call a function on a default x86-64, which has no
+/// instruction for them: Rust's own one works on the bits, where the C library picks one with SSE4.1 at run time
+pub trait QuickRound {
+    fn quick_floor(self) -> f64;
+    fn quick_ceil(self) -> f64;
+    fn quick_round(self) -> f64;
+    fn quick_trunc(self) -> f64;
+}
+/// From 2^52 on, all doubles are integers
+const kAllIntegers: f64 = 4503599627370496.0;
+impl QuickRound for f64 {
+    #[inline(always)]
+    fn quick_floor(self) -> f64 {
+        if !(self.abs() < kAllIntegers) {
+            return self;
+        }
+        let t = truncated(self) as f64;
+        // the sign is for a zero
+        (if t > self { t - 1.0 } else { t }).copysign(self)
+    }
+    #[inline(always)]
+    fn quick_ceil(self) -> f64 {
+        if !(self.abs() < kAllIntegers) {
+            return self;
+        }
+        let t = truncated(self) as f64;
+        (if t < self { t + 1.0 } else { t }).copysign(self)
+    }
+    #[inline(always)]
+    fn quick_round(self) -> f64 {
+        if !(self.abs() < kAllIntegers) {
+            return self;
+        }
+        let t = truncated(self) as f64;
+        (if (self - t).abs() >= 0.5 { t + 1.0f64.copysign(self) } else { t }).copysign(self)
+    }
+    #[inline(always)]
+    fn quick_trunc(self) -> f64 {
+        if !(self.abs() < kAllIntegers) {
+            return self;
+        }
+        (truncated(self) as f64).copysign(self)
+    }
+}
+
 /// `HighsIntegers`: static helpers on integral values.
 pub struct HighsIntegers;
 
@@ -16,7 +77,7 @@ impl HighsIntegers {
 
     #[inline]
     pub fn nearest_integer(x: f64) -> i64 {
-        (x + 0.5f64.copysign(x)) as i64
+        truncated(x + 0.5f64.copysign(x))
     }
 
     /// the same as `x == round(x)`. From 2^53 on, all doubles are integers
@@ -27,7 +88,7 @@ impl HighsIntegers {
 
     #[inline]
     pub fn is_integral(x: f64, eps: f64) -> bool {
-        let y = (x - x.trunc()).abs();
+        let y = (x - x.quick_trunc()).abs();
         y.min(1.0 - y) <= eps
     }
 
@@ -239,5 +300,33 @@ impl HighsIntegers {
         }
 
         denom as f64 / currgcd as f64
+    }
+}
+
+#[test]
+fn quick_rounding_has_the_bits_of_std() {
+    let check = |x: f64| {
+        for (quick, std) in [
+            (x.quick_floor(), x.floor()),
+            (x.quick_ceil(), x.ceil()),
+            (x.quick_round(), x.round()),
+            (x.quick_trunc(), x.trunc()),
+        ] {
+            assert!(quick.to_bits() == std.to_bits() || (quick.is_nan() && std.is_nan()), "{x:?}: {quick:?}, {std:?}");
+        }
+    };
+    let steps = [0.0, 0.5, 1.0, 1.5, 2.5, 1e-300, 4503599627370495.5, 4503599627370496.0, 9.3e18, 1e300, f64::INFINITY];
+    for x in steps {
+        for x in [x, f64::from_bits(x.to_bits() + 1), f64::from_bits(x.to_bits().saturating_sub(1))] {
+            check(x);
+            check(-x);
+        }
+    }
+    // every exponent and sign
+    let mut bits = 1u64;
+    for _ in 0..200_000 {
+        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        check(f64::from_bits(bits));
+        check((bits >> 40) as f64 / 1024.0 - 8192.0);
     }
 }

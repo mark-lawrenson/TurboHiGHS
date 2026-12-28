@@ -4,6 +4,7 @@
 //! that `fix_columns` takes next. It draws from a copy of the random numbers, so
 //! it changes nothing.
 
+use crate::util::highs_integers::QuickRound;
 use std::sync::Arc;
 
 use crate::lp_data::h_const::kHighsInf;
@@ -85,7 +86,7 @@ impl Best {
         for c in 0..model.lp.num_col_ {
             if bx.is_integer(model, c) {
                 let x = &mut full[c as usize];
-                *x = x.round();
+                *x = x.quick_round();
             }
         }
         let limit = found(full, obj);
@@ -369,7 +370,7 @@ impl HighsLane {
             self.order_.swap(next as usize, other as usize);
             let c = self.order_[next as usize];
             if !self.box_.is_fixed(c) {
-                self.box_.fix(&self.model_, c, center[c as usize].round());
+                self.box_.fix(&self.model_, c, center[c as usize].quick_round());
             }
             self.next_ += 1;
         }
@@ -387,7 +388,7 @@ impl HighsLane {
         let room = if fractional { self.model_.feastol } else { 0.1 };
         for &c in &self.free_ {
             let c = c as usize;
-            let value = if fractional { relaxed[c].round() } else { self.best_.point[c] };
+            let value = if fractional { relaxed[c].quick_round() } else { self.best_.point[c] };
             if (relaxed[c] - value).abs() > room {
                 self.col_mark_[c] = self.mark_;
             }

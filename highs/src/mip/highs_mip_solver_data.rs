@@ -1,5 +1,6 @@
 //! Port of `mip/HighsMipSolverData.h` and `mip/HighsMipSolverData.cpp`.
 #![forbid(unsafe_code)]
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::{kHighsInf, HighsModelStatus, HighsPresolveStatus};
 use crate::lp_data::h_struct::{HighsBasis, HighsProfiling};
 use crate::lp_data::highs_callback::{ExternalMipSolutionQueryOrigin, HighsCallback, HighsCallbackOutput};
@@ -710,8 +711,8 @@ impl HighsMipSolverData {
         for integer_col in 0..self.numintegercols as usize {
             let i_col = self.integer_cols[integer_col] as usize;
             // Round bounds in to nearest integer
-            col_lower[i_col] = col_lower[i_col].ceil();
-            col_upper[i_col] = col_upper[i_col].floor();
+            col_lower[i_col] = col_lower[i_col].quick_ceil();
+            col_upper[i_col] = col_upper[i_col].quick_floor();
             let legal_bounds = col_lower[i_col] <= col_upper[i_col]
                 && col_lower[i_col] < kHighsInf
                 && col_upper[i_col] > -kHighsInf
@@ -1214,18 +1215,18 @@ impl UpperLimit {
         // offset, and then rounding ub down to a multiple cuts off solutions
         // better than it (fix ba29f93).
         if self.integral_scale != 0.0 && fractionality(self.integral_scale * ub, None) <= self.feastol * self.integral_scale {
-            new_upper_limit = (self.integral_scale * ub - 0.5).floor() / self.integral_scale;
+            new_upper_limit = (self.integral_scale * ub - 0.5).quick_floor() / self.integral_scale;
 
             if mip_rel_gap != 0.0 {
                 new_upper_limit = dmin(
                     new_upper_limit,
-                    ub - (mip_rel_gap * (ub + offset).abs() * self.integral_scale - self.epsilon).ceil() / self.integral_scale,
+                    ub - (mip_rel_gap * (ub + offset).abs() * self.integral_scale - self.epsilon).quick_ceil() / self.integral_scale,
                 );
             }
 
             if mip_abs_gap != 0.0 {
                 new_upper_limit =
-                    dmin(new_upper_limit, ub - (mip_abs_gap * self.integral_scale - self.epsilon).ceil() / self.integral_scale);
+                    dmin(new_upper_limit, ub - (mip_abs_gap * self.integral_scale - self.epsilon).quick_ceil() / self.integral_scale);
             }
 
             // add feasibility tolerance so that the next best integer feasible
@@ -1940,7 +1941,7 @@ impl HighsMipSolverData {
                 // that cleanupSolve does not round up
                 let tolerance = progress.integral_objective_tolerance();
                 for limit in [&mut progress.upper_limit, &mut progress.optimality_limit] {
-                    let multiple = ((*limit + tolerance) * scale).floor() / scale;
+                    let multiple = ((*limit + tolerance) * scale).quick_floor() / scale;
                     *limit = dmax(*limit, multiple + tolerance);
                 }
             }
@@ -2051,17 +2052,17 @@ impl HighsMipSolverData {
                 let model = ms.model_mut();
                 let (lower, upper) = (&mut model.row_lower_[i], &mut model.row_upper_[i]);
                 if *lower != -kHighsInf {
-                    *lower = (*lower - (feastol - maxfraction)).ceil();
+                    *lower = (*lower - (feastol - maxfraction)).quick_ceil();
                 }
                 if *upper != kHighsInf {
-                    *upper = (*upper + (feastol - maxfraction)).floor();
+                    *upper = (*upper + (feastol - maxfraction)).quick_floor();
                 }
                 for coef in &mut self.ar_value_[entries] {
-                    let rounded = coef.round();
+                    let rounded = coef.quick_round();
                     round_coefs = round_coefs || rounded != *coef;
                     *coef = rounded;
                 }
-                maxabsval = maxabsval.round();
+                maxabsval = maxabsval.quick_round();
             }
             self.max_abs_row_coef[i] = maxabsval;
         }
@@ -2072,7 +2073,7 @@ impl HighsMipSolverData {
             let num_nz = *matrix.start_.last().unwrap() as usize;
             for (value, &row) in matrix.value_[..num_nz].iter_mut().zip(&matrix.index_) {
                 if self.rowintegral[row as usize] != 0 {
-                    *value = value.round();
+                    *value = value.quick_round();
                 }
             }
         }
@@ -2149,7 +2150,7 @@ impl HighsMipSolverData {
                     }
                     self.integer_cols.push(i);
                     self.integral_cols.push(i);
-                    self.max_tree_size_log2 += dmin(1024.0, 1.0 + model.col_upper_[iu] - model.col_lower_[iu]).log2().ceil() as HighsInt;
+                    self.max_tree_size_log2 += dmin(1024.0, 1.0 + model.col_upper_[iu] - model.col_lower_[iu]).log2().quick_ceil() as HighsInt;
                     num_binary += ((model.col_lower_[iu] == 0.0) as HighsInt) & ((model.col_upper_[iu] == 1.0) as HighsInt);
                 }
                 HighsVarType::kSemiContinuous | HighsVarType::kSemiInteger => {
@@ -2446,7 +2447,7 @@ impl MipProgress {
         let mut lp = model.clone();
         for i in 0..lp.num_col_ as usize {
             if lp.integrality_[i] == HighsVarType::kInteger {
-                lp.col_upper_[i] = values[i].round();
+                lp.col_upper_[i] = values[i].quick_round();
                 lp.col_lower_[i] = lp.col_upper_[i];
             }
         }
@@ -2505,7 +2506,7 @@ impl MipProgress {
             if lp.integrality_[i] != HighsVarType::kInteger {
                 continue;
             }
-            col_value[i] = col_value[i].round();
+            col_value[i] = col_value[i].quick_round();
             col_lower[i] = dmax(lp.col_lower_[i], col_value[i]);
             col_upper[i] = dmin(lp.col_upper_[i], col_value[i]);
         }
@@ -2682,7 +2683,7 @@ impl MipProgress {
         let mut size = lp.offset_.abs();
         for i in 0..lp.num_col_ as usize {
             if lp.integrality_[i] == HighsVarType::kInteger {
-                move_lp.col_upper_[i] = solution[i].round() - solution[i];
+                move_lp.col_upper_[i] = solution[i].quick_round() - solution[i];
                 move_lp.col_lower_[i] = move_lp.col_upper_[i];
             } else {
                 move_lp.col_lower_[i] = dmin(lp.col_lower_[i] - solution[i], 0.0);

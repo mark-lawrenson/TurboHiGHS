@@ -1,6 +1,6 @@
 //! Port of `highs/mip/HighsLpAggregator.cpp`, `highs/mip/HighsLpAggregator.h`.
-#![forbid(unsafe_code)]
 
+use crate::mip::highs_node_sure::SureMut;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
@@ -42,6 +42,7 @@ impl HighsLpAggregator {
     }
 
     /// add an LP row to the aggregation using the given weight
+    #[allow(unsafe_code)]
     pub(super) fn add_row(
         &mut self, mipsolver: CutView<'_>, local: &HighsCutPool, lprelaxation: &HighsLpRelaxation, row: HighsInt, weight: f64,
     ) {
@@ -54,10 +55,13 @@ impl HighsLpAggregator {
         let nz = &mut vectorsum.nonzeroinds;
         let mut count = nz.len();
         nz.resize((count + len).min(vectorsum.values.len() + 1), 0);
-        let values = &mut vectorsum.values[..];
+        // SAFETY: the columns of an LP row are below the number of columns, and values has one more for each row.
+        // count grows only with a first touch, of which there are at most len, and at most one for each value
+        let (mut values, mut nz_) =
+            unsafe { (SureMut::<usize, _>::new(&mut vectorsum.values), SureMut::<usize, _>::new(nz)) };
         for (&col, &val) in inds.iter().zip(&vals[..len]) {
             let sum = &mut values[col as usize];
-            nz[count] = col;
+            nz_[count] = col;
             count += (*sum == 0.0) as usize;
             // An untouched sum has both parts zero, so adding the first term is
             // equivalent to assigning it.
@@ -77,6 +81,7 @@ impl HighsLpAggregator {
     /// inequality with the upper side that is returned. The aggregation includes
     /// slack variables, so it is an equation with right hand side 0 until terms
     /// that are almost zero are dropped. The side makes up for those.
+    #[allow(unsafe_code)]
     pub(super) fn get_current_aggregation(
         &mut self, mipsolver: CutView<'_>, global: &HighsDomain, lprelaxation: &HighsLpRelaxation, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, negate: bool,
     ) -> f64 {
@@ -88,7 +93,8 @@ impl HighsLpAggregator {
         // normal double, so only smaller ones need the call.
         let max_zero = max_f(droptol, cancelled);
         let sign = if negate { -1.0 } else { 1.0 };
-        let sums = &mut self.vectorsum.values[..];
+        // SAFETY: add_row() has had each of these columns in a place of values
+        let mut sums = unsafe { SureMut::<usize, _>::new(&mut self.vectorsum.values) };
         let cols = &mut self.vectorsum.nonzeroinds;
         vals.clear();
         vals.resize(cols.len(), 0.0);
@@ -96,7 +102,7 @@ impl HighsLpAggregator {
         // one, is done already
         for i in (0..cols.len()).rev() {
             let col = cols[i];
-            let val = sums[col as usize].to_f64();
+            let val: f64 = HighsCDouble::to_f64(sums[col as usize]);
             let abs_val = val.abs();
             vals[i] = sign * val;
             // only drop values for columns and not for slack variables of rows as the

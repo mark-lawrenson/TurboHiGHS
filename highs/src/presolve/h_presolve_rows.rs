@@ -1,6 +1,7 @@
 //! Port of the row reductions of `highs/presolve/HPresolve.cpp`: `rowPresolve`,
 //! `singletonRow` and `doubletonEq`. The reductions of an inequality with
 //! integer columns are in `h_presolve_integer_rows.rs`.
+use crate::util::highs_integers::QuickRound;
 use super::h_presolve::{checked, HPresolve, Result};
 use super::h_presolve_errors::{std_max, std_min, stored_bound_error};
 use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult};
@@ -470,7 +471,7 @@ impl HPresolve<'_> {
             // check integrality conditions. the ratio of the coefficients must
             // be integral as well, since any ratio passes a test with a
             // tolerance as large as subst_coef
-            let ratio = (stay_coef / subst_coef).round();
+            let ratio = (stay_coef / subst_coef).quick_round();
             let change = (HighsCDouble::from(subst_coef) * ratio - stay_coef).to_f64();
             if !self.is_integral(stay_coef, 1.0 / subst_coef) {
                 self.stop_rule(RULE, on);
@@ -481,7 +482,7 @@ impl HPresolve<'_> {
             // the side must be a multiple of subst_coef. if it misses one by no
             // more than what rounding the ratio hides over the bounds of the
             // column, a point of the row can still exist
-            let round_rhs = (rhs / subst_coef).round() * subst_coef;
+            let round_rhs = (rhs / subst_coef).quick_round() * subst_coef;
             let miss = (rhs - round_rhs).abs();
             let hidden = if change == 0.0 {
                 0.0
@@ -533,8 +534,8 @@ impl HPresolve<'_> {
         ) / stay_coef.abs();
         if lp.integrality_[stay] != HighsVarType::kContinuous {
             let tolerance = std_max(feastol, stay_error);
-            stay_impl_lower = (stay_impl_lower - tolerance).ceil();
-            stay_impl_upper = (stay_impl_upper + tolerance).floor();
+            stay_impl_lower = (stay_impl_lower - tolerance).quick_ceil();
+            stay_impl_upper = (stay_impl_upper + tolerance).quick_floor();
         } else if mip {
             if stay_error > feastol {
                 stay_impl_lower -= stay_error;
@@ -625,16 +626,16 @@ impl HPresolve<'_> {
             let error = std_min(feastol, self.side_error(r) / subst_coef.abs());
             let exact = !lp.has_rounded_integer_
                 && self.row_magnitude[r] == 0.0
-                && rhs == rhs.floor()
-                && subst_coef == subst_coef.floor()
-                && stay_coef == stay_coef.floor();
+                && rhs == rhs.quick_floor()
+                && subst_coef == subst_coef.quick_floor()
+                && stay_coef == stay_coef.quick_floor();
             // the value has the error of the column that stays as well, which
             // can be far larger than that of the equation. the bounds of that
             // column meet, and the value of either can be the wrong one
             let stay_value_miss =
                 (stay_coef / subst_coef).abs() * std_max(self.error_at_lower(stay), self.error_at_upper(stay));
             if lp.integrality_[subst] != HighsVarType::kContinuous && fractionality(offset, None) <= feastol {
-                offset = offset.round();
+                offset = offset.quick_round();
             } else if offset <= subst_lower && offset >= subst_lower - error {
                 offset = subst_lower;
                 if !exact {
@@ -856,18 +857,18 @@ impl HPresolve<'_> {
             };
             let col = c as HighsInt;
             if is_rounding_error(self.impl_col_lower[c]) {
-                self.change_impl_col_lower(col, self.impl_col_lower[c].round(), self.col_lower_source[c]);
+                self.change_impl_col_lower(col, self.impl_col_lower[c].quick_round(), self.col_lower_source[c]);
             }
             if is_rounding_error(self.impl_col_upper[c]) {
-                self.change_impl_col_upper(col, self.impl_col_upper[c].round(), self.col_upper_source[c]);
+                self.change_impl_col_upper(col, self.impl_col_upper[c].quick_round(), self.col_upper_source[c]);
             }
             let lower = self.model().col_lower_[c];
             if is_rounding_error(lower) {
-                checked!(self.change_col_lower(c, lower.round(), 0.0, 0.0));
+                checked!(self.change_col_lower(c, lower.quick_round(), 0.0, 0.0));
             }
             let upper = self.model().col_upper_[c];
             if is_rounding_error(upper) {
-                checked!(self.change_col_upper(c, upper.round(), 0.0, 0.0));
+                checked!(self.change_col_upper(c, upper.quick_round(), 0.0, 0.0));
             }
             checked!(self.convert_implied_integer(c, None, true));
             if int_scale != 1.0 {
@@ -900,12 +901,12 @@ impl HPresolve<'_> {
         if fraction > self.rounding_tolerance(r, int_scale) {
             return Result::kPrimalInfeasible;
         }
-        let rhs = rhs.round();
+        let rhs = rhs.quick_round();
 
         let mut candidate = None;
         let mut d = 0i64;
         for (i, &p) in positions.iter().enumerate() {
-            let coef = (int_scale * self.a_value[p]).round().abs() as i64;
+            let coef = (int_scale * self.a_value[p]).quick_round().abs() as i64;
             let new_gcd = if d == 0 { coef } else { HighsIntegers::gcd(coef, d) };
             if new_gcd == 1 {
                 // adding this variable would set the gcd to 1, therefore it must
@@ -943,7 +944,7 @@ impl HPresolve<'_> {
             let rhs_mod = HighsIntegers::mod_i64(rhs as i64, d);
             if rhs_mod != 0 {
                 // compute the modular multiplicative inverse a1^-1 (mod d)
-                let a1 = HighsIntegers::mod_i64((int_scale * self.a_value[p]).round() as i64, d);
+                let a1 = HighsIntegers::mod_i64((int_scale * self.a_value[p]).quick_round() as i64, d);
                 let a1_inverse = HighsIntegers::modular_inverse(a1, d);
                 b = HighsIntegers::mod_i64(a1_inverse * rhs_mod, d) as f64;
             }
@@ -952,8 +953,8 @@ impl HPresolve<'_> {
             // integral is off by at least 1 / d, which can be less than the
             // feasibility tolerance
             let tolerance = std_min(self.primal_feastol, 0.5 / d);
-            let z_lower = ((self.model().col_lower_[c] - b) / d - tolerance).ceil();
-            let z_upper = ((self.model().col_upper_[c] - b) / d + tolerance).floor();
+            let z_lower = ((self.model().col_lower_[c] - b) / d - tolerance).quick_ceil();
+            let z_upper = ((self.model().col_upper_[c] - b) / d + tolerance).quick_floor();
             if z_lower == z_upper {
                 // z is fixed, so directly fix x1 instead of first substituting
                 // with d * z + b.

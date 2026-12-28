@@ -6,6 +6,7 @@
 //! `HighsEarlySearch`, which stops the search and waits for it when it is dropped.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use std::cell::RefCell;
 use std::cmp::Ordering as Order3;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -353,8 +354,8 @@ impl Shared {
                 continue;
             }
             lp.integrality_[col] = HighsVarType::kInteger;
-            lp.col_lower_[col] = (lp.col_lower_[col] - self.feastol).ceil();
-            lp.col_upper_[col] = (lp.col_upper_[col] + self.feastol).floor();
+            lp.col_lower_[col] = (lp.col_lower_[col] - self.feastol).quick_ceil();
+            lp.col_upper_[col] = (lp.col_upper_[col] + self.feastol).quick_floor();
         }
         let model = Arc::new(HighsBoxModel::new(lp, HighsBasis::default(), self.feastol));
         self.model.get_or_init(|| model).clone()
@@ -366,7 +367,7 @@ impl Shared {
         (0..lp.num_col_ as usize).all(|col| {
             x[col] >= lp.col_lower_[col]
                 && x[col] <= lp.col_upper_[col]
-                && (lp.integrality_[col] == HighsVarType::kContinuous || x[col] == x[col].round())
+                && (lp.integrality_[col] == HighsVarType::kContinuous || x[col] == x[col].quick_round())
         }) && (0..lp.num_row_ as usize)
             .all(|row| row_value[row] >= lp.row_lower_[row] && row_value[row] <= lp.row_upper_[row])
     }
@@ -436,8 +437,8 @@ impl Shared {
             if lp.integrality_[col] == HighsVarType::kContinuous {
                 return;
             }
-            lower[col] = lp.col_lower_[col].ceil();
-            upper[col] = lp.col_upper_[col].floor();
+            lower[col] = lp.col_lower_[col].quick_ceil();
+            upper[col] = lp.col_upper_[col].quick_floor();
             if !(lower[col] <= upper[col]) {
                 return;
             }
@@ -816,7 +817,7 @@ impl Chains {
         self.cost_ = 0.0;
         for col in 0..lp.num_col_ as usize {
             if lp.integrality_[col] == HighsVarType::kInteger {
-                self.x_[col] = self.x_[col].round();
+                self.x_[col] = self.x_[col].quick_round();
             }
             let value = self.x_[col];
             if value == 0.0 {
@@ -858,7 +859,7 @@ impl Chains {
             }
         }
         self.work_ += index.len() as i64;
-        if self.is_integer(col) && most != kHighsInf { (most + 1e-9).floor() } else { most }
+        if self.is_integer(col) && most != kHighsInf { (most + 1e-9).quick_floor() } else { most }
     }
 
     fn remember(&mut self, col: usize, dir: HighsInt) {
@@ -933,7 +934,7 @@ impl Chains {
                 }
                 let mut size = (over / value).abs();
                 if self.is_integer(col) {
-                    size = (size - 1e-9).ceil();
+                    size = (size - 1e-9).quick_ceil();
                 }
                 let enough = size <= free;
                 size = smin(size, free);

@@ -1,4 +1,5 @@
 //! Port of `mip/HighsPseudocost.h` and `mip/HighsPseudocost.cpp`.
+use crate::util::highs_integers::QuickRound;
 use crate::util::highs_int::HighsInt;
 
 pub const minThreshold: f64 = 1e-6;
@@ -438,7 +439,7 @@ impl HighsPseudocost {
     /// `getPseudocostUp(col, frac, offset)`.
     pub fn get_pseudocost_up_offset(&self, col: HighsInt, frac: f64, offset: f64) -> f64 {
         let c = col as usize;
-        let up = frac.ceil() - frac;
+        let up = frac.quick_ceil() - frac;
         let mut cost;
         if self.nsamplesup[c] == 0 || self.nsamplesup[c] < self.minreliable {
             let weightPs = if self.nsamplesup[c] == 0 {
@@ -457,7 +458,7 @@ impl HighsPseudocost {
     /// `getPseudocostDown(col, frac, offset)`.
     pub fn get_pseudocost_down_offset(&self, col: HighsInt, frac: f64, offset: f64) -> f64 {
         let c = col as usize;
-        let down = frac - frac.floor();
+        let down = frac - frac.quick_floor();
         let mut cost;
         if self.nsamplesdown[c] == 0 || self.nsamplesdown[c] < self.minreliable {
             let weightPs = if self.nsamplesdown[c] == 0 {
@@ -474,7 +475,7 @@ impl HighsPseudocost {
     }
 
     pub fn get_pseudocost_up(&self, col: HighsInt, frac: f64) -> f64 {
-        let up = frac.ceil() - frac;
+        let up = frac.quick_ceil() - frac;
         if self.nsamplesup[col as usize] == 0 {
             return up * self.cost_total;
         }
@@ -482,7 +483,7 @@ impl HighsPseudocost {
     }
 
     pub fn get_pseudocost_down(&self, col: HighsInt, frac: f64) -> f64 {
-        let down = frac - frac.floor();
+        let down = frac - frac.quick_floor();
         if self.nsamplesdown[col as usize] == 0 {
             return down * self.cost_total;
         }

@@ -7,6 +7,9 @@
 //! the C++ repoints `vals` at the copy, the vectors are swapped. The data every
 //! step reads and writes is the same as in the C++.
 
+use crate::mip::highs_node_sure::Sure;
+use crate::util::highs_integers::QuickRound;
+use crate::util::highs_integers::truncated;
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -48,22 +51,6 @@ fn d(x: HighsCDouble) -> f64 {
 
 /// `kHighsIInf` as a double, as the C++ compares `upper[i] >= kHighsIInf`.
 const kHighsIInfF64: f64 = HighsInt::MAX as f64;
-
-/// `(int64_t)x`. `as` also gives a value beyond the range a meaning of its own, which takes three more instructions
-#[inline(always)]
-#[allow(unsafe_code)]
-fn truncated(x: f64) -> i64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_mm_cvttsd_si64, _mm_set_sd};
-        // SAFETY: every x86-64 processor has SSE2
-        unsafe { _mm_cvttsd_si64(_mm_set_sd(x)) }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        x as i64
-    }
-}
 
 fn fast_floor(x: f64) -> f64 {
     let t = truncated(x);
@@ -193,6 +180,7 @@ impl<'a> HighsCutGeneration<'a> {
         self.cutpool.get_num_cuts()
     }
 
+    #[allow(unsafe_code)]
     fn determine_cover(&mut self, lp_sol: bool) -> bool {
         let feastol = self.feastol;
         if self.rhs <= 10. * feastol {
@@ -202,26 +190,30 @@ impl<'a> HighsCutGeneration<'a> {
         self.cover.clear();
         self.cover.reserve(self.rowlen as usize);
 
-        for j in 0..self.rowlen {
-            if !self.isintegral[j as usize] {
+        let rowlen = self.rowlen as usize;
+        for (j, (&is_integral, &sol)) in self.isintegral[..rowlen].iter().zip(&self.solval[..rowlen]).enumerate() {
+            if !is_integral {
                 continue;
             }
 
-            if lp_sol && self.solval[j as usize] <= feastol {
+            if lp_sol && sol <= feastol {
                 continue;
             }
 
-            self.cover.push(j);
+            self.cover.push(j as HighsInt);
         }
 
         let max_cover_size = self.cover.len();
         let mut coversize: usize = 0;
         let r: HighsInt = self.randgen.integer();
         self.coverweight = cd(0.0);
-        let solval = &self.solval;
-        let upper = &self.upper;
-        let vals = &self.vals;
-        let inds = &self.inds;
+        // SAFETY: the entries of the cover are places in the row, below rowlen
+        let (solval, upper, vals, inds) = unsafe {
+            (
+                Sure::<usize, _>::new(&self.solval[..rowlen]), Sure::<usize, _>::new(&self.upper[..rowlen]),
+                Sure::<usize, _>::new(&self.vals[..rowlen]), Sure::<usize, _>::new(&self.inds[..rowlen]),
+            )
+        };
         if lp_sol {
             // take all variables that sit at their upper bound always into the
             // cover
@@ -392,7 +384,7 @@ impl<'a> HighsCutGeneration<'a> {
             let hfrac = z / abar;
             let mut coef = 0.0;
 
-            let mut h = (hfrac + 0.5).floor() as HighsInt;
+            let mut h = (hfrac + 0.5).quick_floor() as HighsInt;
             if h != 0 && (hfrac - h as f64).abs() * max_f(1.0, abar) <= epsilon && h <= cplussize - 1 {
                 halfintegral = true;
                 coef = 0.5;
@@ -587,7 +579,7 @@ impl HighsCutGeneration<'_> {
             if HighsIntegers::is_integral(mudival, feastol) {
                 continue;
             }
-            let eta = mudival.ceil();
+            let eta = mudival.quick_ceil();
 
             let ulminusetaplusone = cd(ub) - eta + 1.0;
             let cplusthreshold = ulminusetaplusone * self.vals[j];
@@ -647,8 +639,8 @@ impl HighsCutGeneration<'_> {
         debug_assert!(mu > 10. * feastol);
 
         let mudival = d(mu / al);
-        let eta = mudival.ceil();
-        let mut r = mu - mudival.floor() * al;
+        let eta = mudival.quick_ceil();
+        let mut r = mu - mudival.quick_floor() * al;
         // we multiply with r and it is important that it does not flip the sign
         // so we safe guard against tiny numerical errors here
         if r < 0. {
@@ -658,7 +650,7 @@ impl HighsCutGeneration<'_> {
         let ulminusetaplusone = cd(upperl) - eta + 1.0;
         let cplusthreshold = ulminusetaplusone * al;
 
-        let kmin = (eta - upperl - 0.5).floor() as HighsInt;
+        let kmin = (eta - upperl - 0.5).quick_floor() as HighsInt;
 
         let lambda = self.lambda;
         let phi_l = |a: f64| -> f64 {
@@ -683,7 +675,7 @@ impl HighsCutGeneration<'_> {
             d(kmin as f64 * (al - r))
         };
 
-        let kmax: i64 = (upperl - eta + 0.5).floor() as i64;
+        let kmax: i64 = (upperl - eta + 0.5).quick_floor() as i64;
 
         let upper = &self.upper;
         let cover = &self.cover;
@@ -1077,7 +1069,7 @@ impl HighsCutGeneration<'_> {
                 }
             } else {
                 let scalaj = scale * self.vals[j];
-                let downaj = d(scalaj + kHighsTiny).floor();
+                let downaj = d(scalaj + kHighsTiny).quick_floor();
                 let fj = scalaj - downaj;
                 let mut aj = cd(downaj);
                 if fj > f0 {
@@ -1146,17 +1138,16 @@ impl HighsCutGeneration<'_> {
     /// Removes the zeros of `vals` in place, moving the last entry into the
     /// hole, as the C++ does in several places.
     fn remove_zeros(&mut self) {
-        let mut i = self.rowlen - 1;
-        while i >= 0 {
-            let iu = i as usize;
-            if self.vals[iu] == 0.0 {
-                self.rowlen -= 1;
-                let rl = self.rowlen as usize;
-                self.inds[iu] = self.inds[rl];
-                self.vals[iu] = self.vals[rl];
+        let mut rowlen = self.rowlen as usize;
+        let (inds, vals) = (&mut self.inds[..rowlen], &mut self.vals[..rowlen]);
+        for i in (0..rowlen).rev() {
+            if vals[i] == 0.0 {
+                rowlen -= 1;
+                inds[i] = inds[rowlen];
+                vals[i] = vals[rowlen];
             }
-            i -= 1;
         }
+        self.rowlen = rowlen as HighsInt;
     }
 
     fn postprocess_cut(&mut self, globaldom: &HighsDomain) -> bool {
@@ -1182,8 +1173,8 @@ impl HighsCutGeneration<'_> {
 
         // determine maximal absolute coefficient
         let mut max_abs_value = 0.0;
-        for i in 0..self.rowlen as usize {
-            max_abs_value = max_f(self.vals[i].abs(), max_abs_value);
+        for val in &self.vals[..self.rowlen as usize] {
+            max_abs_value = max_f(val.abs(), max_abs_value);
         }
 
         // determine minimal allowed coefficient
@@ -1371,8 +1362,8 @@ impl HighsCutGeneration<'_> {
         let mut maxact = -feastol;
         let mut max_abs_val = 0.0;
         let rowlen = self.rowlen as usize;
-        for i in 0..rowlen {
-            max_abs_val = max_f(self.vals[i].abs(), max_abs_val);
+        for val in &self.vals[..rowlen] {
+            max_abs_val = max_f(val.abs(), max_abs_val);
         }
 
         self.initial_scale = self.scale(max_abs_val);
@@ -1456,10 +1447,11 @@ impl HighsCutGeneration<'_> {
             // without loading it again; it compares exactly as on the indices alone
             let mut cancel_nzs: Vec<(f64, HighsInt)> = Vec::new();
 
-            for i in 0..rowlen {
-                let cancel_slack = if self.vals[i] > 0. { self.solval[i] } else { self.upper[i] - self.solval[i] };
+            let row = self.vals[..rowlen].iter().zip(&self.solval[..rowlen]).zip(&self.upper[..rowlen]);
+            for (i, ((&val, &sol), &upper)) in row.enumerate() {
+                let cancel_slack = if val > 0. { sol } else { upper - sol };
                 if cancel_slack <= feastol {
-                    cancel_nzs.push((self.vals[i].abs(), i as HighsInt));
+                    cancel_nzs.push((val.abs(), i as HighsInt));
                 }
             }
 

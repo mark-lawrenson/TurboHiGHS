@@ -1,6 +1,7 @@
 //! Port of `highs/mip/HighsPathSeparator.cpp`, `highs/mip/HighsPathSeparator.h`.
 #![forbid(unsafe_code)]
 
+use crate::util::highs_integers::QuickRound;
 use crate::lp_data::h_const::{kHighsInf, kHighsTiny};
 use crate::mip::highs_cut_generation::HighsCutGeneration;
 use crate::mip::highs_cut_pool::HighsCutPool;
@@ -595,7 +596,7 @@ impl Separator for HighsPathSeparator {
                     }
 
                     if path_len > 1 {
-                        delta = (delta + 1.0).log2().ceil().exp2();
+                        delta = (delta + 1.0).log2().quick_ceil().exp2();
 
                         let mut num_inds = inds.len();
 
@@ -623,7 +624,7 @@ impl Separator for HighsPathSeparator {
                                 if !is_integral[ii] {
                                     cut_vals[ii] = max_f(cut_vals[ii], gj);
                                 } else {
-                                    let gjdown = gj.floor();
+                                    let gjdown = gj.quick_floor();
                                     let hj = gj - gjdown;
                                     max_frac[ii] = max_f(max_frac[ii], hj);
                                     down_sum[ii] += f_diff * gjdown;

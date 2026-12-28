@@ -1,6 +1,7 @@
 //! Port of `HighsSearch::boundOfOwnModel` of `mip/HighsSearch.cpp`. The state that
 //! its lambdas share is `OwnModel` here.
 #![forbid(unsafe_code)]
+use crate::util::highs_integers::QuickRound;
 use crate::highs_api::highs::Highs;
 use crate::lp_data::h_const::{HighsModelStatus, ObjSense, kHighsInf};
 use crate::lp_data::h_struct::HighsSolution;
@@ -468,7 +469,7 @@ impl OwnModel {
                 if fractionality(*value, None) > self.tolerance {
                     return attained;
                 }
-                *value = value.round();
+                *value = value.quick_round();
             }
             inputs.progress.post_solve_stack.get_reduced_primal_solution(&solution)
         };
