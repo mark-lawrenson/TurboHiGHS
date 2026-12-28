@@ -1148,7 +1148,7 @@ impl HighsPrimalHeuristics {
         // Never iterated, so the hash order does not matter.
         let mut referencepoints: HashSet<Vec<HighsInt>> = HashSet::new();
         let mut roundedsol: Vec<f64>;
-        let mut status = lprelax.resolve_worker_lp(worker, None).finish_worker(worker);
+        let mut status = lprelax.resolve_worker_lp(worker, None);
         *worker.state.get_heur_lp_iterations() += lprelax.get_num_lp_iterations();
 
         let use_worker_randgen = worker.context.parallel();
@@ -1251,7 +1251,7 @@ impl HighsPrimalHeuristics {
 
             lprelax.get_lp_solver_mut().change_cols_cost_by_mask(&mask, &cost);
             let mut niters = -lprelax.get_num_lp_iterations();
-            status = lprelax.resolve_worker_lp(worker, None).finish_worker(worker);
+            status = lprelax.resolve_worker_lp(worker, None);
             niters += lprelax.get_num_lp_iterations();
             if niters == 0 {
                 break;
@@ -1338,7 +1338,7 @@ impl HighsPrimalHeuristics {
             let Some(mut lprelax) =
                 setup_rounding_lp(worker, &localdom, numintcols, "HighsPrimalHeuristics::tryRoundedPoint") else { return false };
 
-            let st = lprelax.resolve_worker_lp(worker, None).finish_worker(worker);
+            let st = lprelax.resolve_worker_lp(worker, None);
 
             if st == Status::kInfeasible {
                 conflict_from_infeasible_lp(&lprelax, worker, &localdom);
@@ -1470,7 +1470,7 @@ impl HighsPrimalHeuristics {
                 "HighsPrimalHeuristics::randomizedRounding",
             ) else { return };
 
-            let st = lprelax.resolve_worker_lp(worker, None).finish_worker(worker);
+            let st = lprelax.resolve_worker_lp(worker, None);
 
             if st == Status::kInfeasible {
                 conflict_from_infeasible_lp(&lprelax, worker, &localdom);

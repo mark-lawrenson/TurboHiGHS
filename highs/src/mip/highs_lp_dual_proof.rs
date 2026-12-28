@@ -200,6 +200,7 @@ impl HighsLpRelaxation {
         debug_assert!(*self.lpsolver.get_model_status() == HighsModelStatus::kInfeasible);
         self.hasdualproof = false;
         self.hasdualray = false;
+        self.proof_published = false;
         if self.lpsolver.get_info().basis_validity == kBasisValidityInvalid {
             return;
         }
@@ -313,6 +314,7 @@ impl HighsLpRelaxation {
         let mut rhs = self.dualproofrhs;
         inds.clear();
         vals.clear();
+        self.proof_published = false;
         self.hasdualproof = self.lpsolver.get_solution().dual_valid
             && self.compute_dual_proof(cx.ms, cx.local, cx.global, upper_limit, &mut inds, &mut vals, &mut rhs);
         self.dualproofinds = inds;

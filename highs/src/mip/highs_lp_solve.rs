@@ -15,7 +15,7 @@ use crate::lp_data::highs_status::HighsStatus;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_lp_dual_proof::copy_inverse_row;
-use crate::mip::highs_lp_relaxation::{pass_lp, HighsLpRelaxation, LpContext, LpDomain, PendingSolve, Status};
+use crate::mip::highs_lp_relaxation::{pass_lp, HighsLpRelaxation, LpContext, LpDomain, PendingSolve, Status, Unsettled};
 use crate::mip::highs_mip_solver_data::{kSolutionSourceSolveLp, kSolutionSourceUnbounded, CutCliques};
 use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView};
 use crate::mip::highs_node_index::Var;
@@ -45,7 +45,8 @@ const kMipIpmIterationLimit: HighsInt = 200;
 const kHandoffConcurrentNz: HighsInt = 10000;
 
 /// What a solve has found and only its caller can publish: cliques from its proofs,
-/// and a solution. The C++ does so in the middle of the solve.
+/// and a solution. The C++ does so in the middle of the solve. If the solve goes on
+/// after a proof, it is unsettled: the caller publishes and calls it again.
 #[must_use]
 pub(super) struct LpResult<'a> {
     lp: &'a mut HighsLpRelaxation,
@@ -55,19 +56,17 @@ pub(super) struct LpResult<'a> {
 }
 
 impl LpResult<'_> {
-    /// Proofs for the clique table, in the order in which they were found. Only the
-    /// solve that produced a proof may publish it: the LP keeps its buffers for
-    /// conflict analysis, even across unrelated solves
-    pub(super) fn proofs(&self) -> impl Iterator<Item = (&[HighsInt], &[f64], f64)> {
-        let refuted = self.lp.refuted_proofs.iter().map(|(inds, vals, rhs)| (&inds[..], &vals[..], *rhs));
-        refuted.chain(self.fresh_proof.then(|| self.lp.get_dual_proof()))
+    /// A proof for the clique table. Only the solve that produced a proof may publish
+    /// it: the LP keeps its buffers for conflict analysis, even across unrelated solves
+    pub(super) fn proof(&self) -> Option<(&[HighsInt], &[f64], f64)> {
+        self.fresh_proof.then(|| self.lp.get_dual_proof())
     }
 
     pub(super) fn finish_worker(self, worker: &mut ActiveWorker<'_>) -> Status {
-        if let Some(serial) = worker.context.cliques.as_mut() {
-            for (inds, vals, rhs) in self.proofs() {
-                serial.extract(worker.global, inds, vals, rhs);
-            }
+        if let Some(serial) = worker.context.cliques.as_mut()
+            && let Some((inds, vals, rhs)) = self.proof()
+        {
+            serial.extract(worker.global, inds, vals, rhs);
         }
         if let Some((sol, obj, source)) = &self.candidate {
             worker.publish(sol, *obj, *source, true);
@@ -80,10 +79,10 @@ impl LpResult<'_> {
     /// Extracts the cliques. After it a caller that publishes the candidate itself has
     /// to call `finish_objective_bound`
     pub(super) fn finish(self, global: &mut HighsDomain, cliques: Option<&mut CutCliques<'_>>) -> Status {
-        if let Some(serial) = cliques {
-            for (inds, vals, rhs) in self.proofs() {
-                serial.extract(global, inds, vals, rhs);
-            }
+        if let Some(serial) = cliques
+            && let Some((inds, vals, rhs)) = self.proof()
+        {
+            serial.extract(global, inds, vals, rhs);
         }
         self.status
     }
@@ -136,17 +135,21 @@ impl Playground<'_, '_> {
     }
 
     fn run(&mut self, resolve_on_error: bool, trial: Option<&Lendable<HighsDomain>>) -> Status {
-        self.lp.fixed_node_lp_start = true;
-        self.lp.refuted_proofs.clear();
-        let inputs = self.worker.context.inputs();
-        let ms = self.worker.context.view(&inputs);
-        let cx = LpContext {
-            ms, local: self.worker.cutpool, global: self.worker.global,
-            ahead: self.ahead.zip(trial).map(|(call, domain)| Ahead { call, ms, domain }),
-        };
-        let status = self.lp.run(cx, resolve_on_error, &mut ms.profiling(), self.worker.get_upper_limit());
-        self.lp.fixed_node_lp_start = false;
-        self.lp.result(ms, status).finish_worker(self.worker)
+        loop {
+            self.lp.fixed_node_lp_start = true;
+            let inputs = self.worker.context.inputs();
+            let ms = self.worker.context.view(&inputs);
+            let cx = LpContext {
+                ms, local: self.worker.cutpool, global: self.worker.global,
+                ahead: self.ahead.zip(trial).map(|(call, domain)| Ahead { call, ms, domain }),
+            };
+            let status = self.lp.run_or_go_on(cx, resolve_on_error, &mut ms.profiling(), self.worker.get_upper_limit());
+            self.lp.fixed_node_lp_start = false;
+            let status = self.lp.result(ms, status).finish_worker(self.worker);
+            if !self.lp.is_unsettled() {
+                return status;
+            }
+        }
     }
 }
 
@@ -479,7 +482,8 @@ impl HighsLpRelaxation {
     }
 
     pub(super) fn result(&mut self, ms: MipView<'_>, status: Status) -> LpResult<'_> {
-        let fresh_proof = status == Status::kInfeasible && self.hasdualproof;
+        let fresh_proof =
+            self.is_unsettled() || status == Status::kInfeasible && self.hasdualproof && !self.proof_published;
         let mut candidate = None;
         if status == Status::kUnbounded
             && self.lpsolver.get_info().primal_solution_status == kSolutionStatusFeasible
@@ -491,19 +495,27 @@ impl HighsLpRelaxation {
         LpResult { lp: self, status, fresh_proof, candidate }
     }
 
+    /// `resolveLp(domain = nullptr)`, with all that it finds published
     pub(super) fn resolve_worker_lp(
         &mut self,
-        worker: &ActiveWorker<'_>,
-        changes: Option<&mut HighsDomain>,
-    ) -> LpResult<'_> {
-        let domain = LpDomain::Local { changes, global: worker.global };
-        let inputs = worker.context.inputs();
-        let ms = worker.context.view(&inputs);
-        let upper_bound = if ms.parallel() { worker.state.upper_bound } else { inputs.progress.upper_bound };
-        self.resolve_lp_with_bound(ms, worker.cutpool, domain, worker.get_upper_limit(), upper_bound)
+        worker: &mut ActiveWorker<'_>,
+        mut changes: Option<&mut HighsDomain>,
+    ) -> Status {
+        loop {
+            let domain = LpDomain::Local { changes: changes.as_deref_mut(), global: worker.global };
+            let inputs = worker.context.inputs();
+            let ms = worker.context.view(&inputs);
+            let upper_bound = if ms.parallel() { worker.state.upper_bound } else { inputs.progress.upper_bound };
+            let result = self.resolve_lp_with_bound(ms, worker.cutpool, domain, worker.get_upper_limit(), upper_bound);
+            let status = result.finish_worker(worker);
+            if !self.is_unsettled() {
+                return status;
+            }
+        }
     }
 
-    /// `resolveLp(domain = nullptr)`.
+    /// `resolveLp(domain = nullptr)`. While `is_unsettled` after it, the caller has to
+    /// call it again once the result is published
     pub(super) fn resolve_lp(
         &mut self,
         ms: MipView<'_>,
@@ -526,17 +538,18 @@ impl HighsLpRelaxation {
         let feastol = mipdata.progress.feastol;
         let continuous = matches!(domain, LpDomain::Root(_));
         self.fractionalints.clear();
-        self.refuted_proofs.clear();
         self.bound_is_due = false;
         let mut rounded = None;
 
         // `do { ... } while (solveagain)`: `continue` solves again.
         loop {
-            if let Some(d) = domain.changes() {
+            if let Some(d) = domain.changes()
+                && !self.is_unsettled()
+            {
                 self.flush_domain(d, continuous);
             }
             let cx = LpContext { ms, local, global: domain.global(), ahead: None };
-            self.status = self.run(cx, true, &mut ms.profiling(), upper_limit);
+            self.status = self.run_or_go_on(cx, true, &mut ms.profiling(), upper_limit);
 
             match self.status {
                 Status::kUnscaledInfeasible
@@ -845,6 +858,73 @@ impl HighsLpRelaxation {
         }
     }
 
+    /// Whether `run` has stopped for its caller to publish the proof of an infeasible
+    /// LP. In serial work the cliques of a proof tighten the global domain, and both
+    /// the check of the proof and the next proof are computed with that
+    pub(super) fn is_unsettled(&self) -> bool {
+        self.unsettled.is_some()
+    }
+
+    /// `run(resolve_on_error)`, or the rest of it if it is unsettled
+    fn run_or_go_on(
+        &mut self,
+        cx: LpContext<'_>,
+        resolve_on_error: bool,
+        profiling: &mut HighsProfiling,
+        upper_limit: f64,
+    ) -> Status {
+        let Some(at) = self.unsettled.take() else {
+            return self.run(cx, resolve_on_error, profiling, upper_limit);
+        };
+        self.proof_published = true;
+        // The calls of run() around the one that has stopped have put back their options
+        let options = self.lpsolver.get_options();
+        let (presolve, limit) = (options.presolve.clone(), options.objective_bound);
+        let was_retrying = std::mem::replace(&mut self.retrying_after_error, at.retrying_after_error);
+        self.lpsolver.set_option_value("presolve", at.presolve.as_str());
+        self.lpsolver.set_option_value("objective_bound", at.objective_bound);
+        let status = self.settle_infeasible(cx, at.resolve_on_error, at.itercount, profiling, upper_limit);
+        self.lpsolver.set_option_value("objective_bound", limit);
+        self.lpsolver.set_option_value("presolve", presolve.as_str());
+        self.retrying_after_error = was_retrying;
+        status
+    }
+
+    /// The rest of `run` for an infeasible LP, after `storeDualInfProof`
+    fn settle_infeasible(
+        &mut self,
+        cx: LpContext<'_>,
+        resolve_on_error: bool,
+        itercount: HighsInt,
+        profiling: &mut HighsProfiling,
+        upper_limit: f64,
+    ) -> Status {
+        if self.node_lp_solved || self.infeasibility_proven(cx) {
+            self.count_solve(itercount);
+            return Status::kInfeasible;
+        }
+        self.hasdualproof = false;
+        // Presolve of the LP leaves no ray, and rounding errors can be the reason
+        // for its result, or for the one of simplex. So solve the LP from scratch
+        // with simplex and without presolve
+        let presolve = self.lpsolver.get_options().presolve.clone();
+        if resolve_on_error || presolve != kHighsOffString {
+            self.lpsolver.set_option_value("presolve", kHighsOffString);
+            self.lpsolver.clear_solver();
+            let was_retrying = std::mem::replace(&mut self.retrying_after_error, true);
+            let status_from_scratch = self.run(cx, false, profiling, upper_limit);
+            self.retrying_after_error = was_retrying;
+            self.lpsolver.set_option_value("presolve", presolve.as_str());
+            return status_from_scratch;
+        }
+        // Without a proof the LP says nothing
+        if self.hasdualray {
+            self.store_unproven_ray_cols(cx.ms);
+        }
+        self.recover_basis();
+        Status::kError
+    }
+
     /// `run(resolve_on_error = true)`.
     pub(super) fn run(
         &mut self,
@@ -1098,35 +1178,18 @@ impl HighsLpRelaxation {
             }
             HighsModelStatus::kInfeasible => {
                 self.store_dual_inf_proof(cx);
-                if self.node_lp_solved || self.infeasibility_proven(cx) {
-                    self.count_solve(itercount);
-                    return Status::kInfeasible;
+                if self.hasdualproof && !self.node_lp_solved && !ms.parallel() {
+                    let options = self.lpsolver.get_options();
+                    self.unsettled = Some(Unsettled {
+                        resolve_on_error,
+                        itercount,
+                        presolve: options.presolve.clone(),
+                        objective_bound: options.objective_bound,
+                        retrying_after_error: self.retrying_after_error,
+                    });
+                    return Status::kNotSet;
                 }
-                // The C++ has taken cliques from it already
-                if self.hasdualproof && !ms.parallel() {
-                    let proof = (self.dualproofinds.clone(), self.dualproofvals.clone(), self.dualproofrhs);
-                    self.refuted_proofs.push(proof);
-                }
-                self.hasdualproof = false;
-                // Presolve of the LP leaves no ray, and rounding errors can be the reason
-                // for its result, or for the one of simplex. So solve the LP from scratch
-                // with simplex and without presolve
-                let presolve = self.lpsolver.get_options().presolve.clone();
-                if resolve_on_error || presolve != kHighsOffString {
-                    self.lpsolver.set_option_value("presolve", kHighsOffString);
-                    self.lpsolver.clear_solver();
-                    let was_retrying = std::mem::replace(&mut self.retrying_after_error, true);
-                    let status_from_scratch = self.run(cx, false, profiling, upper_limit);
-                    self.retrying_after_error = was_retrying;
-                    self.lpsolver.set_option_value("presolve", presolve.as_str());
-                    return status_from_scratch;
-                }
-                // Without a proof the LP says nothing
-                if self.hasdualray {
-                    self.store_unproven_ray_cols(ms);
-                }
-                self.recover_basis();
-                Status::kError
+                self.settle_infeasible(cx, resolve_on_error, itercount, profiling, upper_limit)
             }
             HighsModelStatus::kUnbounded => {
                 let info = self.lpsolver.get_info();

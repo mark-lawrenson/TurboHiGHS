@@ -78,13 +78,22 @@ fn with_relaxation(lp: &HighsLp, kernel: bool, test: impl FnOnce(&HighsMipSolver
     test(&ms, d);
 }
 
-fn resolve(ms: &HighsMipSolver, d: &mut HighsMipSolverData, local: Option<&mut HighsDomain>) -> Status {
-    let inputs = search_inputs!(d, false);
-    let view = MipView::Serial(ms, &inputs);
-    let domain = LpDomain::Local { changes: local, global: &d.domains[0] };
-    let result = d.lps[0].resolve_lp(view, &d.cutpools[0], domain, kHighsInf);
-    assert!(result.candidate.is_none());
-    result.status
+fn resolve(ms: &HighsMipSolver, d: &mut HighsMipSolverData, mut local: Option<&mut HighsDomain>) -> Status {
+    loop {
+        let inputs = search_inputs!(d, false);
+        let view = MipView::Serial(ms, &inputs);
+        let domain = LpDomain::Local { changes: local.as_deref_mut(), global: &d.domains[0] };
+        let result = d.lps[0].resolve_lp(view, &d.cutpools[0], domain, kHighsInf);
+        assert!(result.candidate.is_none());
+        let (status, proof) = (result.status, result.proof().map(|(inds, vals, rhs)| (inds.to_vec(), vals.to_vec(), rhs)));
+        if let Some((inds, vals, rhs)) = proof {
+            let (global, mut cliques) = d.global_and_cliques();
+            cliques.extract(global, &inds, &vals, rhs);
+        }
+        if !d.lps[0].is_unsettled() {
+            return status;
+        }
+    }
 }
 
 /// The node with the given columns fixed at 1
@@ -357,6 +366,25 @@ fn node_lp_kernel_ray_units() {
             assert_eq!((conflict[0].column, conflict[0].boundtype, conflict[0].boundval), (0, HighsBoundType::kUpper, -1.0));
         });
     }
+}
+
+/// Not in C++: there a proof tightens the global domain at once
+#[test]
+fn proof_tightens_the_domain_before_it_is_checked() {
+    // x + y + 5 z - v >= 2 + 1e-5 with x and y binary, 0 <= z <= 10 and 0 <= v <= 1e11.
+    // The LP at z = 0 and v <= 5 is infeasible by 1e-5. With v up to 1e11 in the MIP the
+    // rounding error of the row is 2.5e-5, and the ray proves nothing. But the proof is a
+    // row of the MIP and gives v <= 50, and with that the error is far below the margin.
+    // No other LP before it, because the errors are kept while the LP has the same rows
+    let lp = model(
+        vec![1.0; 4], vec![0.0; 4], vec![1.0, 1.0, 10.0, 1e11], vec![2.0 + 1e-5], vec![kHighsInf],
+        vec![0, 1, 2, 3, 4], vec![0; 4], vec![1.0, 1.0, 5.0, -1.0], vec![kInteger; 4],
+    );
+    with_relaxation(&lp, false, |ms, d| {
+        let mut local = node(d, &[(2, HighsBoundType::kUpper, 0.0), (3, HighsBoundType::kUpper, 5.0)]);
+        assert_eq!(resolve(ms, d, Some(&mut local)), Status::kInfeasible);
+        assert_eq!(d.domains[0].col_upper_, [1.0, 1.0, 10.0, 50.0]);
+    });
 }
 
 #[test]

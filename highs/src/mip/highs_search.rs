@@ -1024,15 +1024,15 @@ impl HighsSearch {
     /// violates the model
     fn solve_node_lp(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) -> Status {
         let localdom = &mut *self.localdom;
-        let mut status = lp.resolve_worker_lp(worker, Some(localdom)).finish_worker(worker);
+        let mut status = lp.resolve_worker_lp(worker, Some(localdom));
         let cutoff = smin(worker.get_upper_limit(), self.upper_limit);
         if self.heuristic_costs.is_none() && lp.objective_unproven(worker.context.view(&worker.context.inputs()), cutoff) {
-            status = lp.improve_duals(|lp| lp.resolve_worker_lp(worker, Some(localdom)).finish_worker(worker));
+            status = lp.improve_duals(|lp| lp.resolve_worker_lp(worker, Some(localdom)));
         }
         if lp.solution_violates_model(worker.context.view(&worker.context.inputs()), worker.get_upper_bound()) {
             let epsilon = worker.mipdata().progress.epsilon;
             let solution;
-            (status, solution) = lp.improve_primal(epsilon, |lp| lp.resolve_worker_lp(worker, Some(localdom)).finish_worker(worker));
+            (status, solution) = lp.improve_primal(epsilon, |lp| lp.resolve_worker_lp(worker, Some(localdom)));
             if let Some(solution) = solution {
                 worker.publish_repaired(solution);
             }

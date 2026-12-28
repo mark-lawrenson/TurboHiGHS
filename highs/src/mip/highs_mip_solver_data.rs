@@ -3416,42 +3416,46 @@ impl HighsMipSolverData {
         macro_rules! resolve {
             () => {
                 |lp: &mut HighsLpRelaxation| -> LpStatus {
-                    let mut result = lp.resolve_lp(
-                        MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
-                        LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
-                    );
-                    for (inds, vals, rhs) in result.proofs() {
-                        let mut updates = CliqueUpdates {
-                            parallel: false,
-                            upper_limit: self.progress.upper_limit,
-                            debug_solution: &self.debug_solution,
-                            nodequeue: &mut self.nodequeue,
-                            pruned_treeweight: &mut self.pruned_treeweight,
-                        };
-                        self.cliquetable.extract_cliques_from_cut(
-                            &mut updates, &mut self.implications, &mut self.domains[0], self.progress.feastol,
-                            self.num_clique_entries_after_presolve, inds, vals, rhs,
+                    loop {
+                        let mut result = lp.resolve_lp(
+                            MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
+                            LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
                         );
+                        if let Some((inds, vals, rhs)) = result.proof() {
+                            let mut updates = CliqueUpdates {
+                                parallel: false,
+                                upper_limit: self.progress.upper_limit,
+                                debug_solution: &self.debug_solution,
+                                nodequeue: &mut self.nodequeue,
+                                pruned_treeweight: &mut self.pruned_treeweight,
+                            };
+                            self.cliquetable.extract_cliques_from_cut(
+                                &mut updates, &mut self.implications, &mut self.domains[0], self.progress.feastol,
+                                self.num_clique_entries_after_presolve, inds, vals, rhs,
+                            );
+                        }
+                        let (status, candidate) = (result.status, result.candidate.take());
+                        if let Some((sol, obj, source)) = candidate {
+                            let updates = CliqueUpdates {
+                                parallel: false,
+                                upper_limit: self.progress.upper_limit,
+                                debug_solution: &self.debug_solution,
+                                nodequeue: &mut self.nodequeue,
+                                pruned_treeweight: &mut self.pruned_treeweight,
+                            };
+                            let mut cliques = CutCliques {
+                                entries_after_presolve: &self.num_clique_entries_after_presolve, progress: &mut self.progress,
+                                others: &mut self.workers, redcost: &mut self.redcostfixing, integral_cols: &self.integral_cols,
+                                rows: lp.num_rows(), table: &mut self.cliquetable, implications: &mut self.implications, updates,
+                            };
+                            cliques.publish(ms, &mut self.domains[0], None, self.cutpools[0].get_num_cuts(),
+                                self.conflictpools[0].get_num_conflicts(), &sol, obj, source, true, false);
+                        }
+                        lp.finish_objective_bound(MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &self.domains[0]);
+                        if !lp.is_unsettled() {
+                            break status;
+                        }
                     }
-                    let (status, candidate) = (result.status, result.candidate.take());
-                    if let Some((sol, obj, source)) = candidate {
-                        let updates = CliqueUpdates {
-                            parallel: false,
-                            upper_limit: self.progress.upper_limit,
-                            debug_solution: &self.debug_solution,
-                            nodequeue: &mut self.nodequeue,
-                            pruned_treeweight: &mut self.pruned_treeweight,
-                        };
-                        let mut cliques = CutCliques {
-                            entries_after_presolve: &self.num_clique_entries_after_presolve, progress: &mut self.progress,
-                            others: &mut self.workers, redcost: &mut self.redcostfixing, integral_cols: &self.integral_cols,
-                            rows: lp.num_rows(), table: &mut self.cliquetable, implications: &mut self.implications, updates,
-                        };
-                        cliques.publish(ms, &mut self.domains[0], None, self.cutpools[0].get_num_cuts(),
-                            self.conflictpools[0].get_num_conflicts(), &sol, obj, source, true, false);
-                    }
-                    lp.finish_objective_bound(MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &self.domains[0]);
-                    status
                 }
             };
         }
