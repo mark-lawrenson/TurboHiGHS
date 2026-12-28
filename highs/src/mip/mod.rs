@@ -40,6 +40,7 @@ pub mod highs_redcost_fixing;
 pub mod highs_round_end;
 pub mod highs_search;
 pub mod highs_search_control;
+mod highs_search_own_model;
 pub mod highs_separation;
 pub mod highs_separator;
 pub mod highs_tableau_separator;

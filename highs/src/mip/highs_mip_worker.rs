@@ -6,18 +6,18 @@ use crate::lp_data::highs_options::HighsOptions;
 use crate::util::highs_timer::HighsTimer;
 use crate::lp_data::h_struct::{HighsProfiling, HighsSolution};
 use std::cell::{RefCell, RefMut};
-use crate::lp_data::highs_lp_utils::calculate_row_values_quad_solution;
+use crate::lp_data::highs_lp_utils::{calculate_row_values_quad_solution, mip_row_feasible};
 use crate::mip::highs_mip_solver::MipViolation;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::{HighsDomain, Propagation};
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs, SearchPlan};
+use crate::mip::highs_mip_solver_data::{kSolutionSourceEvaluateNode, CutCliques, MipProgress, SearchInputs, SearchPlan};
 use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_search::HighsSearch;
-use crate::mip::highs_search_control::HighsPayoffs;
+use crate::mip::highs_search_control::{HighsPayoffs, HighsSearchView};
 use crate::mip::highs_separation::{HighsSeparation, RoundSolver};
 use crate::util::highs_int::{HighsInt, HighsUInt};
 use crate::util::highs_random::HighsRandom;
@@ -231,6 +231,28 @@ impl<'a> ActiveWorker<'a> {
         }
     }
 
+    /// Hands on a solution that `improve_primal` returned: to `add_repaired_incumbent`,
+    /// or in a parallel search to the buffer for it
+    pub(super) fn publish_repaired(&mut self, sol: Vec<f64>) {
+        let RoundSolver::Serial(ms) = self.context.solver else {
+            self.state.solutions_to_repair_.push(sol);
+            return;
+        };
+        let progress = &mut *self.context.cliques.as_mut().expect("serial search state").progress;
+        if let Some(objective) = progress.repaired_objective(ms, &sol) {
+            self.publish(&sol, objective, kSolutionSourceEvaluateNode, true);
+        }
+    }
+
+    /// `HighsMipWorker::searchView`: what a search policy sees when this worker asks it
+    pub(super) fn search_view(&self) -> HighsSearchView<'_> {
+        let submip_level = match self.context.solver {
+            RoundSolver::Serial(ms) => ms.submip_level,
+            RoundSolver::Parallel(batch, _) => batch.submip_level,
+        };
+        HighsSearchView { state: self.context.plan().telemetry, own: &self.state.payoffs, submip_level }
+    }
+
     pub(super) fn mipdata(&self) -> SearchInputs<'_> {
         self.context.inputs()
     }
@@ -244,6 +266,11 @@ impl<'a> ActiveWorker<'a> {
 
     pub(super) fn get_upper_limit(&self) -> f64 {
         if self.context.parallel() { self.state.upper_limit } else { self.mipdata().progress.upper_limit }
+    }
+
+    /// The upper bound of the worker in a parallel search, else that of the MIP
+    pub(super) fn get_upper_bound(&self) -> f64 {
+        if self.context.parallel() { self.state.upper_bound } else { self.mipdata().progress.upper_bound }
     }
 
     pub(super) fn get_optimality_limit(&self) -> f64 {
@@ -275,7 +302,6 @@ pub struct HighsMipWorker {
     pub early_termination: bool,
     /// its work clock at that time
     pub early_termination_clock: i64,
-    pub(super) lp_stop: Option<HighsModelStatus>,
 
     pub solutions_: Vec<(Vec<f64>, f64, i32)>,
     /// Integral LP solutions that violate the model, for `add_repaired_incumbent`
@@ -303,7 +329,6 @@ impl HighsMipWorker {
             optimality_limit: progress.optimality_limit,
             early_termination: false,
             early_termination_clock: 0,
-            lp_stop: None,
             solutions_: Vec::new(),
             solutions_to_repair_: Vec::new(),
             payoffs: HighsPayoffs::default(),
@@ -382,6 +407,14 @@ impl HighsMipWorker {
         );
         let sense = mipsolver.orig_model().sense_ as HighsInt as f64;
         let transformed_solobj = f64::from(sense * quad_objective_value - mipsolver.model().offset_);
+
+        // The price of a solution that needs the room for rounding errors is only
+        // known once it is no longer the worker that holds it
+        let lp = mipsolver.orig_model();
+        let tolerance = mipsolver.options().mip_feasibility_tolerance;
+        let feasible = feasible
+            && (0..lp.num_row_ as usize)
+                .all(|i| mip_row_feasible(lp.row_lower_[i], solution.row_value[i], lp.row_upper_[i], tolerance, 0.0));
         (feasible, transformed_solobj)
     }
 

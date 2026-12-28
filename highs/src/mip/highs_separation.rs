@@ -10,7 +10,8 @@ use crate::mip::highs_implications::{HighsImplications, Probing};
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpCutPools, LpDomain, Status};
 use crate::mip::highs_machine_sched_separator::HighsMachineSchedSeparator;
-use crate::mip::highs_mip_solver::{HighsMipSolver, NodeBatch, NodeHeuristics};
+use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_tree_search::{NodeBatch, NodeHeuristics};
 use crate::mip::highs_mip_solver_data::{CutCliques, HighsMipSolverData, MipProgress};
 use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView, ParallelSearch, WorkerContext};
 use crate::mip::highs_mip_solver_data::{SearchInputs, SearchPlan, search_inputs, search_plan};
@@ -200,7 +201,7 @@ impl<'a> SeparationRound<'a> {
         let sb_lp_iterations = md.sb_lp_iterations;
         let (worker, others) = md.workers.split_first_mut().unwrap();
         let batch = NodeBatch {
-            options: solver.options(), basis: &md.firstrootbasis, stop: &md.worker_lp_iterations_stop,
+            options: solver.options(), basis: &md.firstrootbasis, stop: &md.worker_clock_stop,
             lower_bound: md.progress.lower_bound,
             heuristics: NodeHeuristics::Serial {
                 budget, state: &mut md.heuristics, heur_iters: &mut md.heuristic_lp_iterations, sb_iters: &mut md.sb_lp_iterations,
@@ -246,7 +247,7 @@ impl<'a> SeparationRound<'a> {
         let allowed = md.heuristics_within_effort(solver.submip);
         let state = &md.heuristics;
         let basis = &md.firstrootbasis;
-        let stop = &md.worker_lp_iterations_stop;
+        let stop = &md.worker_clock_stop;
         let options = solver.options();
         let (pool, pools) = md.cutpools.split_first_mut().unwrap();
         let global_pool = &**pool;
