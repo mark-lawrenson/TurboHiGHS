@@ -14,7 +14,6 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::util::highs_int::HighsInt;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 /// A `double` key of a `std::map`/`std::multimap`, ordered by `operator<`.
 /// The keys are never NaN.
@@ -41,14 +40,19 @@ impl Ord for OrdF64 {
     }
 }
 
-/// `std::multimap<double, HighsInt>`: the values of one key in insertion
-/// order, as the multimap keeps them.
-pub type DoubleMultimap = BTreeMap<OrdF64, Vec<HighsInt>>;
+/// `std::multimap<double, HighsInt>` as a list by ascending key. A list has a few entries for each step between the
+/// bounds of a column at most, and the steps come in the order of their keys
+pub type DoubleMultimap = Vec<(f64, HighsInt)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct HighsRedcostFixing {
     pub lurking_col_upper: Vec<DoubleMultimap>,
     pub lurking_col_lower: Vec<DoubleMultimap>,
+}
+
+/// The entries whose key is not less than `key`
+fn from_key(bounds: &DoubleMultimap, key: f64) -> &[(f64, HighsInt)] {
+    &bounds[bounds.partition_point(|b| b.0 < key)..]
 }
 
 impl HighsRedcostFixing {
@@ -60,19 +64,15 @@ impl HighsRedcostFixing {
 
         for &col in integral_cols {
             let c = col as usize;
-            for (key, vals) in &self.lurking_col_lower[c] {
-                for &v in vals {
-                    if (v as f64) > globaldom.col_lower_[c] {
-                        domchgs.push((key.0, HighsDomainChange { boundval: v as f64, column: col, boundtype: HighsBoundType::kLower }));
-                    }
+            for &(key, v) in &self.lurking_col_lower[c] {
+                if (v as f64) > globaldom.col_lower_[c] {
+                    domchgs.push((key, HighsDomainChange { boundval: v as f64, column: col, boundtype: HighsBoundType::kLower }));
                 }
             }
 
-            for (key, vals) in &self.lurking_col_upper[c] {
-                for &v in vals {
-                    if (v as f64) < globaldom.col_upper_[c] {
-                        domchgs.push((key.0, HighsDomainChange { boundval: v as f64, column: col, boundtype: HighsBoundType::kUpper }));
-                    }
+            for &(key, v) in &self.lurking_col_upper[c] {
+                if (v as f64) < globaldom.col_upper_[c] {
+                    domchgs.push((key, HighsDomainChange { boundval: v as f64, column: col, boundtype: HighsBoundType::kUpper }));
                 }
             }
         }
@@ -91,27 +91,25 @@ impl HighsRedcostFixing {
         for &col in integral_cols {
             let c = col as usize;
             // erase(begin(), upper_bound(lower_bound)): drop keys <= lower_bound
-            self.lurking_col_lower[c].retain(|k, _| lower_bound < k.0);
-            self.lurking_col_upper[c].retain(|k, _| lower_bound < k.0);
+            for bounds in [&mut self.lurking_col_lower[c], &mut self.lurking_col_upper[c]] {
+                let num = bounds.partition_point(|b| b.0 <= lower_bound);
+                bounds.drain(..num);
+            }
 
-            for (_, vals) in self.lurking_col_lower[c].range(OrdF64(upper_limit)..) {
-                for &v in vals {
-                    if (v as f64) > domain.col_lower_[c] {
-                        domain.change_bound_col(ctx, HighsBoundType::kLower, col, v as f64, Reason::unspecified());
-                        if domain.infeasible() {
-                            return;
-                        }
+            for &(_, v) in from_key(&self.lurking_col_lower[c], upper_limit) {
+                if (v as f64) > domain.col_lower_[c] {
+                    domain.change_bound_col(ctx, HighsBoundType::kLower, col, v as f64, Reason::unspecified());
+                    if domain.infeasible() {
+                        return;
                     }
                 }
             }
 
-            for (_, vals) in self.lurking_col_upper[c].range(OrdF64(upper_limit)..) {
-                for &v in vals {
-                    if (v as f64) < domain.col_upper_[c] {
-                        domain.change_bound_col(ctx, HighsBoundType::kUpper, col, v as f64, Reason::unspecified());
-                        if domain.infeasible() {
-                            return;
-                        }
+            for &(_, v) in from_key(&self.lurking_col_upper[c], upper_limit) {
+                if (v as f64) < domain.col_upper_[c] {
+                    domain.change_bound_col(ctx, HighsBoundType::kUpper, col, v as f64, Reason::unspecified());
+                    if domain.infeasible() {
+                        return;
                     }
                 }
             }
@@ -314,7 +312,7 @@ impl HighsRedcostFixing {
             if direction as f64 * red_cost == kHighsInf {
                 lurking_bounds.clear();
                 other_lurking_bounds.clear();
-                lurking_bounds.entry(OrdF64(-kHighsInf)).or_default().push(bound);
+                lurking_bounds.push((-kHighsInf, bound));
                 return;
             }
 
@@ -336,6 +334,8 @@ impl HighsRedcostFixing {
             let shift = direction as f64 * (1.0 - 10.0 * feastol);
             step *= dir;
 
+            // the first entry whose key is not less than the cutoff bound. That one only grows
+            let mut pos = 0;
             let mut lurking_bound: i64 = bound as i64;
             while dir * lurking_bound <= dir * last_bound {
                 let frac_bound = (lurking_bound - bound as i64) as f64 + shift;
@@ -352,8 +352,11 @@ impl HighsRedcostFixing {
                 // value of the suffix.
 
                 // check if we already have a better lurking bound stored
-                let next = lurking_bounds.range(OrdF64(required_cutoff_bound)..).next();
-                if next.is_some_and(|(_, vals)| dir * (vals[0] as i64) < dir * (lurking_bound + step)) {
+                while lurking_bounds.get(pos).is_some_and(|b| b.0 < required_cutoff_bound) {
+                    pos += 1;
+                }
+                debug_assert!(pos == 0 || lurking_bounds[pos - 1].0 < required_cutoff_bound);
+                if lurking_bounds.get(pos).is_some_and(|b| dir * (b.1 as i64) < dir * (lurking_bound + step)) {
                     lurking_bound += step;
                     continue;
                 }
@@ -363,17 +366,12 @@ impl HighsRedcostFixing {
                 // before it.
                 // emplace_hint at lower_bound(key) puts it before any equal
                 // keys, so the entries before it are those with smaller keys.
-                lurking_bounds.entry(OrdF64(required_cutoff_bound)).or_default().insert(0, lurking_bound as HighsInt);
-
-                while let Some((&key, vals)) = lurking_bounds.range_mut(..OrdF64(required_cutoff_bound)).next_back() {
-                    while vals.last().is_some_and(|&v| dir * v as i64 >= dir * lurking_bound) {
-                        vals.pop();
-                    }
-                    if !vals.is_empty() {
-                        break;
-                    }
-                    lurking_bounds.remove(&key);
+                let mut first = pos;
+                while first != 0 && dir * lurking_bounds[first - 1].1 as i64 >= dir * lurking_bound {
+                    first -= 1;
                 }
+                lurking_bounds.splice(first..pos, [(required_cutoff_bound, lurking_bound as HighsInt)]);
+                pos = first;
 
                 lurking_bound += step;
             }

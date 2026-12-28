@@ -160,33 +160,20 @@ fn partition_right_branchless<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], b
             let left_split = if num_l == 0 { if num_r == 0 { num_unknown / 2 } else { num_unknown } } else { 0 };
             let right_split = if num_r == 0 { num_unknown - left_split } else { 0 };
 
-            if left_split >= block_size {
-                for i in 0..block_size {
-                    offsets_l_storage[num_l] = i as u8;
-                    num_l += !comp(&v[first], &pivot) as usize;
-                    first += 1;
-                }
-            } else {
-                for i in 0..left_split {
-                    offsets_l_storage[num_l] = i as u8;
-                    num_l += !comp(&v[first], &pivot) as usize;
-                    first += 1;
-                }
+            // The lists that are filled here are empty at first
+            let left = &v[first..first + left_split.min(block_size)];
+            for (i, x) in left.iter().enumerate() {
+                offsets_l_storage[num_l & (block_size - 1)] = i as u8;
+                num_l += !comp(x, &pivot) as usize;
             }
+            first += left.len();
 
-            if right_split >= block_size {
-                for i in 1..=block_size {
-                    offsets_r_storage[num_r] = i as u8;
-                    last -= 1;
-                    num_r += comp(&v[last], &pivot) as usize;
-                }
-            } else {
-                for i in 1..=right_split {
-                    offsets_r_storage[num_r] = i as u8;
-                    last -= 1;
-                    num_r += comp(&v[last], &pivot) as usize;
-                }
+            let right = &v[last - right_split.min(block_size)..last];
+            for (i, x) in right.iter().rev().enumerate() {
+                offsets_r_storage[num_r & (block_size - 1)] = i as u8 + 1;
+                num_r += comp(x, &pivot) as usize;
             }
+            last -= right.len();
 
             let num = num_l.min(num_r);
             swap_offsets(
