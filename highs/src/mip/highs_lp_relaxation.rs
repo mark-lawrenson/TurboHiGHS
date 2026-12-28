@@ -1267,3 +1267,7 @@ fn only_a_fresh_serial_proof_publishes_a_clique() {
     assert_eq!(active.mipdata().cliquetable.get_num_entries(), 2);
     assert_eq!(data.cliquetable.get_num_entries(), 2);
 }
+
+#[cfg(test)]
+#[path = "highs_lp_relaxation_tests.rs"]
+mod tests;

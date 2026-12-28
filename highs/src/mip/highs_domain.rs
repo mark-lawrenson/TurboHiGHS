@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
+use crate::lp_data::highs_lp_utils::kRowRoundingError;
 use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsMacheps, kHighsTiny};
 use crate::mip::highs_conflict_pool::{kMaxConflictLen, ConflictEvent, ConflictRows, HighsConflictPool};
 use crate::mip::highs_cut_pool::{CutEvent, CutRows, HighsCutPool};
@@ -115,11 +116,6 @@ impl<T> Drop for Subscription<T> {
         }
     }
 }
-
-/// The room for rounding errors in a row, relative to the sum of its absolute
-/// terms.
-/// PORT-LATER: use the one of lp_data/highs_lp_utils.rs (rc-simplex)
-const kRowRoundingError: f64 = 2.0 * kHighsMacheps;
 
 /// `HighsDomain::RowError`: the rounding error that presolve can have left in a
 /// model row: that of its sides, and that of its coefficients, relative to the
