@@ -81,7 +81,8 @@ HighsMipSolver::~HighsMipSolver() = default;
 void HighsMipSolver::run(const bool again) {
   // The MIP can also be solved again for another reason, and then takes nothing
   // from the early search: that finds other solutions in each run
-  const bool early_denies = again && earlySolutionDeniesResult();
+  const bool early_denies =
+      again && !starts_over_ && earlySolutionDeniesResult();
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -94,7 +95,16 @@ void HighsMipSolver::run(const bool again) {
         options_mip_->mip_improving_solution_file.c_str(), again ? "a" : "w");
 
   std::unique_ptr<HighsMipSolverData> last_run;
-  if (again) {
+  double proven_bound = -kHighsInf;
+  if (starts_over_) {
+    proven_bound = std::min(mipdata_->lower_bound + model_->offset_,
+                            mipdata_->unproven_bound);
+    last_run = std::move(mipdata_);
+    model_ = orig_model_;
+    rootbasis = nullptr;
+    pscostinit = nullptr;
+    starts_over_ = false;
+  } else if (again) {
     if (!solves_again_ && haveFeasibleSolution()) mipdata_->giveBackTolerance();
     last_run = std::move(mipdata_);
     model_ = orig_model_;
@@ -168,6 +178,9 @@ void HighsMipSolver::run(const bool again) {
         modelstatus_ = HighsModelStatus::kPresolveError;
       }
     }
+    // What was proven before the search started over still holds
+    if (modelstatus_ != HighsModelStatus::kNotset)
+      mipdata_->lower_bound = proven_bound - model_->offset_;
   }
   if (modelstatus_ != HighsModelStatus::kNotset) {
     HighsModelStatus presolveStatus = modelstatus_;
@@ -217,6 +230,8 @@ void HighsMipSolver::run(const bool again) {
   mipdata_->debugSolution.debugSolActive = debugSolActive;
 #endif
   mipdata_->runSetup();
+  mipdata_->lower_bound =
+      std::max(mipdata_->lower_bound, proven_bound - model_->offset_);
   profiling_->stop(kMipClockRunSetup);
   if (profiling_->mip_ && !submip)
     highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
@@ -250,6 +265,18 @@ void HighsMipSolver::run(const bool again) {
       &mipdata_->getPseudoCost());
 
   if (solveRoot()) searchTree();
+  if (starts_over_) startOver();
+}
+
+void HighsMipSolver::startOver() {
+  highsLogUser(options_mip_->log_options, HighsLogType::kInfo,
+               "\nOnly one objective value is left. Starting again from the "
+               "original model\n");
+  tree_search_.reset();
+  profiling_->stop(kSolveTime);
+  timer_.stop();
+  if (improving_solution_file_) fclose(improving_solution_file_);
+  run(true);
 }
 
 bool HighsMipSolver::solveRoot() {
@@ -308,6 +335,7 @@ bool HighsMipSolver::solveRoot() {
     profiling_->start(kMipClockEvaluateRootNode);
     mipdata_->evaluateRootNode(master_worker);
     profiling_->stop(kMipClockEvaluateRootNode);
+    if (starts_over_) return false;
     if (this->terminate()) {
       modelstatus_ = this->terminationStatus();
       cleanupSolve();
@@ -348,6 +376,7 @@ void HighsMipSolver::searchTree() {
       return;
     }
     tree_search_.reset();
+    if (starts_over_) return;
     if (outcome == HighsTreeSearch::Outcome::kFinished) {
       cleanupSolve();
       return;
@@ -361,6 +390,7 @@ void HighsMipSolver::resume() {
   timer_.start();
   profiling_->start(kSolveTime, true);
   searchTree();
+  if (starts_over_) startOver();
 }
 
 bool HighsMipSolver::isTimeToPause() const {

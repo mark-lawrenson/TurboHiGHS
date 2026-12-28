@@ -1215,6 +1215,12 @@ HighsTreeSearch::Outcome HighsTreeSearch::run() {
     if (!syncRound()) break;
     mipdata_->updateTelemetry();
 
+    if (mipdata_->shouldStartOver()) {
+      mipsolver.starts_over_ = true;
+      profiling_->stop(kMipClockSearch);
+      return Outcome::kRestart;
+    }
+
     if (nodeLim == maxNodesPerWorkerLim &&
         checkWorkerRestartVotes(workerRestartVotes))
       return Outcome::kRestart;

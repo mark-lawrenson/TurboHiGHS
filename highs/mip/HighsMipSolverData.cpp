@@ -2499,6 +2499,26 @@ double HighsMipSolverData::percentageInactiveIntegers() const {
                     numintegercols);
 }
 
+bool HighsMipSolverData::shouldStartOver() const {
+  if (numRestarts == 0 || mipsolver.submip || mipsolver.whole_ ||
+      !mipsolver.options_mip_->mip_allow_restart ||
+      mipsolver.options_mip_->presolve == kHighsOffString ||
+      !objectiveFunction.isIntegral() || lower_bound > upper_limit)
+    return false;
+  const double scale = objectiveFunction.integralScale();
+  if (upper_bound + mipsolver.model_->offset_ >
+      first_restart_objective - 0.5 / scale)
+    return false;
+  // The highest multiple of the step within the limit has to be the lowest one
+  // that the bound allows. It was that at the first restart already, or the
+  // bound has gained a step in the search, which would be lost
+  const double tolerance = integralObjectiveTolerance();
+  const double value = std::floor(upper_limit * scale);
+  return value == std::ceil((lower_bound - tolerance) * scale) &&
+         (value - 1) / scale + mipsolver.model_->offset_ + tolerance <
+             first_restart_bound;
+}
+
 void HighsMipSolverData::performRestart() {
   HighsBasis root_basis;
   HighsPseudocostInitialization pscostinit(
@@ -2506,6 +2526,10 @@ void HighsMipSolverData::performRestart() {
       postSolveStack);
 
   mipsolver.pscostinit = &pscostinit;
+  if (numRestarts == 0) {
+    first_restart_objective = upper_bound + mipsolver.model_->offset_;
+    first_restart_bound = lower_bound + mipsolver.model_->offset_;
+  }
   ++numRestarts;
   num_leaves_before_run = num_leaves;
   num_nodes_before_run = num_nodes;
@@ -3471,6 +3495,10 @@ restart:
 
   rootlpsolobj = firstlpsolobj;
   removeFixedIndices();
+  if (shouldStartOver()) {
+    mipsolver.starts_over_ = true;
+    return leaveRootNode();
+  }
   if (mipsolver.options_mip_->mip_allow_restart &&
       mipsolver.options_mip_->presolve != kHighsOffString) {
     double fixingRate = percentageInactiveIntegers();
@@ -3856,6 +3884,11 @@ restart:
   rootlpsolobj = getLp().getObjective();
 
   printDisplayLine();
+
+  if (shouldStartOver()) {
+    mipsolver.starts_over_ = true;
+    return leaveRootNode();
+  }
 
   if (lower_bound <= upper_limit) {
     if (!mipsolver.submip && mipsolver.options_mip_->mip_allow_restart &&

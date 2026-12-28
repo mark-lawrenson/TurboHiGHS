@@ -365,6 +365,17 @@ struct HighsMipSolverData {
       double* room_price = nullptr);
   double percentageInactiveIntegers() const;
   void performRestart();
+
+  // Whether the root should start again from the original model. A restart only
+  // presolves the model that is left. If the solution was not known before it,
+  // the model has kept rows and columns that a root with the solution removes.
+  // That pays if a single objective value is left to exclude, because the
+  // objective is an equation then. It happens at most once: a better solution
+  // closes the gap
+  bool shouldStartOver() const;
+  // The bounds of the original model at the first restart, in min-form
+  double first_restart_objective = kHighsInf;
+  double first_restart_bound = -kHighsInf;
   bool checkSolution(const std::vector<double>& solution) const;
   std::vector<std::tuple<HighsInt, HighsInt, double>> getInfeasibleRows(
       const std::vector<double>& solution) const;

@@ -14707,6 +14707,71 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-start-over-with-late-solution", "[highs_test_mip_solver]") {
+  // Items go into bins with a limit each, and no bin may weigh more than the
+  // next. Each item is worth 10, and nine fit. The root restarts before it has
+  // a solution of 80. That leaves one objective value to exclude, so the root
+  // starts again from the original model, once
+  const std::vector<HighsInt> limit = {14, 9, 20, 20, 14, 24};
+  const std::vector<std::vector<HighsInt>> weight = {
+      {9, 8, 13, 4, 13, 13},  {11, 3, 13, 6, 12, 5}, {11, 3, 13, 11, 4, 8},
+      {9, 10, 7, 11, 14, 10}, {9, 13, 7, 14, 5, 4},  {3, 7, 6, 9, 7, 6},
+      {7, 11, 9, 13, 6, 5},   {3, 6, 3, 3, 10, 9},   {4, 11, 14, 14, 10, 5}};
+  const HighsInt num_item = weight.size();
+  const HighsInt num_bin = limit.size();
+  HighsLp lp;
+  lp.num_col_ = num_item * num_bin;
+  lp.num_row_ = num_item + 2 * num_bin - 1;
+  lp.col_cost_.assign(lp.num_col_, -10);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.row_lower_.assign(lp.num_row_, -kHighsInf);
+  lp.row_upper_.assign(num_item, 1);
+  lp.row_upper_.insert(lp.row_upper_.end(), limit.begin(), limit.end());
+  lp.row_upper_.resize(lp.num_row_, 0);
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt i = 0; i != num_item; ++i)
+    for (HighsInt j = 0; j != num_bin; ++j) {
+      auto add = [&](const HighsInt row, const HighsInt value) {
+        lp.a_matrix_.index_.push_back(row);
+        lp.a_matrix_.value_.push_back(value);
+      };
+      add(i, 1);
+      add(num_item + j, weight[i][j]);
+      if (j != num_bin - 1) add(num_item + num_bin + j, -weight[i][j]);
+      if (j != 0) add(num_item + num_bin + j - 1, weight[i][j]);
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+  // An earlier case can have left its threads running
+  Highs::resetThreadScheduler(true);
+  for (const HighsInt threads : {1, 8}) {
+    Highs h;
+    h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("threads", threads);
+    h.setOptionValue("mip_heuristic_effort", 0);
+    for (const std::string& heuristic :
+         {"feasibility_jump", "rins", "rens", "root_reduced_cost", "zi_round",
+          "shifting"})
+      h.setOptionValue("mip_heuristic_run_" + heuristic, false);
+    HighsInt num_start = 0;
+    h.setCallback([&](int, const std::string& message,
+                      const HighsCallbackOutput*, HighsCallbackInput*, void*) {
+      if (message.find("Starting again from the original model") !=
+          std::string::npos)
+        ++num_start;
+    });
+    REQUIRE(h.startCallback(kCallbackLogging) == HighsStatus::kOk);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 90) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 90) < 1e-6);
+    REQUIRE(num_start == 1);
+    h.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
   // The point (90000000000089, -50, 16, 1, 270000000000269, 810000000000798) is
   // feasible with objective 32. At an integer bound as large as that of x4 the

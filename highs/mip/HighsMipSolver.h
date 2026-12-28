@@ -130,6 +130,8 @@ class HighsMipSolver {
   // ends there
   bool solveRoot();
   void searchTree();
+  // Runs again from the original model, with the solution and the bound so far
+  void startOver();
 
   // Once a solve has taken this many LP iterations, it stops before the next
   // round of its tree search, and run() or resume() returns without a result.
@@ -202,6 +204,9 @@ class HighsMipSolver {
   double reported_objective_ = kHighsInf;
   // Whether the MIP is solved again without presolve
   bool solves_again_ = false;
+  // Whether the search ends here, to start again from the original model with
+  // the solution that it has: see HighsMipSolverData::shouldStartOver()
+  bool starts_over_ = false;
   // Whether presolve keeps the small matrix values that the first solve drops
   bool keeps_small_terms_ = false;
   // The number of nodes at which a repeated solve ends without a result. The
