@@ -1055,7 +1055,7 @@ impl HighsPrimalHeuristics {
             return false;
         }
 
-        heurlp.remove_obsolete_rows(mipsolver, None);
+        heurlp.remove_obsolete_rows(mipsolver, worker.cutpool, false, worker.global);
         if heurlp.get_status() == Status::kError { return false; }
         let node_reduction_factor = mipsolver.node_reduction_factor();
         let maxnodes = (200 + mipdata.progress.num_nodes / (node_reduction_factor as i64 * 20)) as HighsInt;
