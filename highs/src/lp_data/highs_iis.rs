@@ -4,6 +4,7 @@ use super::{
     h_const::*, h_struct::HighsBasis, highs_callback::HighsCallback, highs_lp::HighsLp,
     highs_options::HighsOptions, highs_status::HighsStatus,
 };
+use crate::lp_data::highs_lp_utils::small_matrix_value;
 use crate::model::highs_model::HighsModel;
 use crate::util::highs_int::HighsInt;
 use crate::{highs_api::highs::Highs, io::highs_io::highs_log_user};
@@ -373,6 +374,8 @@ impl HighsIis {
         }
         let mut h = Highs::new();
         h.pass_options(options);
+        // The LP may be a MIP without its integrality, so keep its small values
+        h.set_option_value("small_matrix_value", small_matrix_value(options, true));
         h.set_option_value("output_flag", kIisDevReport);
         h.set_option_value("presolve", kHighsOffString);
         h.set_option_value(
@@ -793,6 +796,7 @@ impl HighsIis {
         let lp = &self.model_.lp_;
         let mut h = Highs::new();
         h.pass_options(options);
+        h.set_option_value("small_matrix_value", small_matrix_value(options, true));
         h.set_option_value("output_flag", false);
         h.pass_model(lp.clone());
         h.write_model("");

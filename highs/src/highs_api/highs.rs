@@ -197,6 +197,12 @@ pub struct Highs {
     pub standard_form_matrix_: HighsSparseMatrix,
 
     pub ekk_instance_: HEkk,
+    /// Simplex work of this solve held by simplex data that was cleared
+    /// before the solve returned, so get_simplex_work() still counts it
+    cleared_simplex_work_: f64,
+    /// Whether the incumbent LP is as the user passed it. Those of the MIP
+    /// solver, which calls optimize_lp_with_profile(), come from presolve
+    exact_incumbent_lp_: bool,
     pub presolve_log_: HighsPresolveLog,
     pub profiling_: HighsProfiling,
     pub max_threads_: HighsInt,
@@ -248,6 +254,8 @@ impl Highs {
             standard_form_rhs_: Vec::new(),
             standard_form_matrix_: HighsSparseMatrix::default(),
             ekk_instance_: HEkk::default(),
+            cleared_simplex_work_: 0.0,
+            exact_incumbent_lp_: false,
             presolve_log_: HighsPresolveLog::default(),
             profiling_: HighsProfiling::default(),
             max_threads_: 0,
@@ -1211,6 +1219,18 @@ impl Highs {
                 HighsLogType::kError,
                 &format!("Highs::run: model_.assess returns status {}\n", self.highs_status_to_string(status)),
             );
+            // Assessment may have removed matrix entries or changed bounds, for
+            // instance if small_matrix_value has been raised since the model was
+            // passed, so nothing deduced from the model as it was can be
+            // retained. The basis is viewed as alien, since the basis matrix may
+            // have changed
+            self.clear_derived_model_properties();
+            self.invalidate_model_status_solution_and_info();
+            if self.basis_.valid {
+                self.basis_.was_alien = true;
+                self.basis_.alien = true;
+            }
+            self.ekk_instance_.clear();
             self.user_unscale(&mut user_scale_data);
             return HighsStatus::kError;
         }
@@ -1924,8 +1944,19 @@ impl Highs {
     pub fn get_dual_ray_sparse(&mut self, has_dual_ray: &mut bool, row_ep_buffer: &mut HVector) -> HighsStatus {
         self.log_header();
         let ekk = &mut self.ekk_instance_;
-        *has_dual_ray = ekk.dual_ray_record_.index != kNoRayIndex;
-        if *has_dual_ray {
+        *has_dual_ray = ekk.dual_ray_record_.known();
+        if *has_dual_ray && ekk.dual_ray_record_.index == kNoRayIndex {
+            row_ep_buffer.clear();
+            row_ep_buffer.count = 0;
+            for (i_row, &value) in ekk.dual_ray_record_.value[..self.model_.lp_.num_row_ as usize].iter().enumerate() {
+                if value == 0.0 {
+                    continue;
+                }
+                row_ep_buffer.array[i_row] = value;
+                row_ep_buffer.index[row_ep_buffer.count as usize] = i_row as HighsInt;
+                row_ep_buffer.count += 1;
+            }
+        } else if *has_dual_ray {
             row_ep_buffer.clear();
             row_ep_buffer.count = 1;
             row_ep_buffer.pack_flag = true;
@@ -2002,7 +2033,7 @@ impl Highs {
             return HighsStatus::kOk;
         }
         debug_assert!(!self.model_.lp_.is_moved_);
-        *has_dual_ray = self.ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+        *has_dual_ray = self.ekk_instance_.dual_ray_record_.known();
         let Some(value) = dual_ray_value else { return HighsStatus::kOk };
         let mut status = HighsStatus::kOk;
         let solve_feasibility_problem = !*has_dual_ray || !self.ekk_instance_.status_.has_invert;
@@ -2028,7 +2059,7 @@ impl Highs {
             if let Some(hessian) = hessian {
                 self.model_.hessian_ = hessian;
             }
-            *has_dual_ray = self.ekk_instance_.dual_ray_record_.index != kNoRayIndex;
+            *has_dual_ray = self.ekk_instance_.dual_ray_record_.known();
             debug_assert!(self.model_status_ == HighsModelStatus::kModelEmpty || self.ekk_instance_.status_.has_invert);
         }
         let record = &self.ekk_instance_.dual_ray_record_;
@@ -4806,7 +4837,9 @@ impl Highs {
         if !already_profiling {
             self.initialize_profiling();
         }
+        let exact_incumbent_lp = std::mem::replace(&mut self.exact_incumbent_lp_, true);
         status = self.optimize_model_try_catch(None);
+        self.exact_incumbent_lp_ = exact_incumbent_lp;
         if !already_profiling {
             self.report_profiling();
             self.profiling_.clear();
@@ -4817,6 +4850,9 @@ impl Highs {
     /// Recover from a callback exception without leaving the solve active.
     fn optimize_model_try_catch(&mut self, worker_profile: Option<&mut HighsProfiling>) -> HighsStatus {
         self.log_header();
+        self.cleared_simplex_work_ = 0.0;
+        // A call that is itself nested leaves the flag set
+        let was_running = self.optimize_model_running_;
         let mut context = OptimizeModelContext { worker_profile, ..Default::default() };
         // Only a user callback can throw a C++-style exception. Keep solver
         // panics visible when no callback is registered.
@@ -4830,15 +4866,16 @@ impl Highs {
             match result {
                 Ok(status) => status,
                 Err(_) => {
-                    self.optimize_model_running_ = false;
+                    self.optimize_model_running_ = was_running;
                     for i in 0..self.timer_.num_clock {
                         if self.timer_.running(i) { self.timer_.stop(i); }
                     }
                     self.options_.solver = saved_solver;
-                    self.clear_solver();
-                    self.model_status_ = HighsModelStatus::kSolveError;
+                    self.invalidate_solver_data();
                     let mut status = HighsStatus::kError;
                     self.optimize_model_undo_mods(&mut context, &mut status);
+                    self.clear_solver();
+                    self.model_status_ = HighsModelStatus::kSolveError;
                     status
                 }
             }
@@ -4857,7 +4894,7 @@ impl Highs {
     }
     /// Synthetic ticks of simplex work, as simplex_work_limit counts them
     pub fn get_simplex_work(&self) -> f64 {
-        self.ekk_instance_.cumulative_synthetic_tick_ + self.ekk_instance_.total_synthetic_tick_
+        self.cleared_simplex_work_ + self.ekk_instance_.cumulative_synthetic_tick_ + self.ekk_instance_.total_synthetic_tick_
     }
 
     pub fn report_simplex_stats(&self, file: &mut HighsOutput) {
@@ -4872,6 +4909,9 @@ impl Highs {
         // Check that there is a simplex iterate to put
         if !self.ekk_instance_.status_.has_invert {
             highs_log_user(&self.options_.log_options, HighsLogType::kError, "putIterate: no simplex iterate to put\n");
+            // Any iterate stored earlier isn't the one that the caller expects
+            // back, and can be of an LP with other rows
+            self.ekk_instance_.drop_iterate();
             return HighsStatus::kError;
         }
         self.ekk_instance_.put_iterate();
@@ -5127,6 +5167,9 @@ impl Highs {
     pub fn get_basis_inverse_row_sparse(&mut self, row: HighsInt, row_ep_buffer: &mut HVector) -> HighsStatus {
         // Ported by factor
         self.log_header();
+        if !self.ekk_instance_.status_.has_invert {
+            return self.invert_requirement_error("getBasisInverseRowSparse");
+        }
         row_ep_buffer.clear();
         row_ep_buffer.count = 1;
         row_ep_buffer.index[0] = row;
@@ -5790,7 +5833,12 @@ impl Highs {
         context.lp_state.presolve_time = -from_presolve_time;
         self.timer_.start(self.timer_.presolve_clock);
         let force_lp_presolve = true;
-        let presolve_status = self.run_presolve(force_lp_presolve, false);
+        let mut presolve_status = self.run_presolve(force_lp_presolve, false);
+        if presolve_status == HighsPresolveStatus::kMatrixValueError {
+            // The reduced LP has undefined values, so solve the original LP
+            self.presolve_.clear();
+            presolve_status = HighsPresolveStatus::kNotPresolved;
+        }
         self.model_presolve_status_ = presolve_status;
         self.timer_.stop(self.timer_.presolve_clock);
         let to_presolve_time = self.timer_.read(self.timer_.presolve_clock);
@@ -6013,6 +6061,8 @@ impl Highs {
                         | HighsModelStatus::kInterrupt
                 );
                 if context.lp_state.no_incumbent_lp_solution_or_basis {
+                    self.cleared_simplex_work_ +=
+                        self.ekk_instance_.cumulative_synthetic_tick_ + self.ekk_instance_.total_synthetic_tick_;
                     self.ekk_instance_.clear();
                     self.set_highs_model_status_and_clear_solution_and_basis(self.model_status_);
                 }
@@ -6477,6 +6527,7 @@ impl Highs {
             LpTarget::Reduced => &mut self.presolve_.data_.reduced_lp_,
         };
         debug_assert!(lp.a_matrix_.is_colwise());
+        self.ekk_instance_.exact_lp_ = self.exact_incumbent_lp_ && matches!(target, LpTarget::Original);
         let mut solver_object = crate::lp_data::highs_lp_solver_object::HighsLpSolverObject::new(
             lp,
             &mut self.basis_,
@@ -6592,6 +6643,8 @@ impl Highs {
         if call_run {
             let max_nodes = self.options_.mip_max_nodes;
             self.options_.mip_max_nodes = self.options_.mip_max_start_nodes;
+            // The solution must not depend on the time that the early search had
+            let early_search = std::mem::replace(&mut self.options_.mip_heuristic_run_early_search, false);
             self.basis_.clear();
             status = self.optimize_model();
             if self.profiling_.initialized {
@@ -6599,6 +6652,7 @@ impl Highs {
                 self.initialize_profiling();
             }
             self.options_.mip_max_nodes = max_nodes;
+            self.options_.mip_heuristic_run_early_search = early_search;
         }
         self.model_.lp_.col_lower_ = lower;
         self.model_.lp_.col_upper_ = upper;
@@ -6770,7 +6824,15 @@ impl Highs {
             );
         }
         debug_assert!(return_status == run_return_status);
+        // A MIP solve that ran out of memory can have an incumbent. Its info is
+        // made valid last, so it's set only if the solution was returned in full
+        let incumbent_at_memory_limit = self.model_status_ == HighsModelStatus::kMemoryLimit
+            && self.model_.is_mip()
+            && !self.options_.solve_relaxation
+            && self.info_.valid
+            && self.solution_.value_valid;
         match self.model_status_ {
+            HighsModelStatus::kMemoryLimit if incumbent_at_memory_limit => {}
             HighsModelStatus::kNotset
             | HighsModelStatus::kLoadError
             | HighsModelStatus::kModelError

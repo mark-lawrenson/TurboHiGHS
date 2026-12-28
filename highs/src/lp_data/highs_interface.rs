@@ -947,10 +947,12 @@ impl Highs {
             return HighsStatus::kOk;
         }
         let mut status = HighsStatus::kOk;
-        // Flip the scaling sign
-        data.user_objective_scale *= -1;
-        data.user_bound_scale *= -1;
-        let mut unscale_status = self.user_scale_model(data);
+        // Flip the scaling sign, in a copy so that data says what was applied
+        // until it has been undone
+        let mut unscale_data = *data;
+        unscale_data.user_objective_scale *= -1;
+        unscale_data.user_bound_scale *= -1;
+        let mut unscale_status = self.user_scale_model(&mut unscale_data);
         if unscale_status == HighsStatus::kError {
             highs_log_user(
                 &self.options_.log_options,
@@ -959,8 +961,9 @@ impl Highs {
             );
             debug_assert!(unscale_status != HighsStatus::kError);
         }
+        data.applied = false;
         let update_kkt = true;
-        unscale_status = self.user_scale_solution(data, update_kkt);
+        unscale_status = self.user_scale_solution(&mut unscale_data, update_kkt);
         highs_log_user(
             &self.options_.log_options,
             HighsLogType::kInfo,
