@@ -44,6 +44,7 @@ bool HighsCutGeneration::determineCover(bool lpSol) {
   HighsInt maxCoverSize = cover.size();
   HighsInt coversize = 0;
   HighsInt r = randgen.integer();
+  if (record) ++record->draws;
   coverweight = 0.0;
   if (lpSol) {
     // take all variables that sit at their upper bound always into the cover
@@ -79,9 +80,11 @@ bool HighsCutGeneration::determineCover(bool lpSol) {
               // if the value is equal too, choose a random tiebreaker based
               // on hashing the column index and the current number of pool
               // cuts
-              if (std::abs(vals[i] - vals[j]) <= feastol)
+              if (std::abs(vals[i] - vals[j]) <= feastol) {
+                if (record) record->tied = true;
                 return HighsHashHelpers::hash(std::make_pair(inds[i], r)) >
                        HighsHashHelpers::hash(std::make_pair(inds[j], r));
+              }
               return vals[i] > vals[j];
             });
   } else {
@@ -1316,13 +1319,42 @@ static void checkNumerics(const double* vals, HighsInt len, double rhs) {
 }
 #endif
 
+bool HighsCutGeneration::addCut(FoundCut& cut) {
+  return cutpool.addSortedCut(lpRelaxation.getMipSolver(), cut.key,
+                              cut.inds.data(), cut.vals.data(), cut.inds.size(),
+                              cut.rhs, cut.integral) != -1;
+}
+
+bool HighsCutGeneration::addCut(std::vector<HighsInt>& inds_,
+                                std::vector<double>& vals_, double rhs_) {
+  const HighsMipSolver& mip = lpRelaxation.getMipSolver();
+  const bool integral = integralSupport && integralCoefficients;
+  if (record) {
+    const HighsCutPool::CutKey key = HighsCutPool::sortCut(
+        inds_.data(), vals_.data(), inds_.size(), sortBuffer);
+    if (cutpool.hasCut(mip, key, inds_.data(), vals_.data(), inds_.size(),
+                       rhs_))
+      return false;
+    record->cuts.push_back(FoundCut{inds_, vals_, rhs_, integral, key});
+    return true;
+  }
+
+  // only return true if cut was accepted by the cutpool, i.e. not a duplicate
+  // of a cut already in the pool
+  return cutpool.addCut(mip, inds_.data(), vals_.data(), inds_.size(), rhs_,
+                        integral) != -1;
+}
+
 bool HighsCutGeneration::rulesOutCut(HighsTransformedLp& transLp,
                                      const std::vector<HighsInt>& inds,
                                      const std::vector<double>& vals,
                                      double rhs) {
   const HighsTransformedLp::Screen result = transLp.screen(inds, vals, rhs);
   // draw the random number that the search for a cover would have drawn
-  if (result == HighsTransformedLp::Screen::kNoCutDraw) randgen.integer();
+  if (result == HighsTransformedLp::Screen::kNoCutDraw) {
+    randgen.integer();
+    if (record) ++record->draws;
+  }
   return result != HighsTransformedLp::Screen::kOpen;
 }
 
@@ -1470,13 +1502,7 @@ bool HighsCutGeneration::generateCut(HighsTransformedLp& transLp,
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool
-  HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(), inds_.data(),
-                                     vals_.data(), inds_.size(), rhs_,
-                                     integralSupport && integralCoefficients);
-
-  // only return true if cut was accepted by the cutpool, i.e. not a duplicate
-  // of a cut already in the pool
-  return cutindex != -1;
+  return addCut(inds_, vals_, rhs_);
 }
 
 bool HighsCutGeneration::generateConflict(const HighsDomain& localdomain,
@@ -1628,13 +1654,7 @@ bool HighsCutGeneration::finalizeAndAddCut(const HighsDomain& globaldom,
 
   // if the cut is violated by a small factor above the feasibility
   // tolerance, add it to the cutpool
-  HighsInt cutindex = cutpool.addCut(lpRelaxation.getMipSolver(), inds_.data(),
-                                     vals_.data(), inds_.size(), rhs_,
-                                     integralSupport && integralCoefficients);
-
-  // only return true if cut was accepted by the cutpool, i.e. not a duplicate
-  // of a cut already in the pool
-  return cutindex != -1;
+  return addCut(inds_, vals_, rhs_);
 }
 
 void HighsCutGeneration::flipComplementation(HighsInt index) {

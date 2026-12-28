@@ -116,7 +116,8 @@ static void printCut(const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen
 
 bool HighsCutPool::isDuplicate(uint64_t hash, double norm,
                                const HighsInt* Rindex, const double* Rvalue,
-                               HighsInt Rlen, double rhs, HighsInt* duplicate) {
+                               HighsInt Rlen, double rhs,
+                               HighsInt* duplicate) const {
   auto range = hashToCutMap.equal_range(hash);
   const double* ARvalue = matrix_.getARvalue();
   const HighsInt* ARindex = matrix_.getARindex();
@@ -571,17 +572,10 @@ void HighsCutPool::separateLpCutsAfterRestart(HighsCutSet& cutset) {
   assert((HighsInt)propRows.size() == numPropRows);
 }
 
-HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
-                              double* Rvalue, HighsInt Rlen, double rhs,
-                              bool integral, bool propagate,
-                              bool extractCliques, bool isConflict,
-                              std::pair<HighsInt, HighsInt>* duplicate) {
-  mipsolver.mipdata_->debugSolution.checkCut(Rindex, Rvalue, Rlen, rhs);
-  if (mipsolver.cut_log_ && source)
-    mipsolver.cut_log_->add(mipsolver, *this, isConflict ? "conflict" : source,
-                            Rindex, Rvalue, Rlen, rhs);
-
-  sortBuffer.resize(Rlen);
+HighsCutPool::CutKey HighsCutPool::sortCut(
+    HighsInt* Rindex, double* Rvalue, HighsInt Rlen,
+    std::vector<std::pair<HighsInt, double>>& buffer) {
+  buffer.resize(Rlen);
 
   // compute 1/||a|| for the cut
   // as it is only computed once
@@ -590,34 +584,65 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   for (HighsInt i = 0; i != Rlen; ++i) {
     norm += Rvalue[i] * Rvalue[i];
     maxabscoef = std::max(maxabscoef, std::abs(Rvalue[i]));
-    sortBuffer[i].first = Rindex[i];
-    sortBuffer[i].second = Rvalue[i];
+    buffer[i].first = Rindex[i];
+    buffer[i].second = Rvalue[i];
   }
   pdqsort_branchless(
-      sortBuffer.begin(), sortBuffer.end(),
+      buffer.begin(), buffer.end(),
       [](const std::pair<HighsInt, double>& a,
          const std::pair<HighsInt, double>& b) { return a.first < b.first; });
   for (HighsInt i = 0; i != Rlen; ++i) {
-    Rindex[i] = sortBuffer[i].first;
-    Rvalue[i] = sortBuffer[i].second;
+    Rindex[i] = buffer[i].first;
+    Rvalue[i] = buffer[i].second;
   }
-  uint64_t h = compute_cut_hash(Rindex, Rvalue, maxabscoef, Rlen);
-  double normalization = 1.0 / double(sqrt(norm));
+  return CutKey{compute_cut_hash(Rindex, Rvalue, maxabscoef, Rlen),
+                1.0 / double(sqrt(norm)), maxabscoef};
+}
 
+bool HighsCutPool::hasCut(const HighsMipSolver& mipsolver, const CutKey& key,
+                          const HighsInt* Rindex, const double* Rvalue,
+                          HighsInt Rlen, double rhs,
+                          std::pair<HighsInt, HighsInt>* duplicate) const {
   // Warning: This global duplicate check assumes the global pool doesn't
   // have cuts added or deleted during time when local pools can add a cut.
   HighsInt dupSlot = -1;
-  if (this != &mipsolver.mipdata_->getCutPool()) {
-    if (mipsolver.mipdata_->getCutPool().isDuplicate(
-            h, normalization, Rindex, Rvalue, Rlen, rhs, &dupSlot)) {
-      if (duplicate) *duplicate = std::make_pair(HighsInt{0}, dupSlot);
-      return -1;
-    }
+  const HighsCutPool& globalPool = mipsolver.mipdata_->getCutPool();
+  if (this != &globalPool &&
+      globalPool.isDuplicate(key.hash, key.normalization, Rindex, Rvalue, Rlen,
+                             rhs, &dupSlot)) {
+    if (duplicate) *duplicate = std::make_pair(HighsInt{0}, dupSlot);
+    return true;
   }
-  if (isDuplicate(h, normalization, Rindex, Rvalue, Rlen, rhs, &dupSlot)) {
+  if (isDuplicate(key.hash, key.normalization, Rindex, Rvalue, Rlen, rhs,
+                  &dupSlot)) {
     if (duplicate) *duplicate = std::make_pair(index_, dupSlot);
-    return -1;
+    return true;
   }
+  return false;
+}
+
+HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
+                              double* Rvalue, HighsInt Rlen, double rhs,
+                              bool integral, bool propagate,
+                              bool extractCliques, bool isConflict,
+                              std::pair<HighsInt, HighsInt>* duplicate) {
+  const CutKey key = sortCut(Rindex, Rvalue, Rlen, sortBuffer);
+  return addSortedCut(mipsolver, key, Rindex, Rvalue, Rlen, rhs, integral,
+                      propagate, extractCliques, isConflict, duplicate);
+}
+
+HighsInt HighsCutPool::addSortedCut(const HighsMipSolver& mipsolver,
+                                    const CutKey& key, HighsInt* Rindex,
+                                    double* Rvalue, HighsInt Rlen, double rhs,
+                                    bool integral, bool propagate,
+                                    bool extractCliques, bool isConflict,
+                                    std::pair<HighsInt, HighsInt>* duplicate) {
+  mipsolver.mipdata_->debugSolution.checkCut(Rindex, Rvalue, Rlen, rhs);
+  if (mipsolver.cut_log_ && source)
+    mipsolver.cut_log_->add(mipsolver, *this, isConflict ? "conflict" : source,
+                            Rindex, Rvalue, Rlen, rhs);
+
+  if (hasCut(mipsolver, key, Rindex, Rvalue, Rlen, rhs, duplicate)) return -1;
 
   // if (Rlen > 0.15 * matrix_.numCols())
   //   printf("cut with len %d not propagated\n", Rlen);
@@ -676,7 +701,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
 
   // if no such cut exists we append the new cut
   HighsInt rowindex = matrix_.addRow(Rindex, Rvalue, Rlen, propagate);
-  hashToCutMap.emplace(h, rowindex);
+  hashToCutMap.emplace(key.hash, rowindex);
 
   if (rowindex == int(rhs_.size())) {
     rhs_.resize(rowindex + 1);
@@ -709,7 +734,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   ++ageDistribution[ages_[rowindex]];
   rowintegral[rowindex] = integral;
   isConflict_[rowindex] = isConflict;
-  hash_[rowindex] = h;
+  hash_[rowindex] = key.hash;
   ids_[rowindex] = HighsLpRelaxation::takeRowIds(1);
   copies_[rowindex].reset();
   if (mapIds)
@@ -720,8 +745,8 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
   if (propagate) propRows.insert(propKey(rowindex, ages_[rowindex]));
   assert((HighsInt)propRows.size() == numPropRows);
 
-  rownormalization_[rowindex] = normalization;
-  maxabscoef_[rowindex] = maxabscoef;
+  rownormalization_[rowindex] = key.normalization;
+  maxabscoef_[rowindex] = key.maxabscoef;
 
   // printf("density: %.2f%%\n", 100.0 * Rlen / (double)matrix_.numCols());
   for (HighsDomain::CutpoolPropagation* propagationdomain : propagationDomains)

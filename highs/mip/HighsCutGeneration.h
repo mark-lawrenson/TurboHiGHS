@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "mip/HighsCutPool.h"
 #include "util/HighsCDouble.h"
 #include "util/HighsRandom.h"
 #include "util/HighsType.h"
@@ -24,12 +25,33 @@
 class HighsLpRelaxation;
 class HighsLpAggregator;
 class HighsTransformedLp;
-class HighsCutPool;
 class HighsDomain;
 
 /// Helper class to compute single-row relaxations from the current LP
 /// relaxation by substituting bounds and aggregating rows
 class HighsCutGeneration {
+ public:
+  /// a cut as the pool takes it
+  struct FoundCut {
+    std::vector<HighsInt> inds;
+    std::vector<double> vals;
+    double rhs;
+    bool integral;
+    HighsCutPool::CutKey key;
+  };
+
+  /// what cut generation did instead of adding cuts to the pool
+  struct Record {
+    std::vector<FoundCut> cuts;
+    int draws = 0;      // of random numbers
+    bool tied = false;  // the random numbers mattered
+    void clear() {
+      cuts.clear();
+      draws = 0;
+      tied = false;
+    }
+  };
+
  private:
   const HighsLpRelaxation& lpRelaxation;
   HighsCutPool& cutpool;
@@ -111,6 +133,12 @@ class HighsCutGeneration {
   std::vector<HighsBool> tmpComplementation;
   std::vector<double> tmpSolval;
 
+  Record* record = nullptr;
+  std::vector<std::pair<HighsInt, double>> sortBuffer;
+
+  bool addCut(std::vector<HighsInt>& inds, std::vector<double>& vals,
+              double rhs);
+
   bool determineCover(bool lpSol = true);
 
   void separateLiftedKnapsackCover();
@@ -155,6 +183,15 @@ class HighsCutGeneration {
                       bool allowRejectCut = true, bool lpSol = true);
 
  public:
+  /// from now on, cuts that the pool doesn't have are kept in the record, if
+  /// there is one
+  void setRecord(Record* record_) { record = record_; }
+
+  HighsRandom& getRandgen() { return randgen; }
+
+  /// adds a cut from a record to the pool. Returns false if it has it already
+  bool addCut(FoundCut& cut);
+
   HighsCutGeneration(const HighsLpRelaxation& lpRelaxation,
                      HighsCutPool& cutpool);
 

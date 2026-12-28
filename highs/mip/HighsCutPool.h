@@ -170,7 +170,7 @@ class HighsCutPool {
 
   bool isDuplicate(uint64_t hash, double norm, const HighsInt* Rindex,
                    const double* Rvalue, HighsInt Rlen, double rhs,
-                   HighsInt* duplicate = nullptr);
+                   HighsInt* duplicate = nullptr) const;
 
   void resetAge(HighsInt cut, bool thread_safe = false) {
     if (ages_[cut] > 0) {
@@ -259,6 +259,26 @@ class HighsCutPool {
                   bool integral = false, bool propagate = true,
                   bool extractCliques = true, bool isConflict = false,
                   std::pair<HighsInt, HighsInt>* duplicate = nullptr);
+
+  /// The parts of addCut(), so that the first one, and hasCut() for a first
+  /// answer, can be done ahead of it
+  struct CutKey {
+    uint64_t hash;
+    double normalization;
+    double maxabscoef;
+  };
+  static CutKey sortCut(HighsInt* Rindex, double* Rvalue, HighsInt Rlen,
+                        std::vector<std::pair<HighsInt, double>>& buffer);
+  HighsInt addSortedCut(const HighsMipSolver& mipsolver, const CutKey& key,
+                        HighsInt* Rindex, double* Rvalue, HighsInt Rlen,
+                        double rhs, bool integral = false,
+                        bool propagate = true, bool extractCliques = true,
+                        bool isConflict = false,
+                        std::pair<HighsInt, HighsInt>* duplicate = nullptr);
+  bool hasCut(const HighsMipSolver& mipsolver, const CutKey& key,
+              const HighsInt* Rindex, const double* Rvalue, HighsInt Rlen,
+              double rhs,
+              std::pair<HighsInt, HighsInt>* duplicate = nullptr) const;
 
   HighsInt getRowLength(HighsInt row) const {
     return matrix_.getRowEnd(row) - matrix_.getRowStart(row);
