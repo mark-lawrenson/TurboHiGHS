@@ -4331,3 +4331,47 @@ TEST_CASE("cliques-hold-within-tolerance", "[highs_test_presolve]") {
   check(lp, -8293);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-implied-integer-that-misses", "[highs_test_presolve]") {
+  // A continuous column y is the sum of integer columns and a number that
+  // misses an integer by less than 1e-12. Presolve takes y as an integer. A
+  // second equation gives zy or z0 the miss times a large factor, and that is
+  // its value. Any dual bound above the optimum is wrong
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto dualBound = [&](const std::string& text) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    const double bound = h.getInfo().mip_dual_bound;
+    h.resetThreadScheduler(true);
+    return bound;
+  };
+  // The factor is a coefficient of y in another row. The optimum is -0.1, and
+  // presolve ended at -0.086
+  REQUIRE(dualBound("NAME a\nROWS\n N obj\n E r2\n E r3\nCOLUMNS\n"
+                    " M 'MARKER' 'INTORG'\n x r3 302043\n u0 r2 -1\n u1 r2 -1\n"
+                    " M 'MARKER' 'INTEND'\n y r2 1\n y r3 600000\n zy obj -1\n"
+                    " zy r3 0.0000018\nRHS\n RHS r2 6.9999999999997\n"
+                    " RHS r3 308043000\nBOUNDS\n UP BND u0 6\n UP BND u1 7\n"
+                    " LO BND x 991\n UP BND x 1000\n LO BND y 9\n UP BND y 11\n"
+                    " UP BND zy 98\nENDATA\n") < -0.0999);
+  // The factor is the cost that y has after it replaces z0. The optimum is
+  // -1.2, and presolve ended at 0
+  REQUIRE(dualBound("NAME w\nROWS\n N obj\n E d0\n E r0\nCOLUMNS\n z0 obj -6\n"
+                    " z0 r0 -0.000003\n M 'MARKER' 'INTORG'\n u00 obj 0\n"
+                    " u00 d0 -1\n M 'MARKER' 'INTEND'\n y0 obj 0\n y0 d0 1\n"
+                    " y0 r0 -999956\n M 'MARKER' 'INTORG'\n u01 obj 0\n"
+                    " u01 d0 1\n M 'MARKER' 'INTEND'\nRHS\n"
+                    " RHS d0 -2.0000000000006\n RHS r0 0\nBOUNDS\n"
+                    " LO BND z0 0\n UP BND z0 1\n LO BND u00 0\n UP BND u00 2\n"
+                    " LO BND y0 -3\n UP BND y0 2\n LO BND u01 0\n"
+                    " UP BND u01 2\nENDATA\n") < -1.19);
+}
