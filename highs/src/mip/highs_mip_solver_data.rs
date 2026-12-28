@@ -34,7 +34,7 @@ use crate::util::highs_integers::HighsIntegers;
 use std::sync::{Arc, mpsc};
 use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
 use crate::highs_api::highs::Highs;
-use crate::io::highs_io::{highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
+use crate::io::highs_io::{c_format_g, highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
 use crate::lp_data::h_const::kHighsSolutionValueToStringTolerance;
 use crate::lp_data::highs_model_utils::write_primal_solution;
 use crate::lp_data::h_const::{kCentringStatusSuccess, kHighsOffString, kSubSolverHipoAc, kSubSolverIpxAc, HighsLogType};
@@ -4445,7 +4445,7 @@ fn convert_to_print_string_f64(val: f64, trailing_str: &str) -> String {
         6..=10 => 13,
         _ => 9,
     };
-    let mut s = format!("{}{}", fmt_g(val, 0, prec), trailing_str);
+    let mut s = format!("{}{}", c_format_g(val, prec), trailing_str);
     // the C++ prints into a char[22]
     s.truncate(21);
     s
