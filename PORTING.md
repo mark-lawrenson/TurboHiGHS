@@ -1,6 +1,6 @@
 # HiGHS in Rust
 
-This branch is a port of HiGHS from C++ to Rust. Done is a
+This branch is a port of HiGHS from C++ to Rust. The goal is a
 solver with no C++ in it that passes HiGHS's own test suite (`check/`, ported to
 `highs/tests/check`) and the gates of [mip-torture](https://github.com/mark-lawrenson/mip-torture),
 and then gets faster than upstream C++ HiGHS 1.16.1.
@@ -43,8 +43,8 @@ What that takes:
   the take. `mem::take` resets every field to its default and silently changes the
   path (this left every scaled LP unscaled until it was found).
 - `std::map`/`std::set` become `BTreeMap`/`BTreeSet`. Where the C++ iterates a
-  `std::unordered_map` and the order reaches the result, say so in a comment and tell
-  the coordinator: that order is libstdc++'s and needs emulating.
+  `std::unordered_map` and the order reaches the result, say so in a comment: that
+  order is libstdc++'s and needs emulating.
 - HiGHS's own containers (`HighsHashTable`, `HighsHashTree`, `HighsRbTree`,
   `HighsSplay`, `HighsDataStack`, ...) are ported, not replaced by std ones, because
   their iteration order is part of the path.
@@ -116,7 +116,7 @@ counts describe the diagnostic, not a guarantee about search order.
   them: `HighsTimer` drives time limits and must work; analysis/report code that only
   prints may be a no-op until a test needs it.
 - No dependencies beyond std, except where the C++ uses an external library:
-  `flate2` may stand in for zlib (`zstr`). Ask the coordinator before adding any.
+  `flate2` stands in for zlib (`zstr`).
 - No C++ is linked into the Rust crate, ever. The C++ is a separate oracle binary.
 
 ## Tests first
@@ -141,46 +141,9 @@ comparisons. A faithful port makes them hold.
   `cargo install cargo-nextest --locked`). The config in `.config/nextest.toml`
   kills a test that hangs.
 
-## Workflow
-
-- Everyone works on the branch `rust` of https://github.com/mark-lawrenson/HiGHS.
-  Never push to `master`, never force-push, never rewrite pushed history. Commit
-  small and often; `git pull --rebase` and push at least every hour, so that other
-  threads see your types early. Push types and signatures before their bodies.
-- Before every push: `cargo build --release --all-targets` passes on the rebased
-  tree (judge it by the exit code, never by the last line of output), and `cargo nextest run --release --test check` passes no fewer tests than
-  before (except a test that was passing by accident, said in the commit).
-- Each thread owns the files listed for it below. Do not edit another thread's
-  files beyond adding a missing signature with a `todo!()` body (say so in the
-  commit) or fixing a compile break your rebase exposed. To get something else
-  changed, message the owner with `send_thread_message`.
-- Commit messages say what the commit makes work, in a sentence ("Port HFactor::build
-  and its kernel; TestFactor passes 3 of 5").
-- `PORT_BASE` moves only with a merge of `origin/master` into `rust` (never the
-  other way), done by the integration thread, which ports the C++ diff or hands
-  each part to its owner.
-
-## Working within the usage limit
-
-All threads share one account-wide usage limit, a five-hour window. Together they use
-it up in about 25 minutes of work, and then every thread stops until the window
-ends. When the limit ends a turn, the orb is suspended within minutes, and that
-kills a build, a test run or a gate, even one running as an `amp orb service`.
-
-- Spend turns on porting. Never poll a build, a test run or a harness run in a loop
-  of short waits: each check costs the same limit as writing code.
-- For anything longer than a few minutes, start it as an `amp orb service`, keep
-  the orb awake with `tools/keepawake.sh` (its header says how), set a
-  schedule for when it should be done, and end the turn.
-- Never trust a timing that was suspended part way: the wall clock and
-  `/proc/uptime` must have advanced by the same amount over the run
-  (`keepawake.sh gaps` lists every suspension).
-- Commit and push before a long pause, so that nothing is lost if an orb goes.
-
 ## The oracle
 
-The integration thread builds the C++ of `PORT_BASE` (`cmake -DCMAKE_BUILD_TYPE=Release`)
-and keeps `tools/` with:
+`tools/oracle.sh` builds the C++ of `PORT_BASE`. Beside it are:
 
 - `highs-rs` (workspace member `cli`), a command line like the C++ `highs`
   (`--model_file`, `--options_file`, `--solution_file`);
@@ -195,35 +158,10 @@ The Rust worker (`worker`, binary `highs-rs-worker`) speaks the protocol of
 mip-torture's `crates/mip-torture/src/protocol.rs`, as `workers/highs-shim/shim.cpp`
 does for C++: the same options, statuses and fields. `MT_CANDIDATE` is its path.
 Gate in this order, as soon as a worker answers: `run light`, `run wide`, then
-`run gate`, `run corpus`. Never change the harness to get something through; report
-what looks wrong in it to the coordinator.
+`run gate`, `run corpus`. Never change the harness to get something through.
 
 Speed comes after `gate` and `corpus` pass. Until the Rust is as fast as upstream,
 track the ratio from `bench` and compare each change with the previous build on the
 same `--seed`. A speed claim counts only when it is measured twice: on the orb that
 found it, and again on a fresh orb with another explicit `--seed`. Nothing else may
 run on an orb while it times.
-
-## Who owns what
-
-The active areas are API, LP files, factor, presolve, MIP core, MIP tests,
-MIP cuts and integration. Other rows identify archived work; send follow-ups
-for those areas to the coordinator:
-https://ampcode.com/threads/T-01a261bb-fbf7-71f2-b763-e10664ff191f.
-
-| Area | Thread | C++ it ports | Tests it ports first |
-| --- | --- | --- | --- |
-| util | T-01a268a6-6551-72aa-aa6b-548fbbc54914 | `highs/util` except HFactor*, HVector*, HighsSolverSelect*; `highs/parallel`; `extern/pdqsort`; `util::std_algo` | HighsCDouble, HighsHash, HighsRbTree, Sort, HSet, HighsSparseMatrix, SparseGraphUtils, HighsIntegers, HighsParallel |
-| api | T-01a268a6-12dc-72d1-add0-9ae94fd5c6bb | `highs/Highs.h`, `lp_data/` Highs, HighsLp, HighsOptions, HighsInfo, HighsStatus, HConst, HStruct, HighsSolve, HighsInterface, HighsModelUtils, HighsSolution, HighsDebug, HighsDeprecated, HighsAnalysis; `highs/model`; other `highs/io` | Filereader except LP cases, Options, Info, IO, HighsModel, HighsHessian, HighsVersion, Logging, Setup, Throw, Names, ModelProperties, LpOrientation |
-| LP files | T-01a26c3e-974c-7102-92a4-1ae78587dfff | LP reader, writer and gzip | LpFileFormat and LP cases in Filereader |
-| api-checks | T-01a268a6-5b85-701a-8850-8d2ff7ba4b46 | `lp_data/` HighsLpUtils, HighsIis, HighsCallback*, HighsRunData, HighsSolutionDebug, HighsInfoDebug; `util/HighsSolverSelect*` | LpValidation, CheckSolution, RunData, UserScale, MultiObjective, Callbacks, Iis, SolverSelect |
-| factor | T-01a26c3e-ae93-7281-af30-653b1d305540 | `util/HFactor*`, `util/HVector*`, `simplex/HSimplexNla*`, primal and parallel dual simplex | Factor, BasisSolves |
-| simplex | T-01a268a6-4ab1-775f-96b6-c85db7d387ee | the rest of `highs/simplex`, `lp_data/HighsRanging` | Ekk, Basis, AlienBasis, Rays, Ranging, SpecialLps, LpSolvers, Dualize |
-| presolve | T-01a268a6-013f-749e-b2d6-0ec689bfd924 | `highs/presolve` (with HighsSymmetry and ICrash) | Presolve, PresolveRules, ICrash, Symmetry |
-| mip-core | T-01a26c3e-a6ad-73de-b936-591ba06b25fd | `highs/mip`: MipSolverData, root evaluation, runMipPresolve, MipWorker, Search, NodeQueue, Domain, DomainChange, Pseudocost, ConflictPool, CutPool, RedcostFixing, ObjectiveFunction, DebugSol, DynamicRowMatrix, CliqueTable | Numerical regressions, SemiVariables, TspSolver |
-| MIP tests | T-01a26c3e-b76b-7435-9fb1-aca188c4b92b | `check/TestMipSolver.cpp` | MipSolver |
-| mip-cuts | T-01a268a6-0950-7227-906f-18dd25641a9e | `highs/mip`: MipSolver driver, LpRelaxation, Implications, CutGeneration, Separation, Separator, Modk, Path, Tableau, MachineSched separators, TransformedLp, LpAggregator, GFkSolve, PrimalHeuristics, FeasibilityJump | HighsGFkSolve, LpModification |
-| ipx | T-01a268a6-a18a-7137-9b46-4b6aee23fb82 | `ipm/ipx`, `ipm/basiclu`, `ipm/IpxWrapper` | Ipx, Ipm, Crossover |
-| hipo | T-01a268a6-b16d-742b-b52e-94187e284ab5 | `ipm/hipo`, `extern/amd`, `extern/metis`, `extern/rcm`, `extern/qdldl`, `extern/blas` | Hipo, HighsExternalDeps |
-| pdlp-qp | T-01a268a6-c0e3-72ae-b720-c12e37c8fd6b | `highs/pdlp`, `highs/qpsolver` | Pdlp, HiPdlp, QpSolver, QpOracle |
-| integration | T-01a268a6-ca33-743a-bf9a-b46d7a06ccff | `rust/worker`, `rust/cli`, `rust/tools`, `PORT_BASE`, `TESTS.md`; the oracle, the harness runs, tracking `master` | none: it runs everyone's |
