@@ -4,14 +4,17 @@
 //!
 //! Where C++ leaves the order of two draws open, they are drawn from left to
 //! right. `kernel.wide` has no counterpart: there is one path.
+use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
 use highs::lp_data::h_struct::HighsBasis;
+use highs::lp_data::highs_status::HighsStatus;
 use highs::lp_data::highs_lp::HighsLp;
 use highs::mip::highs_box::{HighsBox, HighsBoxModel};
 use highs::mip::highs_box_search::{HighsBoxSearch, HighsBranchingCosts, Status};
 use highs::mip::highs_lp_proof::*;
 use highs::mip::highs_node_index::{CutMut, Pos, Row, Table, Var};
 use highs::mip::highs_node_lp::*;
+use highs::mip::highs_node_lp_hook::{NodeLpHook, kMaxUpdate};
 use highs::mip::highs_node_lp_rows::InverseRows;
 use highs::mip::highs_search_control::*;
 use highs::mip::highs_work_clock::HighsWorkClock;
@@ -2214,4 +2217,395 @@ fn mip_search_payoffs() {
     state.take(&mut second);
     assert_eq!(state[part], serial[part]);
     assert_eq!(state[part].streak, 1);
+}
+
+// The tests of `NodeLpHook`, which solves the LP of a `Highs` with the kernel
+
+fn solver() -> Highs {
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", false);
+    // as the MIP solver sets it
+    h.set_option_value("primal_feasibility_tolerance", 1e-6);
+    h
+}
+
+fn basis_of(col_status: Vec<HighsBasisStatus>, row_status: Vec<HighsBasisStatus>) -> HighsBasis {
+    HighsBasis { valid: true, alien: false, useful: true, col_status, row_status, ..Default::default() }
+}
+
+const kLower: HighsBasisStatus = HighsBasisStatus::kLower;
+const kUpper: HighsBasisStatus = HighsBasisStatus::kUpper;
+const kBasic: HighsBasisStatus = HighsBasisStatus::kBasic;
+
+impl CoveringLp {
+    /// Returns the slack basis
+    fn pass(&self, h: &mut Highs) -> HighsBasis {
+        let most = vec![kHighsInf; self.num_row];
+        let upper = vec![1.0; self.num_col];
+        assert_eq!(h.add_rows(self.num_row as HighsInt, &self.least, &most, 0, &[], &[], &[]), HighsStatus::kOk);
+        assert_eq!(
+            h.add_cols(
+                self.num_col as HighsInt, &self.cost, &self.lower, &upper, self.index.len() as HighsInt,
+                &self.start, &self.index, &self.value,
+            ),
+            HighsStatus::kOk
+        );
+        basis_of(vec![kLower; self.num_col], vec![kBasic; self.num_row])
+    }
+}
+
+#[test]
+fn node_lp_kernel_rounding() {
+    // x1 = 5.4 t and x2 = 2 x1, with 0 <= t <= 1e9. The double nearest to 5.4 is a
+    // little larger, so 60 x2 - 648 t is 4.26e-5 at t = 1e9, although the reduced cost
+    // of t, 648 - 5.4 * 120, rounds to zero. The node LP kernel used to take that zero
+    // for exact
+    const kMostActivity: f64 = 4.263256414560601e-05;
+    let lp = || {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        h.add_var(0.0, 1e9);
+        h.add_var(-kHighsInf, kHighsInf);
+        h.add_var(-kHighsInf, kHighsInf);
+        h.add_row(0.0, 0.0, 2, &[0, 1], &[-5.4, 1.0]);
+        h.add_row(0.0, 0.0, 2, &[1, 2], &[-2.0, 1.0]);
+        h
+    };
+    let mut basis = basis_of(vec![kLower, kBasic, kBasic], vec![kLower, kLower]);
+
+    // the bound is not above the optimum
+    let mut h = lp();
+    h.change_col_cost(0, 648.0);
+    h.change_col_cost(2, -60.0);
+    assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+    let mut kernel = NodeLpHook::new();
+    if kernel.solve(&mut h, 1, false, false) {
+        assert!(kernel.bound <= -kMostActivity);
+    }
+
+    // new costs are seen in the same LP version. The feasibility pump changes the
+    // costs alone
+    let mut h = lp();
+    assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+    let mut kernel = NodeLpHook::new();
+    assert!(kernel.solve(&mut h, 1, false, false));
+    assert_eq!(kernel.bound, 0.0);
+    h.change_col_cost(0, -1.0);
+    assert!(kernel.solve(&mut h, 1, false, false));
+    assert_eq!(h.get_info().objective_function_value, -1e9);
+
+    // a feasible LP is not infeasible: this one is feasible at t = 1e9
+    let mut h = lp();
+    h.add_row(2e-5, kHighsInf, 2, &[0, 2], &[-648.0, 60.0]);
+    basis.row_status.push(kBasic);
+    assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+    let solved = NodeLpHook::new().solve(&mut h, 1, false, false);
+    assert!(!(solved && *h.get_model_status() == HighsModelStatus::kInfeasible));
+}
+
+#[test]
+fn node_lp_kernel_near_singular() {
+    // min z,  x + y >= 1,  x + (1 + 1e-8) y - 1e-8 z <= 1,  x free,  y >= 0, z >= -5.
+    // So z >= y, and the optimum is 0. But the multipliers of the rows are 1e8, and
+    // z = -0.1 misses the two by 5e-10 each. No solution of a MIP is that exact, so the
+    // LP proves only a bound of -0.2
+    let solve = |limit: f64| {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        h.add_var(-kHighsInf, kHighsInf);
+        h.add_var(0.0, kHighsInf);
+        h.add_var(-5.0, kHighsInf);
+        h.change_col_cost(2, 1.0);
+        h.add_row(1.0, kHighsInf, 2, &[0, 1], &[1.0, 1.0]);
+        h.add_row(-kHighsInf, 1.0, 3, &[0, 1, 2], &[1.0, 1.0 + 1e-8, -1e-8]);
+        let basis = basis_of(vec![kBasic, kLower, kLower], vec![kLower, kBasic]);
+        assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+        assert_eq!(h.set_option_value("objective_bound", limit), HighsStatus::kOk);
+        let mut kernel = NodeLpHook::new();
+        assert!(kernel.solve(&mut h, 1, false, false));
+        (*h.get_model_status(), h.get_info().objective_function_value, kernel.bound)
+    };
+    // the bound pays for the multipliers
+    let (status, objective, bound) = solve(kHighsInf);
+    assert_eq!(status, HighsModelStatus::kOptimal);
+    assert!(objective.abs() < 1e-6);
+    assert!(bound < -0.1 && bound > -0.3);
+    // a limit that the bound does not reach after that is not reached
+    let (status, _, bound) = solve(-0.1);
+    assert_eq!(status, HighsModelStatus::kOptimal);
+    assert!(bound < -0.1);
+    // one that it reaches is
+    assert_eq!(solve(-1.0).0, HighsModelStatus::kObjectiveBound);
+}
+
+#[test]
+fn node_lp_kernel_fixed_column() {
+    // min y,  y + 1e10 x >= 1,  y >= 0,  x continuous and fixed at 0
+    // The optimum is 1. But a solution of a MIP can miss the bound of x by 1e-10, and
+    // then y = 0 is feasible. The kernel used to skip such a column
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", false);
+    h.add_var(0.0, kHighsInf);
+    h.add_var(0.0, 0.0);
+    h.change_col_cost(0, 1.0);
+    h.add_row(1.0, kHighsInf, 2, &[0, 1], &[1.0, 1e10]);
+    assert_eq!(h.set_basis(&basis_of(vec![kLower, kLower], vec![kBasic]), ""), HighsStatus::kOk);
+    assert_eq!(h.set_option_value("objective_bound", 0.5), HighsStatus::kOk);
+    let mut kernel = NodeLpHook::new();
+    if kernel.solve(&mut h, 1, false, false) {
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        assert!(kernel.bound < 0.0);
+    }
+}
+
+#[test]
+fn node_lp_kernel_rounded_rows() {
+    // a row may miss its side by the tolerance and its rounding.
+    // min x subject to x - y >= 1, with y fixed. The node LP kernel solves that and then
+    // has its answer tested with another side. It may be off by 1e-6 and
+    // 8 * 1.11e-16 (x + y), whichever way it moves. Without a cost the row has no
+    // multiplier, and the basis alone says that the row is at its side
+    for (y, by, accepted) in [(5.0, 0.9999e-6, true), (5.0, 1.0001e-6, false), (1e10, 1.875e-5, true), (1e10, 1.877e-5, false)] {
+        for (cost, sign) in [(1e-3, 1.0), (1e-3, -1.0), (0.0, 1.0), (0.0, -1.0)] {
+            let mut h = solver();
+            h.add_col(cost, 0.0, 1e11, 0, &[], &[]);
+            h.add_col(0.0, y, y, 0, &[], &[]);
+            h.add_row(1.0, kHighsInf, 2, &[0, 1], &[1.0, -1.0]);
+            assert_eq!(h.set_basis(&basis_of(vec![kBasic, kLower], vec![kLower]), ""), HighsStatus::kOk);
+            let mut kernel = NodeLpHook::new();
+            assert!(kernel.solve(&mut h, 1, false, false));
+            assert_eq!(h.get_solution().row_value[0], 1.0);
+            h.change_row_bounds(0, 1.0 + sign * by, kHighsInf);
+            assert_eq!(kernel.solve(&mut h, 1, false, false), accepted, "{cost} {y} {}", sign * by);
+        }
+    }
+
+    // the bound pays for rounding and the gap does not.
+    // min 60000 x + z subject to x + 1e10 z >= 1e10 and z <= 1. The bound is 6e14 from
+    // the row and 1 - 6e14 from z
+    let mut h = solver();
+    h.add_col(6e4, 0.0, kHighsInf, 0, &[], &[]);
+    h.add_col(1.0, 0.0, 1.0, 0, &[], &[]);
+    h.add_row(1e10, kHighsInf, 2, &[0, 1], &[1.0, 1e10]);
+    assert_eq!(h.set_basis(&basis_of(vec![kBasic, kUpper], vec![kLower]), ""), HighsStatus::kOk);
+    let mut kernel = NodeLpHook::new();
+    assert!(kernel.solve(&mut h, 1, false, false));
+    assert_eq!(h.get_info().objective_function_value, 1.0);
+    assert!(kernel.bound <= 1.0 - 1e-15 * 1.1999e15);
+    // One step between doubles is a miss that the row may have, but it moves the bound
+    // by 60000 times as much
+    h.change_row_bounds(0, 1e10f64.next_down(), kHighsInf);
+    assert!(!kernel.solve(&mut h, 1, false, false));
+}
+
+#[test]
+fn node_lp_kernel_scaled_tolerance() {
+    // max y subject to 9 x + y = 5, 0 <= x <= 1 and 0 <= y <= 5.000008. With y at its
+    // upper bound x is -8.9e-7. That is within the tolerance of 1e-6, but not once the
+    // column of x is scaled, so simplex goes on to x = 0. The kernel used to stop
+    let mut h = solver();
+    h.add_col(0.0, 0.0, 1.0, 0, &[], &[]);
+    h.add_col(-1.0, 0.0, 5.000008, 0, &[], &[]);
+    h.add_row(5.0, 5.0, 2, &[0, 1], &[9.0, 1.0]);
+    assert_eq!(h.set_basis(&basis_of(vec![kBasic, kUpper], vec![kLower]), ""), HighsStatus::kOk);
+    assert!(NodeLpHook::new().solve(&mut h, 1, false, false));
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert!(h.get_solution().col_value[0].abs() < 1e-9);
+    assert!((h.get_solution().col_value[1] - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn node_lp_kernel_nearly_singular() {
+    // x + y = 8 and x + (1 + delta) y = 8 + 5 delta, so that x = 3 and y = 5. The second
+    // pivot is delta. HFactor takes a pivot of at least 1e-10, and the node LP kernel has
+    // to hand back the LP below that
+    for exponent in [-20, -33, -34, -45] {
+        let delta = ldexp(1.0, exponent);
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        h.add_col(1.0, 0.0, 10.0, 0, &[], &[]);
+        h.add_col(1.0, 0.0, 10.0, 0, &[], &[]);
+        h.add_row(8.0, 8.0, 2, &[0, 1], &[1.0, 1.0]);
+        h.add_row(8.0 + 5.0 * delta, 8.0 + 5.0 * delta, 2, &[0, 1], &[1.0, 1.0 + delta]);
+        assert_eq!(h.set_basis(&basis_of(vec![kBasic; 2], vec![kLower; 2]), ""), HighsStatus::kOk);
+        assert_eq!(NodeLpHook::new().solve(&mut h, 1, false, false), delta >= 1e-10);
+        if delta >= 1e-10 {
+            assert_eq!(h.get_solution().col_value, [3.0, 5.0]);
+        }
+    }
+}
+
+#[test]
+fn node_lp_kernel_time_limit() {
+    // A solve by the node LP kernel can take thousands of iterations. Once the time is up
+    // it has to hand the LP back at the next INVERT
+    let r = &mut Random::new(1);
+    let mut num_long = 0;
+    for _ in 0..20 {
+        let lp = CoveringLp::new(r);
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", false);
+        let basis = lp.pass(&mut h);
+        assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+        let mut kernel = NodeLpHook::new();
+        assert!(kernel.solve(&mut h, 1, false, false));
+        if (kernel.K.its as usize) < kMaxUpdate {
+            continue;
+        }
+
+        num_long += 1;
+        assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+        h.set_option_value("time_limit", 0.0);
+        assert!(!NodeLpHook::new().solve(&mut h, 1, false, false));
+        // and HiGHS starts where the kernel did
+        assert_eq!(h.get_basis().col_status, basis.col_status);
+        assert_eq!(h.get_basis().row_status, basis.row_status);
+    }
+    assert!(num_long > 10);
+}
+
+#[test]
+fn node_lp_kernel_hand_back() {
+    // The node LP kernel solves the LP it has loaded, and its certificate tests the one
+    // in Highs. Under one version number the two can be made to differ, which is a fault
+    // that the certificate has to find. HiGHS then goes on from the kernel's last basis,
+    // unless the basis itself was refused
+    let r = &mut Random::new(1);
+    let mut from_slack = 0;
+    let mut from_last = 0;
+    for _ in 0..20 {
+        let lp = CoveringLp::new(r);
+        let mut h = solver();
+        let slack = lp.pass(&mut h);
+        assert_eq!(h.set_basis(&slack, ""), HighsStatus::kOk);
+        let mut kernel = NodeLpHook::new();
+        assert!(kernel.solve(&mut h, 1, false, false));
+        if *h.get_model_status() == HighsModelStatus::kInfeasible {
+            continue;
+        }
+        let solution = h.get_solution().clone();
+        let most = vec![kHighsInf; lp.num_row];
+        let move_sides = |h: &mut Highs, by: f64| {
+            let least: Vec<f64> = lp.least.iter().map(|side| side + by).collect();
+            assert_eq!(h.change_rows_bounds_by_range(0, lp.num_row as HighsInt - 1, &least, &most), HighsStatus::kOk);
+            assert_eq!(h.set_basis(&slack, ""), HighsStatus::kOk);
+        };
+
+        // The rows miss their sides by less than the tolerance, but the bound is too far
+        // from the objective
+        move_sides(&mut h, -8e-7);
+        assert!(!kernel.solve(&mut h, 1, false, false));
+        assert_eq!(h.run(), HighsStatus::kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        from_last += h.get_info().simplex_iteration_count;
+
+        // The rows are not at the sides that the basis names
+        let mut kernel = NodeLpHook::new();
+        move_sides(&mut h, 0.0);
+        assert!(kernel.solve(&mut h, 1, false, false));
+        move_sides(&mut h, -1e-3);
+        assert!(!kernel.solve(&mut h, 1, false, false));
+        assert_eq!(h.get_basis().col_status, slack.col_status);
+        assert_eq!(h.get_basis().row_status, slack.row_status);
+
+        // The reduced cost of a column at zero has the wrong sign
+        let mut kernel = NodeLpHook::new();
+        move_sides(&mut h, 0.0);
+        assert!(kernel.solve(&mut h, 1, false, false));
+        for j in 0..lp.num_col {
+            if solution.col_value[j] != 0.0 || solution.col_dual[j] < 1.0 {
+                continue;
+            }
+            let at = lp.start[j] as usize;
+            let row = lp.index[at];
+            let dual = solution.row_dual[row as usize];
+            if dual < 0.1 {
+                continue;
+            }
+            let coefficient = (solution.col_dual[j] + 0.1) / dual;
+            assert_eq!(h.change_coeff(row, j as HighsInt, lp.value[at] + coefficient), HighsStatus::kOk);
+            assert_eq!(h.set_basis(&slack, ""), HighsStatus::kOk);
+            assert!(!kernel.solve(&mut h, 1, false, false));
+            assert_eq!(h.run(), HighsStatus::kOk);
+            from_last += h.get_info().simplex_iteration_count;
+            let optimum = h.get_info().objective_function_value;
+            assert_eq!(h.set_basis(&slack, ""), HighsStatus::kOk);
+            assert_eq!(h.run(), HighsStatus::kOk);
+            from_slack += h.get_info().simplex_iteration_count;
+            assert!((h.get_info().objective_function_value - optimum).abs() < 1e-6);
+            break;
+        }
+    }
+    assert!(from_slack > 500, "{from_slack}");
+    assert!(from_last < from_slack / 10, "{from_last} {from_slack}");
+}
+
+#[test]
+fn node_lp_kernel_second_try() {
+    // A reduced cost that is wrong by less than the tolerance costs the bound a lot if
+    // its column has a wide range. The certificate then refuses the optimum or the
+    // cutoff, and the kernel has to go on until it holds
+    let r = &mut Random::new(1);
+    let mut num_optimal = 0;
+    let mut num_cutoff = 0;
+    for _ in 0..20 {
+        let lp = CoveringLp::new(r);
+        let mut h = solver();
+        let basis = lp.pass(&mut h);
+        let upper = vec![1e5; lp.num_col];
+        assert_eq!(h.change_cols_bounds_by_range(0, lp.num_col as HighsInt - 1, &lp.lower, &upper), HighsStatus::kOk);
+        assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+        assert!(NodeLpHook::new().solve(&mut h, 1, false, false));
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        let mut basis = h.get_basis().clone();
+
+        // Each column gets a twin that is cheaper by less than the tolerance
+        let cost: Vec<f64> = lp.cost.iter().map(|c| c - 5e-8).collect();
+        assert_eq!(
+            h.add_cols(
+                lp.num_col as HighsInt, &cost, &lp.lower, &upper, lp.index.len() as HighsInt, &lp.start, &lp.index,
+                &lp.value,
+            ),
+            HighsStatus::kOk
+        );
+        basis.col_status.resize(2 * lp.num_col, kLower);
+        h.set_option_value("dual_feasibility_tolerance", 1e-10);
+        assert_eq!(h.run(), HighsStatus::kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        let optimum = h.get_info().objective_function_value;
+        h.set_option_value("dual_feasibility_tolerance", 1e-7);
+
+        // From the optimal basis without the twins, and from the slack basis up to a
+        // cutoff just below the optimum
+        for cutoff in [kHighsInf, optimum - 1e-3] {
+            if cutoff < kHighsInf {
+                basis.col_status.fill(kLower);
+                basis.row_status.fill(kBasic);
+            }
+            h.set_option_value("objective_bound", cutoff);
+            assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+            let mut once = NodeLpHook::new();
+            once.second_try = false;
+            if once.solve(&mut h, 1, false, false) {
+                continue;
+            }
+
+            assert_eq!(h.set_basis(&basis, ""), HighsStatus::kOk);
+            let mut twice = NodeLpHook::new();
+            assert!(twice.solve(&mut h, 1, false, false));
+            assert!(twice.bound <= optimum + 1e-9 * optimum);
+            if cutoff < kHighsInf {
+                // It goes on to the end of the LP, which is above the cutoff
+                num_cutoff += 1;
+                assert!(twice.bound > cutoff);
+            } else {
+                num_optimal += 1;
+                assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+                assert!(twice.bound > optimum - 1e-6);
+                assert!((h.get_info().objective_function_value - optimum).abs() < 1e-6);
+            }
+        }
+    }
+    assert!(num_optimal > 0);
+    assert!(num_cutoff > 0);
 }
