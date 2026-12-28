@@ -29,8 +29,6 @@ class HighsLpAggregator {
   const HighsLpRelaxation& lprelaxation;
 
   HighsSparseVectorSum vectorsum;
-  /// scratch for the columns an added row touches first
-  std::vector<HighsInt> touched;
   /// the most that the terms dropped since the last clear() can add to the
   /// right-hand side of the aggregation, and to that of its negation
   double dropped;

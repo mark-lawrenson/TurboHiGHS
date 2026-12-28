@@ -2,6 +2,7 @@
 #include "catch.hpp"
 #include "util/HighsCDouble.h"
 #include "util/HighsRandom.h"
+#include "util/HighsSparseVectorSum.h"
 
 void testCeil(HighsCDouble x) {
   double ceil_x;
@@ -190,4 +191,32 @@ TEST_CASE("HighsCDouble-floor", "[util]") {
     x = man * exp;
     testFloor(x);
   }
+}
+
+TEST_CASE("HighsSparseVectorSum-add-row", "[util]") {
+  // A row that is added at once gives the sums and nonzeros that its terms give
+  // one by one. The third row cancels most of the first one, and the lengths
+  // are odd and even
+  const std::vector<std::vector<HighsInt>> indices = {
+      {4, 0, 2, 6, 1}, {3, 2, 5, 0}, {1, 6, 2, 0, 4}, {5}, {}};
+  const std::vector<std::vector<double>> values = {{0.1, 1e17, -3.0, 0.7, 1e-9},
+                                                   {1.0 / 3, 1.0, 1e-30, -1e-3},
+                                                   {1e-9, 0.7, -3.0, 1e17, 0.1},
+                                                   {-1e-30},
+                                                   {}};
+  const std::vector<double> scales = {0.3, 1.0, -0.3, 1.0, 2.0};
+  HighsSparseVectorSum rows(7);
+  HighsSparseVectorSum terms(7);
+  for (size_t i = 0; i != indices.size(); ++i) {
+    const HighsInt num = static_cast<HighsInt>(indices[i].size());
+    rows.add<true>(indices[i].data(), values[i].data(), num, scales[i]);
+    for (HighsInt j = 0; j != num; ++j)
+      terms.add(indices[i][j], scales[i] * values[i][j]);
+    REQUIRE(rows.getNonzeros() == terms.getNonzeros());
+    for (HighsInt col = 0; col != 7; ++col)
+      REQUIRE(static_cast<double>(rows.values[col] - terms.values[col]) == 0.0);
+  }
+  // a sum that cancelled stays marked as a nonzero
+  REQUIRE(static_cast<double>(rows.values[4]) != 0.0);
+  REQUIRE(std::fabs(static_cast<double>(rows.values[4])) < 1e-300);
 }

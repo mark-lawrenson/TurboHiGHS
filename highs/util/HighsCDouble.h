@@ -16,6 +16,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 /// A compensated double number achieving roughly quad precision on the
 /// supported operations
@@ -80,6 +83,33 @@ class HighsCDouble {
     two_product(res.hi, res.lo, a, b);
     return res;
   }
+
+#ifdef __SSE2__
+  /// x += v[0] and y += v[1] for two different sums, with the same operations
+  /// side by side. bit 0 and 1 of the result say whether x and y were zero, and
+  /// bit 2 and 3 whether they are now. with kAssign a sum that was zero is set
+  /// to the value, which is not the same if the value is infinite
+  template <bool kAssign>
+  static int addToBoth(HighsCDouble& x, HighsCDouble& y, __m128d v) {
+    const __m128d zero = _mm_setzero_pd();
+    const __m128d xs = _mm_loadu_pd(&x.hi);
+    const __m128d ys = _mm_loadu_pd(&y.hi);
+    const __m128d his = _mm_unpacklo_pd(xs, ys);
+    __m128d los = _mm_unpackhi_pd(xs, ys);
+    const __m128d isZero = _mm_cmpeq_pd(_mm_add_pd(his, los), zero);
+    // as two_sum
+    const __m128d sum = _mm_add_pd(v, his);
+    const __m128d z = _mm_sub_pd(sum, v);
+    __m128d error =
+        _mm_add_pd(_mm_sub_pd(v, _mm_sub_pd(sum, z)), _mm_sub_pd(his, z));
+    if (kAssign) error = _mm_andnot_pd(isZero, error);
+    los = _mm_add_pd(los, error);
+    const int after = _mm_movemask_pd(_mm_cmpeq_pd(_mm_add_pd(sum, los), zero));
+    _mm_storeu_pd(&x.hi, _mm_unpacklo_pd(sum, los));
+    _mm_storeu_pd(&y.hi, _mm_unpackhi_pd(sum, los));
+    return _mm_movemask_pd(isZero) | after << 2;
+  }
+#endif
 
   explicit operator double() const { return hi + lo; }
 

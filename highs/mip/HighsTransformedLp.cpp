@@ -1142,8 +1142,7 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
           const double* rowvals;
           lprelaxation.getRow(row, rowlen, rowinds, rowvals);
 
-          for (HighsInt j = 0; j != rowlen; ++j)
-            vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
+          vectorsum.add<true>(rowinds, rowvals, rowlen, vals[i]);
         }
         break;
       }
@@ -1161,8 +1160,7 @@ bool HighsTransformedLp::untransform(std::vector<double>& vals,
           const double* rowvals;
           lprelaxation.getRow(row, rowlen, rowinds, rowvals);
 
-          for (HighsInt j = 0; j != rowlen; ++j)
-            vectorsum.add(rowinds[j], vals[i] * rowvals[j]);
+          vectorsum.add<true>(rowinds, rowvals, rowlen, vals[i]);
         }
         break;
       }
