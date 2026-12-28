@@ -5,11 +5,13 @@
 //! tests running in parallel would see, so it runs under a lock of its own
 //! that the other tests here also take.
 
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use highs::parallel::highs_parallel as parallel;
+use highs::parallel::highs_scheduler_constants::HighsSchedulerConstants;
 use highs::parallel::highs_task_executor::HighsTaskExecutor;
 use highs::util::highs_int::HighsInt;
 
@@ -155,6 +157,7 @@ fn nested_task() {
     let tg = parallel::TaskGroup::new();
     tg.spawn(lose_time);
     tg.spawn(lose_time);
+    tg.task_wait();
 }
 
 #[test]
@@ -166,6 +169,8 @@ fn cancel_nested_tasks() {
         tg.spawn(nested_task);
         tg.spawn(nested_task);
         lose_time();
+        tg.cancel();
+        tg.task_wait();
     }
     HighsTaskExecutor::shutdown(false);
 }
@@ -295,6 +300,147 @@ fn parallel_scheduler_is_per_thread() {
     HighsTaskExecutor::shutdown(true);
     assert_eq!(a.threads_after_reset, num_threads_a_second as HighsInt);
     assert_eq!(a.sum_after_reset, expected_sum);
+}
+
+/// Spawns and syncs empty tasks until count reaches target, for at most 10 s,
+/// so that idle workers wake up and steal the older tasks of this thread
+fn push_until(count: &AtomicI32, target: i32) -> bool {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < target {
+        if start.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        let inner = parallel::TaskGroup::new();
+        inner.spawn(|| {});
+        inner.task_wait();
+        std::thread::yield_now();
+    }
+    true
+}
+
+/// Thrown with `resume_unwind`, which prints nothing
+struct NumberedBadAlloc(i32);
+
+struct CountWhileAlive(Arc<AtomicI32>);
+impl CountWhileAlive {
+    fn new(count: Arc<AtomicI32>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        CountWhileAlive(count)
+    }
+}
+impl Drop for CountWhileAlive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A panic in a stolen task must reach the thread that syncs the task, once no
+/// task of the group is running
+#[test]
+fn exception_in_stolen_task() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let num_tasks = 64;
+    for num_threads in [8, 1] {
+        HighsTaskExecutor::shutdown(true);
+        parallel::initialize_scheduler(num_threads);
+        let deque = HighsTaskExecutor::get_this_worker_deque();
+        let head_before = deque.get_current_head();
+
+        for _round in 0..100 {
+            let num_started = Arc::new(AtomicI32::new(0));
+            let num_running = Arc::new(AtomicI32::new(0));
+            let tg = parallel::TaskGroup::new();
+            for i in 0..num_tasks {
+                // The outer task throws what its own subtask threw
+                let (num_started, num_running) = (num_started.clone(), num_running.clone());
+                tg.spawn(move || {
+                    let _running = CountWhileAlive::new(num_running);
+                    num_started.fetch_add(1, Ordering::SeqCst);
+                    let inner = parallel::TaskGroup::new();
+                    inner.spawn(move || {
+                        lose_time();
+                        resume_unwind(Box::new(NumberedBadAlloc(i)));
+                    });
+                    inner.task_wait();
+                });
+            }
+            // This thread runs no task of the group before task_wait, so a
+            // started one was stolen
+            if num_threads > 1 {
+                assert!(push_until(&num_started, 1));
+            }
+            let payload = catch_unwind(AssertUnwindSafe(|| tg.task_wait())).unwrap_err();
+            let num_running_at_catch = num_running.load(Ordering::SeqCst);
+            let caught = payload.downcast_ref::<NumberedBadAlloc>().expect("another panic").0;
+            // The task spawned last is synced first, on any number of threads
+            assert_eq!(caught, num_tasks - 1);
+            assert_eq!(num_running_at_catch, 0);
+            assert_eq!(deque.get_current_head(), head_before);
+            // With one thread nothing is stolen, so the other tasks never start
+            if num_threads == 1 {
+                assert_eq!(num_started.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        // The scheduler still runs all tasks of a new group
+        assert_eq!(parallel_sum(1000), 499500);
+    }
+    HighsTaskExecutor::shutdown(true);
+}
+
+/// Once the deque is full, spawn runs the task itself, so spawn throws
+#[test]
+fn exception_in_overflown_task() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let num_tasks = HighsSchedulerConstants::kTaskArraySize as i32 + 10;
+    for num_threads in [8, 1] {
+        HighsTaskExecutor::shutdown(true);
+        parallel::initialize_scheduler(num_threads);
+        let deque = HighsTaskExecutor::get_this_worker_deque();
+        let head_before = deque.get_current_head();
+        let mut num_spawned = 0;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let tg = parallel::TaskGroup::new();
+            while num_spawned < num_tasks {
+                let i = num_spawned;
+                tg.spawn(move || {
+                    if i == num_tasks - 1 {
+                        resume_unwind(Box::new(NumberedBadAlloc(i)));
+                    }
+                });
+                num_spawned += 1;
+            }
+            tg.task_wait();
+        }));
+        assert!(result.unwrap_err().is::<NumberedBadAlloc>());
+        assert_eq!(num_spawned, num_tasks - 1);
+        assert_eq!(deque.get_current_head(), head_before);
+        assert_eq!(parallel_sum(1000), 499500);
+    }
+    HighsTaskExecutor::shutdown(true);
+}
+
+/// An owner that waits for its tasks to run, and not in sync, needs the worker
+/// to take one after the other. (Not in the C++ suite: it covers the behaviour of
+/// the C++ commits 9eba405c1 and 2707b251e.)
+#[test]
+fn a_worker_takes_the_tasks_that_found_no_free_worker() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for num_threads in [2, 3] {
+        HighsTaskExecutor::shutdown(true);
+        parallel::initialize_scheduler(num_threads);
+        for _round in 0..1000 {
+            let done = Arc::new(AtomicI32::new(0));
+            let tg = parallel::TaskGroup::new();
+            for _ in 0..5 {
+                let done = done.clone();
+                tg.spawn(move || { done.fetch_add(1, Ordering::SeqCst); });
+            }
+            assert!(wait_for(&done, 5));
+            tg.task_wait();
+        }
+    }
+    HighsTaskExecutor::shutdown(true);
 }
 
 /// With one thread, tasks run at sync, newest first, as in the C++

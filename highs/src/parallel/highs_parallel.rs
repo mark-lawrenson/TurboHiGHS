@@ -4,12 +4,14 @@
 //! `TaskGroup::scope`, which keeps ownership of the group until all tasks finish.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use super::highs_split_deque::HighsSplitDeque;
 use super::highs_task::HighsTask;
-use super::highs_task_executor::HighsTaskExecutor;
+use super::highs_task_executor::{HighsTaskExecutor, WorkerPermit};
 use crate::util::highs_int::HighsInt;
 
 pub use super::highs_mutex::HighsMutex as Mutex;
@@ -32,9 +34,16 @@ pub fn thread_num() -> HighsInt {
     HighsTaskExecutor::get_this_worker_deque().get_owner_id() as HighsInt
 }
 
+/// The tasks of a group that no worker has taken, the oldest first
+type Pending<'a> = Arc<std::sync::Mutex<VecDeque<Arc<HighsTask<'a>>>>>;
+
+/// Every exit from the scope of a TaskGroup, other than by a panic, must sync
+/// all its tasks, with `sync` or `task_wait`; `TaskGroup::scope` does so itself.
+/// To drop the remaining tasks, call `cancel` and then `task_wait`.
 pub struct TaskGroup<'a> {
     worker_deque: Arc<HighsSplitDeque>,
     tasks: RefCell<Vec<Arc<HighsTask<'a>>>>,
+    pending: Pending<'a>,
     // Only the owning worker may push or pop.
     _owner: PhantomData<std::rc::Rc<()>>,
 }
@@ -56,14 +65,13 @@ impl<'a> std::ops::Deref for ScopedTaskGroup<'_, 'a> {
 
 impl<'a> ScopedTaskGroup<'_, 'a> {
     pub fn spawn<F: FnOnce() + Send + 'a>(&self, f: F) {
-        if let (Some(task), Some(scope)) = (self.group.push(f), self.scope)
+        if self.group.push(f)
+            && let Some(scope) = self.scope
             && let Some(executor) = self.worker_deque.executor.upgrade()
             && let Some(permit) = executor.reserve_worker()
         {
-            scope.spawn_fifo(move |_| {
-                task.run_stolen();
-                drop(permit);
-            });
+            let pending = self.group.pending.clone();
+            scope.spawn_fifo(move |_| run_pending(&pending, permit));
         }
     }
 }
@@ -114,44 +122,87 @@ impl TaskGroup<'static> {
     /// std::mem::forget(group);
     /// ```
     pub fn spawn<F: FnOnce() + Send + 'static>(&self, f: F) {
-        if let Some(task) = self.push(f)
+        if self.push(f)
             && let Some(executor) = self.worker_deque.executor.upgrade()
             && let Some(pool) = &executor.pool
             && let Some(permit) = executor.reserve_worker()
         {
-            pool.spawn_fifo(move || {
-                task.run_stolen();
-                drop(permit);
-            });
+            let pending = self.pending.clone();
+            pool.spawn_fifo(move || run_pending(&pending, permit));
+        }
+    }
+}
+
+/// A worker's job for a group: run the group's tasks that nobody has taken, the
+/// oldest first, until none is left. An owner that waits for its tasks to start,
+/// rather than in `sync`, relies on a worker looking for more. So a worker that
+/// has given up its permit looks once more: a task pushed before then found no
+/// free worker, and one pushed after finds this one.
+fn run_pending(pending: &Pending<'_>, mut permit: WorkerPermit) {
+    let next = || pending.lock().unwrap().pop_front();
+    loop {
+        while let Some(task) = next() {
+            task.run_stolen();
+        }
+        let released = permit.release();
+        if pending.lock().unwrap().is_empty() {
+            return;
+        }
+        match WorkerPermit::reserve(&released) {
+            Some(again) => permit = again,
+            None => return,
         }
     }
 }
 
 impl<'a> TaskGroup<'a> {
     fn on_current_worker() -> Self {
-        Self { worker_deque: HighsTaskExecutor::get_this_worker_deque(), tasks: RefCell::default(), _owner: PhantomData }
+        Self {
+            worker_deque: HighsTaskExecutor::get_this_worker_deque(),
+            tasks: RefCell::default(),
+            pending: Pending::default(),
+            _owner: PhantomData,
+        }
     }
 
-    fn push(&self, f: impl FnOnce() + Send + 'a) -> Option<Arc<HighsTask<'a>>> {
+    /// Whether a worker may take the task: once the deque is full it has run
+    fn push(&self, f: impl FnOnce() + Send + 'a) -> bool {
         let task = Arc::new(HighsTask::new(f));
         let queued = self.worker_deque.push(task.cancelled.clone());
         self.tasks.borrow_mut().push(task.clone());
         if !queued {
             task.run_inline();
-            return None;
+            return false;
         }
-        Some(task)
+        if self.worker_deque.get_num_workers() > 1 {
+            self.pending.lock().unwrap().push_back(task);
+        }
+        true
     }
 
+    /// syncs the task spawned last; if it panics, the remaining tasks are left
+    /// to the destructor
     pub fn sync(&self) {
         let task = self.tasks.borrow_mut().pop().expect("sync on an empty task group");
         self.worker_deque.pop(&task.cancelled);
+        // Workers take the oldest task, so this one is at the back if it is left
+        self.pending.lock().unwrap().pop_back_if(|last| Arc::ptr_eq(last, &task));
         task.sync();
     }
 
+    /// syncs all tasks of the group, the one spawned last first. If one panics,
+    /// the remaining ones are cancelled and waited for before its panic
+    /// propagates, and what they throw is dropped
     pub fn task_wait(&self) {
-        while !self.tasks.borrow().is_empty() {
-            self.sync();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            while !self.tasks.borrow().is_empty() {
+                self.sync();
+            }
+            self.worker_deque.check_interrupt();
+        }));
+        if let Err(payload) = result {
+            self.cancel_and_drain();
+            resume_unwind(payload);
         }
     }
 
@@ -160,29 +211,38 @@ impl<'a> TaskGroup<'a> {
             task.cancel();
         }
     }
-}
 
-impl Drop for TaskGroup<'_> {
-    fn drop(&mut self) {
+    /// Cancels all tasks and removes them without running them, waiting for the
+    /// stolen ones. Their panics are dropped: the caller already has the one that
+    /// propagates
+    fn cancel_and_drain(&self) {
         self.cancel();
-        let prev_root = self.worker_deque.set_root_task(None);
-        // A stolen task may already have panicked. Drain all siblings before
-        // propagating a panic, so none can still access borrowed data.
-        // Even a panic payload's destructor can panic. Defer dropping any
-        // additional payloads until the last borrowed task has finished.
+        // Even a panic payload's destructor can panic. Defer dropping the
+        // payloads until the last borrowed task has finished.
         let mut panics = Vec::new();
-        while !self.tasks.get_mut().is_empty() {
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sync())) {
+        while !self.tasks.borrow().is_empty() {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.sync())) {
                 panics.push(payload);
             }
         }
-        self.worker_deque.set_root_task(prev_root);
-        // an Interrupt while already unwinding would abort
-        if !std::thread::panicking() {
-            if let Some(payload) = panics.into_iter().next() {
-                std::panic::resume_unwind(payload);
+        for payload in panics {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
             }
-            self.worker_deque.check_interrupt();
+        }
+    }
+}
+
+impl Drop for TaskGroup<'_> {
+    /// Tasks left here by a panic are cancelled and waited for, and what they
+    /// throw is dropped: the destructor never panics in a release build
+    fn drop(&mut self) {
+        if !self.tasks.get_mut().is_empty() {
+            self.cancel_and_drain();
+            debug_assert!(
+                std::thread::panicking(),
+                "TaskGroup left with unsynced tasks: call task_wait or sync before leaving its scope"
+            );
         }
     }
 }

@@ -2325,6 +2325,15 @@ impl HighsMipSolverData {
     }
 
     pub fn evaluate_root_node(&mut self, ms: &mut HighsMipSolver) {
+        // every normal exit syncs the group: tasks not started are cancelled, a
+        // panic of a started one is thrown here
+        let tg = TaskGroup::new();
+        self.evaluate_root_node_with(ms, &tg);
+        tg.cancel();
+        tg.task_wait();
+    }
+
+    fn evaluate_root_node_with(&mut self, ms: &mut HighsMipSolver, tg: &TaskGroup<'static>) {
         use crate::lp_data::h_const::kHighsOnString;
         use crate::lp_data::highs_callback::*;
         use crate::mip::highs_cut_pool::HighsCutSet;
@@ -2334,7 +2343,6 @@ impl HighsMipSolverData {
         if self.num_restarts == 0 {
             max_rounds = max_rounds.min((2.0 * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
-        let tg = TaskGroup::new();
         loop {
             let symmetry = self.start_symmetry_detection(ms, &tg);
             let mut centre = (compute_centre && !self.analytic_center_computed)

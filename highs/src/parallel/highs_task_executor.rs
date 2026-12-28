@@ -19,6 +19,20 @@ pub struct HighsTaskExecutor {
 
 pub(super) struct WorkerPermit(Arc<AtomicUsize>);
 
+impl WorkerPermit {
+    // Rayon must join even an empty dispatch after the owner ran its job.
+    // Never queue one behind a parent waiting for this scope's result.
+    pub(super) fn reserve(available: &Arc<AtomicUsize>) -> Option<Self> {
+        available.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .ok().map(|_| WorkerPermit(available.clone()))
+    }
+
+    /// Give the permit back; the count of free workers it belongs to
+    pub(super) fn release(self) -> Arc<AtomicUsize> {
+        self.0.clone()
+    }
+}
+
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
@@ -31,11 +45,8 @@ thread_local! {
 }
 
 impl HighsTaskExecutor {
-    // Rayon must join even an empty dispatch after the owner ran its job.
-    // Never queue one behind a parent waiting for this scope's result.
     pub(super) fn reserve_worker(&self) -> Option<WorkerPermit> {
-        self.available.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .ok().map(|_| WorkerPermit(self.available.clone()))
+        WorkerPermit::reserve(&self.available)
     }
 
     pub(super) fn worker(&self, id: i32) -> Arc<HighsSplitDeque> {
