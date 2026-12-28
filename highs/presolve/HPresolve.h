@@ -635,6 +635,15 @@ class HPresolve {
     return Aerror[pos] > 2.0 * kCoefficientError * std::abs(Avalue[pos]);
   }
 
+  // whether presolve has computed the coefficient at pos and has rounded it
+  bool isComputed(HighsInt pos) const {
+    return Aerror[pos] > 1.5 * kCoefficientError * std::abs(Avalue[pos]);
+  }
+
+  // how far each row can be off because presolve has rounded the coefficients
+  // that it computed
+  std::vector<double> rowRoundings() const;
+
   // whether a coefficient is an integer that no rounding has touched. sums and
   // products of such integers are exact, so their errors don't add up
   static bool isExactInteger(double val, double error) {
@@ -896,8 +905,7 @@ class HPresolve {
     for (auto it = rowVector.begin(); it != rowVector.end(); ++it) {
       const HighsInt pos = it.position();
       const HighsInt col = Acol[pos];
-      if (Aerror[pos] <= 1.5 * kCoefficientError * std::abs(Avalue[pos]) ||
-          model->col_lower_[col] == -kHighsInf ||
+      if (!isComputed(pos) || model->col_lower_[col] == -kHighsInf ||
           model->col_upper_[col] == kHighsInf)
         continue;
       miss += Aerror[pos] * std::max(std::abs(model->col_lower_[col]),

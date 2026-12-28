@@ -130,6 +130,13 @@ struct HighsMipSolverData {
   // since a column at zero has no error
   std::vector<double> rowSideMagnitude;
   std::vector<double> rowCoefError;
+  // How far each row can be off because presolve has rounded a coefficient that
+  // it computed. Only the doubt about an infeasible model reads it: the search
+  // takes such a coefficient like one of the model
+  std::vector<double> rowRounding;
+  // Whether presolve has found the model infeasible while it had a row like
+  // that
+  bool infeasibleByRounding = false;
   // How far presolve has scaled each row of the model down, see HPresolve
   std::vector<double> rowShrinkage;
   // Bound on the rounding error of each cost of the model, see HPresolve

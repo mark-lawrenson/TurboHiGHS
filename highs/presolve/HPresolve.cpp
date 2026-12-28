@@ -1142,12 +1142,22 @@ std::vector<double> HPresolve::rowMagnitudeWithTerms() const {
   return magnitude;
 }
 
+std::vector<double> HPresolve::rowRoundings() const {
+  std::vector<double> roundings(rowMagnitude.size(), 0.0);
+  for (size_t pos = 0; pos != Avalue.size(); ++pos)
+    if (Avalue[pos] != 0.0 && isComputed(pos))
+      roundings[Arow[pos]] +=
+          kRoundingShare * Aerror[pos] * largestValue(Acol[pos]);
+  return roundings;
+}
+
 void HPresolve::passOnRowErrors() {
   std::vector<double>& sideMagnitudes = mipsolver->mipdata_->rowSideMagnitude;
   std::vector<double>& coefErrors = mipsolver->mipdata_->rowCoefError;
   mipsolver->mipdata_->rowMagnitude = rowMagnitudeWithTerms();
   sideMagnitudes = rowMagnitude;
   coefErrors.assign(rowMagnitude.size(), 0.0);
+  mipsolver->mipdata_->rowRounding = rowRoundings();
   for (size_t pos = 0; pos != Avalue.size(); ++pos) {
     if (Avalue[pos] == 0.0 || !isInexact(pos)) continue;
     const HighsInt row = Arow[pos];
@@ -6147,8 +6157,10 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
   // passOnRowErrors() has set these before the cuts left
   std::vector<double>& sideMagnitudes = mipsolver->mipdata_->rowSideMagnitude;
   std::vector<double>& coefErrors = mipsolver->mipdata_->rowCoefError;
+  std::vector<double>& roundings = mipsolver->mipdata_->rowRounding;
   sideMagnitudes.resize(oldNumRow);
   coefErrors.resize(oldNumRow);
+  roundings.resize(oldNumRow);
   for (HighsInt i = 0; i < oldNumRow; ++i) {
     if (newRowIndex[i] == -1 || newRowIndex[i] == i) continue;
     model->row_lower_[newRowIndex[i]] = model->row_lower_[i];
@@ -6158,9 +6170,11 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     if (!rowShrinkage.empty()) rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
     sideMagnitudes[newRowIndex[i]] = sideMagnitudes[i];
     coefErrors[newRowIndex[i]] = coefErrors[i];
+    roundings[newRowIndex[i]] = roundings[i];
   }
   sideMagnitudes.resize(model->num_row_);
   coefErrors.resize(model->num_row_);
+  roundings.resize(model->num_row_);
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   rowMagnitude.resize(model->num_row_);
@@ -6259,6 +6273,17 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
       break;
     case Result::kPrimalInfeasible:
       presolve_status_ = HighsPresolveStatus::kInfeasible;
+      if (mipsolver != nullptr && hasPresolveDataStructures()) {
+        std::vector<double> smallest(rowMagnitude.size(), 1.0);
+        for (size_t pos = 0; pos != Avalue.size(); ++pos)
+          if (Avalue[pos] != 0.0)
+            smallest[Arow[pos]] =
+                std::min(smallest[Arow[pos]], std::abs(Avalue[pos]));
+        const std::vector<double> roundings = rowRoundings();
+        for (size_t row = 0; row != roundings.size(); ++row)
+          if (roundings[row] > primal_feastol * smallest[row])
+            mipsolver->mipdata_->infeasibleByRounding = true;
+      }
       reportReductions();
       reportProfiling();
       return HighsModelStatus::kInfeasible;
@@ -6307,6 +6332,7 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
   } else if (mipsolver != nullptr) {
     mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
     mipsolver->mipdata_->rowCoefError.assign(model->num_row_, 0.0);
+    mipsolver->mipdata_->rowRounding.assign(model->num_row_, 0.0);
   }
   if (allow_merge) {
     toCSC(model->a_matrix_.value_, model->a_matrix_.index_,

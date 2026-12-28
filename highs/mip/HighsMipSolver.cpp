@@ -870,7 +870,8 @@ bool HighsMipSolver::infeasibleInDoubt() const {
       for (HighsInt i = mipdata_->ARstart_[row];
            i != mipdata_->ARstart_[row + 1]; ++i)
         coef = std::min(coef, std::fabs(mipdata_->ARvalue_[i]));
-    return kHighsTiny * mipdata_->rowMagnitude[row] >
+    return std::max(kHighsTiny * mipdata_->rowMagnitude[row],
+                    mipdata_->rowRounding[row]) >
            options_mip_->mip_feasibility_tolerance * coef;
   };
   bool search_in_doubt = false;
@@ -882,6 +883,8 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   if (propagationProvesInfeasible(*orig_model_,
                                   options_mip_->mip_feasibility_tolerance))
     return false;
+  // Another presolve would round the same coefficients
+  if (presolve_infeasible && mipdata_->infeasibleByRounding) return true;
   // Nothing but the status of this presolve is used
   HighsOptions options = *options_mip_;
   options.output_flag = false;

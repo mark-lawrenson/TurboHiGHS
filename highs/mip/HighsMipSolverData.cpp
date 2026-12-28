@@ -1478,6 +1478,7 @@ void HighsMipSolverData::runSetup() {
   rowMagnitude.resize(mipsolver.numRow());
   rowSideMagnitude.resize(mipsolver.numRow());
   rowCoefError.resize(mipsolver.numRow());
+  rowRounding.resize(mipsolver.numRow());
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());
@@ -4115,6 +4116,7 @@ void HighsMipSolverData::setupDomainPropagation() {
   rowMagnitude.resize(mipsolver.numRow());
   rowSideMagnitude.resize(mipsolver.numRow());
   rowCoefError.resize(mipsolver.numRow());
+  rowRounding.resize(mipsolver.numRow());
 
   // compute the maximal absolute coefficients to filter propagation
   maxAbsRowCoef.resize(mipsolver.numRow());

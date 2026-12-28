@@ -4495,3 +4495,57 @@ TEST_CASE("mip-decimal-coefficient-that-cancels", "[highs_test_presolve]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 100003) < 1e-3);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-infeasible-by-a-rounded-coefficient", "[highs_test_presolve]") {
+  // Presolve replaces x by -182.05 y and leaves 61301213 y - 61301192 w =
+  // 18165.0000028. The coefficient of y is rounded, and y = 865 multiplies that
+  // to the 2.8e-6 of the side. So no integers meet the row, and the MIP was
+  // infeasible. y = w = 865 meets the rows of the model
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME a\nROWS\n N obj\n E r1\n E r2\nCOLUMNS\n x r1 4\n"
+          " x r2 8.9557\n M 'MARKER' 'INTORG'\n w r2 -61301192\n"
+          " y r1 728.2\n y r2 61302843.3851850032806396484375\n"
+          " M 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r2 18165.0000028377532958984375\nBOUNDS\n"
+          " LO BND x -314946.5\n UP BND x 1\n UP BND w 940343\n PL BND y\n"
+          "ENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-presolve-infeasible-by-rounding", "[highs_test_presolve]") {
+  // Presolve replaces x0 and rounds the coefficient that it computes for y0,
+  // and then finds by itself that no integers meet the row. y0 = w = 65536, z =
+  // 3
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          "NAME m\nROWS\n N obj\n E d0\n G r0\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n y0 obj 1\n y0 d0 -21628.665191650390625\n"
+          " M 'MARKER' 'INTEND'\n x0 d0 1\n x0 r0 -3147.572418212890625\n"
+          " M 'MARKER' 'INTORG'\n w r0 68077797\n M 'MARKER' 'INTEND'\n"
+          " M 'MARKER' 'INTORG'\n z obj -1\n z r0 0.000003814697265625\n"
+          " M 'MARKER' 'INTEND'\nRHS\n RHS r0 458752.00043487548828125\n"
+          "BOUNDS\n LO BND y0 65536\n UP BND y0 65538\n LO BND x0 0\n"
+          " UP BND x0 1099511627776\n LO BND w 65536\n UP BND w 65536\n"
+          " LO BND z 0\n UP BND z 3\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 65533) < 1e-3);
+  h.resetThreadScheduler(true);
+}
