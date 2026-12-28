@@ -21,9 +21,10 @@
 //! The C++ has scalar, SSE2 and AVX2 loops. A default x86-64 build asks the
 //! processor for AVX2 at run time. All of them give the same bits, since each
 //! value is worked out by itself and nothing is fused (-ffp-contract=off). Here
-//! there is one path: loops over blocks of fixed size, with the order of terms
+//! there is one source: loops over blocks of fixed size, with the order of terms
 //! and the treatment of zero and NaN of the vector loops where these differ from
-//! the scalar one (`step`).
+//! the scalar one (`step`). The loops over the updates are compiled for AVX2 too,
+//! the others gain nothing from it (`has_wide`).
 //!
 //! Rows, columns, variables and positions have a type of their own each
 //! (`highs_node_index`). Some short loops take plain slices, and these places
@@ -181,6 +182,14 @@ impl NodeVec {
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Line(pub [f64; 8]);
+
+/// Whether the processor has AVX2, which a default x86-64 build can't assume. The loops that gain from it are compiled
+/// for both. Each value is worked out by itself, so that both have the same bits
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_wide() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
 
 /// y += x * v
 #[inline(always)]
@@ -686,11 +695,26 @@ impl Solves {
     /// update to the last, from zero again after its own pivot, and subtracted at
     /// once. Terms that are zero can be left out: a sum starts at 0.0, so it is
     /// never -0.0, and adding a zero of either sign keeps its bits.
-    #[allow(unsafe_code)] // see sure.rs
-    pub fn apply_updates(&mut self, f: &Factor, mut a: CutMut<Pos, f64>) {
+    #[allow(unsafe_code)]
+    pub fn apply_updates(&mut self, f: &Factor, a: CutMut<Pos, f64>) {
         if self.cols.len() < f.er.len() {
             self.pack_updates(f);
         }
+        #[cfg(target_arch = "x86_64")]
+        if has_wide() {
+            // SAFETY: the processor has AVX2
+            return unsafe { self.apply_columns_wide(f, a) };
+        }
+        self.apply_columns(f, a)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn apply_columns_wide(&mut self, f: &Factor, a: CutMut<Pos, f64>) {
+        self.apply_columns(f, a)
+    }
+    #[inline(always)]
+    #[allow(unsafe_code)] // see sure.rs
+    fn apply_columns(&mut self, f: &Factor, mut a: CutMut<Pos, f64>) {
         let num_lines = self.sums.len();
         // SAFETY: F and V for the updates and a. pack_updates() gives each position that they have a slot, below nslot,
         // and there is a sum for each slot below CAP, in whole lines
@@ -3699,8 +3723,23 @@ impl HighsNodeLp {
     /// What btran does before the factor: the right-hand side for row p of B^{-1}
     /// and the first num updates, from the last one back. The result is in rho.a,
     /// at the positions rho.ix[0..returned value)
-    #[allow(unsafe_code)] // see sure.rs
+    #[allow(unsafe_code)]
     pub fn btran_updates(&mut self, p: Pos, num: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if has_wide() {
+            // SAFETY: the processor has AVX2
+            return unsafe { self.btran_updates_wide(p, num) };
+        }
+        self.btran_updates_body(p, num)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn btran_updates_wide(&mut self, p: Pos, num: usize) -> usize {
+        self.btran_updates_body(p, num)
+    }
+    #[inline(always)]
+    #[allow(unsafe_code)] // see sure.rs
+    fn btran_updates_body(&mut self, p: Pos, num: usize) -> usize {
         let NodeVec { a, ix, .. } = &mut self.rho;
         let f = &self.f;
         // SAFETY: V, R, P, F
