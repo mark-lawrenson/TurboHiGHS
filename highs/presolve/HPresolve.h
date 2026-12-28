@@ -706,16 +706,19 @@ class HPresolve {
                : HighsCDouble(product);
   }
 
+  // whether two coefficients are exact and their sum in extended precision too
+  static bool areExact(double val1, double error1, double val2, double error2) {
+    return (isExactInteger(val1, error1) && isExactInteger(val2, error2)) ||
+           (isExactShort(val1, error1) && isExactShort(val2, error2));
+  }
+
   // error bound of the sum of two coefficients
   static double errorOfSum(const HighsCDouble& val1, double error1,
                            const HighsCDouble& val2, double error2) {
     const double rounded1 = static_cast<double>(val1);
     const double rounded2 = static_cast<double>(val2);
     const double sum = static_cast<double>(val1 + val2);
-    const bool exact =
-        (isExactInteger(rounded1, error1) &&
-         isExactInteger(rounded2, error2)) ||
-        (isExactShort(rounded1, error1) && isExactShort(rounded2, error2));
+    const bool exact = areExact(rounded1, error1, rounded2, error2);
     // the sum of a rounded value and another can be an integer without a rounding
     // error of its own
     return exact ? errorOfStored(val1 + val2, kCoefficientError * std::abs(sum))

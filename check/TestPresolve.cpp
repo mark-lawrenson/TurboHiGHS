@@ -4792,3 +4792,32 @@ TEST_CASE("cancelled-coefficient-of-free-column", "[highs_test_presolve]") {
            h.getInfo().objective_function_value < 1e-5));
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("swamped-coefficient-of-free-column", "[highs_test_presolve]") {
+  // f = (-999999876, 999999876) and a = 0 is feasible. Taking the second row
+  // from the third cancels a, but it rounds both other coefficients to
+  // -99999.9. The 1e-13 between them was lost, and with it every solution
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {-2, 0, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 10};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-kHighsInf, 0, -0.0000999999876};
+  lp.row_upper_ = {0.01, 0, -0.0000999999876};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {0.1, 0.1, 1, 100000, 100000, 1, 0.1, 0.0999999999999,
+                         1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_max_nodes", 1);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kUnboundedOrInfeasible);
+  h.resetThreadScheduler(true);
+}

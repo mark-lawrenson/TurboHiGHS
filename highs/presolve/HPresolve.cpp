@@ -923,7 +923,18 @@ bool HPresolve::staysAccurate(HighsInt row, HighsInt col, HighsCDouble val,
   const HighsInt pos = findNonzero(row, col);
   if (pos != -1) {
     const Coefficient old = getRestoredCoefficient(pos);
+    // a far larger term rounds away the last digits of the old coefficient. a
+    // change of the sum is as good as a change of that one, so the error can't
+    // be held against the size of the sum if the column has no bound
+    const double product = static_cast<double>(val);
+    const bool losesDigits =
+        !hasBothBounds(col) &&
+        std::numeric_limits<double>::epsilon() * std::abs(product) >
+            kCoefficientError * std::abs(old.first) &&
+        !(areExact(old.first, old.second, product, error) &&
+          old.first + val == static_cast<double>(old.first + val));
     error = errorOfSum(old.first, old.second, val, error);
+    if (losesDigits) return isAccurate(col, 0.0, error);
     val += old.first;
   }
   // addToMatrix counts a term that it drops, if the term has a limit
