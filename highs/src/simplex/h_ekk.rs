@@ -4748,6 +4748,12 @@ mod nla_facing {
             // The weights were stored only when they were valid
             if !self.simplex_nla_.simplex_iterate_.dual_edge_weight_.is_empty() {
                 self.dual_edge_weight_ = self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clone();
+                // Clearing the simplex data also emptied the vector that the
+                // weights are scattered into, which the solvers size only when
+                // there are no weights. The C++ writes beyond its end
+                if self.scattered_dual_edge_weight_.len() < num_tot {
+                    self.scattered_dual_edge_weight_.resize(num_tot, 0.0);
+                }
                 self.status_.has_dual_steepest_edge_weights = true;
             } else {
                 self.status_.has_dual_steepest_edge_weights = false;
