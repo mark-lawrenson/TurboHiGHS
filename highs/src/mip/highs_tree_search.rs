@@ -1449,3 +1449,141 @@ fn nodes_per_worker_follow_the_option_and_the_queue() {
     options.mip_search_simulate_concurrency = true;
     assert_eq!(HighsTreeSearch::nodes_per_worker(&options, 8, 1000), 2);
 }
+
+/// Every task of a round that ends by work clocks waits until all have started,
+/// also the one of the main thread. So each has to get a thread while the threads
+/// are still leaving the tasks before it
+#[cfg(test)]
+fn run_rounds_after(tasks_before: fn(usize)) {
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+    const kNumWorkers: usize = 8;
+    const kNumRounds: usize = 3000;
+
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        HighsTaskExecutor::initialize(kNumWorkers as i32);
+        for round in 0..kNumRounds {
+            tasks_before(kNumWorkers);
+            let round_end = Arc::new(HighsRoundEnd::new(kNumWorkers, 4, kNumWorkers as HighsInt));
+            let ended = AtomicUsize::new(0);
+            let take_part = |i: usize| {
+                let _participation = Participation::new(&round_end, i);
+                HighsWorkClock::add_read(i as i64);
+                ended.fetch_add(1, Ordering::Relaxed);
+            };
+            let take_part = &take_part;
+            TaskGroup::scope(|tasks| {
+                for i in 1..kNumWorkers {
+                    tasks.spawn(move || take_part(i));
+                }
+                take_part(0);
+            });
+            assert_eq!(ended.into_inner(), kNumWorkers);
+            assert_eq!(round_end.longest(), kNumWorkers as i64 - 1);
+            done.send(round).unwrap();
+        }
+        HighsTaskExecutor::shutdown(true);
+    });
+    for round in 0..kNumRounds {
+        let ended = wait.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(ended, Ok(round), "a worker of the round has no thread");
+    }
+}
+
+#[test]
+fn every_worker_of_a_round_gets_a_thread_after_a_sync() {
+    run_rounds_after(|num| run_jobs(&HighsOptions::default(), num, (0..num).map(|_| || {})));
+}
+
+#[test]
+fn every_worker_of_a_round_gets_a_thread_after_an_owned_group() {
+    run_rounds_after(|num| {
+        let group = TaskGroup::new();
+        for _ in 0..num {
+            group.spawn(|| {});
+        }
+        group.task_wait();
+    });
+}
+
+/// `TEST_CASE("mip-fresh-lp-reports-to-worker")` of `check/TestMipSolver.cpp`
+#[test]
+#[ignore = "needs rc-lp"]
+fn mip_fresh_lp_reports_to_worker() {
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_const::HighsVarType;
+    use crate::lp_data::h_struct::{HighsProfiling, HighsSolution};
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::lp_data::highs_lp::HighsLp;
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+
+    // branch() solves a node whose integer columns are all fixed on a fresh LP
+    // when the LP of the worker has failed. If that LP is unbounded, its feasible
+    // point is a solution. In a parallel round it belongs to the worker, and it
+    // was written to the shared incumbent
+    // objective: min -y
+    // columns: x (integer, fixed at 1), y >= 0 (continuous)
+    // row: y - x >= 0
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![0.0, -1.0];
+    lp.col_lower_ = vec![1.0, 0.0];
+    lp.col_upper_ = vec![1.0, kHighsInf];
+    lp.row_lower_ = vec![0.0];
+    lp.row_upper_ = vec![kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 1, 2];
+    lp.a_matrix_.index_ = vec![0, 0];
+    lp.a_matrix_.value_ = vec![-1.0, 1.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.set_matrix_dimensions();
+
+    HighsTaskExecutor::initialize(1);
+    let mut highs = Highs::new();
+    highs.set_option_value("output_flag", false);
+    let callback = HighsCallback::new(&mut highs);
+    let mut solver = HighsMipSolver::new(&callback, highs.get_options(), &lp, &HighsSolution::default(), false, 0);
+    let mut profiling = HighsProfiling::default();
+    profiling.initialize(true, false);
+    solver.set_profiling(profiling);
+    let mut data = HighsMipSolverData::new(&solver);
+    data.progress.feastol = 1e-6;
+    data.progress.epsilon = 1e-9;
+    data.rowintegral.push(0);
+    data.progress.post_solve_stack.initialize_index_maps(lp.num_row_, lp.num_col_);
+    data.setup_propagation_rows(&lp);
+    data.domains[0].setup_propagation(
+        &solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None,
+    );
+    data.integral_cols.push(0);
+    data.integer_cols.push(0);
+    data.continuous_cols.push(1);
+    let inputs = search_inputs!(data, false);
+    data.lps[0].load_model(MipView::Serial(&solver, &inputs), &data.domains[0]).unwrap();
+    let worker = HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
+    data.workers.push(worker);
+
+    // two workers in a parallel round
+    HighsTreeSearch::construct_additional_worker_data(&solver, &mut data);
+    HighsTreeSearch::create_new_workers(&solver, &mut data, 1).unwrap();
+    solver.set_parallel_lock(&mut data, true);
+    assert!(data.parallel_lock_active());
+    {
+        let profile = RefCell::new(solver.profiling().unwrap().for_worker(false));
+        let (worker, mut round, _, inputs) = SeparationRound::parallel_workers(&solver, &mut data, 2).nth(1).unwrap();
+        // The LP of the worker is not solved, as after a failure
+        let (relaxation, mut active) = round.search(RoundSolver::Parallel(&inputs, &profile), worker);
+        active.with_search(|search, active| {
+            search.create_new_node();
+            assert_eq!(search.branch(active, relaxation), NodeResult::kLpInfeasible);
+        });
+    }
+    assert!(data.unbounded_node_found.load(Ordering::Relaxed));
+    assert_eq!(data.workers[1].solutions_.len(), 1);
+    assert!(data.workers[1].upper_bound < kHighsInf);
+    assert_eq!(data.progress.upper_bound, kHighsInf);
+    assert!(data.progress.incumbent.is_empty());
+
+    solver.set_parallel_lock(&mut data, false);
+    HighsTaskExecutor::shutdown(true);
+}

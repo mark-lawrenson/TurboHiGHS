@@ -2548,3 +2548,111 @@ struct ParentInfo {
     has_orbits: bool,
     orbit_cols_empty: bool,
 }
+
+/// `TEST_CASE("mip-open-nodes-time-limit")` of `check/TestMipSolver.cpp`
+#[test]
+fn mip_open_nodes_time_limit() {
+    use crate::highs_api::highs::Highs;
+    use crate::lp_data::h_const::HighsVarType;
+    use crate::lp_data::h_struct::HighsProfiling;
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::lp_data::highs_lp::HighsLp;
+    use crate::mip::highs_mip_solver::HighsMipSolver;
+    use crate::mip::highs_mip_solver_data::HighsMipSolverData;
+    use crate::mip::highs_mip_worker::HighsMipWorker;
+    use crate::mip::highs_separation::{RoundSolver, SeparationRound};
+
+    // At the end of a dive every open node is propagated and goes to the queue.
+    // For a deep dive that can take minutes. After the time limit no open node is
+    // looked at, and one node stands in for all of them
+    let num_col = 6;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = num_col;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![1.0; 6];
+    lp.col_lower_ = vec![0.0; 6];
+    lp.col_upper_ = vec![1.0; 6];
+    lp.integrality_ = vec![HighsVarType::kInteger; 6];
+    // x_0 = 1 needs x_i = 1 for all i
+    lp.row_lower_ = vec![0.0];
+    lp.row_upper_ = vec![kHighsInf];
+    lp.a_matrix_.start_ = (0..=num_col).collect();
+    lp.a_matrix_.index_ = vec![0; 6];
+    lp.a_matrix_.value_ = vec![1.0; 6];
+    lp.a_matrix_.value_[0] = 1.0 - num_col as f64;
+    lp.set_matrix_dimensions();
+
+    for late in [false, true] {
+        // The clock of this MIP stands at zero
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", false);
+        highs.set_option_value("time_limit", if late { 0.0 } else { kHighsInf });
+        let callback = HighsCallback::new(&mut highs);
+        let mut solver = HighsMipSolver::new(&callback, highs.get_options(), &lp, &HighsSolution::default(), false, 0);
+        solver.set_profiling(HighsProfiling::default().for_worker(false));
+        let mut data = HighsMipSolverData::new(&solver);
+        data.progress.feastol = 1e-6;
+        data.rowintegral.push(1);
+        data.setup_propagation_rows(&lp);
+        data.domains[0].setup_propagation(
+            &solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None,
+        );
+        data.pseudocosts[0] = Box::new(HighsPseudocost::with_num_col(num_col, 8));
+        let worker = HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
+        data.workers.push(worker);
+
+        let (mut round, worker, _) = SeparationRound::serial(&solver, &mut data, false);
+        let (relaxation, mut active) = round.search(RoundSolver::Serial(&solver), worker);
+        active.with_search(|search, active| {
+            search.install_node(active, relaxation, OpenNode::new(Vec::new(), Vec::new(), 2.0, 3.0, 1, None));
+            for col in 0..num_col {
+                search.branch_upwards(active, col, 1.0, 0.5);
+            }
+            search.cutoff_node();
+            search.stash_open_nodes(active, relaxation);
+            assert!(!search.has_node());
+            assert!(search.get_local_domain().get_domain_change_stack().is_empty());
+            assert_eq!(search.treeweight == 0.0, late);
+        });
+        // Of the other children, all but that of x_0 are infeasible
+        assert_eq!(active.state.processed_nodes.len(), 1);
+        let node = &active.state.processed_nodes[0].0;
+        assert_eq!(node.lower_bound, 2.0);
+        assert_eq!(node.domchgstack.len(), if late { 0 } else { 1 });
+    }
+}
+
+#[test]
+fn strip_closes_when_two_proofs_leave_no_integral_side() {
+    let free = |_: HighsInt| (-kHighsInf, kHighsInf);
+    let add = |strip: &mut Strip, vals: [f64; 2], rhs: f64| {
+        strip.add_proof(&mut vec![0, 1], &mut vals.to_vec(), rhs, free, |_| true, 1e-9, 1e-6)
+    };
+    // 0.3 x - 0.2 y <= 0.17 is 3 x - 2 y <= 1, any factor aside
+    let mut strip = Strip::default();
+    assert!(!add(&mut strip, [0.3, -0.2], 0.17));
+    assert_eq!((strip.inds.as_slice(), strip.vals.as_slice()), (&[0, 1][..], &[3.0, -2.0][..]));
+    assert_eq!((strip.lower, strip.upper), (-kHighsInf, 1.0));
+    // 3 x - 2 y >= 1 leaves one value, and >= 1.5 leaves none
+    assert!(!add(&mut strip, [-6.0, 4.0], -2.0));
+    assert_eq!((strip.lower, strip.upper), (1.0, 1.0));
+    assert!(add(&mut strip, [-6.0, 4.0], -3.0));
+    // Another direction starts another strip
+    assert!(!add(&mut strip, [1.0, 1.0], 5.5));
+    assert_eq!((strip.vals.as_slice(), strip.lower, strip.upper), (&[1.0, 1.0][..], -kHighsInf, 5.0));
+}
+
+#[test]
+fn strip_moves_bounded_columns_to_the_side() {
+    // z is in [2, 4], so 2 x - 4 y + z <= 9 proves 2 x - 4 y <= 7, or x - 2 y <= 3
+    let bounds = |col: HighsInt| if col == 2 { (2.0, 4.0) } else { (-kHighsInf, kHighsInf) };
+    let mut strip = Strip::default();
+    let (mut inds, mut vals) = (vec![0, 1, 2], vec![2.0, -4.0, 1.0]);
+    assert!(!strip.add_proof(&mut inds, &mut vals, 9.0, bounds, |_| true, 1e-9, 1e-6));
+    assert_eq!((inds, vals, strip.upper), (vec![0, 1], vec![1.0, -2.0], 3.0));
+    // A continuous column without the bound that the proof needs says nothing
+    let mut strip = Strip::default();
+    let (mut inds, mut vals) = (vec![0, 1, 2], vec![2.0, -4.0, 1.0]);
+    assert!(!strip.add_proof(&mut inds, &mut vals, 9.0, |_| (-kHighsInf, kHighsInf), |col| col != 2, 1e-9, 1e-6));
+    assert!(strip.inds.is_empty());
+}
