@@ -8,6 +8,7 @@ use crate::lp_data::h_const::{
     HessianFormat, HighsLogType, HighsVarType::*, MatrixFormat, ObjSense, kHighsInf as INF,
 };
 use crate::model::highs_model::HighsModel;
+use crate::util::highs_utils::is_rounded_integer;
 use crate::util::highs_int::HighsInt;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
@@ -172,6 +173,8 @@ struct Lexer {
     last_end: usize,
     last_line: usize,
     tokens: VecDeque<Token>,
+    /// As in HighsLp
+    has_rounded_integer: bool,
 }
 fn identifier(c: u8) -> bool {
     c > 32 && c != 127 && !b"\\:+-*^<>=[]".contains(&c)
@@ -191,6 +194,7 @@ impl Lexer {
             last_end: 0,
             last_line: 1,
             tokens: VecDeque::with_capacity(8),
+            has_rounded_integer: false,
         }
     }
     fn peek(&mut self, n: usize) -> Parsed<Token> {
@@ -351,7 +355,11 @@ impl Lexer {
         }
         t.kind = kNumber;
         t.len = end - t.pos;
-        t.value = std::str::from_utf8(self.data(*t)).unwrap().parse().unwrap();
+        let number = std::str::from_utf8(self.data(*t)).unwrap();
+        t.value = number.parse().unwrap();
+        if is_rounded_integer(number, t.value) {
+            self.has_rounded_integer = true;
+        }
         Ok(())
     }
 }
@@ -789,6 +797,11 @@ impl<'a> Parser<'a> {
                 }
                 self.row_entries[slot].repeated = true;
                 self.row_entries[slot].value += coef;
+                // The sum of two numbers can be rounded to an integer too
+                let value = self.row_entries[slot].value;
+                if coef != coef.floor() && value == value.floor() {
+                    self.lp.has_rounded_integer_ = true;
+                }
             }
         }
         let next = self.lexer.peek(0)?;
@@ -1090,6 +1103,9 @@ impl<'a> Parser<'a> {
         }
         if !self.has_integrality {
             lp.integrality_.clear();
+        }
+        if self.lexer.has_rounded_integer {
+            lp.has_rounded_integer_ = true;
         }
         if self.used_prefix && !self.prefix_ok {
             lp.row_names_.clear();

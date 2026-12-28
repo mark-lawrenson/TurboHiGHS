@@ -87,6 +87,8 @@ impl Filereader for FilereaderMps {
         if return_code == FilereaderRetcode::kOk {
             lp.ensure_colwise();
         }
+        // This parser does not look for numbers that it rounds to integers
+        lp.has_rounded_integer_ = true;
         // Comment on existence of names with spaces
         has_names_with_spaces(&options.log_options, lp);
         // Fixed format was used so issue a warning if free format was asked for
