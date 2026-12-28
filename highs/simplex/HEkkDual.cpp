@@ -944,6 +944,8 @@ void HEkkDual::solvePhase2() {
       if (rebuild_reason) break;
     }
     if (ekk_instance_.solve_bailout_) break;
+    // A proof of primal infeasibility holds whatever is taboo
+    if (solve_phase == kSolvePhaseExit) break;
     // If the data are fresh from rebuild(), possibly break out of the
     // outer loop to see what's occurred
     bool finished = status.has_fresh_rebuild &&

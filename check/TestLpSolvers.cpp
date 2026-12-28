@@ -1771,3 +1771,30 @@ TEST_CASE("primal-simplex-flips-without-end", "[highs_lp_solver]") {
   REQUIRE((result.first == HighsModelStatus::kOptimal ||
            result.first == HighsModelStatus::kUnknown));
 }
+
+TEST_CASE("infeasibility-proof-beside-taboo-row", "[highs_lp_solver]") {
+  // The second row can't meet its side, and is a proof of that. But the first
+  // row, which misses its side by more, claims infeasibility too. That claim has
+  // no proof, since the second variable can meet the row, although its pivot is
+  // too small. HiGHS 1.16.1 made the first row taboo, found the proof in the
+  // second one, and ended with an unknown status all the same
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 1, -1, -1};
+  lp.col_lower_ = {1, 0, 0, 0};
+  lp.col_upper_ = {1, kHighsInf, 1, 1};
+  lp.row_lower_ = {1000100, 3};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 0, 1, 1};
+  lp.a_matrix_.value_ = {1000000, 0.0001, 1, 1};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("simplex_strategy", kSimplexStrategyDual);
+  highs.setOptionValue("simplex_scale_strategy", kSimplexScaleStrategyOff);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+}
