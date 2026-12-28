@@ -185,6 +185,21 @@ pub fn form_simplex_lp_basis_and_factor(
     solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
     only_from_known_basis: bool,
 ) -> crate::lp_data::highs_status::HighsStatus {
+    solver_object.ekk_instance_.reset_if_incomplete();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        form_basis_and_factor(solver_object, only_from_known_basis)
+    }));
+    result.unwrap_or_else(|payload| {
+        // For example, a logging callback panicked
+        solver_object.ekk_instance_.recover_lp(solver_object.lp_, None);
+        std::panic::resume_unwind(payload)
+    })
+}
+
+fn form_basis_and_factor(
+    solver_object: &mut crate::lp_data::highs_lp_solver_object::HighsLpSolverObject,
+    only_from_known_basis: bool,
+) -> crate::lp_data::highs_status::HighsStatus {
     use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
     let mut return_status = HighsStatus::kOk;
     let lp = &mut *solver_object.lp_;
@@ -196,10 +211,11 @@ pub fn form_simplex_lp_basis_and_factor(
     if !passed_scaled {
         crate::lp_data::highs_lp_utils::consider_scaling(options, lp);
     }
-    let check_basis = basis.alien || (!basis.valid && basis.useful);
+    // A caller that wants the INVERT of the basis as it is gets that, or an
+    // error. The basis of IPX or HiPO is alien, but complete
+    let check_basis = !only_from_known_basis && (basis.alien || (!basis.valid && basis.useful));
     if check_basis {
         basis.alien = true;
-        debug_assert!(!only_from_known_basis);
         accommodate_alien_basis(lp, basis, options);
         basis.alien = false;
         if !passed_scaled {
@@ -407,6 +423,7 @@ use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::model::highs_model::HighsModel;
+use crate::lp_data::highs_lp_utils::{mip_row_feasible, mip_row_feasible_in_lp};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_utils::infeasibility;
 
@@ -547,6 +564,136 @@ pub fn get_lp_kkt_failures(
     }
 }
 
+/// Whether `get_effective_costs()` would change any cost: it starts from the
+/// free column singletons with nonzero cost in rows that are equations
+fn has_substitutable_cost(lp: &HighsLp) -> bool {
+    let m = &lp.a_matrix_;
+    debug_assert!(m.is_colwise());
+    for i_col in 0..lp.num_col_ as usize {
+        if lp.col_lower_[i_col] != -kHighsInf || lp.col_upper_[i_col] != kHighsInf || lp.col_cost_[i_col] == 0.0 {
+            continue;
+        }
+        let i_el = m.start_[i_col];
+        if m.start_[i_col + 1] - i_el != 1 {
+            continue;
+        }
+        let i_row = m.index_[i_el as usize] as usize;
+        if lp.row_lower_[i_row] == lp.row_upper_[i_row] {
+            return true;
+        }
+    }
+    false
+}
+
+/// What one pass over the variables of an LP gives `get_kkt_failures()`
+#[derive(Default)]
+struct LpKktPass {
+    active_bound_norm: f64,
+    active_cost_norm: f64,
+    num_complementarity_violation: HighsInt,
+    max_complementarity_violation: f64,
+    dual_objective_value: f64,
+    /// The variables with a primal or dual infeasibility
+    infeasible_var: Vec<HighsInt>,
+}
+
+/// The first pass of getKktFailures(), getComplementarityViolations() and
+/// computeDualObjectiveValue() in one, for an LP with primal and dual values,
+/// no semi-variables and no residuals. Gives the same values as they do, to
+/// the last bit, by doing the same operations in the same order, less those
+/// that a zero dual makes additions of zero
+fn lp_kkt_pass(
+    lp: &HighsLp,
+    solution: &HighsSolution,
+    effective_costs: &[f64],
+    primal_feasibility_tolerance: f64,
+    dual_feasibility_tolerance: f64,
+    mip_feasibility_tolerance: f64,
+    optimality_tolerance: f64,
+) -> LpKktPass {
+    let mut result = LpKktPass::default();
+    let mut dual_objective = HighsCDouble::from(lp.offset_);
+    let sense = (lp.sense_ as HighsInt) as f64;
+    let mut visit = |result: &mut LpKktPass, i_var: usize, lower: f64, upper: f64, value: f64, solution_dual: f64| {
+        let mut at_status: u8 = 0;
+        if solution_dual == 0.0 && value >= lower && value <= upper {
+            // Feasible, with no complementarity violation, and adding nothing to
+            // the dual objective
+            let lower_residual = lower - value;
+            let upper_residual = value - upper;
+            at_status = if lower_residual * lower_residual <= primal_feasibility_tolerance {
+                kHighsSolutionLo
+            } else if upper_residual * upper_residual <= primal_feasibility_tolerance {
+                kHighsSolutionUp
+            } else {
+                kHighsSolutionNo
+            };
+        } else {
+            let mut primal_infeasibility = 0.0;
+            let mut dual_infeasibility = 0.0;
+            let mut semi_infeasibility = 0.0;
+            let mut mid_status: u8 = 0;
+            get_variable_kkt_failures(
+                primal_feasibility_tolerance,
+                dual_feasibility_tolerance,
+                mip_feasibility_tolerance,
+                lower,
+                upper,
+                value,
+                solution_dual * sense,
+                HighsVarType::kContinuous,
+                &mut primal_infeasibility,
+                &mut dual_infeasibility,
+                &mut semi_infeasibility,
+                &mut at_status,
+                &mut mid_status,
+                0,
+            );
+            if primal_infeasibility > 0.0 || dual_infeasibility > 0.0 {
+                result.infeasible_var.push(i_var as HighsInt);
+            }
+            let mut primal_residual = 1.0;
+            let mut bound = 1.0;
+            if lower > -kHighsInf || upper < kHighsInf {
+                let mid = (lower + upper) * 0.5;
+                bound = if value < mid { lower } else { upper };
+                primal_residual = (bound - value).abs();
+            }
+            let violation: f64 = primal_residual * solution_dual.abs();
+            if violation > optimality_tolerance {
+                result.num_complementarity_violation += 1;
+            }
+            result.max_complementarity_violation = violation.max_cpp(result.max_complementarity_violation);
+            dual_objective += HighsCDouble::from(bound) * solution_dual;
+        }
+        if at_status == kHighsSolutionLo {
+            result.active_bound_norm = lower.abs().max_cpp(result.active_bound_norm);
+        } else if at_status == kHighsSolutionUp {
+            result.active_bound_norm = upper.abs().max_cpp(result.active_bound_norm);
+        }
+    };
+    let num_col = lp.num_col_ as usize;
+    for i_col in 0..num_col {
+        let dual = solution.col_dual[i_col];
+        if dual * dual < dual_feasibility_tolerance {
+            result.active_cost_norm = effective_costs[i_col].abs().max_cpp(result.active_cost_norm);
+        }
+        visit(&mut result, i_col, lp.col_lower_[i_col], lp.col_upper_[i_col], solution.col_value[i_col], dual);
+    }
+    for i_row in 0..lp.num_row_ as usize {
+        visit(
+            &mut result,
+            num_col + i_row,
+            lp.row_lower_[i_row],
+            lp.row_upper_[i_row],
+            solution.row_value[i_row],
+            solution.row_dual[i_row],
+        );
+    }
+    result.dual_objective_value = f64::from(dual_objective);
+    result
+}
+
 /// Inner getKktFailures
 pub fn get_kkt_failures_inner(
     options: &HighsOptions,
@@ -584,7 +731,13 @@ pub fn get_kkt_failures_inner(
     // Invalidate all the KKT measures
     highs_info.invalidate_kkt();
 
-    let effective_costs = get_effective_costs(lp, options);
+    let substituted_costs;
+    let effective_costs: &[f64] = if has_substitutable_cost(lp) {
+        substituted_costs = get_effective_costs(lp, options);
+        &substituted_costs
+    } else {
+        &lp.col_cost_
+    };
 
     let info = highs_info;
     if have_primal_solution {
@@ -647,7 +800,7 @@ pub fn get_kkt_failures_inner(
     let mut effective_cost = 0.0;
     let mut lower;
     let mut upper;
-    let mut value;
+    let mut value: f64;
     let mut dual = 0.0;
     let mut at_status: u8 = 0;
     let mut mid_status: u8 = 0;
@@ -659,8 +812,58 @@ pub fn get_kkt_failures_inner(
     // Pass twice through this loop, once to determine the bound and
     // cost norms, and once to use them to assess relative
     // infeasibilities and residual errors
-    for pass in 0..2 {
-        for i_var in 0..(lp.num_col_ + lp.num_row_) {
+    //
+    // Without residuals, the second pass changes nothing for a variable
+    // with no primal, semi or dual infeasibility, so the first pass
+    // lists the others and the second pass visits only those, in the
+    // same order
+    let solved_as_mip = lp.is_mip() && !options.solve_relaxation;
+    let mut rounding_errors: Vec<f64> = Vec::new();
+    let second_pass_listed = !get_residuals;
+    let mut infeasible_var: Vec<HighsInt> = Vec::new();
+    // With no residuals, the first pass of an LP is made with those for the
+    // complementarity violations and dual objective
+    let single_pass = !is_qp && !get_residuals && have_dual_solution && !have_integrality;
+    let mut lp_pass = LpKktPass::default();
+    if single_pass {
+        lp_pass = lp_kkt_pass(
+            lp,
+            solution,
+            effective_costs,
+            primal_feasibility_tolerance,
+            dual_feasibility_tolerance,
+            mip_feasibility_tolerance,
+            optimality_tolerance,
+        );
+        info.active_bound_norm = lp_pass.active_bound_norm;
+        info.active_cost_norm = lp_pass.active_cost_norm;
+        infeasible_var = std::mem::take(&mut lp_pass.infeasible_var);
+    }
+    // The maxima so far are those of the columns once the second pass
+    // reaches a row, or ends
+    let mut split_col_row_maxima = |info: &mut HighsInfo| {
+        max_col_primal_infeasibility = info.max_primal_infeasibility;
+        max_col_dual_infeasibility = info.max_dual_infeasibility;
+
+        max_relative_col_primal_infeasibility = info.max_relative_primal_infeasibility;
+        max_relative_col_dual_infeasibility = info.max_relative_dual_infeasibility;
+
+        info.max_primal_infeasibility = 0.0;
+        info.max_dual_infeasibility = 0.0;
+
+        info.max_relative_primal_infeasibility = 0.0;
+        info.max_relative_dual_infeasibility = 0.0;
+    };
+    for pass in (if single_pass { 1 } else { 0 })..2 {
+        let listed = pass == 1 && second_pass_listed;
+        let num_visit = if listed { infeasible_var.len() } else { (lp.num_col_ + lp.num_row_) as usize };
+        let mut col_row_split = false;
+        for k_var in 0..num_visit {
+            let i_var = if listed { infeasible_var[k_var] } else { k_var as HighsInt };
+            if pass == 1 && !col_row_split && i_var >= num_col {
+                split_col_row_maxima(info);
+                col_row_split = true;
+            }
             let is_col = i_var < num_col;
             if is_col {
                 let i_col = i_var as usize;
@@ -715,7 +918,34 @@ pub fn get_kkt_failures_inner(
                 &mut mid_status,
                 0,
             );
+            // As in the MIP solver, a row of a MIP has room for rounding errors.
+            // The MIP solver has the bounds of a semi-variable as rows
+            let mip_row_feasible = solved_as_mip
+                && if is_col {
+                    semi_infeasibility > 0.0
+                        && (mip_row_feasible(lower, value, upper, primal_feasibility_tolerance, 0.0)
+                            || mip_row_feasible(0.0, value, 0.0, mip_feasibility_tolerance, 0.0))
+                } else {
+                    mip_row_feasible_in_lp(
+                        lp,
+                        &solution.col_value,
+                        i_var - num_col,
+                        value,
+                        primal_feasibility_tolerance,
+                        &mut rounding_errors,
+                    )
+                };
+            if mip_row_feasible {
+                semi_infeasibility = 0.0;
+            }
             if pass == 0 {
+                if second_pass_listed
+                    && (primal_infeasibility > 0.0
+                        || semi_infeasibility > 0.0
+                        || (have_dual_solution && dual_infeasibility > 0.0))
+                {
+                    infeasible_var.push(i_var);
+                }
                 // If the primal value is close to a bound then include the bound
                 // in the active bound norm
                 if at_status == kHighsSolutionLo {
@@ -726,7 +956,7 @@ pub fn get_kkt_failures_inner(
             } else {
                 if primal_infeasibility > 0.0 {
                     // Accumulate primal infeasibilities
-                    if primal_infeasibility > primal_feasibility_tolerance {
+                    if primal_infeasibility > primal_feasibility_tolerance && !mip_row_feasible {
                         info.num_primal_infeasibilities += 1;
                     }
                     if info.max_primal_infeasibility < primal_infeasibility {
@@ -746,7 +976,7 @@ pub fn get_kkt_failures_inner(
                     }
                     let relative_primal_infeasibility = primal_infeasibility / (1.0 + relative_bound_measure);
 
-                    if relative_primal_infeasibility > primal_feasibility_tolerance {
+                    if relative_primal_infeasibility > primal_feasibility_tolerance && !mip_row_feasible {
                         info.num_relative_primal_infeasibilities += 1;
                     }
                     if info.max_relative_primal_infeasibility < relative_primal_infeasibility {
@@ -823,19 +1053,9 @@ pub fn get_kkt_failures_inner(
                     }
                 }
             }
-            if pass == 1 && i_var == num_col - 1 {
-                max_col_primal_infeasibility = info.max_primal_infeasibility;
-                max_col_dual_infeasibility = info.max_dual_infeasibility;
-
-                max_relative_col_primal_infeasibility = info.max_relative_primal_infeasibility;
-                max_relative_col_dual_infeasibility = info.max_relative_dual_infeasibility;
-
-                info.max_primal_infeasibility = 0.0;
-                info.max_dual_infeasibility = 0.0;
-
-                info.max_relative_primal_infeasibility = 0.0;
-                info.max_relative_dual_infeasibility = 0.0;
-            }
+        }
+        if pass == 1 && !col_row_split {
+            split_col_row_maxima(info);
         }
     }
 
@@ -852,7 +1072,10 @@ pub fn get_kkt_failures_inner(
         max_relative_col_primal_infeasibility.max_cpp(max_relative_row_primal_infeasibility);
     info.max_relative_dual_infeasibility = max_relative_col_dual_infeasibility.max_cpp(max_relative_row_dual_infeasibility);
 
-    if have_dual_solution {
+    if single_pass {
+        info.num_complementarity_violations = lp_pass.num_complementarity_violation;
+        info.max_complementarity_violation = lp_pass.max_complementarity_violation;
+    } else if have_dual_solution {
         // Determine the sum of complementarity violations
         let have_values = get_complementarity_violations(
             lp,
@@ -870,8 +1093,13 @@ pub fn get_kkt_failures_inner(
         // relative primal-dual objective error
         let gradient_p = if is_qp { Some(gradient) } else { None };
         let primal_objective_value = info.objective_function_value;
-        let mut dual_objective_value = 0.0;
-        if compute_dual_objective_value_gradient(gradient_p, lp, solution, &mut dual_objective_value) {
+        let mut dual_objective_value = lp_pass.dual_objective_value;
+        let have_dual_objective_value = if single_pass {
+            dual_objective_value.is_finite()
+        } else {
+            compute_dual_objective_value_gradient(gradient_p, lp, solution, &mut dual_objective_value)
+        };
+        if have_dual_objective_value {
             let difference = (primal_objective_value - dual_objective_value).abs();
             let denominator = 1.0 + (primal_objective_value - lp.offset_).abs() + (dual_objective_value - lp.offset_).abs();
             // An overflowing denominator would turn a finite difference into a spurious zero gap.
@@ -1570,6 +1798,37 @@ pub fn lp_kkt_check(
         } else {
             info.dual_solution_status = kSolutionStatusFeasible;
         }
+        // At a limit the basic point is reported as it stands, judged above by
+        // the row values the solver updated. Error in its solves can leave A*x
+        // violating a row bound by far more than the tolerance, so hold the row
+        // activities recomputed from x to the tolerance as well. At a limit the
+        // violation only decides whether the point is feasible, so there is
+        // nothing to add if the infeasibilities above have decided that it isn't
+        let at_limit = matches!(
+            *model_status,
+            HighsModelStatus::kTimeLimit
+                | HighsModelStatus::kIterationLimit
+                | HighsModelStatus::kInterrupt
+                | HighsModelStatus::kObjectiveBound
+                | HighsModelStatus::kObjectiveTarget
+                | HighsModelStatus::kSolutionLimit
+                | HighsModelStatus::kMemoryLimit
+        );
+        if at_limit
+            && lp.num_row_ > 0
+            && max_primal_tolerance_relative_violation <= max_allowed_primal_tolerance_relative_violation
+        {
+            let mut activity: Vec<f64> = Vec::new();
+            lp.a_matrix_.product_quad(&mut activity, &solution.col_value, 0);
+            let mut max_activity_infeasibility: f64 = 0.0;
+            for i_row in 0..lp.num_row_ as usize {
+                max_activity_infeasibility = max_activity_infeasibility
+                    .max_cpp(lp.row_lower_[i_row] - activity[i_row])
+                    .max_cpp(activity[i_row] - lp.row_upper_[i_row]);
+            }
+            max_primal_tolerance_relative_violation = max_primal_tolerance_relative_violation
+                .max_cpp(max_activity_infeasibility / primal_feasibility_tolerance);
+        }
         if max_primal_tolerance_relative_violation > max_allowed_primal_tolerance_relative_violation {
             info.primal_solution_status = kSolutionStatusInfeasible;
         }
@@ -1684,6 +1943,11 @@ pub fn lp_kkt_check(
     let mut max_tolerance_relative_violation = primal_dual_objective_tolerance_relative_violation;
     max_tolerance_relative_violation = max_primal_tolerance_relative_violation.max_cpp(max_tolerance_relative_violation);
     max_tolerance_relative_violation = max_dual_tolerance_relative_violation.max_cpp(max_tolerance_relative_violation);
+    // Values can be so large that the objective is infinite or undefined. No
+    // comparison with an undefined value holds, so the tests above find nothing
+    if !info.objective_function_value.is_finite() {
+        max_tolerance_relative_violation = kHighsInf;
+    }
     if *model_status == HighsModelStatus::kOptimal {
         if max_tolerance_relative_violation > max_allowed_tolerance_relative_violation {
             *model_status = HighsModelStatus::kUnknown;
@@ -1760,22 +2024,36 @@ pub fn compute_dual_objective_value_gradient(
         extended_dual_objective_value += 0.5 * extended_quad_value;
     }
     let num_col = lp.num_col_ as usize;
-    for i_var in 0..(lp.num_col_ + lp.num_row_) as usize {
-        let is_col = i_var < num_col;
-        let i_row = i_var.wrapping_sub(num_col);
-        let primal = if is_col { solution.col_value[i_var] } else { solution.row_value[i_row] };
-        let dual = if is_col { solution.col_dual[i_var] } else { solution.row_dual[i_row] };
-        let lower = if is_col { lp.col_lower_[i_var] } else { lp.row_lower_[i_row] };
-        let upper = if is_col { lp.col_upper_[i_var] } else { lp.row_upper_[i_row] };
-        let bound = if lower <= -kHighsInf && upper >= kHighsInf {
-            1.0
-        } else {
-            let mid = (lower + upper) * 0.5;
-            if primal < mid { lower } else { upper }
-        };
-        extended_dual_objective_value += HighsCDouble::from(bound) * dual;
+    // A term with a zero dual and a finite bound adds two zeros, which leave
+    // a sum with a nonzero leading part as it is, bitwise. They can change
+    // only the sign of a sum that is exactly zero, so the sum is taken again
+    // with every term when it is
+    let add_terms = |mut sum: HighsCDouble, skip_zero: bool| -> f64 {
+        for i_var in 0..(lp.num_col_ + lp.num_row_) as usize {
+            let is_col = i_var < num_col;
+            let i_row = i_var.wrapping_sub(num_col);
+            let dual = if is_col { solution.col_dual[i_var] } else { solution.row_dual[i_row] };
+            let lower = if is_col { lp.col_lower_[i_var] } else { lp.row_lower_[i_row] };
+            let upper = if is_col { lp.col_upper_[i_var] } else { lp.row_upper_[i_row] };
+            let bound: f64 = if lower <= -kHighsInf && upper >= kHighsInf {
+                // Free
+                1.0
+            } else {
+                let primal = if is_col { solution.col_value[i_var] } else { solution.row_value[i_row] };
+                let mid = (lower + upper) * 0.5;
+                if primal < mid { lower } else { upper }
+            };
+            if skip_zero && dual == 0.0 && bound.abs() < kHighsInf {
+                continue;
+            }
+            sum += HighsCDouble::from(bound) * dual;
+        }
+        f64::from(sum)
+    };
+    let mut value = add_terms(extended_dual_objective_value, true);
+    if value == 0.0 {
+        value = add_terms(extended_dual_objective_value, false);
     }
-    let value = f64::from(extended_dual_objective_value);
     if !value.is_finite() {
         return false;
     }

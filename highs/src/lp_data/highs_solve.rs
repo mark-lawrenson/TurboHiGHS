@@ -15,6 +15,7 @@ use crate::lp_data::highs_solution_debug::debug_highs_lp_solution;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::lp_data::h_struct::{HighsBasis, HighsSolution};
 use crate::simplex::h_app::solve_lp_simplex;
+use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_solver_select::{select_solver, use_solver_selection, HighsSolverSelect, SolverSelectStrategy};
 use crate::util::highs_utils::highs_is_infinity;
@@ -111,6 +112,54 @@ fn solve_lp_with_selection(solver_object: &mut HighsLpSolverObject, message: &st
     status
 }
 
+/// `solveAfterRefusedInfeasibility`: simplex claimed that the LP is infeasible,
+/// but the proof doesn't hold, so the model status is unknown. This happens at
+/// a nearly singular basis, from which simplex finds nothing better to do, so
+/// solve the LP from scratch with the other simplex algorithm. Unless this
+/// gives a definitive model status, keep the result of the first solve, since
+/// its basis is typically dual feasible, but report any limit that stopped the
+/// second solve
+fn solve_after_refused_infeasibility(solver_object: &mut HighsLpSolverObject) -> HighsStatus {
+    let basis = solver_object.basis_.clone();
+    let solution = solver_object.solution_.clone();
+    let info = solver_object.highs_info_.clone();
+    let first_strategy = solver_object.options_.simplex_strategy;
+
+    highs_log_user(
+        &solver_object.options_.log_options,
+        HighsLogType::kInfo,
+        "Proof of LP infeasibility is not reliable, so solve again\n",
+    );
+    solver_object.ekk_instance_.invalidate();
+    solver_object.basis_.clear();
+    solver_object.options_.simplex_strategy =
+        if first_strategy == kSimplexStrategyPrimal { kSimplexStrategyDual } else { kSimplexStrategyPrimal };
+    let call_status = solve_lp_simplex(solver_object);
+    solver_object.options_.simplex_strategy = first_strategy;
+
+    let model_status = solver_object.model_status_;
+    if call_status == HighsStatus::kOk
+        && matches!(
+            model_status,
+            HighsModelStatus::kOptimal | HighsModelStatus::kInfeasible | HighsModelStatus::kUnbounded
+        )
+    {
+        return HighsStatus::kOk;
+    }
+    let simplex_iteration_count = solver_object.highs_info_.simplex_iteration_count;
+    solver_object.ekk_instance_.invalidate();
+    *solver_object.basis_ = basis;
+    *solver_object.solution_ = solution;
+    *solver_object.highs_info_ = info;
+    solver_object.highs_info_.simplex_iteration_count = simplex_iteration_count;
+    let at_limit = matches!(
+        model_status,
+        HighsModelStatus::kTimeLimit | HighsModelStatus::kIterationLimit | HighsModelStatus::kInterrupt
+    );
+    solver_object.model_status_ = if at_limit { model_status } else { HighsModelStatus::kUnknown };
+    HighsStatus::kWarning
+}
+
 /// `solveLp`: single function to solve the (scaled) LP according to
 /// options. Uses solver_object.basis_ if it's valid, and the HEkk instance
 /// if it has a valid basis
@@ -131,7 +180,7 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
     highs_log_user(&options.log_options, HighsLogType::kInfo, &format!("{}\n", message));
     // Check that the model isn't empty
     if options.highs_debug_level > kHighsDebugLevelMin {
-        call_status = assess_lp(solver_object.lp_, options);
+        call_status = solver_object.lp_.assess(options);
         debug_assert!(call_status == HighsStatus::kOk);
         return_status = interpret_call_status(&options.log_options, call_status, return_status, "assessLp");
         if return_status == HighsStatus::kError {
@@ -158,6 +207,11 @@ pub fn solve_lp(solver_object: &mut HighsLpSolverObject, message: &str) -> Highs
                 "Inconsistent solution returned from solver\n",
             );
             return_status = HighsStatus::kError;
+        }
+        if solver_object.model_status_ == HighsModelStatus::kUnknown
+            && solver_object.ekk_instance_.refused_infeasibility_
+        {
+            return_status = solve_after_refused_infeasibility(solver_object);
         }
         return_status
     };
@@ -426,6 +480,8 @@ pub fn solve_unconstrained_lp_parts(
     solution.dual_valid = true;
     basis.valid = true;
     basis.useful = true;
+    // All rows are basic, so the basis needs no check for its rank
+    basis.alien = false;
     highs_info.basis_validity = kBasisValidityValid;
     crate::simplex::h_simplex::set_solution_status(highs_info);
     if highs_info.num_primal_infeasibilities != 0 {
@@ -1014,6 +1070,16 @@ pub fn solve_mip(
         options.objective_bound = kHighsInf;
         objective_bound_changed = true;
     }
+    // A solution at an upper bound that HiGHS has set for a semi-variable is an
+    // error, and the early search doesn't know these bounds
+    let saved_early_search = options.mip_heuristic_run_early_search;
+    if !lp.mods_.save_tightened_semi_variable_upper_bound_index.is_empty() {
+        options.mip_heuristic_run_early_search = false;
+    }
+    // PORT-LATER: solving a MIP again when small matrix values were dropped or
+    // the result is in doubt, the warning of a dropped better solution, and the
+    // info values mip_discarded_*, mip_solved_again and mip_serial_work
+    // (HighsWorkClock) need the MIP solver
     let (solver_modelstatus, solver_solution_objective, solver_solution, solver_saved, node_count, dual_bound, gap,
         primal_dual_integral, total_lp_iterations, row_violation, bound_violation, integrality_violation) = {
         let mip: &HighsLp = match &use_lp {
@@ -1044,6 +1110,7 @@ pub fn solve_mip(
         )
     };
     profiling.stop(kSubSolverMip as HighsInt);
+    options.mip_heuristic_run_early_search = saved_early_search;
     if objective_bound_changed {
         options.objective_bound = saved_objective_bound;
     }

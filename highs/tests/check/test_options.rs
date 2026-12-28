@@ -509,3 +509,17 @@ fn string_option_case_insensitivity() {
     assert!(highs.set_option_value(kMipLpSolverString, "ASM") == HighsStatus::kError);
     assert!(highs.set_option_value(kMipIpmSolverString, "ASM") == HighsStatus::kError);
 }
+
+#[test]
+fn mip_root_sepa_rounds_default() {
+    // Both the value a new Highs uses and the one it documents as the default
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", dev_run);
+    let (mut value, mut default_value) = (-1., -1.);
+    assert!(
+        h.get_double_option_values("mip_root_sepa_rounds_factor", Some(&mut value), None, None, Some(&mut default_value))
+            == HighsStatus::kOk
+    );
+    assert_eq!(value, 1.0);
+    assert_eq!(default_value, 1.0);
+}

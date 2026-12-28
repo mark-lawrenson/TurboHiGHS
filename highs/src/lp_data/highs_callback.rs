@@ -340,6 +340,8 @@ impl HighsCallbackInput {
         // after fixing variables
         let mut clone = Highs::new();
         clone.set_option_value("output_flag", false);
+        // The solution must not depend on the time that the early search had
+        clone.set_option_value("mip_heuristic_run_early_search", false);
         clone.pass_model(lp.clone());
 
         let tolerance = options.mip_feasibility_tolerance;

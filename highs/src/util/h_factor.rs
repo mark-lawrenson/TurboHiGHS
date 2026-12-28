@@ -226,8 +226,15 @@ pub struct HFactor {
     pub u_pivot_value: Vec<f64>,
 
     // Live rows in the leading run of empty U columns with unit diagonal.
-    pub u_unit_end: HighsInt,
-    pub u_unit_rows: Vec<HighsInt>,
+    // The pivots, in increasing order, that a plain solve has to visit: those
+    // of L and of row-wise L with entries, and those of U with entries or a
+    // pivot value other than one. At any other pivot a solve only tests the
+    // value for being tiny, and the value is final once these are done.
+    pub l_full: Vec<HighsInt>,
+    pub lr_full: Vec<HighsInt>,
+    pub u_full: Vec<HighsInt>,
+    // Bit iRow % 8 of byte iRow / 8 is set if u_full leaves out the pivot of iRow
+    pub u_unit_mask: Vec<u8>,
 
     pub u_merit_x: HighsInt,
     pub u_total_x: HighsInt,
@@ -326,8 +333,10 @@ impl Default for HFactor {
             u_pivot_lookup: Vec::new(),
             u_pivot_index: Vec::new(),
             u_pivot_value: Vec::new(),
-            u_unit_end: 0,
-            u_unit_rows: Vec::new(),
+            l_full: Vec::new(),
+            lr_full: Vec::new(),
+            u_full: Vec::new(),
+            u_unit_mask: Vec::new(),
             u_merit_x: 0,
             u_total_x: 0,
             u_start: Vec::new(),
@@ -445,10 +454,12 @@ fn reached_pivots(
     let (h_start, h_end) = (&h_start[..n], &h_end[..n]);
     let max_reach = max_reach.max(-1) as isize;
     let mut tail: usize = 0;
+    // More nonzeros than max_reach reach more pivots than that, unless the
+    // index repeats rows, so the search would only fail later
+    if rhs.count as isize > max_reach {
+        return -1;
+    }
     for &i_row in &rhs.index[..rhs.count.max(0) as usize] {
-        if tail as isize > max_reach {
-            break;
-        }
         let i_row = i_row as usize;
         if mark[i_row] != 0 {
             continue;
@@ -485,6 +496,37 @@ fn reached_pivots(
     // std::sort of distinct integers: any correct sort gives the same order
     reached[..tail as usize].sort_unstable();
     tail
+}
+
+/// Writes to index, in increasing order, the rows whose value counts as
+/// nonzero after a plain solve and returns their number: magnitude above
+/// kHighsTiny in the rows of unit_mask (all rows if None), nonzero in others.
+/// The other values become +0. The C++ has an AVX2 form that gives the same;
+/// like it, this skips eight rows that are all +0 at once.
+fn scan_solution(array: &mut [f64], unit_mask: Option<&[u8]>, index: &mut [HighsInt]) -> usize {
+    debug_assert!(array.len() == index.len());
+    let mut count = 0;
+    for (byte, values) in array.chunks_mut(8).enumerate() {
+        if values.iter().fold(0, |bits, value| bits | value.to_bits()) == 0 {
+            continue;
+        }
+        let unit = unit_mask.map_or(255, |mask| mask[byte]);
+        for (bit, value) in values.iter_mut().enumerate() {
+            let limit = if unit >> bit & 1 != 0 { value.abs() > kHighsTiny } else { *value != 0.0 };
+            if !limit {
+                *value = 0.0;
+            }
+            index[count] = (byte * 8 + bit) as HighsInt;
+            count += limit as usize;
+        }
+    }
+    count
+}
+
+/// Whether a scan of all rows would change the value: it is tiny, but not +0
+#[inline(always)]
+fn is_tiny(value: f64) -> bool {
+    (value.abs() <= kHighsTiny) & (value.to_bits() != 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1105,9 +1147,9 @@ impl HFactor {
         let factor_timer = FactorTimer;
         factor_timer.start(FactorFtran, factor_timer_clock_pointer);
         self.ftran_l(vector, expected_density, factor_timer_clock_pointer);
-        self.ftran_u(vector, expected_density, factor_timer_clock_pointer);
+        let sorted = self.ftran_u(vector, expected_density, factor_timer_clock_pointer, use_indices);
         // Possibly find the indices in order
-        if use_indices {
+        if use_indices && !sorted {
             vector.re_index();
         }
         factor_timer.stop(FactorFtran, factor_timer_clock_pointer);
@@ -1175,22 +1217,26 @@ impl HFactor {
         let factor_timer = FactorTimer;
         factor_timer.start(FactorBtran, factor_timer_clock_pointer);
         self.btran_u(vector, expected_density, factor_timer_clock_pointer);
-        self.btran_l(vector, expected_density, factor_timer_clock_pointer);
+        let sorted = self.btran_l(vector, expected_density, factor_timer_clock_pointer, use_indices);
         // Possibly find the indices in order
-        if use_indices {
+        if use_indices && !sorted {
             vector.re_index();
         }
         factor_timer.stop(FactorBtran, factor_timer_clock_pointer);
     }
 
     /// btranCall without the final reIndex, for a caller that reads
-    /// the result in its own order
-    pub fn btran_call_unindexed(&self, vector: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
+    /// the result in its own order. Returns whether the indices are sorted, so
+    /// that reIndex would change nothing
+    pub fn btran_call_unindexed(&self, vector: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) -> bool {
         let factor_timer = FactorTimer;
         factor_timer.start(FactorBtran, factor_timer_clock_pointer);
         self.btran_u(vector, expected_density, factor_timer_clock_pointer);
-        self.btran_l(vector, expected_density, factor_timer_clock_pointer);
+        // Sort a result that reIndex would sort, rather than put it in the
+        // order of the pivots, which the caller does not read
+        let sorted = self.btran_l(vector, expected_density, factor_timer_clock_pointer, true);
         factor_timer.stop(FactorBtran, factor_timer_clock_pointer);
+        sorted
     }
 
     /// The C++ overload of btranCall for a std::vector<double> RHS
@@ -2238,30 +2284,114 @@ impl HFactor {
         debug_report_mark_sing_c(1, self.highs_debug_level, &log_options, self.num_row, &self.iwork, basic_index);
     }
 
-    pub(crate) fn build_unit_rows(&mut self) {
-        self.u_unit_rows.clear();
-        self.u_unit_end = 0;
-        while (self.u_unit_end as usize) < self.u_pivot_index.len()
-            && self.u_start[self.u_unit_end as usize] == self.u_last_p[self.u_unit_end as usize]
-            && self.u_pivot_value[self.u_unit_end as usize] == 1.0
-        {
-            let row = self.u_pivot_index[self.u_unit_end as usize];
-            self.u_unit_end += 1;
-            if row >= 0 {
-                self.u_unit_rows.push(row);
+    pub(crate) fn build_full_pivots(&mut self) {
+        self.l_full.clear();
+        self.lr_full.clear();
+        self.u_full.clear();
+        self.u_unit_mask.clear();
+        self.u_unit_mask.resize(self.num_row as usize / 8 + 1, 0);
+        for i in 0..self.num_row as usize {
+            if self.l_start[i] < self.l_start[i + 1] {
+                self.l_full.push(i as HighsInt);
+            }
+            if self.lr_start[i] < self.lr_start[i + 1] {
+                self.lr_full.push(i as HighsInt);
+            }
+        }
+        for (i, &row) in self.u_pivot_index.iter().enumerate() {
+            if row < 0 {
+                continue;
+            }
+            if self.u_start[i] < self.u_last_p[i] || self.u_pivot_value[i] != 1.0 {
+                self.u_full.push(i as HighsInt);
+            } else {
+                self.u_unit_mask[row as usize >> 3] |= 1 << (row & 7);
             }
         }
     }
 
-    pub(crate) fn void_pivot(&mut self, i: HighsInt) {
-        if i < self.u_unit_end {
-            // std::lower_bound by pivot position
-            let u_pivot_lookup = &self.u_pivot_lookup;
-            let pos = self.u_unit_rows.partition_point(|&row| u_pivot_lookup[row as usize] < i);
-            debug_assert!(pos < self.u_unit_rows.len() && self.u_unit_rows[pos] == self.u_pivot_index[i as usize]);
-            self.u_unit_rows.remove(pos);
+    /// Whether a triangular solve of a vector with rhs_count nonzeros
+    /// (negative when not indexed) and expected result density takes the
+    /// hyper-sparse form. Each solve asserts that its own test agrees, so
+    /// callers that must reproduce its choice call this with the count the
+    /// solve sees
+    pub fn hyper_solve(&self, solve: FactorSolve, rhs_count: HighsInt, expected_density: f64) -> bool {
+        let expected_limit = match solve {
+            FactorSolve::kFtranL => kHyperFtranL,
+            FactorSolve::kFtranU => kHyperFtranU,
+            FactorSolve::kBtranU => kHyperBtranU,
+            FactorSolve::kBtranL => kHyperBtranL,
+        };
+        let current_density = 1.0 * rhs_count as f64 * self.inv_num_row;
+        !(rhs_count < 0 || current_density > kHyperCancel || expected_density > expected_limit)
+    }
+
+    /// Number of updates since the last build, or -1 when the update
+    /// method does not record one entry per update
+    pub fn num_update(&self) -> HighsInt {
+        if self.update_method == kUpdateMethodFt || self.update_method == kUpdateMethodPf {
+            self.pf_pivot_index.len() as HighsInt
+        } else {
+            -1
         }
-        self.u_pivot_index[i as usize] = -1;
+    }
+
+    /// Ends a plain solve that visited only the pivots with work to do. Indexes
+    /// the nonzeros in the order in which a loop over all the pivots meets them,
+    /// or by row if sorted, or if sorted_if_dense and reIndex would sort them.
+    /// Returns whether they are in order of row.
+    #[allow(clippy::too_many_arguments)]
+    fn index_solution(
+        &self,
+        rhs: &mut HVector,
+        unit_mask: Option<&[u8]>,
+        lookup: &[HighsInt],
+        pivot_index: &[HighsInt],
+        num_pivot: HighsInt,
+        increasing: bool,
+        sorted: bool,
+        sorted_if_dense: bool,
+    ) -> bool {
+        let num_row = self.num_row as usize;
+        let count = scan_solution(&mut rhs.array[..num_row], unit_mask, &mut rhs.index[..num_row]);
+        rhs.count = count as HighsInt;
+        if sorted || (sorted_if_dense && rhs.count as f64 > self.num_row as f64 * 0.1) {
+            return true;
+        }
+        // Mark the pivots in a bitmap, then read it in order
+        let num_word = num_pivot as usize / 32 + 1;
+        if rhs.iwork.len() < num_word {
+            rhs.iwork.resize(num_word, 0);
+        }
+        let word = &mut rhs.iwork[..num_word];
+        word.fill(0);
+        let index = &mut rhs.index[..count];
+        for &row in index.iter() {
+            let i_pivot = lookup[row as usize];
+            word[i_pivot as usize >> 5] |= (1u32 << (i_pivot & 31)) as HighsInt;
+        }
+        let mut num = 0;
+        if increasing {
+            for (w, &bits) in word.iter().enumerate() {
+                let mut bits = bits as u32;
+                while bits != 0 {
+                    index[num] = pivot_index[(w << 5) + bits.trailing_zeros() as usize];
+                    num += 1;
+                    bits &= bits - 1;
+                }
+            }
+        } else {
+            for (w, &bits) in word.iter().enumerate().rev() {
+                let mut bits = bits as u32;
+                while bits != 0 {
+                    let bit = 31 - bits.leading_zeros();
+                    index[num] = pivot_index[(w << 5) + bit as usize];
+                    num += 1;
+                    bits ^= 1 << bit;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn build_finish(&mut self, basic_index: &mut [HighsInt]) {
@@ -2313,7 +2443,6 @@ impl HFactor {
         self.u_last_p.clear();
         self.u_last_p.extend_from_slice(&self.u_start[1..num_row + 1]);
         self.u_start.truncate(num_row);
-        self.build_unit_rows();
 
         // UR space
         let u_count_x = self.u_index.len();
@@ -2353,6 +2482,8 @@ impl HFactor {
                 self.ur_value[i_put] = self.u_value[k];
             }
         }
+
+        self.build_full_pivots();
 
         // Re-factor merit
         self.u_merit_x = (self.num_row as f64 + (l_count_x + u_count_x) as f64 * 1.5) as HighsInt;
@@ -2437,34 +2568,52 @@ impl HFactor {
         // Determine style of solve
         let current_density = 1.0 * rhs.count as f64 * self.inv_num_row;
         let sparse_solve = rhs.count < 0 || current_density > kHyperCancel || expected_density > kHyperFtranL;
+        debug_assert!(sparse_solve != self.hyper_solve(FactorSolve::kFtranL, rhs.count, expected_density));
         if sparse_solve {
             factor_timer.start(FactorFtranLowerSps, factor_timer_clock_pointer);
-            let rhs_index = &mut rhs.index[..];
             let rhs_array = &mut rhs.array[..];
             let l_start = &self.l_start;
             let l_index = &self.l_index;
             let l_value = &self.l_value;
-            // Local accumulation of RHS count
-            let mut rhs_count: usize = 0;
-            // Transform: each pivot with the bounds of its column, without a
-            // bounds check per array
-            let n = self.num_row as usize;
-            for (&pivot_row, bounds) in self.l_pivot_index[..n].iter().zip(l_start[..=n].windows(2)) {
-                let pivot_row = pivot_row as usize;
-                let pivot_multiplier = rhs_array[pivot_row];
+            // Only packing and a hyper-sparse ftranU use the indices, or their
+            // order. Without them the values need no scan unless one is tiny, on
+            // input or after an update. Testing every update costs more than the
+            // scan if L has more entries than rows.
+            // As the C++ writes it, so that an undefined density needs them
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            let need_index = rhs.pack_flag
+                || rhs.count < 0
+                || !(expected_density > kHyperFtranU)
+                || self.update_method != kUpdateMethodFt;
+            let scan = need_index || l_start[self.num_row as usize] > self.num_row;
+            let mut any_tiny = scan;
+            for &row in if scan { &[][..] } else { &rhs.index[..rhs.count as usize] } {
+                any_tiny |= is_tiny(rhs_array[row as usize]);
+            }
+            // The pivots of L with entries, in order
+            for &i in &self.l_full {
+                let i = i as usize;
+                let pivot_multiplier = rhs_array[self.l_pivot_index[i] as usize];
                 if pivot_multiplier.abs() > kHighsTiny {
-                    rhs_index[rhs_count] = pivot_row as HighsInt;
-                    rhs_count += 1;
-                    let start = bounds[0] as usize;
-                    let end = bounds[1] as usize;
+                    let (start, end) = (l_start[i] as usize, l_start[i + 1] as usize);
                     let (idx, val) = (&l_index[start..end], &l_value[start..end]);
-                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
-                } else {
-                    rhs_array[pivot_row] = 0.0;
+                    if scan {
+                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
+                    } else {
+                        for (&j, &x) in idx.iter().zip(val) {
+                            let new_value = rhs_array[j as usize] - pivot_multiplier * x;
+                            rhs_array[j as usize] = new_value;
+                            any_tiny |= is_tiny(new_value);
+                        }
+                    }
                 }
             }
-            // Save the count
-            rhs.count = rhs_count as HighsInt;
+            if any_tiny {
+                self.index_solution(rhs, None, &self.l_pivot_lookup, &self.l_pivot_index, self.num_row, true, !need_index, false);
+            } else {
+                // ftranFT adds the rows it fills in, and nothing reads the others
+                rhs.count = 0;
+            }
             factor_timer.stop(FactorFtranLowerSps, factor_timer_clock_pointer);
         } else {
             // Hyper-sparse solve
@@ -2485,13 +2634,17 @@ impl HFactor {
         factor_timer.stop(FactorFtranLower, factor_timer_clock_pointer);
     }
 
-    pub(crate) fn btran_l(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
+    /// Returns whether it leaves the indices as reIndex would. If reindex, it
+    /// follows, so a dense solution can be indexed that way
+    pub(crate) fn btran_l(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>, reindex: bool) -> bool {
         let factor_timer = FactorTimer;
+        let mut sorted = false;
         factor_timer.start(FactorBtranLower, factor_timer_clock_pointer);
 
         // Determine style of solve
         let current_density = 1.0 * rhs.count as f64 * self.inv_num_row;
         let sparse_solve = rhs.count < 0 || current_density > kHyperCancel || expected_density > kHyperBtranL;
+        debug_assert!(sparse_solve != self.hyper_solve(FactorSolve::kBtranL, rhs.count, expected_density));
         let num_row = self.num_row;
         if sparse_solve {
             factor_timer.start(FactorBtranLowerSps, factor_timer_clock_pointer);
@@ -2517,15 +2670,14 @@ impl HFactor {
             let _ = iwork_head;
             let rhs_index = &mut rhs.index[..];
             let rhs_array = &mut rhs.array[..];
-            // Local accumulation of RHS count
-            let mut rhs_count: usize = 0;
             // One bounds check covers a pivot's reads of both arrays
             let n = num_row as usize;
             let (l_pivot_index, lr_start) = (&self.l_pivot_index[..n], &lr_start[..=n]);
-            // The C++ pivot lambda, written out in each of its two loops
-            macro_rules! pivot {
-                ($i:expr) => {{
-                    let i: usize = $i;
+            if num_reached >= 0 {
+                // Local accumulation of RHS count
+                let mut rhs_count: usize = 0;
+                for &i in reached[..num_reached as usize].iter().rev() {
+                    let i = i as usize;
                     let pivot_row = l_pivot_index[i] as usize;
                     let pivot_multiplier = rhs_array[pivot_row];
                     if pivot_multiplier.abs() > kHighsTiny {
@@ -2539,19 +2691,23 @@ impl HFactor {
                     } else {
                         rhs_array[pivot_row] = 0.0;
                     }
-                }};
-            }
-            if num_reached >= 0 {
-                for &i in reached[..num_reached as usize].iter().rev() {
-                    pivot!(i as usize);
                 }
+                // Save the count
+                rhs.count = rhs_count as HighsInt;
             } else {
-                for i in (0..num_row as usize).rev() {
-                    pivot!(i);
+                for &i in self.lr_full.iter().rev() {
+                    let i = i as usize;
+                    let pivot_multiplier = rhs_array[l_pivot_index[i] as usize];
+                    if pivot_multiplier.abs() > kHighsTiny {
+                        let start = lr_start[i] as usize;
+                        let end = lr_start[i + 1] as usize;
+                        let (idx, val) = (&lr_index[start..end], &lr_value[start..end]);
+                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
+                    }
                 }
+                sorted =
+                    self.index_solution(rhs, None, &self.l_pivot_lookup, &self.l_pivot_index, num_row, false, false, reindex);
             }
-            // Save the count
-            rhs.count = rhs_count as HighsInt;
             factor_timer.stop(FactorBtranLowerSps, factor_timer_clock_pointer);
         } else {
             // Hyper-sparse solve
@@ -2578,11 +2734,15 @@ impl HFactor {
             factor_timer.stop(FactorBtranLowerAPF, factor_timer_clock_pointer);
         }
         factor_timer.stop(FactorBtranLower, factor_timer_clock_pointer);
+        sorted
     }
 
-    pub(crate) fn ftran_u(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
+    /// Returns whether it leaves the indices as reIndex would. If reindex, it
+    /// follows, so a dense solution can be indexed that way
+    pub(crate) fn ftran_u(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>, reindex: bool) -> bool {
         debug_assert!(rhs.count >= 0);
         let factor_timer = FactorTimer;
+        let mut sorted = false;
         factor_timer.start(FactorFtranUpper, factor_timer_clock_pointer);
         // The update part
         if self.update_method == kUpdateMethodFt {
@@ -2604,6 +2764,7 @@ impl HFactor {
         // Determine style of solve
         let current_density = 1.0 * rhs.count as f64 * self.inv_num_row;
         let sparse_solve = rhs.count < 0 || current_density > kHyperCancel || expected_density > kHyperFtranU;
+        debug_assert!(sparse_solve != self.hyper_solve(FactorSolve::kFtranU, rhs.count, expected_density));
         let num_row = self.num_row;
         if sparse_solve {
             let use_clock = if current_density < 0.1 {
@@ -2615,72 +2776,51 @@ impl HFactor {
             };
             factor_timer.start(use_clock, factor_timer_clock_pointer);
             let mut rhs_synthetic_tick: f64 = 0.0;
-            let rhs_index = &mut rhs.index[..];
             let rhs_array = &mut rhs.array[..];
             let u_start = &self.u_start;
             let u_end = &self.u_last_p;
             let u_index = &self.u_index;
             let u_value = &self.u_value;
-            // Local accumulation of RHS count
-            let mut rhs_count: usize = 0;
             // Transform
             let u_pivot_count = self.u_pivot_index.len() as HighsInt;
-            //
-            // Whether a pivot value is zero is hard to predict, so it only selects
-            // what is stored and counted: the code branches only where there are
-            // entries to subtract
-            //
             // The per-pivot arrays share one length, so one bounds check covers
             // all four reads of a pivot. An index out of range still panics.
             let n = u_pivot_count as usize;
             let (u_pivot_index, u_pivot_value) = (&self.u_pivot_index[..n], &self.u_pivot_value[..n]);
             let (u_start, u_end) = (&u_start[..n], &u_end[..n]);
-            let unit_end = self.u_unit_end as usize;
-            // The quotient, or +0 when the value is zero
-            let store_empty = |rhs_array: &mut [f64], rhs_index: &mut [HighsInt], rhs_count: &mut usize, row: usize, value: f64, quotient: f64| {
-                let nonzero = (value.abs() > kHighsTiny) as u64;
-                let bits = quotient.to_bits() & nonzero.wrapping_neg();
-                rhs_array[row] = f64::from_bits(bits);
-                rhs_index[*rhs_count] = row as HighsInt;
-                *rhs_count += nonzero as usize;
-            };
-            for i_logic in (unit_end..u_pivot_count as usize).rev() {
+            for &i_logic in self.u_full.iter().rev() {
+                let i_logic = i_logic as usize;
                 let pivot_row = u_pivot_index[i_logic];
                 // Skip void
                 if pivot_row == -1 {
                     continue;
                 }
-                // Normal part
                 let pivot_row = pivot_row as usize;
                 let value = rhs_array[pivot_row];
-                let start = u_start[i_logic];
-                let end = u_end[i_logic];
-                if start < end {
-                    if value.abs() > kHighsTiny {
-                        let pivot_multiplier = value / u_pivot_value[i_logic];
-                        rhs_index[rhs_count] = pivot_row as HighsInt;
-                        rhs_count += 1;
-                        rhs_array[pivot_row] = pivot_multiplier;
-                        if i_logic as HighsInt >= num_row {
-                            rhs_synthetic_tick += (end - start) as f64;
-                        }
-                        let (idx, val) = (&u_index[start as usize..end as usize], &u_value[start as usize..end as usize]);
-                        scatter_sub(rhs_array, idx, val, pivot_multiplier);
-                    } else {
-                        rhs_array[pivot_row] = 0.0;
+                if value.abs() > kHighsTiny {
+                    let pivot_multiplier = value / u_pivot_value[i_logic];
+                    rhs_array[pivot_row] = pivot_multiplier;
+                    let start = u_start[i_logic];
+                    let end = u_end[i_logic];
+                    if i_logic as HighsInt >= num_row {
+                        rhs_synthetic_tick += (end - start) as f64;
                     }
+                    let (idx, val) = (&u_index[start as usize..end as usize], &u_value[start as usize..end as usize]);
+                    scatter_sub(rhs_array, idx, val, pivot_multiplier);
                 } else {
-                    store_empty(rhs_array, rhs_index, &mut rhs_count, pivot_row, value, value / u_pivot_value[i_logic]);
+                    rhs_array[pivot_row] = 0.0;
                 }
             }
-            // The remaining pivots have no entries to subtract and divide by one.
-            for &row in self.u_unit_rows.iter().rev() {
-                let row = row as usize;
-                let value = rhs_array[row];
-                store_empty(rhs_array, rhs_index, &mut rhs_count, row, value, value);
-            }
-            // Save the count
-            rhs.count = rhs_count as HighsInt;
+            sorted = self.index_solution(
+                rhs,
+                Some(&self.u_unit_mask),
+                &self.u_pivot_lookup,
+                &self.u_pivot_index,
+                u_pivot_count,
+                false,
+                false,
+                reindex,
+            );
             rhs.synthetic_tick += rhs_synthetic_tick * 15.0 + ((u_pivot_count - num_row) * 10) as f64;
             factor_timer.stop(use_clock, factor_timer_clock_pointer);
         } else {
@@ -2719,6 +2859,7 @@ impl HFactor {
             factor_timer.stop(FactorFtranUpperPF, factor_timer_clock_pointer);
         }
         factor_timer.stop(FactorFtranUpper, factor_timer_clock_pointer);
+        sorted
     }
 
     pub(crate) fn btran_u(&self, rhs: &mut HVector, expected_density: f64, factor_timer_clock_pointer: Option<&HighsTimerClock>) {
@@ -2735,6 +2876,7 @@ impl HFactor {
         // Determine style of solve
         let current_density = 1.0 * rhs.count as f64 * self.inv_num_row;
         let sparse_solve = rhs.count < 0 || current_density > kHyperCancel || expected_density > kHyperBtranU;
+        debug_assert!(sparse_solve != self.hyper_solve(FactorSolve::kBtranU, rhs.count, expected_density));
         let num_row = self.num_row;
         if sparse_solve {
             factor_timer.start(FactorBtranUpperSps, factor_timer_clock_pointer);
@@ -3298,8 +3440,10 @@ impl HFactor {
             let space = self.ur_space[c_logic] + self.ur_lastp[c_logic] - self.ur_start[c_logic];
             self.ur_space.push(space);
 
-            self.void_pivot(c_logic as HighsInt);
+            self.u_pivot_index[c_logic] = -1;
             self.u_pivot_lookup[c_index as usize] = self.u_pivot_index.len() as HighsInt;
+            self.u_full.push(self.u_pivot_index.len() as HighsInt);
+            self.u_unit_mask[c_index as usize >> 3] &= !(1 << (c_index & 7));
             self.u_pivot_index.push(c_index);
             self.u_pivot_value.push(t_pivot[cp]);
         }
@@ -3310,7 +3454,7 @@ impl HFactor {
         let p_logic = self.u_pivot_lookup[i_row as usize] as usize;
         let pivot = self.u_pivot_value[p_logic];
         let alpha = aq.array[i_row as usize];
-        self.void_pivot(p_logic as HighsInt);
+        self.u_pivot_index[p_logic] = -1;
 
         // Delete pivotal row from U
         for k in self.ur_start[p_logic] as usize..self.ur_lastp[p_logic] as usize {
@@ -3389,6 +3533,8 @@ impl HFactor {
         self.u_pivot_lookup[i_row as usize] = self.u_pivot_index.len() as HighsInt;
         self.u_pivot_index.push(i_row);
         self.u_pivot_value.push(pivot * alpha);
+        self.u_full.push(self.u_pivot_index.len() as HighsInt - 1);
+        self.u_unit_mask[i_row as usize >> 3] &= !(1 << (i_row & 7));
 
         // Store row_ep as R matrix
         for i in 0..ep.pack_count as usize {
@@ -3542,13 +3688,13 @@ impl HFactor {
         self.u_last_p.clone_from(&invert.u_last_p);
         self.u_index.clone_from(&invert.u_index);
         self.u_value.clone_from(&invert.u_value);
-        self.build_unit_rows();
 
         self.ur_start.clone_from(&invert.ur_start);
         self.ur_lastp.clone_from(&invert.ur_lastp);
         self.ur_space.clone_from(&invert.ur_space);
         self.ur_index.clone_from(&invert.ur_index);
         self.ur_value.clone_from(&invert.ur_value);
+        self.build_full_pivots();
         self.pf_start.clone_from(&invert.pf_start);
         self.pf_index.clone_from(&invert.pf_index);
         self.pf_value.clone_from(&invert.pf_value);

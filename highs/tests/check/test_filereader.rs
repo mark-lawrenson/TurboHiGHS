@@ -704,3 +704,43 @@ fn word_is_finite_double() {
         }
     }
 }
+
+#[test]
+fn rounded_integers() {
+    // Whether the reader says that it rounded a number of the file to an integer
+    let test_file = |extension: &str, text: String| {
+        let filename = format!("rounded-integers{extension}");
+        fs::write(&filename, text).unwrap();
+        let mut h = quiet();
+        assert_ne!(h.read_model(&filename), kError);
+        fs::remove_file(&filename).unwrap();
+        h.get_lp().has_rounded_integer_
+    };
+    let test_mps = |number: &str, range: &str| {
+        test_file(
+            ".mps",
+            format!(
+                "NAME\nROWS\n N OBJ\n G R1\nCOLUMNS\n C1 OBJ 1 R1 {number}\nRHS\n RHS R1 999.75\nRANGES\n RNG R1 {range}\nENDATA\n"
+            ),
+        )
+    };
+    let test_lp = |terms: &str| test_file(".lp", format!("min\n x\nst\n {terms} >= 1\nend\n"));
+    for number in
+        ["1000", "-1000.", "1000.000000000000000000", "1.5e1", "150e-1", "1E+3", "0.001d3", "0", "0.5", "1000.3"]
+    {
+        assert!(!test_mps(number, "1000"), "{number}");
+        if !number.contains('d') {
+            assert!(!test_lp(&format!("{number} x")), "{number}");
+        }
+    }
+    for number in
+        ["1000.00000000000005", "-999.99999999999999", "1.00000000000000005e3", "100000000000000005e-14", "1e-400"]
+    {
+        assert!(test_mps(number, "1000"), "{number}");
+        assert!(test_lp(&format!("{number} x")), "{number}");
+    }
+    // The sum of two numbers is rounded
+    assert!(test_mps("1", "0.25000000000000005"));
+    assert!(test_lp("0.3 x + 0.70000000000000005 x"));
+    assert!(!test_lp("3 x + 4 x"));
+}

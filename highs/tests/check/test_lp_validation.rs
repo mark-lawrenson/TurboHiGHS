@@ -101,7 +101,7 @@ fn lp_validation() {
             col, &mut nc, &mut nz, &mut cost, &mut cl, &mut cu, &mut start, &mut index, &mut value,
         );
     }
-    assert_eq!(assess_lp(&mut lp, &options), kOk);
+    assert_eq!(assess_lp(&mut lp, &options, false), kOk);
     let mut h = Highs::new();
     h.pass_options(&options);
     assert_eq!(h.pass_model(lp), kOk);

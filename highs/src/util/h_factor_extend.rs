@@ -196,5 +196,6 @@ impl HFactor {
         }
         // Increase the number of rows in HFactor
         self.num_row += num_new_row;
+        self.build_full_pivots();
     }
 }

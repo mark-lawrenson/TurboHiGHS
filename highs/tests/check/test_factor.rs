@@ -777,3 +777,105 @@ fn study_factor() {
     heading(text);
     assert!(update_ok!(kOrthogonalTo2, pivot_row));
 }
+
+#[test]
+fn factor_put_get_iterate_updates() {
+    // An iterate stored part way through a solve holds a factor with updates;
+    // get_iterate must restore their count with it (checked by the assertions
+    // in HEkk::get_iterate and HEkk::update_factor in debug builds)
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.read_model(&crate::instance("adlittle.mps"));
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("solver", "simplex");
+    highs.set_option_value("simplex_iteration_limit", 20);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kIterationLimit);
+    assert!(highs.put_iterate() == HighsStatus::kOk);
+    highs.set_option_value("simplex_iteration_limit", kHighsIInf);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    let objective = highs.get_info().objective_function_value;
+    assert!(highs.get_iterate() == HighsStatus::kOk);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - objective).abs() <= 1e-8 * objective.abs().max(1.0));
+    Highs::reset_thread_scheduler(true);
+}
+
+/// An iterate stored for an LP must not be restored once its rows have
+/// changed: solves with the old factor are wrong, or access memory beyond the
+/// vectors of the new LP
+fn get_iterate_of_another_lp(another_row_and_a_refused_store: bool) {
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.read_model(&crate::instance("adlittle.mps"));
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("solver", "simplex");
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!(highs.put_iterate() == HighsStatus::kOk);
+    let last_row = highs.get_num_row() - 1;
+    highs.delete_rows_by_range(last_row, last_row);
+    if another_row_and_a_refused_store {
+        highs.add_row(1., kHighsInf, 3, &[0, 1, 2], &[1., 1., 1.]);
+        // There is no factor to store until the LP has been solved
+        assert!(highs.put_iterate() == HighsStatus::kError);
+    }
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    let objective = highs.get_info().objective_function_value;
+    assert!(highs.get_iterate() == HighsStatus::kError);
+    // Solve again from the basis that is still there
+    let cost = highs.get_lp().col_cost_[0];
+    highs.change_col_cost(0, cost + 100.);
+    highs.run();
+    highs.change_col_cost(0, cost);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - objective).abs() <= 1e-8 * objective.abs().max(1.0));
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn factor_get_iterate_of_another_lp_one_row_fewer() {
+    get_iterate_of_another_lp(false);
+}
+
+#[test]
+fn factor_get_iterate_of_another_lp_another_row_and_a_refused_store() {
+    get_iterate_of_another_lp(true);
+}
+
+/// Not in the C++ suite: clearing the solver empties the vector that the dual
+/// edge weights are scattered into, a solve that starts optimal leaves it so,
+/// and get_iterate brings back only the weights. The next solve wrote beyond
+/// the end of that vector
+#[test]
+fn factor_get_iterate_after_clear_solver() {
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.read_model(&crate::instance("adlittle.mps"));
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("solver", "simplex");
+    assert!(highs.run() == HighsStatus::kOk);
+    let objective = highs.get_info().objective_function_value;
+    assert!(highs.put_iterate() == HighsStatus::kOk);
+    let basis = highs.get_basis().clone();
+    assert!(highs.clear_solver() == HighsStatus::kOk);
+    assert!(highs.set_basis(&basis, "") == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert_eq!(highs.get_info().simplex_iteration_count, 0);
+    assert!(highs.get_iterate() == HighsStatus::kOk);
+    // Leave the dual simplex solver something to do
+    let col = highs.get_basis().col_status.iter().position(|&s| s == HighsBasisStatus::kBasic).unwrap();
+    let (lower, upper) = (highs.get_lp().col_lower_[col], highs.get_lp().col_upper_[col]);
+    let value = highs.get_solution().col_value.get(col).copied().unwrap_or(0.);
+    highs.change_col_bounds(col as HighsInt, lower, lower.max(value - 1.));
+    highs.run();
+    highs.change_col_bounds(col as HighsInt, lower, upper);
+    highs.run();
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - objective).abs() <= 1e-8 * objective.abs().max(1.0));
+    Highs::reset_thread_scheduler(true);
+}

@@ -7,5 +7,8 @@ impl SimplexIterate {
         self.basis_.clear();
         self.invert_.clear();
         self.dual_edge_weight_.clear();
+        self.update_count_ = 0;
+        self.has_fresh_invert_ = false;
+        self.multi_ = false;
     }
 }
