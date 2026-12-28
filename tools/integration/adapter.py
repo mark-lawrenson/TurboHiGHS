@@ -205,11 +205,7 @@ def c():
     lib = library()
     run([tool('cc'), '-std=c11', '-O2', f'-I{PREFIX}/include/highs', SUITE / 'client.c', '-o', 'client', lib, '-lm'],
         build=True)
-    line, solver = suite_client([WORK / 'client'], lib)
-    if CASE == 'c.logging-callback':
-        line += '; observed behaviour only: Highs_run holds the solver as &mut, so the getter in the callback ' \
-                'breaks the aliasing rules of Rust and of compat/src/lib.rs'
-    return line, solver
+    return suite_client([WORK / 'client'], lib)
 
 
 def cs():
@@ -237,7 +233,7 @@ def rust():
     done = subprocess.run([binary, MODELS, CASE], stdout=subprocess.PIPE, text=True)
     line = (done.stdout.strip().splitlines() or ['no output'])[-1]
     if done.returncode or not line.startswith(f'PASS {CASE} '):
-        raise Stop('unsupported' if done.returncode == 3 and line.startswith('UNSUPPORTED ') else 'fail', line)
+        raise Stop('fail', line)
     return line, identity(binary)
 
 

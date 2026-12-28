@@ -177,7 +177,7 @@ impl PyHighs {
 
     #[pyo3(name = "getFixedLp")]
     fn get_fixed_lp(&self, py: Python<'_>) -> PyResult<(PyHighsStatus, PyHighsLp)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut lp = HighsLp::default();
             let s = h.get_fixed_lp(&mut lp);
             (st(s), PyHighsLp::from(lp))
@@ -247,23 +247,23 @@ impl PyHighs {
 
     #[pyo3(name = "getNumCol")]
     fn get_num_col(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.get_num_col())
+        self.read(py, |h| h.get_num_col())
     }
     #[pyo3(name = "getNumRow")]
     fn get_num_row(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.get_num_row())
+        self.read(py, |h| h.get_num_row())
     }
     #[pyo3(name = "getNumNz")]
     fn get_num_nz(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.get_num_nz())
+        self.read(py, |h| h.get_num_nz())
     }
     #[pyo3(name = "getHessianNumNz")]
     fn get_hessian_num_nz(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.get_hessian_num_nz())
+        self.read(py, |h| h.get_hessian_num_nz())
     }
     #[pyo3(name = "getObjectiveSense")]
     fn get_objective_sense(&self, py: Python<'_>) -> PyResult<(PyHighsStatus, PyObjSense)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut sense = ObjSense::kMinimize;
             let s = h.get_objective_sense(&mut sense);
             (st(s), PyObjSense::from(sense))
@@ -271,7 +271,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getObjectiveOffset")]
     fn get_objective_offset(&self, py: Python<'_>) -> PyResult<(PyHighsStatus, f64)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut offset = 0.0;
             let s = h.get_objective_offset(&mut offset);
             (st(s), offset)
@@ -280,7 +280,7 @@ impl PyHighs {
 
     #[pyo3(name = "getCol")]
     fn get_col(&self, py: Python<'_>, col: HighsInt) -> PyResult<(PyHighsStatus, f64, f64, f64, HighsInt)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let (mut c, mut l, mut u) = ([0.0], [0.0], [0.0]);
             let (mut num_col, mut num_nz) = (0, 0);
             let s = h.get_cols_by_set(
@@ -295,7 +295,7 @@ impl PyHighs {
         py: Python<'py>,
         col: HighsInt,
     ) -> PyResult<(PyHighsStatus, Bound<'py, PyArray1<HighsInt>>, Bound<'py, PyArray1<f64>>)> {
-        let (s, ix, v) = self.with(py, |h| {
+        let (s, ix, v) = self.read(py, |h| {
             let (mut num_col, mut num_nz) = (0, 0);
             h.get_cols_by_set(1, &[col], &mut num_col, &mut [], &mut [], &mut [], &mut num_nz, &mut [], &mut [], &mut []);
             let nz = num_nz.max(1) as usize;
@@ -309,7 +309,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getColIntegrality")]
     fn get_col_integrality(&self, py: Python<'_>, col: HighsInt) -> PyResult<(PyHighsStatus, PyHighsVarType)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut t = HighsVarType::kContinuous;
             let s = h.get_col_integrality(col, &mut t);
             (st(s), PyHighsVarType::from(t))
@@ -317,7 +317,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getRow")]
     fn get_row(&self, py: Python<'_>, row: HighsInt) -> PyResult<(PyHighsStatus, f64, f64, HighsInt)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let (mut l, mut u) = ([0.0], [0.0]);
             let (mut num_row, mut num_nz) = (0, 0);
             let s = h.get_rows_by_set(1, &[row], &mut num_row, &mut l, &mut u, &mut num_nz, &mut [], &mut [], &mut []);
@@ -330,7 +330,7 @@ impl PyHighs {
         py: Python<'py>,
         row: HighsInt,
     ) -> PyResult<(PyHighsStatus, Bound<'py, PyArray1<HighsInt>>, Bound<'py, PyArray1<f64>>)> {
-        let (s, ix, v) = self.with(py, |h| {
+        let (s, ix, v) = self.read(py, |h| {
             let (mut num_row, mut num_nz) = (0, 0);
             h.get_rows_by_set(1, &[row], &mut num_row, &mut [], &mut [], &mut num_nz, &mut [], &mut [], &mut []);
             let nz = num_nz.max(1) as usize;
@@ -357,7 +357,7 @@ impl PyHighs {
         HighsInt,
     )> {
         let set = array::<HighsInt>(indices)?;
-        let (s, num_col, c, l, u, num_nz) = self.with(py, |h| {
+        let (s, num_col, c, l, u, num_nz) = self.read(py, |h| {
             let dim = num_set_entries.max(1) as usize;
             let (mut c, mut l, mut u) = (vec![0.0; dim], vec![0.0; dim], vec![0.0; dim]);
             let (mut num_col, mut num_nz) = (0, 0);
@@ -382,7 +382,7 @@ impl PyHighs {
         Bound<'py, PyArray1<f64>>,
     )> {
         let set = array::<HighsInt>(indices)?;
-        let (s, start, ix, v) = self.with(py, |h| {
+        let (s, start, ix, v) = self.read(py, |h| {
             let dim = num_set_entries.max(1) as usize;
             let (mut num_col, mut num_nz) = (0, 0);
             h.get_cols_by_set(
@@ -406,7 +406,7 @@ impl PyHighs {
         indices: &Bound<'py, PyAny>,
     ) -> PyResult<(PyHighsStatus, HighsInt, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, HighsInt)> {
         let set = array::<HighsInt>(indices)?;
-        let (s, num_row, l, u, num_nz) = self.with(py, |h| {
+        let (s, num_row, l, u, num_nz) = self.read(py, |h| {
             let dim = num_set_entries.max(1) as usize;
             let (mut l, mut u) = (vec![0.0; dim], vec![0.0; dim]);
             let (mut num_row, mut num_nz) = (0, 0);
@@ -431,7 +431,7 @@ impl PyHighs {
         Bound<'py, PyArray1<f64>>,
     )> {
         let set = array::<HighsInt>(indices)?;
-        let (s, start, ix, v) = self.with(py, |h| {
+        let (s, start, ix, v) = self.read(py, |h| {
             let dim = num_set_entries.max(1) as usize;
             let (mut num_row, mut num_nz) = (0, 0);
             h.get_rows_by_set(num_set_entries, &set, &mut num_row, &mut [], &mut [], &mut num_nz, &mut [], &mut [], &mut []);
@@ -447,7 +447,7 @@ impl PyHighs {
 
     #[pyo3(name = "getColName")]
     fn get_col_name(&self, py: Python<'_>, col: HighsInt) -> PyResult<(PyHighsStatus, String)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut name = String::new();
             let s = h.get_col_name(col, &mut name);
             (st(s), name)
@@ -463,7 +463,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getRowName")]
     fn get_row_name(&self, py: Python<'_>, row: HighsInt) -> PyResult<(PyHighsStatus, String)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut name = String::new();
             let s = h.get_row_name(row, &mut name);
             (st(s), name)
@@ -710,20 +710,20 @@ impl PyHighs {
     #[pyo3(name = "modelStatusToString")]
     fn model_status_to_string(&self, py: Python<'_>, status: PyHighsModelStatus) -> PyResult<String> {
         let s: HighsModelStatus = status.into();
-        self.with(py, |h| h.model_status_to_string(s))
+        self.read(py, |h| h.model_status_to_string(s))
     }
     #[pyo3(name = "solutionStatusToString")]
     fn solution_status_to_string(&self, py: Python<'_>, status: HighsInt) -> PyResult<String> {
-        self.with(py, |h| h.solution_status_to_string(status))
+        self.read(py, |h| h.solution_status_to_string(status))
     }
     #[pyo3(name = "basisStatusToString")]
     fn basis_status_to_string(&self, py: Python<'_>, status: PyHighsBasisStatus) -> PyResult<String> {
         let s: HighsBasisStatus = status.into();
-        self.with(py, |h| h.basis_status_to_string(s))
+        self.read(py, |h| h.basis_status_to_string(s))
     }
     #[pyo3(name = "basisValidityToString")]
     fn basis_validity_to_string(&self, py: Python<'_>, validity: HighsInt) -> PyResult<String> {
-        self.with(py, |h| h.basis_validity_to_string(validity))
+        self.read(py, |h| h.basis_validity_to_string(validity))
     }
 }
 

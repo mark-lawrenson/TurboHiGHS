@@ -2,7 +2,7 @@
 //! `highs-rs-callbacks MODELS rust.simplex-interrupt`, or another case of `main`.
 //! MODELS holds small.mps, transport.mps, split.mps and split.sol (the objective of a solution, then its
 //! values). MT_INTEGRATION_THREADS is the number of threads. Prints `PASS CASE key=value ...` as the last
-//! line and exits 0 if every assertion held, `UNSUPPORTED` and 3 if this API can't make one of them.
+//! line and exits 0 if every assertion held.
 
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,6 @@ use highs::lp_data::h_const::*;
 use highs::lp_data::highs_status::HighsStatus;
 
 type Check = Result<String, String>;
-
-const NO_GETTER: &str = "a callback cannot call get_num_col: run borrows the Highs mutably until it returns";
 
 fn ensure(holds: bool, what: impl Into<String>) -> Result<(), String> {
     if holds { Ok(()) } else { Err(what.into()) }
@@ -56,24 +54,27 @@ fn simplex_interrupt(models: &str) -> Check {
     Ok(format!("calls={calls} iterations={iterations} status={status:?}"))
 }
 
-/// The case wants a getter called inside the callback, which this API can't do. The rest is checked.
+/// Every message during the solve can ask the solver for the size of its model.
 fn logging_callback(models: &str) -> Check {
     let mut highs = load(models, "small.mps", &[("presolve", "off"), ("output_flag", "true"), ("log_to_console", "false")])?;
-    let calls = Arc::new(AtomicI32::new(0));
-    let count = calls.clone();
-    highs.set_callback(move |kind, message, _, _| {
+    let seen = Arc::new(Mutex::new((0, 0))); // the messages, and those at which the getter returned 65
+    let note = seen.clone();
+    highs.set_callback_with_highs(move |highs, kind, message, _, _| {
         if kind == kCallbackLogging && !message.is_empty() {
-            count.fetch_add(1, Relaxed);
+            let mut seen = note.lock().unwrap();
+            seen.0 += 1;
+            seen.1 += highs.is_some_and(|highs| highs.get_num_col() == 65) as i32;
         }
     });
     start(&mut highs, kCallbackLogging)?;
     highs.run();
-    let (calls, status, objective) =
-        (calls.load(Relaxed), *highs.get_model_status(), highs.get_info().objective_function_value);
+    let (calls, right) = *seen.lock().unwrap();
+    let (status, objective) = (*highs.get_model_status(), highs.get_info().objective_function_value);
     ensure(calls > 0, "no message during the solve")?;
+    ensure(right == calls, format!("get_num_col returned 65 at {right} of {calls} messages"))?;
     ensure(status == HighsModelStatus::kOptimal, format!("status {status:?}"))?;
     ensure((objective - 65.0).abs() <= 1e-6, format!("objective {objective}"))?;
-    Ok(format!("{NO_GETTER}; messages={calls} status={status:?} objective={objective}"))
+    Ok(format!("messages={calls} status={status:?} objective={objective}"))
 }
 
 /// HiGHS has the solution that the callback offers by the first interrupt check after it.
@@ -165,10 +166,6 @@ fn main() {
         std::process::exit(2);
     };
     match check(models) {
-        Ok(line) if line.starts_with(NO_GETTER) => {
-            println!("UNSUPPORTED {name} {line}");
-            std::process::exit(3);
-        }
         Ok(line) => println!("PASS {name} {line}"),
         Err(why) => {
             println!("FAIL {name} {why}");

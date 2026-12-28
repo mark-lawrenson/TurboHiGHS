@@ -1386,6 +1386,37 @@ class TestHighsPy(unittest.TestCase):
                 h.startSolve()
                 h.joinSolve(None, 5)
 
+    def test_getters_in_callbacks(self):
+        """A callback reads the solver that calls it, on whichever thread that is, and can't change it."""
+        rng = np.random.default_rng(1)
+        for threads in (1, 8):
+            highspy.Highs.resetGlobalScheduler(True)
+            h = self.get_basic_model()
+            h.clearModel()
+            h.setOptionValue("threads", threads)
+            h.setOptionValue("presolve", "off")
+            h.setOptionValue("output_flag", True)
+            h.setOptionValue("log_to_console", False)
+            x = h.addBinaries(30)
+            for _ in range(10):
+                h.addConstr(h.qsum(int(a) * v for a, v in zip(rng.integers(1, 60, 30), x)) <= 400)
+            h.setObjective(h.qsum(int(c) * v for c, v in zip(rng.integers(1, 60, 30), x)), highspy.ObjSense.kMaximize)
+            seen, refused = set(), []
+
+            def read(e):
+                seen.add((h.getNumCol(), h.getNumRow(), h.getLp().num_col_, h.getOptionValue("threads")[1]))
+                if not refused:
+                    with self.assertRaises(RuntimeError):
+                        h.setOptionValue("threads", 1)
+                    refused.append(True)
+
+            h.cbLogging += read
+            h.cbMipInterrupt += read
+            h.run()
+            self.assertEqual(h.getModelStatus(), highspy.HighsModelStatus.kOptimal)
+            self.assertEqual(seen, {(30, 10, 30, threads)})
+            self.assertTrue(refused)
+
     def test_callbacks(self):
         N = 8
         h = highspy.Highs()

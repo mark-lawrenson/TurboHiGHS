@@ -168,6 +168,20 @@ fn analyse_set_create_error(
     HighsStatus::kError
 }
 
+/// The copy of a `Highs` that its callback reads, there while a call that can take long runs
+type CallbackView = std::sync::Arc<std::sync::Mutex<Option<Box<Highs>>>>;
+
+/// Takes the copy away when the call ends, also by a panic
+struct CallbackViewGuard(Option<CallbackView>);
+
+impl Drop for CallbackViewGuard {
+    fn drop(&mut self) {
+        if let Some(view) = &self.0 {
+            *view.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
 pub struct Highs {
     pub solution_: HighsSolution,
     pub basis_: HighsBasis,
@@ -180,6 +194,7 @@ pub struct Highs {
     pub timer_: HighsTimer,
 
     pub callback_: HighsCallback,
+    callback_view_: Option<CallbackView>,
     pub options_: HighsOptions,
     pub info_: HighsInfo,
     pub run_data_: HighsRunData,
@@ -240,6 +255,7 @@ impl Highs {
             presolved_model_: HighsModel::default(),
             timer_: HighsTimer::new(),
             callback_: HighsCallback::new(None),
+            callback_view_: None,
             options_: HighsOptions::new(),
             info_: HighsInfo::new(),
             run_data_: HighsRunData::default(),
@@ -329,6 +345,7 @@ impl Highs {
 
     /// `passModel(HighsModel)` and `passModel(HighsLp)`.
     pub fn pass_model(&mut self, model: impl Into<HighsModel>) -> HighsStatus {
+        let _view = self.share_view();
         let model: HighsModel = model.into();
         self.log_header();
         // Possibly analyse the LP data
@@ -654,12 +671,64 @@ impl Highs {
         self.install_callback(Some(std::sync::Arc::new(std::sync::Mutex::new(callback))))
     }
 
+    /// `set_callback` for a callback that calls getters, as one can in C++. The solver is
+    /// borrowed while it runs, so the callback reads a copy: the model as the user sees it, the
+    /// options and the last results as they were when the call began. Progress is in the
+    /// `HighsCallbackOutput`. The copy is `None` when a log message comes from a short call, such
+    /// as one that sets an option or adds a row, which would cost more to copy for than to do.
+    pub fn set_callback_with_highs(
+        &mut self,
+        mut callback: impl FnMut(Option<&Highs>, i32, &str, &HighsCallbackOutput, &mut HighsCallbackInput) + Send + 'static,
+    ) -> HighsStatus {
+        let view = CallbackView::default();
+        let read = view.clone();
+        let status = self.set_callback(move |kind, message, out, input| {
+            let highs = read.lock().unwrap_or_else(|e| e.into_inner());
+            callback(highs.as_deref(), kind, message, out, input);
+        });
+        self.callback_view_ = Some(view);
+        status
+    }
+
+    /// Makes the copy for `set_callback_with_highs`, unless an outer call has
+    fn share_view(&self) -> CallbackViewGuard {
+        let Some(view) = &self.callback_view_ else { return CallbackViewGuard(None) };
+        let mut shared = view.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.is_some() || !(kCallbackMin..=kCallbackMax).any(|kind| self.callback_.callback_active(kind)) {
+            return CallbackViewGuard(None);
+        }
+        let mut options = self.options_.clone();
+        // It must not call back, and the callback holds the view: that would be a cycle
+        options.log_options.user_callback = None;
+        options.log_options.user_callback_active = false;
+        options.log_options.user_log_callback = None;
+        *shared = Some(Box::new(Highs {
+            solution_: self.solution_.clone(),
+            basis_: self.basis_.clone(),
+            model_: self.model_.clone(),
+            multi_linear_objective_: self.multi_linear_objective_.clone(),
+            presolved_model_: self.presolved_model_.clone(),
+            options_: options,
+            info_: self.info_.clone(),
+            run_data_: self.run_data_.clone(),
+            ranging_: self.ranging_.clone(),
+            iis_: self.iis_.clone(),
+            saved_objective_and_solution_: self.saved_objective_and_solution_.clone(),
+            model_presolve_status_: self.model_presolve_status_,
+            model_status_: self.model_status_,
+            max_threads_: self.max_threads_,
+            ..Highs::new()
+        }));
+        CallbackViewGuard(Some(view.clone()))
+    }
+
     pub fn set_shared_callback(&mut self, callback: &HighsCallback) -> HighsStatus {
         self.install_callback(callback.user_callback.clone())
     }
 
     fn install_callback(&mut self, callback: Option<SharedCallback>) -> HighsStatus {
         self.callback_.clear();
+        self.callback_view_ = None;
         self.callback_.user_callback = callback.clone();
         let log = &mut self.options_.log_options;
         log.user_callback = callback.map(|cb| -> HighsUserLogCallback {
@@ -1018,6 +1087,7 @@ impl Highs {
     }
 
     pub fn read_model(&mut self, filename: &str) -> HighsStatus {
+        let _view = self.share_view();
         use crate::io::filereader::{extract_model_name, get_filereader, interpret_filereader_retcode, FilereaderRetcode};
         self.log_header();
         let mut return_status = HighsStatus::kOk;
@@ -1100,6 +1170,7 @@ impl Highs {
     }
 
     pub fn presolve(&mut self) -> HighsStatus {
+        let _view = self.share_view();
         use HighsPresolveStatus::*;
         self.log_header();
         if self.model_.needs_mods(self.options_.infinite_cost) {
@@ -1168,6 +1239,7 @@ impl Highs {
     }
 
     pub fn run(&mut self) -> HighsStatus {
+        let _view = self.share_view();
         self.log_header();
         let mut status = HighsStatus::kOk;
         if !self.options_.read_solution_file.is_empty() {
@@ -1285,6 +1357,7 @@ impl Highs {
     }
 
     pub fn postsolve(&mut self, solution: &HighsSolution) -> HighsStatus {
+        let _view = self.share_view();
         self.log_header();
         self.postsolve_with_basis(solution, &HighsBasis::default())
     }
@@ -2012,6 +2085,7 @@ impl Highs {
     }
 
     pub fn get_ranging(&mut self, ranging: &mut HighsRanging) -> HighsStatus {
+        let _view = self.share_view();
         self.log_header();
         let status = self.get_ranging_interface();
         ranging.clone_from(&self.ranging_);
@@ -2187,6 +2261,7 @@ impl Highs {
     }
 
     pub fn feasibility_relaxation(&mut self, global_lower_penalty: f64, global_upper_penalty: f64, global_rhs_penalty: f64, local_lower_penalty: Option<&[f64]>, local_upper_penalty: Option<&[f64]>, local_rhs_penalty: Option<&[f64]>) -> HighsStatus {
+        let _view = self.share_view();
         self.log_header();
         self.elasticity_filter(global_lower_penalty, global_upper_penalty, global_rhs_penalty,
                                local_lower_penalty, local_upper_penalty, local_rhs_penalty, false)
@@ -2214,6 +2289,7 @@ impl Highs {
     }
 
     pub fn get_iis(&mut self, iis: &mut HighsIis) -> HighsStatus {
+        let _view = self.share_view();
         self.log_header();
         let status = self.get_iis_interface();
         *iis = self.iis_.clone();
@@ -4625,6 +4701,7 @@ impl Highs {
     }
 
     pub fn crossover(&mut self, user_solution: &HighsSolution) -> HighsStatus {
+        let _view = self.share_view();
         if self.model_.lp_.is_mip() || self.model_.is_qp() {
             let kind = if self.model_.lp_.is_mip() { "MIP" } else { "QP" };
             highs_log_user(&self.options_.log_options, HighsLogType::kError,

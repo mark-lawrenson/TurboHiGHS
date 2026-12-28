@@ -733,3 +733,48 @@ fn highs_user_solution_prunes_all_nodes() {
         Highs::reset_thread_scheduler(true);
     }
 }
+
+/// Not in C++, where a callback can call the `Highs` itself
+#[test]
+fn callback_reads_a_copy_of_the_solver() {
+    let mut h = no_presolve();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let note = seen.clone();
+    h.set_callback_with_highs(move |highs, kind, _, _, _| {
+        let highs = highs.map(|h| (h.get_num_col(), h.get_lp().col_upper_[0], *h.get_model_status()));
+        note.lock().unwrap().push((kind, highs));
+    });
+    h.start_callback(kCallbackLogging);
+    h.start_callback(kCallbackSimplexInterrupt);
+    h.start_callback(kCallbackMipInterrupt);
+    let mut lp = HighsLp { num_col_: 2, num_row_: 1, ..Default::default() };
+    lp.col_cost_ = vec![-1., -1.];
+    lp.col_lower_ = vec![0., 0.];
+    lp.col_upper_ = vec![3., 3.];
+    lp.row_lower_ = vec![-kHighsInf];
+    lp.row_upper_ = vec![5.];
+    lp.a_matrix_.start_ = vec![0, 1, 2];
+    lp.a_matrix_.index_ = vec![0, 0];
+    lp.a_matrix_.value_ = vec![2., 2.];
+    for integral in [false, true] {
+        if integral {
+            lp.integrality_ = vec![HighsVarType::kInteger; 2];
+        }
+        assert_eq!(h.pass_model(lp.clone()), kOk);
+        // The solver scales the bounds of its own model. The copy has those of the user
+        h.set_option_value("user_bound_scale", 3);
+        h.set_option_value("output_flag", true);
+        h.set_option_value("log_to_console", false);
+        seen.lock().unwrap().clear();
+        assert_eq!(h.run(), kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        let events = std::mem::take(&mut *seen.lock().unwrap());
+        let kinds = [kCallbackLogging, if integral { kCallbackMipInterrupt } else { kCallbackSimplexInterrupt }];
+        assert!(kinds.iter().all(|kind| events.iter().any(|event| event.0 == *kind)), "{events:?}");
+        let copy = Some((2, 3., HighsModelStatus::kNotset));
+        assert!(events.iter().all(|event| event.1 == copy), "{events:?}");
+        // This only logs an error, and has no copy
+        assert_eq!(h.set_option_value("no such option", 1), kError);
+        assert_eq!(*seen.lock().unwrap(), [(kCallbackLogging, None)]);
+    }
+}

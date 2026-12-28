@@ -17,7 +17,7 @@ use highs::lp_data::highs_ranging::{HighsRanging, HighsRangingRecord};
 use highs::lp_data::highs_status::HighsStatus;
 use highs::util::highs_int::HighsInt;
 
-use crate::{ERROR, c_str, copy_out, highs_mut, highs_ref, slice};
+use crate::{ERROR, InCallback, c_str, copy_out, highs_mut, highs_ref, slice};
 
 const OK: HighsInt = HighsStatus::kOk as HighsInt;
 
@@ -506,8 +506,9 @@ fn data_out(out: &HighsCallbackOutput) -> HighsCallbackDataOut {
     }
 }
 
-/// The C function and its user data, kept in the solver's callback closure.
+/// The C function, its user data and the handle that it was set on, kept in the solver's closure.
 struct CCallback {
+    handle: *const c_void,
     function: unsafe extern "C" fn(c_int, *const c_char, *const HighsCallbackDataOut, *mut HighsCallbackDataIn, *mut c_void),
     user_data: *mut c_void,
 }
@@ -518,7 +519,7 @@ struct CCallback {
 unsafe impl Send for CCallback {}
 
 impl CCallback {
-    fn call(&self, kind: i32, message: &str, out: &HighsCallbackOutput, input: &mut HighsCallbackInput) {
+    fn call(&self, copy: Option<&Highs>, kind: i32, message: &str, out: &HighsCallbackOutput, input: &mut HighsCallbackInput) {
         let message = CString::new(message.split('\0').next().unwrap_or_default()).unwrap_or_default();
         let c_out = data_out(out);
         let input: *mut HighsCallbackInput = input;
@@ -534,6 +535,7 @@ impl CCallback {
             }
         };
         let own_solution = c_in.user_solution;
+        let _in_callback = InCallback::enter(self.handle, copy);
         // SAFETY: The registered C callback per the caller's contract, given
         // structs and a message that outlive the call.
         unsafe { (self.function)(kind, message.as_ptr(), &c_out, &mut c_in, self.user_data) };
@@ -561,8 +563,8 @@ pub unsafe extern "C" fn Highs_setCallback(
     let Some(h) = (unsafe { highs_mut(highs) }) else { return ERROR };
     // C++ would call a null function; here a null callback clears it instead.
     let Some(function) = user_callback else { return h.set_c_callback(None) as HighsInt };
-    let callback = CCallback { function, user_data: user_callback_data };
-    h.set_callback(move |kind, message, out, input| callback.call(kind, message, out, input)) as HighsInt
+    let callback = CCallback { handle: highs, function, user_data: user_callback_data };
+    h.set_callback_with_highs(move |copy, kind, message, out, input| callback.call(copy, kind, message, out, input)) as HighsInt
 }
 
 #[unsafe(no_mangle)]

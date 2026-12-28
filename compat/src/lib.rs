@@ -4,9 +4,14 @@
 //! handles must be live and calls on each handle serialized. Strings must be
 //! terminated, and output pointers must be writable for the documented length
 //! and not alias the solver. No foreign pointers reach the solver's safe API.
+//!
+//! A callback may call getters on the handle that is calling it. They read the copy that
+//! `Highs::set_callback_with_highs` describes, since the call in progress has the solver
+//! itself borrowed. Every other call on that handle fails there with kHighsStatusError.
 
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_double, c_void};
 use std::ptr;
 
@@ -25,13 +30,46 @@ mod query;
 // Shared pointer helpers for the ported dispatcher (`reference/highs_c_api.cpp`).
 // Each one turns a caller contract into a Rust value or None; None maps to kError.
 
-/// SAFETY: `handle` is null or a live handle from Highs_create.
-unsafe fn highs_ref<'a>(handle: *const c_void) -> Option<&'a Highs> {
-    unsafe { handle.cast::<Highs>().as_ref() }
+thread_local! {
+    /// The handles whose callbacks this thread is in, innermost last, and what getters read there
+    static IN_CALLBACK: RefCell<Vec<(*const c_void, *const Highs)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// SAFETY: `handle` is null or a live handle from Highs_create, not aliased.
+/// Marks this thread as in a callback of a handle until it is dropped.
+struct InCallback;
+
+impl InCallback {
+    fn enter(handle: *const c_void, copy: Option<&Highs>) -> Self {
+        IN_CALLBACK.with_borrow_mut(|calls| calls.push((handle, copy.map_or(ptr::null(), ptr::from_ref))));
+        InCallback
+    }
+}
+
+impl Drop for InCallback {
+    fn drop(&mut self) {
+        IN_CALLBACK.with_borrow_mut(|calls| calls.pop());
+    }
+}
+
+/// What getters read if this thread is in a callback of `handle`: null if there is no copy.
+fn in_callback(handle: *const c_void) -> Option<*const Highs> {
+    IN_CALLBACK.with_borrow(|calls| calls.iter().rev().find(|call| call.0 == handle).map(|call| call.1))
+}
+
+/// SAFETY: `handle` is null or a live handle from Highs_create. The reference must not outlive
+/// the API call that asks for it.
+unsafe fn highs_ref<'a>(handle: *const c_void) -> Option<&'a Highs> {
+    // SAFETY: The solver keeps the copy until the callback returns, which is after this API call.
+    unsafe { in_callback(handle).unwrap_or(handle.cast()).as_ref() }
+}
+
+/// None in a callback of the handle, where the call in progress has the only `&mut`.
+///
+/// SAFETY: `handle` is null or a live handle from Highs_create, not aliased but by that call.
 unsafe fn highs_mut<'a>(handle: *mut c_void) -> Option<&'a mut Highs> {
+    if in_callback(handle).is_some() {
+        return None;
+    }
     unsafe { handle.cast::<Highs>().as_mut() }
 }
 
@@ -78,7 +116,7 @@ pub extern "C" fn Highs_create() -> *mut c_void {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Highs_destroy(handle: *mut c_void) {
-    if !handle.is_null() {
+    if !handle.is_null() && in_callback(handle).is_none() {
         // SAFETY: The caller transfers back the Box from Highs_create once.
         drop(unsafe { Box::from_raw(handle.cast::<Highs>()) });
     }
@@ -93,7 +131,7 @@ pub unsafe extern "C" fn Highs_readModel(handle: *mut c_void, filename: *const c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Highs_run(handle: *mut c_void) -> HighsInt {
     // SAFETY: The caller supplies a live exclusive handle.
-    unsafe { handle.cast::<Highs>().as_mut() }.map_or(ERROR, |h| h.run() as HighsInt)
+    unsafe { highs_mut(handle) }.map_or(ERROR, |h| h.run() as HighsInt)
 }
 
 // This boundary accepts UTF-8 strings, as the Rust solver API does.
@@ -108,7 +146,7 @@ unsafe fn with_name(
     // SAFETY: Forwarded contracts from the export.
     match unsafe {
         (
-            handle.cast::<Highs>().as_mut(),
+            highs_mut(handle),
             CStr::from_ptr(name).to_str(),
         )
     } {
@@ -172,7 +210,8 @@ unsafe fn read_named<T>(
         let Ok(name) = CStr::from_ptr(name).to_str() else {
             return ERROR;
         };
-        let (status, result) = f(&*handle.cast::<Highs>(), name);
+        let Some(h) = highs_ref(handle) else { return ERROR };
+        let (status, result) = f(h, name);
         if status == HighsStatus::kOk {
             value.write(result);
         }
@@ -221,13 +260,13 @@ get_info!(Highs_getDoubleInfoValue, c_double);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Highs_getNumCol(handle: *const c_void) -> HighsInt {
     // SAFETY: The caller supplies a live handle.
-    unsafe { handle.cast::<Highs>().as_ref() }.map_or(ERROR, Highs::get_num_col)
+    unsafe { highs_ref(handle) }.map_or(ERROR, Highs::get_num_col)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Highs_getModelStatus(handle: *const c_void) -> HighsInt {
     // SAFETY: The caller supplies a live handle.
-    unsafe { handle.cast::<Highs>().as_ref() }.map_or(ERROR, |h| *h.get_model_status() as HighsInt)
+    unsafe { highs_ref(handle) }.map_or(ERROR, |h| *h.get_model_status() as HighsInt)
 }
 
 #[unsafe(no_mangle)]
@@ -237,7 +276,7 @@ pub unsafe extern "C" fn Highs_getColIntegrality(
     integrality: *mut HighsInt,
 ) -> HighsInt {
     // SAFETY: The caller supplies a live handle.
-    let Some(h) = (unsafe { handle.cast::<Highs>().as_ref() }) else {
+    let Some(h) = (unsafe { highs_ref(handle) }) else {
         return ERROR;
     };
     if integrality.is_null() {
@@ -261,7 +300,7 @@ pub unsafe extern "C" fn Highs_getSolution(
     row_dual: *mut c_double,
 ) -> HighsInt {
     // SAFETY: The caller supplies a live handle.
-    let Some(h) = (unsafe { handle.cast::<Highs>().as_ref() }) else {
+    let Some(h) = (unsafe { highs_ref(handle) }) else {
         return ERROR;
     };
     if h.get_info().primal_solution_status == kSolutionStatusNone {

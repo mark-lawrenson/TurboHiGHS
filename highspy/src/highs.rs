@@ -2,8 +2,8 @@
 //! Its methods are split over `highs.rs`, `highs_more.rs` and `cb.rs`
 //! (multiple-pymethods).
 
+use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard};
-use std::thread::{self, ThreadId};
 
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::{HighsInfoType, HighsOptionType, HighsVarType};
@@ -28,12 +28,50 @@ use crate::types::{
 #[pyclass(name = "_Highs", module = "highspy._core", subclass)]
 pub struct PyHighs {
     inner: Mutex<Highs>,
-    /// The thread inside `run`, so that a callback calling back into this
-    /// object gets an error instead of a deadlock.
-    running: Mutex<Option<ThreadId>>,
+}
+
+thread_local! {
+    /// The objects whose callbacks this thread is in, innermost last, and what getters read there
+    static IN_CALLBACK: RefCell<Vec<(usize, *const Highs)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks this thread as in a callback of an object until it is dropped.
+pub(crate) struct InCallback;
+
+impl InCallback {
+    pub(crate) fn enter(object: usize, copy: Option<&Highs>) -> Self {
+        IN_CALLBACK.with_borrow_mut(|calls| calls.push((object, copy.map_or(std::ptr::null(), std::ptr::from_ref))));
+        InCallback
+    }
+}
+
+impl Drop for InCallback {
+    fn drop(&mut self) {
+        IN_CALLBACK.with_borrow_mut(|calls| calls.pop());
+    }
 }
 
 impl PyHighs {
+    /// Names this object to its callbacks.
+    pub(crate) fn id(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    /// What getters read if this thread is in a callback of this object: null if there is no copy.
+    fn in_callback(&self) -> Option<*const Highs> {
+        IN_CALLBACK.with_borrow(|calls| calls.iter().rev().find(|call| call.0 == self.id()).map(|call| call.1))
+    }
+
+    /// Read the solver. In a callback that is the copy `Highs::set_callback_with_highs` describes.
+    pub fn read<R>(&self, py: Python<'_>, f: impl FnOnce(&Highs) -> R) -> PyResult<R> {
+        let Some(copy) = self.in_callback() else { return self.with(py, |h| f(h)) };
+        // SAFETY: The solver keeps the copy until the callback on this thread's stack returns
+        let copy = unsafe { copy.as_ref() }.ok_or_else(|| {
+            PyRuntimeError::new_err("the call that logs this message is too short for its callback to read the Highs object")
+        })?;
+        Ok(f(copy))
+    }
+
     /// Read or change the solver. Waits, without the GIL, while another thread
     /// runs a solve, as the C++ object would be shared. A call from inside this
     /// object's own solve (a callback) raises instead.
@@ -48,20 +86,16 @@ impl PyHighs {
     /// Callbacks reacquire the GIL themselves.
     pub fn without_gil<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Highs) -> R + Send) -> PyResult<R> {
         let mut guard = self.lock(py)?;
-        *self.running.lock().unwrap() = Some(thread::current().id());
         let highs: &mut Highs = &mut guard;
         // A Python exception in a callback unwinds through the solver, as the C++
-        // exception does; turn it back into that exception and clear `running`.
-        let result = py.detach(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(highs))));
-        *self.running.lock().unwrap() = None;
-        result.map_err(crate::cb::callback_error)
+        // exception does; turn it back into that exception.
+        py.detach(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(highs)))).map_err(crate::cb::callback_error)
     }
 
     fn lock(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Highs>> {
-        if *self.running.lock().unwrap() == Some(thread::current().id()) {
-            return Err(PyRuntimeError::new_err(
-                "a HiGHS callback cannot call methods of the Highs object that is solving",
-            ));
+        // On whichever thread the solver called back, waiting for the solve would never end
+        if self.in_callback().is_some() {
+            return Err(PyRuntimeError::new_err("a callback cannot change the Highs object that is calling it"));
         }
         // A guard cannot leave a GIL-free closure, so wait there until the solve
         // ends and take the lock with the GIL held. Another thread may win the
@@ -80,7 +114,7 @@ impl PyHighs {
 impl PyHighs {
     #[new]
     fn new() -> Self {
-        Self { inner: Mutex::new(Highs::new()), running: Mutex::new(None) }
+        Self { inner: Mutex::new(Highs::new()) }
     }
 }
 
@@ -145,26 +179,26 @@ fn is_numpy_bool(v: &Bound<'_, PyAny>) -> bool {
 #[pymethods]
 impl PyHighs {
     fn version(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |h| h.version())
+        self.read(py, |h| h.version())
     }
     #[pyo3(name = "versionMajor")]
     fn version_major(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.version_major())
+        self.read(py, |h| h.version_major())
     }
     #[pyo3(name = "versionMinor")]
     fn version_minor(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.version_minor())
+        self.read(py, |h| h.version_minor())
     }
     #[pyo3(name = "versionPatch")]
     fn version_patch(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.version_patch())
+        self.read(py, |h| h.version_patch())
     }
     fn githash(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |h| h.githash())
+        self.read(py, |h| h.githash())
     }
     #[pyo3(name = "getThirdPartyNotice")]
     fn get_third_party_notice(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |h| h.get_third_party_notice())
+        self.read(py, |h| h.get_third_party_notice())
     }
     fn clear(&self, py: Python<'_>) -> PyResult<PyHighsStatus> {
         self.with(py, |h| st(h.clear()))
@@ -272,11 +306,11 @@ impl PyHighs {
     }
     #[pyo3(name = "getNumLinearObjectives")]
     fn get_num_linear_objectives(&self, py: Python<'_>) -> PyResult<HighsInt> {
-        self.with(py, |h| h.get_num_linear_objectives())
+        self.read(py, |h| h.get_num_linear_objectives())
     }
     #[pyo3(name = "getLinearObjective")]
     fn get_linear_objective(&self, py: Python<'_>, idx: HighsInt) -> PyResult<PyHighsLinearObjective> {
-        let lo = self.with(py, |h| {
+        let lo = self.read(py, |h| {
             (idx >= 0 && idx < h.get_num_linear_objectives()).then(|| h.get_linear_objective(idx).clone())
         })?;
         lo.map(PyHighsLinearObjective::from)
@@ -432,7 +466,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getOptions")]
     fn get_options(&self, py: Python<'_>) -> PyResult<PyHighsOptions> {
-        self.with(py, |h| PyHighsOptions::from(h.get_options().clone()))
+        self.read(py, |h| PyHighsOptions::from(h.get_options().clone()))
     }
 
     #[pyo3(name = "getOptionValue")]
@@ -443,7 +477,7 @@ impl PyHighs {
             D(f64),
             S(String),
         }
-        let (status, v) = self.with(py, |h| {
+        let (status, v) = self.read(py, |h| {
             let mut t = HighsOptionType::kBool;
             let status = h.get_option_type(option, &mut t);
             if status != HighsStatus::kOk {
@@ -478,7 +512,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getOptionType")]
     fn get_option_type(&self, py: Python<'_>, option: &str) -> PyResult<(PyHighsStatus, PyHighsOptionType)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut t = HighsOptionType::kBool;
             let status = h.get_option_type(option, &mut t);
             (st(status), PyHighsOptionType::from(t))
@@ -490,11 +524,11 @@ impl PyHighs {
     }
     #[pyo3(name = "writeOptions")]
     fn write_options(&self, py: Python<'_>, filename: &str) -> PyResult<PyHighsStatus> {
-        self.with(py, |h| st(h.write_options(filename, false)))
+        self.read(py, |h| st(h.write_options(filename, false)))
     }
     #[pyo3(name = "getInfo")]
     fn get_info(&self, py: Python<'_>) -> PyResult<PyHighsInfo> {
-        self.with(py, |h| PyHighsInfo::from(h.get_info().clone()))
+        self.read(py, |h| PyHighsInfo::from(h.get_info().clone()))
     }
     #[pyo3(name = "getInfoValue")]
     fn get_info_value(&self, py: Python<'_>, info: &str) -> PyResult<(PyHighsStatus, Py<PyAny>)> {
@@ -503,7 +537,7 @@ impl PyHighs {
             I(HighsInt),
             D(f64),
         }
-        let (status, v) = self.with(py, |h| {
+        let (status, v) = self.read(py, |h| {
             let mut t = HighsInfoType::kInt;
             let status = h.get_info_type(info, &mut t);
             if status != HighsStatus::kOk {
@@ -533,7 +567,7 @@ impl PyHighs {
     }
     #[pyo3(name = "getInfoType")]
     fn get_info_type(&self, py: Python<'_>, info: &str) -> PyResult<(PyHighsStatus, PyHighsInfoType)> {
-        self.with(py, |h| {
+        self.read(py, |h| {
             let mut t = HighsInfoType::kInt;
             let status = h.get_info_type(info, &mut t);
             (st(status), PyHighsInfoType::from(t))
@@ -541,47 +575,47 @@ impl PyHighs {
     }
     #[pyo3(name = "writeInfo")]
     fn write_info(&self, py: Python<'_>, filename: &str) -> PyResult<PyHighsStatus> {
-        self.with(py, |h| st(h.write_info(filename)))
+        self.read(py, |h| st(h.write_info(filename)))
     }
     #[pyo3(name = "getInfinity")]
     fn get_infinity(&self, py: Python<'_>) -> PyResult<f64> {
-        self.with(py, |h| h.get_infinity())
+        self.read(py, |h| h.get_infinity())
     }
     #[pyo3(name = "getRunTime")]
     fn get_run_time(&self, py: Python<'_>) -> PyResult<f64> {
-        self.with(py, |h| h.get_run_time())
+        self.read(py, |h| h.get_run_time())
     }
     #[pyo3(name = "getPresolvedLp")]
     fn get_presolved_lp(&self, py: Python<'_>) -> PyResult<PyHighsLp> {
-        self.with(py, |h| PyHighsLp::from(h.get_presolved_lp().clone()))
+        self.read(py, |h| PyHighsLp::from(h.get_presolved_lp().clone()))
     }
     #[pyo3(name = "getLp")]
     fn get_lp(&self, py: Python<'_>) -> PyResult<PyHighsLp> {
-        self.with(py, |h| PyHighsLp::from(h.get_lp().clone()))
+        self.read(py, |h| PyHighsLp::from(h.get_lp().clone()))
     }
     #[pyo3(name = "getModel")]
     fn get_model(&self, py: Python<'_>) -> PyResult<PyHighsModel> {
-        self.with(py, |h| PyHighsModel::from(h.get_model().clone()))
+        self.read(py, |h| PyHighsModel::from(h.get_model().clone()))
     }
     #[pyo3(name = "getSolution")]
     fn get_solution(&self, py: Python<'_>) -> PyResult<PyHighsSolution> {
-        self.with(py, |h| PyHighsSolution::from(h.get_solution().clone()))
+        self.read(py, |h| PyHighsSolution::from(h.get_solution().clone()))
     }
     #[pyo3(name = "getSavedMipSolutions")]
     fn get_saved_mip_solutions(&self, py: Python<'_>) -> PyResult<Vec<PyHighsObjectiveSolution>> {
-        self.with(py, |h| h.get_saved_mip_solutions().iter().cloned().map(PyHighsObjectiveSolution::from).collect())
+        self.read(py, |h| h.get_saved_mip_solutions().iter().cloned().map(PyHighsObjectiveSolution::from).collect())
     }
     #[pyo3(name = "getBasis")]
     fn get_basis(&self, py: Python<'_>) -> PyResult<PyHighsBasis> {
-        self.with(py, |h| PyHighsBasis::from(h.get_basis().clone()))
+        self.read(py, |h| PyHighsBasis::from(h.get_basis().clone()))
     }
     #[pyo3(name = "getModelStatus")]
     fn get_model_status(&self, py: Python<'_>) -> PyResult<PyHighsModelStatus> {
-        self.with(py, |h| PyHighsModelStatus::from(*h.get_model_status()))
+        self.read(py, |h| PyHighsModelStatus::from(*h.get_model_status()))
     }
     #[pyo3(name = "getModelPresolveStatus")]
     fn get_model_presolve_status(&self, py: Python<'_>) -> PyResult<PyHighsPresolveStatus> {
-        self.with(py, |h| PyHighsPresolveStatus::from(*h.get_model_presolve_status()))
+        self.read(py, |h| PyHighsPresolveStatus::from(*h.get_model_presolve_status()))
     }
     #[pyo3(name = "getRanging")]
     fn get_ranging(&self, py: Python<'_>) -> PyResult<(PyHighsStatus, PyHighsRanging)> {
@@ -593,13 +627,13 @@ impl PyHighs {
     }
     #[pyo3(name = "getObjectiveValue")]
     fn get_objective_value(&self, py: Python<'_>) -> PyResult<f64> {
-        self.with(py, |h| h.get_objective_value())
+        self.read(py, |h| h.get_objective_value())
     }
     /// The C++ binding takes the output `double&` by value, so the value is lost
     /// and only the status comes back.
     #[pyo3(name = "getDualObjectiveValue")]
     fn get_dual_objective_value(&self, py: Python<'_>, mut dual_objective_value: f64) -> PyResult<PyHighsStatus> {
-        self.with(py, |h| st(h.get_dual_objective_value(&mut dual_objective_value)))
+        self.read(py, |h| st(h.get_dual_objective_value(&mut dual_objective_value)))
     }
 }
 

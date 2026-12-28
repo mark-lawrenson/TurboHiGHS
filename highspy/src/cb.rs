@@ -21,7 +21,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyWeakrefReference};
 
-use crate::highs::PyHighs;
+use crate::highs::{InCallback, PyHighs};
 
 /// `HighsCallbackType` members in the reference's order; the first name of a
 /// value is its `name`, as in pybind11.
@@ -417,8 +417,10 @@ impl PyHighs {
                     Ok(w) => UserData::Weak(w.unbind()),
                     Err(_) => UserData::Strong(data.unbind()),
                 };
+                let id = self.id();
                 self.with(py, move |h| {
-                    h.set_callback(move |kind, message, out, input| {
+                    h.set_callback_with_highs(move |copy, kind, message, out, input| {
+                        let _in_callback = InCallback::enter(id, copy);
                         Python::attach(|py| {
                             if let Err(e) = call(py, &f, &data, kind, message, out, input) {
                                 std::panic::resume_unwind(Box::new(CallbackError(e)));

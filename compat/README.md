@@ -11,7 +11,10 @@ The adapter lives outside the root Cargo workspace because exchanging C pointers
 requires a small, explicitly unsafe boundary. The solver receives Rust values
 and references and builds independently, with its existing unsafe-code policy.
 The adapter uses 32-bit `HighsInt` and requires UTF-8 strings and paths. Callers
-must serialize calls on each handle, including reads and destruction.
+must serialize calls on each handle, including reads and destruction. A callback
+may call getters on its own handle. They read a copy made when the call in
+progress began, and any call that would change the solver returns
+`kHighsStatusError`.
 
 The `highsint64` feature builds the library with 64-bit `HighsInt`, as C++ HiGHS
 built with `HIGHSINT64`. Its consumers need an `HConfig.h` that defines
@@ -32,11 +35,12 @@ as they do against C++ HiGHS 1.16.1. Where the C++ would dereference a null poin
 or overrun a 512-byte name buffer, the adapter returns an error or truncates.
 
 `reference/` keeps the original C dispatcher, C++ class declaration, examples and
-legacy C test as contracts. The C++ `Highs` class is not a linkable SDK here.
+legacy C test as contracts. `test.sh` leaves out one assertion of
+`call_highs_from_c.c`, a node count of 1, which the C++ fork fails too. The C++ `Highs` class is not a linkable SDK here.
 `test.sh` also runs the Fortran binding and its test (`bindings/`, with gfortran)
 and the C# binding and its cancellation test (with dotnet 8) when those compilers
 are installed. The external `highs-sys` crate's tests pass against this library
 through its `discover` feature with a `highs.pc` that points here.
 
-Not yet validated: highspy, Pyomo and PuLP, which need the C++ class through
-highspy, and native package installers.
+highspy has its own module in `highspy/`. Pyomo, PuLP and native package
+installers are not yet validated.
