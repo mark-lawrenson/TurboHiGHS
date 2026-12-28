@@ -88,3 +88,30 @@ fn sparse_matrix_change_format() {
         assert_eq!(rw, a.get_rowwise());
     }
 }
+
+#[test]
+fn sparse_matrix_transpose_product_cancellation() {
+    use highs::{lp_data::h_const::MatrixFormat, util::highs_sparse_matrix::HighsSparseMatrix};
+    // (1 + 2^-30)^2 - (1 + 2^-29) = 2^-60 is lost if the products are rounded
+    let two = |power: i32| 2.0f64.powi(power);
+    let a = 1. + two(-30);
+    let mut matrix = HighsSparseMatrix::default();
+    matrix.num_col_ = 1;
+    matrix.num_row_ = 2;
+    matrix.format_ = MatrixFormat::kColwise;
+    matrix.start_ = vec![0, 2];
+    matrix.index_ = vec![0, 1];
+    matrix.value_ = vec![a, 1. + two(-29)];
+    let mut y = HVector::default();
+    y.setup(2);
+    y.array[..2].copy_from_slice(&[a, -1.]);
+    for rowwise in [false, true] {
+        if rowwise {
+            matrix.ensure_rowwise();
+        }
+        let (mut value, mut index) = (Vec::new(), Vec::new());
+        matrix.product_transpose_quad_sparse(&mut value, &mut index, &y, -2);
+        assert_eq!(index, [0]);
+        assert_eq!(value[0], two(-60));
+    }
+}

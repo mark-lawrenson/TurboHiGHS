@@ -226,3 +226,103 @@ fn multi_objective() {
 
     Highs::reset_thread_scheduler(true);
 }
+
+// Lexicographic optimization adds a row to the model for each objective but
+// the last. A panic in the second solve must not leave the row there.
+//
+// The C++ throws std::bad_alloc from a line on, or an int once. Here both are
+// panics, and run() catches the one that is thrown within a solve
+#[test]
+fn lexicographic_exception_removes_rows() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex};
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![-10., -1.];
+    lp.col_lower_ = vec![0., 0.];
+    lp.col_upper_ = vec![kHighsInf; 2];
+    lp.row_lower_ = vec![-kHighsInf; 3];
+    lp.row_upper_ = vec![18., 8., 14.];
+    lp.row_names_ = ["r0", "r1", "r2"].map(String::from).to_vec();
+    lp.a_matrix_.start_ = vec![0, 3, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 0, 1, 2];
+    lp.a_matrix_.value_ = vec![3., 1., 1., 1., 1., 2.];
+    // Maximizing x + y, then x, gives (5, 3)
+    let objective = |coefficients: [f64; 2], priority| HighsLinearObjective {
+        weight: -1.,
+        offset: 0.,
+        coefficients: coefficients.to_vec(),
+        abs_tolerance: 0.,
+        rel_tolerance: 0.,
+        priority,
+    };
+    let objectives = [objective([1., 1.], 2), objective([1., 0.], 1)];
+
+    for mip in [false, true] {
+        if mip {
+            lp.integrality_ = vec![HighsVarType::kInteger; 2];
+        }
+        // Panic from the line that announces the second solve, when the row has
+        // just been added, or from the first line of the solve itself
+        for (in_solver, from_line_on) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut h = Highs::default();
+            h.set_option_value("log_to_console", dev_run);
+            h.set_option_value("presolve", kHighsOffString);
+            h.set_option_value("blend_multi_objectives", false);
+            assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+            assert!(h.pass_linear_objectives(2, &objectives) == HighsStatus::kOk);
+            // The number of lines from that of the second solve, and whether to
+            // panic
+            let state = Arc::new(Mutex::new((0, true)));
+            let shared = state.clone();
+            h.set_callback(move |_, message, _, _| {
+                let num_line = {
+                    let mut state = shared.lock().unwrap();
+                    if !state.1 {
+                        return;
+                    }
+                    if state.0 > 0 || message.contains("Solving with objective 1") {
+                        state.0 += 1;
+                    }
+                    state.0
+                };
+                let first_line = if in_solver { 2 } else { 1 };
+                if num_line == first_line || (from_line_on && num_line > first_line) {
+                    panic!("test exception");
+                }
+            });
+            h.start_callback(kCallbackLogging);
+            let status = catch_unwind(AssertUnwindSafe(|| h.run()));
+            if !in_solver {
+                assert!(status.is_err());
+            } else {
+                assert!(status.unwrap() == HighsStatus::kError);
+                assert!(*h.get_model_status() == HighsModelStatus::kSolveError);
+            }
+            state.lock().unwrap().1 = false;
+            assert!(state.lock().unwrap().0 > 0);
+            assert!(*h.get_model_status() != HighsModelStatus::kOptimal);
+            assert_eq!(h.get_num_row(), lp.num_row_);
+            assert_eq!(h.get_lp().row_lower_, lp.row_lower_);
+            assert_eq!(h.get_lp().row_upper_, lp.row_upper_);
+            assert_eq!(h.get_lp().row_names_, lp.row_names_);
+            assert_eq!(h.get_lp().a_matrix_.start_, lp.a_matrix_.start_);
+            assert_eq!(h.get_lp().a_matrix_.index_, lp.a_matrix_.index_);
+            assert_eq!(h.get_lp().a_matrix_.value_, lp.a_matrix_.value_);
+
+            // The same object must still solve with the objectives, and with
+            // costs for which the row would cut off the optimal solution (6, 0)
+            assert!(h.run() == HighsStatus::kOk);
+            assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+            assert!(small_double_difference(h.get_solution().col_value[0], 5.));
+            assert!(small_double_difference(h.get_solution().col_value[1], 3.));
+            assert!(h.clear_linear_objectives() == HighsStatus::kOk);
+            assert!(h.change_cols_cost_by_range(0, 1, &lp.col_cost_) == HighsStatus::kOk);
+            assert!(h.change_objective_sense(ObjSense::kMinimize) == HighsStatus::kOk);
+            assert!(h.run() == HighsStatus::kOk);
+            assert!(small_double_difference(h.get_info().objective_function_value, -60.));
+            Highs::reset_thread_scheduler(true);
+        }
+    }
+}

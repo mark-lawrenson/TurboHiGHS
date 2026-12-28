@@ -169,3 +169,42 @@ fn instance_test(highs: &mut Highs, model_name: &str) {
     assert!(highs.read_model(&model_file) == highs::lp_data::highs_status::HighsStatus::kOk);
     dualize_test(highs);
 }
+
+#[test]
+fn dualize_more_rows_than_columns() {
+    // The LP is solved from the basis of its dual, which has a row for each of
+    // the 3 columns, so nothing of that size may be used for the 40 rows
+    use highs::lp_data::highs_status::HighsStatus;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 40;
+    lp.sense_ = ObjSense::kMaximize;
+    lp.col_cost_ = vec![3., 8., 6.];
+    lp.col_lower_ = vec![0.; 3];
+    lp.col_upper_ = vec![4., inf, 4.];
+    lp.row_lower_ = vec![-inf; 40];
+    lp.a_matrix_.start_ = vec![0];
+    for col in 0..3 {
+        for row in 0..40 {
+            lp.a_matrix_.index_.push(row);
+            lp.a_matrix_.value_.push((1 + (7 * row + 5 * col + row * col) % 11) as f64);
+        }
+        lp.a_matrix_.start_.push(40 * (col + 1));
+    }
+    lp.row_upper_ = (0..40).map(|row| (20 + (13 * row) % 17) as f64).collect();
+    let mut highs = Highs::default();
+    if !dev_run {
+        highs.set_option_value("output_flag", false);
+    }
+    highs.set_option_value("presolve", "off");
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    // Dualize in the first solve, before anything has the size of the rows
+    highs.set_option_value("simplex_dualize_strategy", kHighsOptionOn);
+    assert!(highs.run() == HighsStatus::kOk);
+    let dual_objective = highs.get_info().objective_function_value;
+    highs.set_option_value("simplex_dualize_strategy", kHighsOptionOff);
+    highs.set_logical_basis();
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!((highs.get_info().objective_function_value - dual_objective).abs() < double_equal_tolerance);
+    Highs::reset_thread_scheduler(true);
+}

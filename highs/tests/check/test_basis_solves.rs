@@ -6,8 +6,9 @@
 //! they were). The index traps and the no-INVERT traps are ported.
 use highs::highs_api::highs::Highs;
 use highs::lp_data::h_const::*;
+use highs::lp_data::h_struct::HighsBasis;
 use highs::lp_data::highs_lp::HighsLp;
-use highs::lp_data::highs_options::{kIpmString, kSimplexString};
+use highs::lp_data::highs_options::{kIpmString, kIpxString, kSimplexString};
 use highs::lp_data::highs_status::HighsStatus;
 use highs::simplex::simplex_const::{kSimplexStrategyMax, kSimplexStrategyMin};
 use highs::util::highs_int::HighsInt;
@@ -590,4 +591,111 @@ fn test_2913() {
 
     let _ = std::fs::remove_file(basis_file);
     Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn basis_solves_singular() {
+    // The columns of x and y are parallel, so together they are no basis,
+    // however often it is asked for
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![1., 1., 1.];
+    lp.col_lower_ = vec![0., 0., 0.];
+    lp.col_upper_ = vec![kHighsInf; 3];
+    lp.row_lower_ = vec![1., 1.];
+    lp.row_upper_ = vec![kHighsInf; 2];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 5];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 1];
+    lp.a_matrix_.value_ = vec![1., 2., 2., 4., 1.];
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    let mut basis = HighsBasis::default();
+    basis.valid = true;
+    basis.alien = false;
+    basis.col_status = vec![HighsBasisStatus::kBasic, HighsBasisStatus::kBasic, HighsBasisStatus::kLower];
+    basis.row_status = vec![HighsBasisStatus::kLower; 2];
+    assert!(highs.set_basis(&basis, "") == HighsStatus::kOk);
+    let mut basic_variables = vec![0; 2];
+    for _ in 0..3 {
+        assert!(highs.get_basic_variables(&mut basic_variables) == HighsStatus::kError);
+    }
+
+    assert!(highs.run() == HighsStatus::kOk);
+    // y = 0.5
+    assert!(highs.get_info().objective_function_value == 0.5);
+    assert!(highs.get_basic_variables(&mut basic_variables) == HighsStatus::kOk);
+}
+
+#[test]
+fn basis_solves_ipx() {
+    // min c'x subject to x + 3y + z <= 12, 2x + y + 4z <= 17 and 0 <= x <= 10
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![-1., -2., -3.];
+    lp.col_lower_ = vec![0.; 3];
+    lp.col_upper_ = vec![10.; 3];
+    lp.row_lower_ = vec![-kHighsInf; 2];
+    lp.row_upper_ = vec![12., 17.];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![1., 2., 3., 1., 1., 4.];
+    let mut highs = Highs::default();
+    highs.set_option_value("output_flag", dev_run);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("solver", kSimplexString);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    let mut basic_variables = vec![0; 2];
+    assert!(highs.get_basic_variables(&mut basic_variables) == HighsStatus::kOk);
+    let sorted = |v: &[HighsInt]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(&basic_variables), [1, 2]);
+
+    // With this cost, x and the slack of the first row are basic. The simplex
+    // solver has not seen the basis of IPX
+    highs.set_option_value("solver", kIpxString);
+    assert!(highs.change_col_cost(0, -9.) == HighsStatus::kOk);
+    assert!(highs.clear_solver() == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert_eq!(highs.get_info().objective_function_value, -76.5);
+    assert_eq!(highs.get_info().simplex_iteration_count, 0);
+    assert!(highs.get_basic_variables(&mut basic_variables) == HighsStatus::kOk);
+    assert_eq!(sorted(&basic_variables), [-1, 0]);
+    // B has the column (1, 2) for x and (1, 0) for the slack, up to its sign, so
+    // B'y with 2 for x and 0 for the slack gives (0, 1)
+    let rhs: Vec<f64> = basic_variables.iter().map(|&v| if v == 0 { 2. } else { 0. }).collect();
+    let mut solution = vec![0.; 2];
+    assert!(highs.get_basis_transpose_solve(&rhs, &mut solution, None, None) == HighsStatus::kOk);
+    assert_eq!(solution, [0., 1.]);
+}
+
+#[test]
+fn basic_variables_without_nonzeros() {
+    // An LP without nonzeros is solved without simplex. Its basis was marked as
+    // one that can be singular, no factor was formed for it, and
+    // getBasicVariables read past the end of an empty vector
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![1., -1.];
+    lp.col_lower_ = vec![0., 0.];
+    lp.col_upper_ = vec![3., 4.];
+    lp.row_lower_ = vec![0., -1.];
+    lp.row_upper_ = vec![0., 1.];
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_ = vec![0, 0, 0];
+    let mut h = Highs::default();
+    h.set_option_value("output_flag", dev_run);
+    assert!(h.pass_model(lp) == HighsStatus::kOk);
+    assert!(h.run() == HighsStatus::kOk);
+    let mut basic_variables = vec![0; 2];
+    assert!(h.get_basic_variables(&mut basic_variables) == HighsStatus::kOk);
+    basic_variables.sort();
+    assert_eq!(basic_variables, [-2, -1]);
 }
