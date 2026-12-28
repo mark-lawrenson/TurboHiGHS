@@ -1210,7 +1210,6 @@ impl HighsSparseMatrix {
         x: &HVector,
         debug_report: HighsInt,
     ) {
-        use crate::lp_data::h_const::kHighsTiny;
         if debug_report >= kDebugReportAll {
             println!("\\nHighsSparseMatrix::productTranspose:");
         }
@@ -1221,9 +1220,9 @@ impl HighsSparseMatrix {
             for i_col in 0..self.num_col_ as usize {
                 let mut value = HighsCDouble::new(0.0);
                 for i_el in s[i_col] as usize..s[i_col + 1] as usize {
-                    value += x.array[ix[i_el] as usize] * v[i_el];
+                    value += HighsCDouble::from(x.array[ix[i_el] as usize]) * v[i_el];
                 }
-                if value.abs() - kHighsTiny > 0.0 {
+                if value.abs() - f64::MIN_POSITIVE > 0.0 {
                     result_value.push(value.to_f64());
                     result_index.push(i_col as HighsInt);
                 }
@@ -1233,7 +1232,7 @@ impl HighsSparseMatrix {
             for i_row in 0..self.num_row_ as usize {
                 let multiplier = x.array[i_row];
                 for i_el in s[i_row] as usize..s[i_row + 1] as usize {
-                    sum.add(ix[i_el], multiplier * v[i_el]);
+                    sum.add(ix[i_el], HighsCDouble::from(multiplier) * v[i_el]);
                 }
             }
             if debug_report >= kDebugReportAll {
@@ -1245,7 +1244,10 @@ impl HighsSparseMatrix {
                     }
                 }
             }
-            sum.cleanup(|_, x| x.abs() <= kHighsTiny);
+            // Keep every nonzero, however small, since it can be multiplied by a
+            // large bound. HighsSparseVectorSum represents zero by the least
+            // normalized number
+            sum.cleanup(|_, x| x.abs() <= f64::MIN_POSITIVE);
             *result_index = std::mem::take(&mut sum.nonzeroinds);
             let result_num_nz = result_index.len();
             result_value.reserve(result_num_nz);
@@ -1257,6 +1259,28 @@ impl HighsSparseMatrix {
 
     // Methods for PRICE, including the creation and updating of the
     // partitioned row-wise matrix
+
+    /// Form a row of a partitioned row-wise matrix as createRowwisePartitioned()
+    /// would, from the same matrix held row-wise with the columns of each row
+    /// in order
+    pub fn repartition_row(&mut self, ordered_matrix: &HighsSparseMatrix, i_row: HighsInt, in_partition: &[i8]) {
+        let i_row = i_row as usize;
+        let from_el = ordered_matrix.start_[i_row] as usize;
+        let to_el = ordered_matrix.start_[i_row + 1] as usize;
+        debug_assert!(self.start_[i_row] as usize == from_el && self.start_[i_row + 1] as usize == to_el);
+        let index = &ordered_matrix.index_[from_el..to_el];
+        let value = &ordered_matrix.value_[from_el..to_el];
+        let num_in = index.iter().filter(|&&i_col| in_partition[i_col as usize] != 0).count();
+        let mut to = [from_el + num_in, from_el];
+        self.p_end_[i_row] = (from_el + num_in) as HighsInt;
+        for (&i_col, &v) in index.iter().zip(value) {
+            let part = (in_partition[i_col as usize] != 0) as usize;
+            self.index_[to[part]] = i_col;
+            self.value_[to[part]] = v;
+            to[part] += 1;
+        }
+    }
+
     pub fn create_rowwise_partitioned(&mut self, matrix: &HighsSparseMatrix, in_partition: Option<&[i8]>) {
         debug_assert!(matrix.format_ok() && matrix.is_colwise() && self.format_ok());
         let all_in_partition = in_partition.is_none();
@@ -1496,21 +1520,8 @@ impl HighsSparseMatrix {
                 }
             } else {
                 self.price_by_row_dense_result(&mut result.array, column, next_index, kDebugReportOff);
-                let num_col = self.num_col_ as usize;
-                let mut result_count: HighsInt = 0;
-                // Keep an index by counting it. Zero tiny entries separately so
-                // the compiler can vectorize that pass and avoid a branch per column.
-                let result_array = &mut result.array[..num_col];
-                let result_index = &mut result.index[..];
-                for i_col in 0..num_col {
-                    result_index[result_count as usize] = i_col as HighsInt;
-                    result_count += (!(result_array[i_col].abs() < kHighsTiny)) as HighsInt;
-                }
-                for value in result_array.iter_mut() {
-                    let v = *value;
-                    *value = if v.abs() < kHighsTiny { 0.0 } else { v };
-                }
-                result.count = result_count;
+                // Zero tiny values and index the others
+                result.tight_re_index();
             }
         } else if quad_precision {
             result.index = std::mem::take(&mut sum.nonzeroinds);

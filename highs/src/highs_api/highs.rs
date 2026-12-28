@@ -5942,7 +5942,7 @@ impl Highs {
         lp.origin_name_ = "Reduced LP".to_string();
         lp.set_matrix_dimensions();
         if kAllowDeveloperAssert {
-            debug_assert!(lp.assess(&self.options_) == HighsStatus::kOk);
+            debug_assert!(crate::lp_data::highs_lp_utils::assess_lp(lp, &self.options_, false) == HighsStatus::kOk);
         } else {
             lp.a_matrix_.assess_extreme_values("of presolved problem ", &self.options_);
         }
