@@ -7,6 +7,7 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsCutGeneration.h"
 
+#include <cstring>
 #include <limits>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -505,6 +506,129 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
 
 static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
 
+// A build for any x86-64 processor asks at run time for AVX2, which adds up
+// four cuts at a time instead of two. It has no fused operations, so that the
+// sums have the same bits. Not on Windows, where GCC can misplace values of 32
+// bytes on the stack
+#if defined(__GNUC__)
+#define HIGHS_CMIR_INLINE inline __attribute__((always_inline))
+#else
+#define HIGHS_CMIR_INLINE inline
+#endif
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__) && \
+    !defined(_WIN32)
+#define HIGHS_CMIR_WIDE __attribute__((target("avx2")))
+static bool cmirHasAvx2() {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2");
+}
+static const bool kCmirAvx2 = cmirHasAvx2();
+#endif
+#if defined(__AVX2__) && !defined(_WIN32)
+static constexpr int kCmirBytes = 32;
+#else
+static constexpr int kCmirBytes = 16;
+#endif
+
+// Adds the columns to the violations and squared norms of the cuts, as
+// updateViolationAndNorm() does for one cut. The scaled coefficients are
+// rounded here (kRound), or before with those of single columns that differ.
+template <int kBytes, bool kRound>
+HIGHS_CMIR_INLINE void HighsCutGeneration::addCmirColumns(
+    const std::vector<CmirColumn>& columns, bool isSmall, CmirCuts& cuts) {
+#if defined(__GNUC__)
+  typedef double Lanes __attribute__((vector_size(kBytes)));
+  constexpr HighsInt kWidth = kBytes / sizeof(double);
+#else
+  typedef double Lanes;
+  constexpr HighsInt kWidth = 1;
+#endif
+  // A number below 2^51 loses its fraction when it is added to this one
+  constexpr double kNoFraction = 6755399441055744.0;
+  const Lanes zero = {};
+  const Lanes one = zero + 1.0;
+  const size_t numColumns = columns.size();
+  for (HighsInt l = 0; l < cuts.num; l += kWidth) {
+    constexpr size_t kSize = kWidth * sizeof(double);
+    auto load = [l](Lanes& lanes, const double* values) {
+      std::memcpy(&lanes, values + l, kSize);
+    };
+    Lanes scale, f0, oneoveroneminusf0, violation, sqrnorm;
+    load(scale, cuts.scale);
+    load(f0, cuts.f0);
+    load(oneoveroneminusf0, cuts.oneoveroneminusf0);
+    load(violation, cuts.violation);
+    load(sqrnorm, cuts.sqrnorm);
+    const CmirCuts::Column* differs = cuts.columns;
+    size_t nextDiffers = kRound ? numColumns : differs->pos;
+    for (size_t p = 0; p != numColumns; ++p) {
+      Lanes down, frac, sol, maxCoef, minCoef;
+      const CmirColumn& column = columns[p];
+      if (kRound || p != nextDiffers) {
+        sol = column.sol - zero;
+        maxCoef = column.maxCoef - zero;
+        minCoef = column.minCoef - zero;
+      }
+      if (kRound) {
+        const Lanes scaled = column.coef * scale;
+        const Lanes raised = scaled + kHighsTiny;
+        if (isSmall) {
+          down = (raised + kNoFraction) - kNoFraction;
+          down -= down > raised ? one : zero;
+        } else {
+          double values[kWidth];
+          std::memcpy(values, &raised, kSize);
+          for (double& value : values) value = fast_floor(value);
+          std::memcpy(&down, values, kSize);
+        }
+        frac = scaled - down;
+      } else if (p != nextDiffers) {
+        down = column.down - zero;
+        frac = column.frac - zero;
+      } else {
+        load(down, differs->down);
+        load(frac, differs->frac);
+        load(sol, differs->sol);
+        load(maxCoef, differs->maxCoef);
+        load(minCoef, differs->minCoef);
+        ++differs;
+        nextDiffers =
+            differs == cuts.columns + cuts.num ? numColumns : differs->pos;
+      }
+      const Lanes up = (frac - f0) * oneoveroneminusf0;
+      const Lanes coef = down + (zero < up ? up : zero);
+      violation += coef * sol;
+      sqrnorm += ((coef > maxCoef) | (coef < minCoef)) ? zero : coef * coef;
+    }
+    std::memcpy(cuts.violation + l, &violation, kSize);
+    std::memcpy(cuts.sqrnorm + l, &sqrnorm, kSize);
+  }
+}
+
+#ifdef HIGHS_CMIR_WIDE
+template <bool kRound>
+HIGHS_CMIR_WIDE void HighsCutGeneration::addCmirColumnsWide(
+    const std::vector<CmirColumn>& columns, bool isSmall, CmirCuts& cuts) {
+  addCmirColumns<32, kRound>(columns, isSmall, cuts);
+}
+#endif
+
+template <bool kRound>
+void HighsCutGeneration::addCmirColumns(bool isSmall) {
+#ifdef HIGHS_CMIR_WIDE
+  if (kCmirAvx2)
+    return addCmirColumnsWide<kRound>(cmirColumns, isSmall, cmirCuts);
+#endif
+  addCmirColumns<kCmirBytes, kRound>(cmirColumns, isSmall, cmirCuts);
+}
+
+void HighsCutGeneration::CmirColumn::setSolution(double solval, double upper,
+                                                 double feastol) {
+  sol = solval;
+  maxCoef = solval <= feastol ? 0.0 : kHighsInf;
+  minCoef = solval >= upper - feastol ? 0.0 : -kHighsInf;
+}
+
 bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
                                                     bool onlyInitialCMIRScale) {
   using std::abs;
@@ -586,80 +710,94 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   // norm of a positive coefficient at zero. Nothing below flips such a column,
   // so it is left out of the sums. The bound on the scaled coefficient keeps
   // fast_floor exact; no scale below exceeds 1 / deltas[0].
+  bool isSmall = true;
   {
     const double maxscale = 1.0 / deltas[0];
-    integerinds.erase(
-        std::remove_if(integerinds.begin(), integerinds.end(),
-                       [&](HighsInt j) {
-                         return solval[j] == 0.0 && vals[j] >= 0.0 &&
-                                vals[j] * maxscale < 1e15;
-                       }),
-        integerinds.end());
+    integerinds.erase(std::remove_if(integerinds.begin(), integerinds.end(),
+                                     [&](HighsInt j) {
+                                       if (!(abs(vals[j]) * maxscale < 1e15)) {
+                                         isSmall = false;
+                                         return false;
+                                       }
+                                       return solval[j] == 0.0 &&
+                                              vals[j] >= 0.0;
+                                     }),
+                      integerinds.end());
   }
+
+  const size_t numIntegers = integerinds.size();
+  std::vector<CmirColumn>& columns = cmirColumns;
+  columns.resize(numIntegers);
+  for (size_t p = 0; p != numIntegers; ++p) {
+    const HighsInt j = integerinds[p];
+    columns[p].coef = vals[j];
+    columns[p].setSolution(solval[j], upper[j], feastol);
+  }
+
+  CmirCuts& cuts = cmirCuts;
+  // Starts the cut that the scale 1 / delta gives with a right hand side.
+  // Returns false if it gives none
+  auto addCut = [&](double delta, double cutrhs) {
+    double scale = 1.0 / delta;
+    double scalrhs = cutrhs * scale;
+    double downrhs = fast_floor(scalrhs);
+
+    double f0 = scalrhs - downrhs;
+    if (f0 < f0min || f0 > f0max) return false;
+    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
+    if (oneoveroneminusf0 > maxCMirScale) return false;
+
+    double contscale = scale * oneoveroneminusf0;
+    cuts.delta[cuts.num] = delta;
+    cuts.scale[cuts.num] = scale;
+    cuts.f0[cuts.num] = f0;
+    cuts.oneoveroneminusf0[cuts.num] = oneoveroneminusf0;
+    cuts.violation[cuts.num] = contscale * continuouscontribution - downrhs;
+    cuts.sqrnorm[cuts.num] = contscale * contscale * continuoussqrnorm;
+    ++cuts.num;
+    return true;
+  };
 
   double bestdelta = -1;
   double bestefficacy = minEfficacy;
 
-  for (double delta : deltas) {
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
-
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
-    }
+  for (size_t i = 0; i != deltas.size();) {
+    cuts.num = 0;
+    for (; i != deltas.size() && cuts.num != CmirCuts::kNum; ++i)
+      addCut(deltas[i], double(rhs));
+    addCmirColumns<true>(isSmall);
 
     // TODO: Add some minimum violation check, e.g., 0.001 * feastol?
-    double efficacy = viol / sqrt(sqrnorm);
-    if (efficacy > bestefficacy) {
-      bestdelta = delta;
-      bestefficacy = efficacy;
+    for (HighsInt l = 0; l != cuts.num; ++l) {
+      double efficacy = cuts.violation[l] / sqrt(cuts.sqrnorm[l]);
+      if (efficacy > bestefficacy) {
+        bestdelta = cuts.delta[l];
+        bestefficacy = efficacy;
+      }
     }
   }
 
   if (bestdelta == -1) return false;
 
   /* try if multiplying best delta by 2 4 or 8 gives a better efficacy */
-  for (HighsInt k = 1; !onlyInitialCMIRScale && k <= 3; ++k) {
-    double delta = bestdelta * (1 << k);
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) continue;
-
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) continue;
-
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    for (HighsInt j : integerinds) {
-      double scalaj = vals[j] * scale;
-      double downaj = fast_floor(scalaj + kHighsTiny);
-      double fj = scalaj - downaj;
-      double aj = downaj + std::max(0.0, (fj - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(j, aj, viol, sqrnorm);
+  for (HighsInt k = 1; !onlyInitialCMIRScale && k <= 3;) {
+    // a better one is multiplied by the factors that are left
+    HighsInt factor[CmirCuts::kNum];
+    cuts.num = 0;
+    for (; k <= 3; ++k) {
+      factor[cuts.num] = k;
+      addCut(bestdelta * (1 << k), double(rhs));
     }
+    addCmirColumns<true>(isSmall);
 
-    double efficacy = viol / sqrt(sqrnorm);
-    if (efficacy > bestefficacy) {
-      bestdelta = delta;
-      bestefficacy = efficacy;
+    for (HighsInt l = 0; l != cuts.num; ++l) {
+      double efficacy = cuts.violation[l] / sqrt(cuts.sqrnorm[l]);
+      if (efficacy > bestefficacy) {
+        bestdelta = cuts.delta[l];
+        bestefficacy = efficacy;
+        k = factor[l] + 1;
+        break;
+      }
     }
   }
 
@@ -670,60 +808,77 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   // and their fractional parts are computed once and updated only for the
   // flipped column.
   const double bestscale = 1.0 / bestdelta;
-  const size_t numIntegers = integerinds.size();
-  intDownCoef.resize(numIntegers);
-  intFracCoef.resize(numIntegers);
-  auto scaleIntegerCoef = [&](size_t p) {
-    double scalaj = vals[integerinds[p]] * bestscale;
-    double downaj = fast_floor(scalaj + kHighsTiny);
-    intDownCoef[p] = downaj;
-    intFracCoef[p] = scalaj - downaj;
+  auto scaleCoef = [&](HighsInt j, double& down, double& frac) {
+    double scalaj = vals[j] * bestscale;
+    down = fast_floor(scalaj + kHighsTiny);
+    frac = scalaj - down;
   };
-  for (size_t p = 0; p != numIntegers; ++p) scaleIntegerCoef(p);
+  for (size_t p = 0; p != numIntegers; ++p)
+    scaleCoef(integerinds[p], columns[p].down, columns[p].frac);
 
-  for (size_t pk = 0; pk != numIntegers; ++pk) {
-    HighsInt k = integerinds[pk];
-    if (upper[k] == kHighsInf) continue;
-    if (solval[k] <= feastol) continue;
+  // Several flips are tried at a time, each on the row as the ones before it
+  // leave it if they are taken back. That can change the last bits of the right
+  // hand side and of the solution value. Once a flip is kept, the row is put
+  // back to where it was then, and the flips after it are tried again.
+  for (size_t next = 0; next != numIntegers;) {
+    HighsCDouble flippedRhs[CmirCuts::kNum];
+    double before[CmirCuts::kNum];
+    cuts.num = 0;
+    for (; next != numIntegers && cuts.num != CmirCuts::kNum; ++next) {
+      const HighsInt k = integerinds[next];
+      if (upper[k] == kHighsInf) continue;
+      if (solval[k] <= feastol) continue;
 
-    flipComplementation(k);
-    scaleIntegerCoef(pk);
+      const HighsInt l = cuts.num;
+      flippedRhs[l] = rhs;
+      flippedRhs[l] -= upper[k] * vals[k];
+      const bool isCut = addCut(bestdelta, double(flippedRhs[l]));
+      // the cuts before it need the solution value that it changes
+      if (!isCut && l != 0) break;
 
-    double delta = bestdelta;
-    double scale = 1.0 / delta;
-    double scalrhs = double(rhs) * scale;
-    double downrhs = fast_floor(scalrhs);
-
-    double f0 = scalrhs - downrhs;
-    if (f0 < f0min || f0 > f0max) {
+      before[l] = solval[k];
       flipComplementation(k);
-      scaleIntegerCoef(pk);
-      continue;
-    }
-
-    double oneoveroneminusf0 = 1.0 / (1.0 - f0);
-    if (oneoveroneminusf0 > maxCMirScale) {
+      const double flipped = solval[k];
+      double down, frac;
+      scaleCoef(k, down, frac);
       flipComplementation(k);
-      scaleIntegerCoef(pk);
-      continue;
+      columns[next].setSolution(solval[k], upper[k], feastol);
+      if (!isCut) continue;
+
+      CmirCuts::Column& column = cuts.columns[l];
+      column.pos = next;
+      for (HighsInt i = 0; i != CmirCuts::kNum; ++i) {
+        const double value = i < l ? before[l] : i == l ? flipped : solval[k];
+        column.down[i] = i == l ? down : columns[next].down;
+        column.frac[i] = i == l ? frac : columns[next].frac;
+        column.sol[i] = value;
+        column.maxCoef[i] = value <= feastol ? 0.0 : kHighsInf;
+        column.minCoef[i] = value >= upper[k] - feastol ? 0.0 : -kHighsInf;
+      }
     }
+    if (cuts.num == 0) break;
+    addCmirColumns<false>(isSmall);
 
-    double contscale = scale * oneoveroneminusf0;
-    double sqrnorm = contscale * contscale * continuoussqrnorm;
-    double viol = contscale * continuouscontribution - downrhs;
-
-    for (size_t p = 0; p != numIntegers; ++p) {
-      double aj = intDownCoef[p] +
-                  std::max(0.0, (intFracCoef[p] - f0) * oneoveroneminusf0);
-      updateViolationAndNorm(integerinds[p], aj, viol, sqrnorm);
-    }
-
-    double efficacy = viol / sqrt(sqrnorm);
-    if (efficacy > bestefficacy) {
+    for (HighsInt l = 0; l != cuts.num; ++l) {
+      double efficacy = cuts.violation[l] / sqrt(cuts.sqrnorm[l]);
+      if (!(efficacy > bestefficacy)) continue;
       bestefficacy = efficacy;
-    } else {
+      for (HighsInt i = l + 1; i != cuts.num; ++i) {
+        const size_t p = cuts.columns[i].pos;
+        const HighsInt k = integerinds[p];
+        solval[k] = before[i];
+        columns[p].setSolution(solval[k], upper[k], feastol);
+      }
+      const CmirCuts::Column& column = cuts.columns[l];
+      const HighsInt k = integerinds[column.pos];
+      solval[k] = before[l];
       flipComplementation(k);
-      scaleIntegerCoef(pk);
+      rhs = flippedRhs[l];
+      columns[column.pos].down = column.down[l];
+      columns[column.pos].frac = column.frac[l];
+      columns[column.pos].setSolution(solval[k], upper[k], feastol);
+      next = column.pos + 1;
+      break;
     }
   }
 

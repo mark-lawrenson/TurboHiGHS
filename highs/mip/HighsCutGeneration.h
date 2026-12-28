@@ -56,8 +56,55 @@ class HighsCutGeneration {
 
   std::vector<HighsInt> integerinds;
   std::vector<double> deltas;
-  std::vector<double> intDownCoef;
-  std::vector<double> intFracCoef;
+
+  // An integer column, as cMIR cuts need it
+  struct CmirColumn {
+    double coef;
+    double down;  // the scaled coefficient, rounded down
+    double frac;  // what rounding down takes off
+    double sol;
+    // The column leaves the norm alone if its rounded coefficient is above
+    // maxCoef or below minCoef. These are zero if it lies at its lower or upper
+    // bound, and infinite if not
+    double maxCoef;
+    double minCoef;
+
+    void setSolution(double solval, double upper, double feastol);
+  };
+  // Several cMIR cuts of a row, whose violations and squared norms are added up
+  // side by side. The terms of each cut come in the order of the columns, so
+  // that its sums have the same bits as if it was the only one
+  struct CmirCuts {
+    static constexpr HighsInt kNum = 4;
+    HighsInt num;
+    double delta[kNum];
+    double scale[kNum];
+    double f0[kNum];
+    double oneoveroneminusf0[kNum];
+    double violation[kNum];
+    double sqrnorm[kNum];
+    // The columns that differ between the cuts, in their order. There are num
+    struct Column {
+      size_t pos;
+      double down[kNum];
+      double frac[kNum];
+      double sol[kNum];
+      double maxCoef[kNum];
+      double minCoef[kNum];
+    };
+    Column columns[kNum];
+  };
+  std::vector<CmirColumn> cmirColumns;  // by position in integerinds
+  CmirCuts cmirCuts{};
+
+  template <int kBytes, bool kRound>
+  static void addCmirColumns(const std::vector<CmirColumn>& columns,
+                             bool isSmall, CmirCuts& cuts);
+  template <bool kRound>
+  static void addCmirColumnsWide(const std::vector<CmirColumn>& columns,
+                                 bool isSmall, CmirCuts& cuts);
+  template <bool kRound>
+  void addCmirColumns(bool isSmall);
 
   std::vector<double> tmpVals;
   std::vector<HighsInt> tmpInds;
