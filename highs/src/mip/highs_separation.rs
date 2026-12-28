@@ -299,48 +299,52 @@ impl<'a> SeparationRound<'a> {
             })
     }
 
-    fn resolve(&mut self, solver: RoundSolver<'_>, local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
+    fn resolve(&mut self, solver: RoundSolver<'_>, mut local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
         if let RoundSolver::Parallel(..) = solver {
             let (lp, mut active) = self.search(solver, worker);
-            let status = lp.resolve_worker_lp(&active, local).finish_worker(&mut active);
+            let status = lp.resolve_worker_lp(&mut active, local);
             // C++ reads the worker's limit live
             self.upper_limit = worker.upper_limit;
             return status;
         }
         let rows = self.lp.num_rows();
-        let domain = match local {
-            Some(changes) => LpDomain::Local { changes: Some(changes), global: self.global },
-            None => LpDomain::Root(self.global),
-        };
-        round_view!(ms, self, solver);
-        let mut result = self.lp.resolve_lp(ms, self.cutpool, domain, ms.mipdata().progress.upper_limit);
-        let serial = self.serial.as_mut().unwrap();
-        let (SeparationInput::Serial(table), SeparationInput::Serial(implications)) =
-            (&mut self.cliques, &mut self.implications) else { unreachable!() };
-        let updates = self.updates.as_mut().unwrap();
-        let mut resources = CutCliques {
-            entries_after_presolve: serial.entries_after_presolve,
-            updates: CliqueUpdates {
-                parallel: false, upper_limit: serial.progress.upper_limit, debug_solution: updates.debug_solution,
-                nodequeue: updates.nodequeue, pruned_treeweight: updates.pruned_treeweight,
-            },
-            progress: serial.progress, others: serial.others, redcost: self.redcost.as_deref_mut().unwrap(),
-            integral_cols: self.integral_cols, rows, table, implications,
-        };
-        let candidate = result.candidate.take();
-        let status = result.finish(self.global, Some(&mut resources));
-        if let Some((sol, obj, source)) = candidate {
-            resources.publish(solver.serial(), self.global, Some(worker), self.cutpool.get_num_cuts(),
-                self.conflicts.get_num_conflicts(), &sol, obj, source, true, false);
+        loop {
+            let domain = match local.as_deref_mut() {
+                Some(changes) => LpDomain::Local { changes: Some(changes), global: self.global },
+                None => LpDomain::Root(self.global),
+            };
+            round_view!(ms, self, solver);
+            let mut result = self.lp.resolve_lp(ms, self.cutpool, domain, ms.mipdata().progress.upper_limit);
+            let serial = self.serial.as_mut().unwrap();
+            let (SeparationInput::Serial(table), SeparationInput::Serial(implications)) =
+                (&mut self.cliques, &mut self.implications) else { unreachable!() };
+            let updates = self.updates.as_mut().unwrap();
+            let mut resources = CutCliques {
+                entries_after_presolve: serial.entries_after_presolve,
+                updates: CliqueUpdates {
+                    parallel: false, upper_limit: serial.progress.upper_limit, debug_solution: updates.debug_solution,
+                    nodequeue: updates.nodequeue, pruned_treeweight: updates.pruned_treeweight,
+                },
+                progress: serial.progress, others: serial.others, redcost: self.redcost.as_deref_mut().unwrap(),
+                integral_cols: self.integral_cols, rows, table, implications,
+            };
+            let candidate = result.candidate.take();
+            let status = result.finish(self.global, Some(&mut resources));
+            if let Some((sol, obj, source)) = candidate {
+                resources.publish(solver.serial(), self.global, Some(worker), self.cutpool.get_num_cuts(),
+                    self.conflicts.get_num_conflicts(), &sol, obj, source, true, false);
+            }
+            updates.upper_limit = resources.updates.upper_limit;
+            // C++ reads mipdata.upper_limit and the worker's limit live, so an
+            // incumbent found by this resolve applies to the rest of the round.
+            self.global_limit = serial.progress.upper_limit;
+            self.upper_limit = worker.upper_limit;
+            round_view!(ms, self, solver);
+            self.lp.finish_objective_bound(ms, self.cutpool, self.global);
+            if !self.lp.is_unsettled() {
+                return status;
+            }
         }
-        updates.upper_limit = resources.updates.upper_limit;
-        // C++ reads mipdata.upper_limit and the worker's limit live, so an
-        // incumbent found by this resolve applies to the rest of the round.
-        self.global_limit = serial.progress.upper_limit;
-        self.upper_limit = worker.upper_limit;
-        round_view!(ms, self, solver);
-        self.lp.finish_objective_bound(ms, self.cutpool, self.global);
-        status
     }
 
     /// The C++ lambda `propagateAndResolve`.

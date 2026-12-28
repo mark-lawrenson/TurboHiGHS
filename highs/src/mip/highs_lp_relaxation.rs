@@ -191,6 +191,15 @@ pub(super) enum PendingSolve {
     kCopy,
 }
 
+/// Where `run` has stopped at an infeasible LP, with the options that it had set
+pub(super) struct Unsettled {
+    pub resolve_on_error: bool,
+    pub itercount: HighsInt,
+    pub presolve: String,
+    pub objective_bound: f64,
+    pub retrying_after_error: bool,
+}
+
 /// What the C++ reads through `mipsolver` and `worker_`: the pool of the worker,
 /// and the global domain that its proofs are for
 #[derive(Clone, Copy)]
@@ -355,9 +364,10 @@ pub struct HighsLpRelaxation {
     pub dualproofrhs: f64,
     pub hasdualproof: bool,
     pub(super) hasdualray: bool,
-    /// Proofs of this solve that did not show its LP to be infeasible. They are still
-    /// valid rows, and the C++ has taken cliques from them
-    pub(super) refuted_proofs: Vec<(Vec<HighsInt>, Vec<f64>, f64)>,
+    /// Whether the caller has published the proof of the last infeasible LP already
+    pub(super) proof_published: bool,
+    /// An infeasible LP whose solve waits for the caller to publish its proof
+    pub(super) unsettled: Option<Unsettled>,
     pub(super) proofs: ProofCache,
     pub objective: f64,
     pub objective_bound: f64,
@@ -434,7 +444,8 @@ impl HighsLpRelaxation {
             dualproofrhs: 0.0,
             hasdualproof: false,
             hasdualray: false,
-            refuted_proofs: Vec::new(),
+            proof_published: false,
+            unsettled: None,
             proofs: ProofCache::default(),
             objective: -kHighsInf,
             objective_bound: -kHighsInf,
@@ -1263,7 +1274,7 @@ fn only_a_fresh_serial_proof_publishes_a_clique() {
     lp.hasdualproof = lp.compute_dual_proof(view, active.cutpool, active.global, 1.0, &mut inds, &mut vals, &mut rhs);
     (lp.dualproofinds, lp.dualproofvals, lp.dualproofrhs) = (inds, vals, rhs);
     assert!(lp.hasdualproof);
-    assert!(lp.result(view, Status::kOptimal).proofs().next().is_none());
+    assert!(lp.result(view, Status::kOptimal).proof().is_none());
     lp.result(view, Status::kInfeasible).finish(active.global, None);
     assert_eq!(active.mipdata().cliquetable.get_num_entries(), 0);
     lp.result(view, Status::kInfeasible).finish_worker(&mut active);
