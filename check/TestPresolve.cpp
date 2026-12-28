@@ -4374,4 +4374,14 @@ TEST_CASE("mip-implied-integer-that-misses", "[highs_test_presolve]") {
                     " LO BND z0 0\n UP BND z0 1\n LO BND u00 0\n UP BND u00 2\n"
                     " LO BND y0 -3\n UP BND y0 2\n LO BND u01 0\n"
                     " UP BND u01 2\nENDATA\n") < -1.19);
+  // y doesn't miss an integer here. The term of v leaves r2, and the small side
+  // that is left has the rounding error of the large one. That is no miss, and
+  // room for it lost the optimum of -332.5 to a point at -490
+  REQUIRE(dualBound("NAME a\nROWS\n N obj\n E r2\n E r3\nCOLUMNS\n"
+                    " M 'MARKER' 'INTORG'\n u0 r2 -0.1\n u1 r2 -0.1\n"
+                    " u1 obj 1\n v r2 83.78\n M 'MARKER' 'INTEND'\n y r2 0.1\n"
+                    " y r3 10000\n zy obj -5\n zy r3 0.0001\nRHS\n"
+                    " RHS r2 47922.36\n RHS r3 110000.00665\nBOUNDS\n"
+                    " FX BND v 572\n UP BND u0 11\n UP BND u1 4\n UP BND y 13\n"
+                    " UP BND zy 98\nENDATA\n") > -332.501);
 }
