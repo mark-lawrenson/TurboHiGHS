@@ -125,15 +125,16 @@ fn scaled_mip_certifies_bounds_and_stops_in_original_units() {
 }
 
 #[test]
-fn rejected_root_relaxation_is_not_a_proof() {
+fn root_relaxation_takes_the_infinite_bound_of_the_model() {
     for sense in [ObjSense::kMinimize, ObjSense::kMaximize] {
         let mut h = Highs::new();
         h.set_option_value("output_flag", false);
         h.set_option_value("presolve", "off");
         h.set_option_value("mip_improving_solution_save", true);
         assert_eq!(h.set_option_value("infinite_bound", 1e200), HighsStatus::kOk);
-        // The parent accepts these fixed columns, but the child LP rejects
-        // their bounds. The five-cycle still has feasible points of sizes 0..2.
+        // These fixed columns are above the default infinite bound. The LP solver
+        // refused them until it got that option too. The five-cycle has independent
+        // sets of up to two nodes, and the fixed columns cancel out.
         let big = 2.0_f64.powi(67);
         for cost in [1., -1.] {
             assert_eq!(h.add_col(cost, big, big, 0, &[], &[]), HighsStatus::kOk);
@@ -146,12 +147,11 @@ fn rejected_root_relaxation_is_not_a_proof() {
         for i in 0..5 {
             h.add_row(-INF, 1., 2, &[2 + i, 2 + (i + 1) % 5], &[1., 1.]);
         }
-        assert_eq!(h.run(), HighsStatus::kError);
-        assert_eq!(*h.get_model_status(), HighsModelStatus::kSolveError);
-        assert!(!h.get_info().valid);
-        assert_eq!(h.get_info_value("mip_dual_bound", &mut 0.0), HighsStatus::kWarning);
-        assert!(!h.get_solution().value_valid);
-        assert!(h.get_saved_mip_solutions().is_empty());
+        assert_eq!(h.run(), HighsStatus::kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        let optimum = -2. * sense as i32 as f64;
+        assert_eq!(h.get_objective_value(), optimum);
+        assert_eq!(h.get_info().mip_dual_bound, optimum);
     }
 }
 
@@ -2699,7 +2699,7 @@ fn redcost_fixing_large_bounds() {
             data.integral_cols.push(0);
             let mut root = data.lps.pop().unwrap();
             let mut fixing = std::mem::take(&mut data.redcostfixing);
-            root.objective = 0.0;
+            root.objective_bound = 0.0;
             root.lpsolver.solution_.col_dual = vec![redcost];
             let data = solver.mipdata();
             fixing.add_root_redcost(solver, data.get_cut_pool(), &mut root, &data.domains[0], &data.integral_cols, data.progress.lower_bound, data.progress.feastol);
