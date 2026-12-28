@@ -13,6 +13,7 @@ use crate::simplex::simplex_const::*;
 use crate::simplex::simplex_timer::*;
 use crate::util::h_set::HSet;
 use crate::util::h_vector::HVector;
+use crate::util::highs_hash::{HighsHashHelpers, HighsHashTable};
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_random::HighsRandom;
 use crate::util::highs_sort::{add_to_decreasing_heap, sort_decreasing_heap};
@@ -58,7 +59,12 @@ pub struct HEkkPrimal {
     pub alpha_row: f64,
     pub numerical_trouble: f64,
 
+    /// Flips since the last rebuild or, if it came later, the last basis change
     pub num_flip_since_rebuild: HighsInt,
+    /// Iteration count at the last rebuild, and the phases and settings of the
+    /// nonbasic variables at the rebuilds that only flips have separated
+    rebuild_iteration_count: HighsInt,
+    flipped_states: HighsHashTable<u64>,
     pub ph1_sorter_r: Vec<(f64, HighsInt)>,
     pub ph1_sorter_t: Vec<(f64, HighsInt)>,
     pub edge_weight_: Vec<f64>,
@@ -118,6 +124,8 @@ impl HEkkPrimal {
             alpha_row: 0.0,
             numerical_trouble: 0.0,
             num_flip_since_rebuild: 0,
+            rebuild_iteration_count: -1,
+            flipped_states: HighsHashTable::default(),
             ph1_sorter_r: Vec::new(),
             ph1_sorter_t: Vec::new(),
             edge_weight_: Vec::new(),
@@ -261,6 +269,14 @@ impl HEkkPrimal {
         // basis visited under other costs, in the other phase or by the dual
         // simplex before this solve, is no evidence of it
         let mut phase_of_visited_bases = kSolvePhaseUnknown;
+        // The solve can go round through both phases without end. It then starts
+        // a phase again from a basis that it has started this phase from before.
+        // If the factor has been updated, its errors can be the cause, so it is
+        // computed afresh. If the solve still goes round after that, the record
+        // goes on when the phase changes
+        let mut phase_start_bases: HighsHashTable<u64> = HighsHashTable::default();
+        let mut refactored = false;
+        let mut restarted_phase = false;
         while self.solve_phase != 0 {
             let it0 = ekk.iteration_count_;
             // When starting a new phase the (updated) primal objective
@@ -282,9 +298,20 @@ impl HEkkPrimal {
             }
             debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
             if self.solve_phase != phase_of_visited_bases {
-                ekk.visited_basis_.clear();
+                if !phase_start_bases.insert(ekk.basis_.hash ^ self.solve_phase as u64, ()) {
+                    if refactored || ekk.info_.update_count == 0 {
+                        restarted_phase = true;
+                    } else {
+                        refactored = true;
+                        self.rebuild_reason = kRebuildReasonForceRefactor;
+                        phase_start_bases.clear();
+                    }
+                }
+                if !restarted_phase {
+                    ekk.visited_basis_.clear();
+                    ekk.previous_iteration_cycling_detected = -kHighsIInf;
+                }
                 ekk.visited_basis_.insert(ekk.basis_.hash, ());
-                ekk.previous_iteration_cycling_detected = -kHighsIInf;
                 phase_of_visited_bases = self.solve_phase;
             }
             if self.solve_phase == kSolvePhase1 {
@@ -482,6 +509,7 @@ impl HEkkPrimal {
     }
 
     fn initialise_solve(&mut self, ekk: &mut HEkk) {
+        ekk.draw_simplex_lp_random_values();
         // Copy values of simplex solver options to primal simplex options
         self.primal_feasibility_tolerance = ekk.options().primal_feasibility_tolerance;
         self.dual_feasibility_tolerance = ekk.options().dual_feasibility_tolerance;
@@ -496,6 +524,9 @@ impl HEkkPrimal {
         ekk.exit_algorithm_ = SimplexAlgorithm::kPrimal;
 
         self.rebuild_reason = kRebuildReasonNo;
+        self.num_flip_since_rebuild = 0;
+        self.rebuild_iteration_count = -1;
+        self.flipped_states.clear();
         if !ekk.status_.has_dual_steepest_edge_weights {
             // No dual weights to maintain, so ensure that the vectors are
             // assigned since they are used around factorization and when
@@ -547,12 +578,16 @@ impl HEkkPrimal {
             // Rebuild
             //
             // solve_phase = kSolvePhaseError is set if the basis matrix is
-            // singular
+            // singular. solve_phase = kSolvePhaseTabooBasis is set if flips
+            // alone lead back to an earlier state
             self.rebuild(ekk);
             if self.solve_phase == kSolvePhaseError {
                 return;
             }
             if self.solve_phase == kSolvePhaseUnknown {
+                return;
+            }
+            if self.solve_phase == kSolvePhaseTabooBasis {
                 return;
             }
             if ekk.bailout(callback) {
@@ -610,9 +645,15 @@ impl HEkkPrimal {
                     // Remove any bound shifts or perturbations and return to
                     // phase 1
                     self.cleanup(ekk);
-                } else {
+                } else if self.phase1_proof_of_infeasibility(ekk) {
                     ekk.model_status_ = HighsModelStatus::kInfeasible;
                     self.solve_phase = kSolvePhaseExit;
+                } else {
+                    // The phase 1 duals don't prove infeasibility and there is no
+                    // basis change to make, so no definitive statement about the
+                    // LP can be made
+                    ekk.refused_infeasibility_ = true;
+                    self.solve_phase = kSolvePhaseTabooBasis;
                 }
             }
         }
@@ -653,6 +694,9 @@ impl HEkkPrimal {
                 return;
             }
             if self.solve_phase == kSolvePhaseUnknown {
+                return;
+            }
+            if self.solve_phase == kSolvePhaseTabooBasis {
                 return;
             }
             if ekk.bailout(callback) {
@@ -756,6 +800,8 @@ impl HEkkPrimal {
             return;
         }
         highs_log_dev(&ekk.options().log_options, HighsLogType::kDetailed, "primal-cleanup-shift\n");
+        // The states that flips have led to had other bounds
+        self.flipped_states.clear();
         // Remove perturbation and don't permit further perturbation
         ekk.initialise_bound(SimplexAlgorithm::kPrimal, self.solve_phase, false);
         ekk.initialise_nonbasic_value_and_move();
@@ -788,7 +834,29 @@ impl HEkkPrimal {
             previous_primal_objective_value = ekk.info_.updated_primal_objective_value;
         }
         // Rebuild ekk_instance_.factor_ - only if we got updates
-        let refactor_basis_matrix = ekk.rebuild_refactor(self.rebuild_reason);
+        let mut refactor_basis_matrix = ekk.rebuild_refactor(self.rebuild_reason);
+
+        // In exact arithmetic no sequence of flips leads back to an earlier
+        // state. So if one does, in one phase or by way of the other, rounding
+        // errors in the basic values exceed what the flips change. A flip is
+        // neither a basis change nor an iteration, so nothing else ends this. The
+        // errors can come from the updates of the factor. If there are none, no
+        // definitive statement about the LP can be made
+        let mut flips_cycle = false;
+        if ekk.iteration_count_ != self.rebuild_iteration_count {
+            self.flipped_states.clear();
+        } else if self.num_flip_since_rebuild > 0 {
+            let moves: Vec<u8> = ekk.basis_.nonbasicMove_.iter().map(|&move_| move_ as u8).collect();
+            let mut state = HighsHashHelpers::vector_hash_bytes(&moves);
+            HighsHashHelpers::sparse_combine(&mut state, self.num_tot, self.solve_phase as u64);
+            if !self.flipped_states.insert(state, ()) {
+                flips_cycle = ekk.info_.update_count == 0;
+                refactor_basis_matrix = !flips_cycle;
+                self.flipped_states.clear();
+            }
+        }
+        self.rebuild_iteration_count = ekk.iteration_count_;
+
         // Take a local copy of the rebuild reason and then reset the global
         // value
         let local_rebuild_reason = self.rebuild_reason;
@@ -867,6 +935,9 @@ impl HEkkPrimal {
         // Data are fresh from rebuild
         ekk.status_.has_fresh_rebuild = true;
         debug_assert!(self.solve_phase == kSolvePhase1 || self.solve_phase == kSolvePhase2);
+        if flips_cycle {
+            self.solve_phase = kSolvePhaseTabooBasis;
+        }
     }
 }
 
@@ -889,7 +960,9 @@ impl HEkkPrimal {
             }
         }
 
-        if self.debug_primal_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
+        if ekk.options().diagnostics()
+            && self.debug_primal_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError
+        {
             self.solve_phase = kSolvePhaseError;
             return;
         }
@@ -1328,6 +1401,7 @@ impl HEkkPrimal {
 
         let mut relax_theta = 1e100;
         let mut relax_space;
+        let mut relax_row = kNoRowChosen;
         for i in 0..self.col_aq.count as usize {
             let r = self.col_aq.index[i] as usize;
             let alpha = self.col_aq.array[r] * self.move_in as f64;
@@ -1335,11 +1409,13 @@ impl HEkkPrimal {
                 relax_space = base_value[r] - base_lower[r] + tol;
                 if relax_space < relax_theta * alpha {
                     relax_theta = relax_space / alpha;
+                    relax_row = r as HighsInt;
                 }
             } else if alpha < -alpha_tol {
                 relax_space = base_value[r] - base_upper[r] - tol;
                 if relax_space > relax_theta * alpha {
                     relax_theta = relax_space / alpha;
+                    relax_row = r as HighsInt;
                 }
             }
         }
@@ -1366,6 +1442,12 @@ impl HEkkPrimal {
                     self.row_out = i_row;
                 }
             }
+        }
+        // The distance to a bound can be so large that it doesn't change when the
+        // tolerance is added. Then the row that limits the step can fail the test
+        // above, by the rounding of relax_theta
+        if self.row_out == kNoRowChosen {
+            self.row_out = relax_row;
         }
         ekk.analysis_.simplex_timer_stop(Chuzr2Clock);
     }
@@ -1493,6 +1575,11 @@ impl HEkkPrimal {
             self.iteration_analysis(ekk);
             self.local_report_iter(ekk, false);
             self.num_flip_since_rebuild += 1;
+            // Without a basis change, more flips than variables are a sign of
+            // cycling, which rebuild() looks for
+            if self.num_flip_since_rebuild > self.num_tot {
+                self.rebuild_reason = kRebuildReasonUpdateLimitReached;
+            }
             // Update the synthetic clock for UPDATE
             ekk.total_synthetic_tick_ += self.col_aq.synthetic_tick;
             return;
@@ -1545,6 +1632,7 @@ impl HEkkPrimal {
 
         // Update the iteration count
         ekk.iteration_count_ += 1;
+        self.num_flip_since_rebuild = 0;
 
         // Reset the devex when there are too many errors
         if self.edge_weight_mode == EdgeWeightMode::kDevex && self.num_bad_devex_weight_ > kAllowedNumBadDevexWeight {
@@ -1874,6 +1962,60 @@ impl HEkkPrimal {
         }
     }
 
+    fn phase1_proof_of_infeasibility(&mut self, ekk: &mut HEkk) -> bool {
+        // At an optimal basis of phase 1, the multipliers of the phase 1 costs
+        // of the basic variables give a proof of primal infeasibility.
+        //
+        // The perturbation of the costs can leave a small dual value where the
+        // exact one is zero, and a proof has no use for one of a column without
+        // bounds. So if the perturbed costs give no proof, try the costs without
+        // perturbation
+        let num_row = self.num_row as usize;
+        for perturbed in [true, false] {
+            let mut multipliers = HVector::default();
+            multipliers.setup(self.num_row);
+            for i_row in 0..num_row {
+                let cost = ekk.info_.workCost_[ekk.basis_.basicIndex_[i_row] as usize];
+                if cost == 0.0 {
+                    continue;
+                }
+                multipliers.array[i_row] = if perturbed {
+                    cost
+                } else if cost > 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                multipliers.index[multipliers.count as usize] = i_row as HighsInt;
+                multipliers.count += 1;
+            }
+            ekk.full_btran(&mut multipliers);
+            // Indices aren't maintained if the solution is dense
+            multipliers.count = 0;
+            for i_row in 0..num_row {
+                if multipliers.array[i_row] != 0.0 {
+                    multipliers.index[multipliers.count as usize] = i_row as HighsInt;
+                    multipliers.count += 1;
+                }
+            }
+            if !ekk.proof_of_primal_infeasibility_with(&mut multipliers, 1, kNoRayIndex) {
+                continue;
+            }
+            // They are a dual ray, and those of the unscaled LP are asked for
+            let mut value = multipliers.array;
+            value.truncate(num_row);
+            if ekk.lp_.is_scaled_ {
+                for (v, &scale) in value.iter_mut().zip(&ekk.lp_.scale_.row) {
+                    *v *= scale;
+                }
+            }
+            ekk.dual_ray_record_.clear();
+            ekk.dual_ray_record_.value = value;
+            return true;
+        }
+        false
+    }
+
     fn phase1_update_primal(&mut self, ekk: &mut HEkk) {
         ekk.analysis_.simplex_timer_start(UpdatePrimalClock);
         let info = &mut ekk.info_;
@@ -1891,7 +2033,12 @@ impl HEkkPrimal {
             let lower = info.baseLower_[r];
             let upper = info.baseUpper_[r];
             let mut bound_violated: HighsInt = 0;
-            if value < lower - self.primal_feasibility_tolerance {
+            // The leaving variable reaches its bound, even if the rounding error of
+            // a large value exceeds the tolerance, and must not keep a cost when
+            // nonbasic
+            if i_row == self.row_out {
+                bound_violated = 0;
+            } else if value < lower - self.primal_feasibility_tolerance {
                 bound_violated = -1;
             } else if value > upper + self.primal_feasibility_tolerance {
                 bound_violated = 1;
