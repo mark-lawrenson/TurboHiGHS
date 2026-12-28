@@ -703,6 +703,8 @@ impl HighsMipSolver {
                 return false;
             }
             // End of pre-root-node heuristics
+            // PORT-LATER: early search. C++ stops it here, and also before the user is asked
+            // for a solution above, and takes what it has found
             self.log_timing("starting evaluate root node");
             self.profiling().unwrap().start(kMipClockEvaluateRootNode as HighsInt, false);
             md.evaluate_root_node(self);
@@ -3150,5 +3152,125 @@ impl RunState {
             restarts[i] = self.worker_vote(ms, md, &md.workers[i], node_lim);
             stall_nodes[i] += stalls;
         }
+    }
+}
+
+/// `mip-early-solution` of `check/TestMipSolver.cpp`: what a solution found beside
+/// presolve does to the result of the MIP search
+#[cfg(test)]
+mod early_solution_tests {
+    use super::*;
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+
+    /// min x + y with x >= 1, and an integer y
+    fn model() -> HighsLp {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 2;
+        lp.num_row_ = 1;
+        lp.col_cost_ = vec![1., 1.];
+        lp.col_lower_ = vec![0., 0.];
+        lp.col_upper_ = vec![10., 10.];
+        lp.row_lower_ = vec![1.];
+        lp.row_upper_ = vec![kHighsInf];
+        lp.integrality_ = vec![HighsVarType::kContinuous, HighsVarType::kInteger];
+        lp.a_matrix_.start_ = vec![0, 1, 1];
+        lp.a_matrix_.index_ = vec![0];
+        lp.a_matrix_.value_ = vec![1.];
+        lp.set_matrix_dimensions();
+        lp
+    }
+
+    fn quiet() -> HighsOptions {
+        HighsTaskExecutor::initialize(1);
+        let mut options = HighsOptions::default();
+        options.output_flag = false;
+        options.set_log_options();
+        options
+    }
+
+    fn solver(options: &HighsOptions, start: &HighsSolution) -> HighsMipSolver {
+        let mut solver = HighsMipSolver::new(&HighsCallback::default(), options, &model(), start, false, 0);
+        let mut profiling = HighsProfiling::default();
+        profiling.initialize(true, false);
+        solver.set_profiling(profiling);
+        solver
+    }
+
+    fn early(x: f64) -> HighsEarlySolution {
+        HighsEarlySolution { x: vec![x, 0.], objective: x, row_violation: max_f(1. - x, 0.), ..Default::default() }
+    }
+
+    #[test]
+    fn is_better_than_an_infeasible_one() {
+        let infeasible =
+            HighsSolution { value_valid: true, col_value: vec![0., 0.], row_value: vec![0.], ..Default::default() };
+        let solver = solver(&quiet(), &infeasible);
+        assert!(!solver.have_feasible_solution());
+        assert!(solver.is_better(&early(2.)));
+        solver.use_solution(&early(2.));
+        assert!(!solver.is_better(&early(3.)));
+        assert!(solver.is_better(&early(1.)));
+        HighsTaskExecutor::shutdown(true);
+    }
+
+    #[test]
+    fn enters_a_second_solve_only_if_it_denies_the_result_of_the_first() {
+        // One that needs no tolerance denies that the model is infeasible
+        for strict in [false, true] {
+            let mut solver = solver(&quiet(), &HighsSolution::default());
+            solver.mipdata = Some(HighsMipSolverData::new(&solver));
+            solver.modelstatus_.set(HighsModelStatus::kInfeasible);
+            solver.early_solution_ = early(2.);
+            if strict {
+                solver.early_solution_.strict_objective = 2.;
+            }
+            solver.solves_again_ = true;
+            solver.run_again();
+            assert_eq!(solver.start_solution_.exists(), strict);
+            assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kOptimal);
+            assert_eq!(solver.solution_objective(), 1.);
+        }
+        HighsTaskExecutor::shutdown(true);
+    }
+
+    #[test]
+    fn is_returned_at_a_limit_but_not_after_an_unknown_result() {
+        // Then the MIP is solved again, and must not start from it. An objective
+        // below the optimum of 1 is better than any that the search can find
+        let mut options = quiet();
+        options.presolve_reduction_limit = 0;
+        for limit in [false, true] {
+            options.mip_max_nodes = if limit { 0 } else { kHighsIInf };
+            let mut solver = solver(&options, &HighsSolution::default());
+            solver.early_solution_ = early(0.5);
+            if !limit {
+                solver.node_budget_ = 0;
+            }
+            solver.run();
+            let status = if limit { HighsModelStatus::kSolutionLimit } else { HighsModelStatus::kUnknown };
+            assert_eq!(solver.modelstatus_.get(), status);
+            assert_eq!(solver.solution_objective() == 0.5, limit);
+        }
+        HighsTaskExecutor::shutdown(true);
+    }
+
+    #[test]
+    fn leaves_the_result_open_if_it_denies_that_of_the_last_solve() {
+        // A solution below the optimum of 1 stands for a solve that went wrong
+        let mut options = quiet();
+        options.presolve = kHighsOffString.to_string();
+        for strict in [false, true] {
+            let mut solver = solver(&options, &HighsSolution::default());
+            solver.early_solution_ = early(0.5);
+            if strict {
+                solver.early_solution_.strict_objective = 0.5;
+            }
+            solver.run();
+            let status = if strict { HighsModelStatus::kUnknown } else { HighsModelStatus::kOptimal };
+            assert_eq!(solver.modelstatus_.get(), status);
+            assert_eq!(solver.solution_objective(), if strict { 0.5 } else { 1. });
+            assert_eq!(solver.dual_bound_, if strict { -kHighsInf } else { 1. });
+        }
+        HighsTaskExecutor::shutdown(true);
     }
 }
