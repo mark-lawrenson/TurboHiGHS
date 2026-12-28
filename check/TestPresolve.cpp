@@ -4549,3 +4549,37 @@ TEST_CASE("mip-presolve-infeasible-by-rounding", "[highs_test_presolve]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value - 65533) < 1e-3);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-side-rounded-to-the-wrong-integer", "[highs_test_presolve]") {
+  // Presolve computes three coefficients that are no doubles, and stores
+  // integers. Together the roundings move the row by 0.0186 at y = 1048576.
+  // The row is one of multiples of 1 / 32, so its side seemed to belong to the
+  // next multiple. That cut off y0 = y1 = y2 = w = 1048576, z = 0
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n E r\n E d0\n E d2\n E d1\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n w r -216897259\n M 'MARKER' 'INTEND'\n"
+          " x0 r 13988.736968994140625\n x0 d0 1\n M 'MARKER' 'INTORG'\n"
+          " y1 obj 1\n y1 d1 -4866.950897216796875\n M 'MARKER' 'INTEND'\n"
+          " M 'MARKER' 'INTORG'\n z obj -1\n z r 0.09375\n"
+          " M 'MARKER' 'INTEND'\n x2 r 6254.279693603515625\n x2 d2 1\n"
+          " x1 r 14221.032318115234375\n x1 d1 1\n M 'MARKER' 'INTORG'\n"
+          " y0 obj -1\n y0 d0 -5083.569671630859375\n"
+          " y2 obj -1\n y2 d2 -12243.055755615234375\n"
+          " M 'MARKER' 'INTEND'\nRHS\n RHS r 22020096.0185546875\nBOUNDS\n"
+          " LO BND w 1048567\n UP BND w 1048585\n UP BND x0 1099511627776\n"
+          " LO BND y1 1048572\n UP BND y1 1048580\n UP BND z 1\n"
+          " UP BND x2 1099511627776\n UP BND x1 1099511627776\n"
+          " LO BND y0 1048572\n UP BND y0 1048580\n"
+          " LO BND y2 1048572\n UP BND y2 1048580\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  h.resetThreadScheduler(true);
+}

@@ -4150,11 +4150,14 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
               options->small_matrix_value);
 
           // the errors of the coefficients can hide that the side is not one of
-          // an integral row
+          // an integral row. the scale multiplies their roundings as well, and
+          // they add up, so the integer next to the side can be the wrong one
           auto sideInDoubt = [&]() {
-            const double miss = fractionality(rowUpper * intScale) -
-                                roundingTolerance(row, intScale);
-            return miss > 0.0 && miss <= computedTerms(row) * intScale;
+            const double fraction = fractionality(rowUpper * intScale);
+            const double terms = computedTerms(row) * intScale;
+            const double miss = fraction - roundingTolerance(row, intScale);
+            return (miss > 0.0 && miss <= terms) ||
+                   (terms != 0.0 && fraction + kRoundingShare * terms >= 0.5);
           };
 
           if (intScale != 0.0 && intScale <= 1e3 && isIntegralRow(intScale) &&
