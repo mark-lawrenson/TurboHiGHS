@@ -8249,6 +8249,40 @@ TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
   std::remove(filename.c_str());
 }
 
+TEST_CASE("bound-from-rounded-integer-in-parts", "[highs_test_mip_solver]") {
+  // The model of the case above twice, each with 60 binaries more, so that each
+  // is solved alone. The part has to know that its integers can be rounded
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "min\n x0 + x1\nst\n");
+  for (int k = 0; k != 2; ++k) {
+    fprintf(file,
+            " 1000 x%d + y%d = 1000.00000000000005\n z%d - 1e8 y%d = 0\n"
+            " z%d - 4e-6 w%d >= 0\n x%d",
+            k, k, k, k, k, k, k);
+    for (int i = 0; i != 60; ++i) fprintf(file, " + p%d_%d", k, i);
+    fprintf(file, " <= 65\n");
+  }
+  fprintf(file, "bounds\n y0 <= 1\n y1 <= 1\n w0 = 1\n w1 = 1\nbinary\n");
+  for (int k = 0; k != 2; ++k) {
+    fprintf(file, " x%d\n", k);
+    for (int i = 0; i != 60; ++i) fprintf(file, " p%d_%d\n", k, i);
+  }
+  fprintf(file, "end\n");
+  fclose(file);
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  // The small tree would solve the model before it is split
+  highs.setOptionValue("mip_small_tree", false);
+  REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.getInfo().objective_function_value == Approx(2));
+  std::remove(filename.c_str());
+}
+
 TEST_CASE("doubleton-equation-error-of-other-column",
           "[highs_test_mip_solver]") {
   // the side of the second row is stored as 2000139, so s <= 139 is off by up
