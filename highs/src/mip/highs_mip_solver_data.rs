@@ -11,6 +11,7 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_debug_sol::HighsDebugSol;
 use crate::mip::highs_domain::{ConflictInputs, HighsDomain, ImplicationState, Propagation};
 use crate::mip::highs_implications::HighsImplications;
+use crate::mip::highs_trials_ahead::{HighsTrialHelpers, Lendable};
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, LpDomain, Status as LpStatus};
 use crate::mip::highs_mip_solver::{HighsMipSolver, MipViolation, OriginalSolution, Whole};
 use crate::mip::highs_mip_worker::{ActiveWorker, HighsMipWorker, MipView, WorkerContext};
@@ -160,8 +161,8 @@ pub struct HighsMipSolverData {
     pub unbounded_node_found: AtomicBool,
 
     pub heuristics: HighsPrimalHeuristics,
-    pub cliquetable: HighsCliqueTable,
-    pub implications: HighsImplications,
+    pub cliquetable: Lendable<HighsCliqueTable>,
+    pub implications: Lendable<HighsImplications>,
     pub redcostfixing: HighsRedcostFixing,
     pub presolve_status: HighsPresolveStatus,
     pub cliques_extracted: bool,
@@ -221,7 +222,7 @@ pub struct HighsMipSolverData {
     pub integral_cols: Vec<HighsInt>,
     pub continuous_cols: Vec<HighsInt>,
 
-    pub symmetries: HighsSymmetries,
+    pub symmetries: Lendable<HighsSymmetries>,
     pub global_orbits: Option<Arc<StabilizerOrbits>>,
 
     pub heuristic_effort: f64,
@@ -262,6 +263,8 @@ pub struct HighsMipSolverData {
     pub(super) lanes: Option<Box<HighsLanes>>,
     /// `HighsMipSolver::search_policy`, where the workers of a round can read it
     pub search_policy: Option<Arc<dyn HighsSearchPolicy>>,
+    /// The threads that solve trials ahead, from the first round that can have some
+    pub trial_helpers: Option<Arc<HighsTrialHelpers>>,
 
     pub debug_solution: HighsDebugSol,
 }
@@ -269,7 +272,7 @@ pub struct HighsMipSolverData {
 /// A node search may read the master plan, but never another worker's state.
 #[derive(Clone, Copy)]
 pub(super) struct SearchPlan<'a> {
-    pub symmetries: &'a HighsSymmetries,
+    pub symmetries: &'a Lendable<HighsSymmetries>,
     pub global_orbits: &'a Option<Arc<StabilizerOrbits>>,
     pub detect_symmetries: bool,
     pub debug_solution: &'a HighsDebugSol,
@@ -292,6 +295,7 @@ pub(super) struct SearchPlan<'a> {
     pub cost_error: &'a [f64],
     pub telemetry: &'a HighsSearchTelemetry,
     pub search_policy: Option<&'a Arc<dyn HighsSearchPolicy>>,
+    pub trial_helpers: Option<&'a Arc<HighsTrialHelpers>>,
     pub uplocks: &'a [HighsInt],
     pub downlocks: &'a [HighsInt],
     pub continuous_cols: &'a [HighsInt],
@@ -307,8 +311,8 @@ pub(super) struct SearchInputs<'a> {
     pub plan: SearchPlan<'a>,
     pub progress: &'a MipProgress,
     pub nodequeue: &'a HighsNodeQueue,
-    pub cliquetable: &'a HighsCliqueTable,
-    pub implications: &'a HighsImplications,
+    pub cliquetable: &'a Lendable<HighsCliqueTable>,
+    pub implications: &'a Lendable<HighsImplications>,
     pub heuristic_lp_iterations: i64,
     pub sb_lp_iterations: i64,
     pub parallel: bool,
@@ -333,7 +337,7 @@ macro_rules! search_plan {
             ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
             rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude,
             row_side_magnitude: &$md.row_side_magnitude, row_coef_error: &$md.row_coef_error, cost_error: &$md.cost_error,
-            telemetry: &$md.telemetry, search_policy: $md.search_policy.as_ref(),
+            telemetry: &$md.telemetry, search_policy: $md.search_policy.as_ref(), trial_helpers: $md.trial_helpers.as_ref(),
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
             firstrootbasis: &$md.firstrootbasis, firstrootlpiters: $md.firstrootlpiters,
@@ -381,8 +385,8 @@ pub(super) struct CutCliques<'a> {
     pub(super) redcost: &'a mut HighsRedcostFixing,
     pub(super) integral_cols: &'a [HighsInt],
     pub(super) rows: HighsInt,
-    pub(super) table: &'a mut HighsCliqueTable,
-    pub(super) implications: &'a mut HighsImplications,
+    pub(super) table: &'a mut Lendable<HighsCliqueTable>,
+    pub(super) implications: &'a mut Lendable<HighsImplications>,
     pub(super) updates: CliqueUpdates<'a>,
 }
 
@@ -582,8 +586,8 @@ impl HighsMipSolverData {
             worker_clock_stop: Arc::new(AtomicI64::new(i64::MAX)),
             unbounded_node_found: AtomicBool::new(false),
             heuristics: HighsPrimalHeuristics::new(ms),
-            cliquetable: HighsCliqueTable::new(ms.num_col()),
-            implications: HighsImplications::new(ms),
+            cliquetable: Lendable::new(HighsCliqueTable::new(ms.num_col())),
+            implications: Lendable::new(HighsImplications::new(ms)),
             redcostfixing: HighsRedcostFixing::default(),
             presolve_status: HighsPresolveStatus::kNotSet,
             cliques_extracted: false,
@@ -620,7 +624,7 @@ impl HighsMipSolverData {
             implint_cols: Vec::new(),
             integral_cols: Vec::new(),
             continuous_cols: Vec::new(),
-            symmetries: HighsSymmetries::default(),
+            symmetries: Lendable::default(),
             global_orbits: None,
             heuristic_effort: 0.0,
             dispfreq: 0,
@@ -653,6 +657,7 @@ impl HighsMipSolverData {
             lanes: None,
             search_policy: ms.search_policy.clone(),
             debug_solution: HighsDebugSol::new(),
+            trial_helpers: None,
         });
         d.lps.push(Box::new(HighsLpRelaxation::new(ms.options())));
         d.domains.push(HighsDomain::new(ms));
@@ -1014,7 +1019,7 @@ impl HighsMipSolverData {
         task_group.sync();
 
         let (symmetries, elapsed) = result.recv().expect("symmetry detection completed");
-        self.symmetries = symmetries;
+        *self.symmetries = symmetries;
         let symmetry_time = if options.timeless_log { String::new() } else { format!(" {elapsed:.1}s") };
         let log = &options.log_options;
         highs_log_user(log, HighsLogType::kInfo, &format!("\nSymmetry detection completed in{}\n", symmetry_time));

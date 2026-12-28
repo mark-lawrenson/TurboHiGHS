@@ -20,6 +20,7 @@ use crate::mip::highs_mip_worker::MipView;
 use crate::mip::highs_node_lp_hook::NodeLpHook;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_separator::CutView;
+use crate::mip::highs_trials_ahead::Ahead;
 use crate::util::h_vector::HVector;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
@@ -197,6 +198,8 @@ pub(super) struct LpContext<'a> {
     pub ms: MipView<'a>,
     pub local: &'a HighsCutPool,
     pub global: &'a HighsDomain,
+    /// `trialsAhead`: in a trial for which other threads can solve LPs ahead
+    pub ahead: Option<Ahead<'a>>,
 }
 
 /// Parallel LPs can contain both private cuts and rows copied from the master.
@@ -1000,7 +1003,7 @@ impl HighsLpRelaxation {
     ) {
         if ndelcuts > 0 {
             self.delete_cut_rows(ms.num_row(), ndelcuts, deletemask);
-            self.solve_without_rows(LpContext { ms, local, global });
+            self.solve_without_rows(LpContext { ms, local, global, ahead: None });
         }
     }
 

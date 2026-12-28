@@ -31,13 +31,13 @@ use std::sync::{Arc, Mutex};
 const kLimit: i32 = 100000; // of iterations, the default in the C++
 
 /// `std::mt19937_64`
-struct Random {
+pub struct Random {
     x: [u64; 312],
     p: usize,
 }
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         let mut x = [0u64; 312];
         x[0] = seed;
         for i in 1..312 {
@@ -62,7 +62,7 @@ impl Random {
         z ^= (z << 37) & 0xfff7eee000000000;
         z ^ (z >> 43)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
     /// `below(n)` as a condition

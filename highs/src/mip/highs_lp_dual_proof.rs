@@ -332,7 +332,7 @@ impl HighsLpRelaxation {
         vals: &mut Vec<f64>,
         rhs: &mut f64,
     ) -> bool {
-        let cx = LpContext { ms, local, global: globaldomain };
+        let cx = LpContext { ms, local, global: globaldomain, ahead: None };
         let mipdata = ms.mipdata();
         let feastol = mipdata.progress.feastol;
         let lp = self.lpsolver.get_lp();
@@ -652,7 +652,7 @@ impl HighsLpRelaxation {
         global: &HighsDomain,
         lp_objective: f64,
     ) -> f64 {
-        let cx = LpContext { ms, local, global };
+        let cx = LpContext { ms, local, global, ahead: None };
         // The node LP kernel has a certified bound. It charges every row and every
         // continuous column alike, and has only doubles. So if that alone keeps the
         // bound from the limit, the proofs here have to decide
@@ -1041,7 +1041,7 @@ impl HighsLpRelaxation {
                 Degenerate::Duals(global) => *global,
                 Degenerate::DualsAndProofs(targets) => &*targets.global,
             };
-            let cx = LpContext { ms, local, global };
+            let cx = LpContext { ms, local, global, ahead: None };
 
             // The errors of the rows. At a basis that is nearly singular the row of the
             // inverse can be off by any amount, or large
@@ -1125,7 +1125,7 @@ impl HighsLpRelaxation {
             true
         });
 
-        let cx = LpContext { ms, local, global };
+        let cx = LpContext { ms, local, global, ahead: None };
         let mut rhs = -dropped_activity;
         let mut rounding_error = 0.0;
         for &row in &self.row_ep.index[..self.row_ep.count as usize] {

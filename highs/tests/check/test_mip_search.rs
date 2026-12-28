@@ -1,7 +1,9 @@
-//! The tests of `check/TestMipSolver.cpp` on `HighsMipSolver::search_policy`
+//! The tests of `check/TestMipSolver.cpp` on `HighsMipSolver::search_policy` and on
+//! trials ahead
 use crate::instance;
+use crate::test_node_lp::Random;
 use highs::highs_api::highs::Highs;
-use highs::lp_data::h_const::HighsModelStatus;
+use highs::lp_data::h_const::{HighsModelStatus, HighsVarType, kHighsInf};
 use highs::lp_data::h_struct::{HighsProfiling, HighsSolution};
 use highs::lp_data::highs_callback::HighsCallback;
 use highs::lp_data::highs_status::HighsStatus;
@@ -212,4 +214,69 @@ fn mip_search_policy_sees_the_same_whatever_the_threads_do() {
     assert_eq!(first.telemetry.path, second.telemetry.path);
     assert_eq!(first.telemetry.wait_in_rounds, second.telemetry.wait_in_rounds);
     Highs::reset_global_scheduler(true);
+}
+
+/// Solves without and with trials ahead, and returns the LP iterations
+fn same_path(h: &mut Highs, threads: HighsInt) -> i64 {
+    Highs::reset_thread_scheduler(true);
+    h.set_option_value("threads", threads);
+    let [without, with] = [false, true].map(|ahead| {
+        h.set_option_value("mip_search_trials_ahead", ahead);
+        h.clear_solver();
+        assert_eq!(h.run(), HighsStatus::kWarning);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kSolutionLimit);
+        let info = h.get_info();
+        let counts = (info.mip_node_count, info.simplex_iteration_count as i64, info.mip_dual_bound);
+        (counts, h.get_solution().col_value.clone())
+    });
+    assert_eq!(without, with);
+    without.0.1
+}
+
+#[test]
+fn mip_trials_ahead() {
+    // While a round has fewer workers than threads, the others solve trials of
+    // strong branching ahead. The search has to take the same path without them.
+    // A covering model whose LPs take long enough for the others to help
+    let mut random = Random::new(5);
+    const num_row: usize = 50;
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", false);
+    h.set_option_value("parallel", "on");
+    h.set_option_value("mip_node_lp_kernel", true);
+    h.set_option_value("mip_root_sepa_rounds_factor", 0.0);
+    h.set_option_value("mip_max_nodes", 30);
+    for _ in 0..num_row {
+        h.add_row((4 + random.below(11)) as f64, kHighsInf, 0, &[], &[]);
+    }
+    let mut rows: Vec<HighsInt> = (0..num_row as HighsInt).collect();
+    for j in 0..2 * num_row {
+        let mut value = Vec::new();
+        for k in 0..6 {
+            rows.swap(k, k + random.below(num_row - k));
+            value.push((1 + random.below(9)) as f64);
+        }
+        h.add_col((10 + random.below(21)) as f64, 0.0, 1.0, 6, &rows[..6], &value);
+        h.change_col_integrality(j as HighsInt, HighsVarType::kInteger);
+    }
+    for threads in [4, 8] {
+        same_path(&mut h, threads);
+    }
+
+    // Two columns of a wide range whose costs differ by less than the tolerance:
+    // some LPs get a second try in the kernel while others solve trials ahead
+    h.set_option_value("presolve", "off"); // it would drop one of them
+    h.set_option_value("mip_max_nodes", 8);
+    for i in 0..num_row {
+        let index = [i as HighsInt, ((i + 1) % num_row) as HighsInt];
+        let cost = 2.0 + 0.25 * random.below(9) as f64;
+        for less in [0.0, 5e-8] {
+            h.add_col(cost - less, 0.0, 1e5, 2, &index, &[1.0, 1.0]);
+        }
+    }
+    let twice = same_path(&mut h, 8);
+    assert_eq!(same_path(&mut h, 8), twice);
+    h.set_option_value("mip_node_lp_second_try", false);
+    assert_ne!(same_path(&mut h, 8), twice);
+    Highs::reset_thread_scheduler(true);
 }

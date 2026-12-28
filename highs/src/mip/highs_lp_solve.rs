@@ -22,6 +22,7 @@ use crate::mip::highs_node_index::Var;
 use crate::mip::highs_node_lp::{smax, smin};
 use crate::mip::highs_node_lp_hook::NodeLpHook;
 use crate::mip::highs_round_end::HighsRoundEnd;
+use crate::mip::highs_trials_ahead::{Ahead, Call, Lendable};
 use crate::mip::highs_work_clock::{Cost, HighsWorkClock, Scope};
 use crate::parallel::highs_parallel::{num_threads, thread_num, TaskGroup};
 use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
@@ -97,6 +98,7 @@ pub struct Playground<'a, 'w> {
     iterate_stored: bool,
     /// the node's basis, with mip_node_lp_kernel
     basis: Option<HighsBasis>,
+    pub(super) ahead: Option<&'a Call>,
 }
 
 impl Playground<'_, '_> {
@@ -116,7 +118,7 @@ impl Playground<'_, '_> {
         }
     }
 
-    pub fn solve_lp(&mut self, localdom: &mut HighsDomain) -> Status {
+    pub fn solve_lp(&mut self, localdom: &mut Lendable<HighsDomain>) -> Status {
         if self.iterate_stored {
             self.lp.flush_domain(localdom, false);
             self.get_iterate();
@@ -128,17 +130,20 @@ impl Playground<'_, '_> {
         }
 
         self.lp.in_strong_branching = true;
-        let status = self.run(false);
+        let status = self.run(false, Some(localdom));
         self.lp.in_strong_branching = false;
         status
     }
 
-    fn run(&mut self, resolve_on_error: bool) -> Status {
+    fn run(&mut self, resolve_on_error: bool, trial: Option<&Lendable<HighsDomain>>) -> Status {
         self.lp.fixed_node_lp_start = true;
         self.lp.refuted_proofs.clear();
         let inputs = self.worker.context.inputs();
         let ms = self.worker.context.view(&inputs);
-        let cx = LpContext { ms, local: self.worker.cutpool, global: self.worker.global };
+        let cx = LpContext {
+            ms, local: self.worker.cutpool, global: self.worker.global,
+            ahead: self.ahead.zip(trial).map(|(call, domain)| Ahead { call, ms, domain }),
+        };
         let status = self.lp.run(cx, resolve_on_error, &mut ms.profiling(), self.worker.get_upper_limit());
         self.lp.fixed_node_lp_start = false;
         self.lp.result(ms, status).finish_worker(self.worker)
@@ -147,12 +152,16 @@ impl Playground<'_, '_> {
 
 impl Drop for Playground<'_, '_> {
     fn drop(&mut self) {
+        // Before the LP of the node is solved again
+        if let Some(call) = self.ahead.take() {
+            call.stop();
+        }
         if !self.iterate_stored {
             return;
         }
         self.get_iterate();
         // Probing a branch is optional, restoring the node LP is not.
-        if self.run(true) == Status::kError {
+        if self.run(true, None) == Status::kError {
             self.lp.status = Status::kError;
         }
         // The node LP kernel can end at other duals than before
@@ -239,13 +248,13 @@ fn objective_of(ms: MipView<'_>, sol: &[f64]) -> f64 {
 
 impl HighsLpRelaxation {
     /// `playground()`.
-    pub(super) fn playground<'a, 'w>(&'a mut self, worker: &'a mut ActiveWorker<'w>) -> Playground<'a, 'w> {
-        Playground { lp: self, worker, iterate_stored: false, basis: None }
+    pub(super) fn playground<'a, 'w>(
+        &'a mut self, worker: &'a mut ActiveWorker<'w>, ahead: Option<&'a Call>,
+    ) -> Playground<'a, 'w> {
+        Playground { lp: self, worker, iterate_stored: false, basis: None, ahead }
     }
 
     /// Whether the node LP kernel has solved the LP. If not, HiGHS has to
-    // PORT-LATER: trials ahead: the C++ also hands the kernel the threads that solve
-    // the LPs of strong branching ahead, and tells them when this LP changes
     fn solve_node_lp(&mut self, cx: LpContext<'_>) -> bool {
         self.node_lp_solved = false;
         let options = self.lpsolver.get_options();
@@ -265,11 +274,12 @@ impl HighsLpRelaxation {
         if kernel.version != self.node_lp_version {
             kernel.moves = self.proof_moves(cx);
         }
-        self.node_lp_solved = kernel.solve(
+        self.node_lp_solved = kernel.solve_ahead(
             &mut self.lpsolver,
             self.node_lp_version,
             self.in_strong_branching,
             self.fixed_node_lp_start,
+            cx.ahead,
         );
         self.node_lp = Some(kernel);
         self.node_lp_solved
@@ -389,7 +399,7 @@ impl HighsLpRelaxation {
         // The clock of the round leaves this solve out, as it is not for a node
         let _uncounted = Scope::new(false);
         self.pass_time_left(ms);
-        self.solve_without_rows(LpContext { ms, local, global });
+        self.solve_without_rows(LpContext { ms, local, global, ahead: None });
         if !is_copy {
             return;
         }
@@ -525,7 +535,7 @@ impl HighsLpRelaxation {
             if let Some(d) = domain.changes() {
                 self.flush_domain(d, continuous);
             }
-            let cx = LpContext { ms, local, global: domain.global() };
+            let cx = LpContext { ms, local, global: domain.global(), ahead: None };
             self.status = self.run(cx, true, &mut ms.profiling(), upper_limit);
 
             match self.status {
@@ -966,6 +976,10 @@ impl HighsLpRelaxation {
             if self.solve_node_lp(cx) {
                 callstatus = HighsStatus::kOk;
             } else {
+                // Other threads would go on waiting for a start from the kernel
+                if let Some(ahead) = cx.ahead {
+                    ahead.call.pools_change();
+                }
                 callstatus = self.lpsolver.optimize_lp_with_profile(profiling);
                 let iterations = self.lpsolver.get_info().simplex_iteration_count.max(0);
                 HighsWorkClock::add(Cost::kSimplexRow, iterations as i64 * num_row);
@@ -1059,6 +1073,13 @@ impl HighsLpRelaxation {
         }
 
         let model_status = *self.lpsolver.get_model_status();
+        // While there is one worker, a proof adds cliques to the table that all threads
+        // read
+        if model_status != HighsModelStatus::kOptimal
+            && let Some(ahead) = cx.ahead
+        {
+            ahead.call.pools_change();
+        }
         let feastol = ms.mipdata().progress.feastol;
         match model_status {
             HighsModelStatus::kObjectiveBound => {

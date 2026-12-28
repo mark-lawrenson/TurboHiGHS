@@ -30,6 +30,7 @@ use crate::mip::highs_round_end::{HighsRoundEnd, Participation};
 use crate::mip::highs_search::{HighsSearch, NodeResult};
 use crate::mip::highs_search_control::Part;
 use crate::mip::highs_separation::{RoundSolver, SeparationRound};
+use crate::mip::highs_trials_ahead::HighsTrialHelpers;
 use crate::mip::highs_work_clock::{HighsWorkClock, Scope};
 use crate::mip::mip_timer::*;
 use crate::parallel::highs_parallel::{TaskGroup, thread_num};
@@ -852,6 +853,14 @@ impl HighsTreeSearch {
         }
         Self::sync_solutions(ms, md);
         stop_clock(ms, kMipClockSearch as HighsInt);
+        if let Some(helpers) = &md.trial_helpers {
+            let [asked, solved, taken] = helpers.counts();
+            highs_log_dev!(
+                &ms.options().log_options,
+                HighsLogType::kInfo,
+                "Trials ahead: {asked} asked for, {solved} solved, {taken} taken\n",
+            );
+        }
 
         Outcome::kFinished
     }
@@ -922,6 +931,15 @@ struct RoundLimits<'a> {
     stop: RoundStop,
     /// If they run in this round
     lanes: Option<&'a HighsLanes>,
+    helpers: Option<Arc<HighsTrialHelpers>>,
+}
+
+impl RoundLimits<'_> {
+    fn end_round(&self) {
+        if let Some(helpers) = &self.helpers {
+            helpers.end_round();
+        }
+    }
 }
 
 /// What a worker does with its nodes in a round
@@ -1294,6 +1312,9 @@ impl NodeBatch<'_> {
         worker.processed_nodes.extend(worker.prepared_nodes.drain(..).skip(worker.prep_node_idx).map(|node| (node, count_tree_weight)));
         worker.prep_node_idx = 0;
         limits.stop.done.fetch_add(1, Ordering::Relaxed);
+        if let Some(helpers) = &limits.helpers {
+            helpers.release(1);
+        }
         stalls
     }
 }
@@ -1353,10 +1374,17 @@ impl HighsTreeSearch {
         let lanes = lanes.filter(|_| own_threads)
             .and_then(|lanes| lanes.open(ms, md, 0, max_num_workers, kShareOfRound).then_some(&*lanes));
         let num_tasks = if lanes.is_some() { max_num_workers } else { active };
-        // PORT-LATER: trials ahead. Here C++ creates HighsTrialHelpers and begins its
-        // round, also if mip_search_trials_ahead is off: then they are never asked.
         let round_end =
             (ends_early || lanes.is_some()).then(|| Arc::new(HighsRoundEnd::new(active, num_finished_to_end as HighsInt, num_tasks as HighsInt)));
+
+        // A thread without a worker solves trials of strong branching ahead of those that
+        // have one, also while it has a lane
+        let mut helpers = None;
+        if own_threads && self.max_num_workers > 1 && options.mip_node_lp_kernel {
+            let own = md.trial_helpers.get_or_insert_with(|| Arc::new(HighsTrialHelpers::new(options.mip_search_trials_ahead)));
+            own.begin_round(self.max_num_workers - active as HighsInt);
+            helpers = Some(own.clone());
+        }
 
         let avgiter = md.get_lp().get_avg_solve_iters();
         let iterlimit = ((10.0 * max_f(avgiter, md.avgrootlpiters)) as HighsInt)
@@ -1370,6 +1398,7 @@ impl HighsTreeSearch {
             full_batch: self.node_lim == self.max_nodes_per_worker_lim,
             lanes,
             stop: RoundStop { by_clock: round_end.clone().filter(|_| ends_early), done: AtomicUsize::new(0), workers_to_end },
+            helpers,
         };
         let limits = &limits;
 
@@ -1404,6 +1433,7 @@ impl HighsTreeSearch {
                 self.finish[0] = HighsWorkClock::read_alone();
                 stalls
             };
+            limits.end_round();
             self.stall_nodes_per_worker[0] += stalls;
             self.worker_restart_votes[0] = self.worker_vote(ms, md, &md.workers[0]);
             return self.finish[0];
@@ -1457,6 +1487,7 @@ impl HighsTreeSearch {
             run_jobs(options, active, jobs);
         }
         ms.set_parallel_lock(md, false);
+        limits.end_round();
         for (i, (profile, result)) in results.into_iter().enumerate() {
             let (stalls, finish, thread) = result.expect("worker finished before merge");
             ms.profiling().unwrap().merge_worker(&mut profile.into_inner(), thread);
