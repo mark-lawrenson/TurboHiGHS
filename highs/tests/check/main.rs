@@ -54,6 +54,7 @@ mod test_mip_solver;
 mod test_model_properties;
 mod test_multi_objective;
 mod test_names;
+mod test_node_lp;
 mod test_options;
 mod test_pdlp;
 mod test_presolve;

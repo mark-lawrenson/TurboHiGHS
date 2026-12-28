@@ -115,6 +115,12 @@ pub struct HighsInfo {
     pub primal_dual_integral: f64,
     pub active_cost_norm: f64,
     pub active_bound_norm: f64,
+    pub mip_discarded_nodes: i64,
+    pub mip_discarded_lp_iterations: i64,
+    pub mip_discarded_heuristic_lp_iterations: i64,
+    pub mip_discarded_sepa_lp_iterations: i64,
+    pub mip_solved_again: HighsInt,
+    pub mip_serial_work: i64,
     pub records: Arc<Vec<InfoRecord>>,
 }
 
@@ -163,6 +169,12 @@ impl HighsInfo {
             primal_dual_integral: 0.0,
             active_cost_norm: 0.0,
             active_bound_norm: 0.0,
+            mip_discarded_nodes: 0,
+            mip_discarded_lp_iterations: 0,
+            mip_discarded_heuristic_lp_iterations: 0,
+            mip_discarded_sepa_lp_iterations: 0,
+            mip_solved_again: 0,
+            mip_serial_work: 0,
             records: Arc::new(Vec::new()),
         }
     }
@@ -212,6 +224,12 @@ pub fn init_records() -> Vec<InfoRecord> {
     records.push(InfoRecord::Double(InfoRecordDouble::new("primal_dual_integral", "Primal-dual integral", false, |o| &o.primal_dual_integral, |o| &mut o.primal_dual_integral, (0) as f64)));
     records.push(InfoRecord::Double(InfoRecordDouble::new("active_cost_norm", "Active cost norm", false, |o| &o.active_cost_norm, |o| &mut o.active_cost_norm, (0) as f64)));
     records.push(InfoRecord::Double(InfoRecordDouble::new("active_bound_norm", "Active bound norm", false, |o| &o.active_bound_norm, |o| &mut o.active_bound_norm, (0) as f64)));
+    records.push(InfoRecord::Int64(InfoRecordInt64::new("mip_discarded_nodes", "MIP nodes of workers discarded at early termination", false, |o| &o.mip_discarded_nodes, |o| &mut o.mip_discarded_nodes, (0) as i64)));
+    records.push(InfoRecord::Int64(InfoRecordInt64::new("mip_discarded_lp_iterations", "MIP LP iterations of workers discarded at early termination", false, |o| &o.mip_discarded_lp_iterations, |o| &mut o.mip_discarded_lp_iterations, (0) as i64)));
+    records.push(InfoRecord::Int64(InfoRecordInt64::new("mip_discarded_heuristic_lp_iterations", "MIP heuristic LP iterations of workers discarded at early termination", false, |o| &o.mip_discarded_heuristic_lp_iterations, |o| &mut o.mip_discarded_heuristic_lp_iterations, (0) as i64)));
+    records.push(InfoRecord::Int64(InfoRecordInt64::new("mip_discarded_sepa_lp_iterations", "MIP separation LP iterations of workers discarded at early termination", false, |o| &o.mip_discarded_sepa_lp_iterations, |o| &mut o.mip_discarded_sepa_lp_iterations, (0) as i64)));
+    records.push(InfoRecord::Int(InfoRecordInt::new("mip_solved_again", "MIP solved again without presolve: 0 => No; 1 => Yes", false, |o| &o.mip_solved_again, |o| &mut o.mip_solved_again, (0) as HighsInt)));
+    records.push(InfoRecord::Int64(InfoRecordInt64::new("mip_serial_work", "Counted work of the MIP solver outside its parallel rounds", false, |o| &o.mip_serial_work, |o| &mut o.mip_serial_work, (0) as i64)));
     records
 }
 
@@ -259,6 +277,12 @@ impl HighsInfo {
         self.max_integrality_violation = kHighsIllegalInfeasibilityMeasure;
         self.invalidate_kkt();
         self.primal_dual_integral = -kHighsInf;
+        self.mip_discarded_nodes = -1;
+        self.mip_discarded_lp_iterations = -1;
+        self.mip_discarded_heuristic_lp_iterations = -1;
+        self.mip_discarded_sepa_lp_iterations = -1;
+        self.mip_solved_again = -1;
+        self.mip_serial_work = -1;
     }
 
     pub fn invalidate_kkt(&mut self) {

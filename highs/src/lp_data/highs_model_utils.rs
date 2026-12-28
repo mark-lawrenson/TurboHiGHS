@@ -771,6 +771,8 @@ pub fn util_presolve_rule_type_to_string(rule_type: crate::util::highs_int::High
         return "Fourier-Motzkin".to_string();
     } else if rule_type == kPresolveRuleWeaklyDominatedCol as crate::util::highs_int::HighsInt {
         return "Weakly dominated column".to_string();
+    } else if rule_type == kPresolveRuleMergeColumns as crate::util::highs_int::HighsInt {
+        return "Merge interchangeable columns".to_string();
     }
     debug_assert!(1 == 0);
     "????".to_string()

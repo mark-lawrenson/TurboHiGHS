@@ -20,12 +20,17 @@ pub fn debug_info(
         return HighsDebugStatus::kNotChecked;
     }
     match model_status {
-        kNotset | kLoadError | kModelError | kPresolveError | kSolveError | kPostsolveError | kModelEmpty | kMemoryLimit => {
+        kNotset | kLoadError | kModelError | kPresolveError | kSolveError | kPostsolveError | kModelEmpty => {
+            debug_assert!(!solution.value_valid && !solution.dual_valid && !basis.valid);
+            return debug_no_info(info);
+        }
+        // Has info only if a MIP solve ran out of memory with an incumbent
+        kMemoryLimit if !info.valid => {
             debug_assert!(!solution.value_valid && !solution.dual_valid && !basis.valid);
             return debug_no_info(info);
         }
         kOptimal | kInfeasible | kUnbounded | kObjectiveBound | kObjectiveTarget | kUnboundedOrInfeasible | kTimeLimit
-        | kIterationLimit | kSolutionLimit | kInterrupt | kHighsInterrupt | kUnknown => debug_assert!(info.valid),
+        | kIterationLimit | kSolutionLimit | kInterrupt | kHighsInterrupt | kUnknown | kMemoryLimit => debug_assert!(info.valid),
     }
     for (side, valid, count, status) in [
         ("primal", solution.value_valid, info.num_primal_infeasibilities, info.primal_solution_status),

@@ -7,6 +7,16 @@ pub const kUpdateMethodPf: HighsInt = 2;
 pub const kUpdateMethodMpf: HighsInt = 3;
 pub const kUpdateMethodApf: HighsInt = 4;
 
+/// The four triangular solves of FTRAN and BTRAN
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactorSolve {
+    kFtranL = 0,
+    kFtranU,
+    kBtranU,
+    kBtranL,
+}
+
 pub const kMinPivotThreshold: f64 = 8e-4;
 pub const kDefaultPivotThreshold: f64 = 0.1;
 pub const kPivotThresholdChangeFactor: f64 = 5.0;
