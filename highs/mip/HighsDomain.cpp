@@ -46,6 +46,24 @@ static HighsCDouble activityContributionMax(double coef, const double& lb,
   }
 }
 
+// Adds the least (kMin) or largest value of a column's term to an activity, or
+// counts it if it is infinite
+template <bool kMin>
+static inline void addToActivity(double coef, double lb, double ub,
+                                 HighsInt& numInfs, HighsCDouble& activity) {
+  const bool atUpper = (coef < 0) == kMin;
+  const double bound = atUpper ? ub : lb;
+  if (bound != (atUpper ? kHighsInf : -kHighsInf)) {
+    const HighsCDouble term = HighsCDouble::product(bound, coef);
+    // a finite bound can overflow
+    if (term != (kMin ? -kHighsInf : kHighsInf)) {
+      activity += term;
+      return;
+    }
+  }
+  ++numInfs;
+}
+
 // The change of a bound, by which an activity changes with a coefficient of 1.
 // A bound that is infinite before or after the change counts as 0.
 static inline HighsCDouble boundStep(double oldbound, double newbound,
@@ -1523,89 +1541,64 @@ void HighsDomain::computeMinActivity(HighsInt start, HighsInt end,
                                      const HighsInt* ARindex,
                                      const double* ARvalue, HighsInt& ninfmin,
                                      HighsCDouble& activitymin) const {
+  HighsCDouble activity = 0.0;
+  HighsInt ninf = 0;
   if (infeasible_) {
-    activitymin = 0.0;
-    ninfmin = 0;
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex[j];
-      double val = ARvalue[j];
 
       assert(col < static_cast<HighsInt>(col_lower_.size()));
 
       HighsInt tmp;
       double lb = getColLowerPos(col, infeasible_pos - 1, tmp);
       double ub = getColUpperPos(col, infeasible_pos - 1, tmp);
-      HighsCDouble contributionmin = activityContributionMin(val, lb, ub);
-
-      if (contributionmin == -kHighsInf)
-        ++ninfmin;
-      else
-        activitymin += contributionmin;
+      addToActivity<true>(ARvalue[j], lb, ub, ninf, activity);
     }
-
   } else {
-    activitymin = 0.0;
-    ninfmin = 0;
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex[j];
-      double val = ARvalue[j];
 
       assert(col < static_cast<HighsInt>(col_lower_.size()));
 
-      HighsCDouble contributionmin =
-          activityContributionMin(val, col_lower_[col], col_upper_[col]);
-
-      if (contributionmin == -kHighsInf)
-        ++ninfmin;
-      else
-        activitymin += contributionmin;
+      addToActivity<true>(ARvalue[j], col_lower_[col], col_upper_[col], ninf,
+                          activity);
     }
   }
-  activitymin.renormalize();
+  activity.renormalize();
+  activitymin = activity;
+  ninfmin = ninf;
 }
 
 void HighsDomain::computeMaxActivity(HighsInt start, HighsInt end,
                                      const HighsInt* ARindex,
                                      const double* ARvalue, HighsInt& ninfmax,
                                      HighsCDouble& activitymax) const {
+  HighsCDouble activity = 0.0;
+  HighsInt ninf = 0;
   if (infeasible_) {
-    activitymax = 0.0;
-    ninfmax = 0;
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex[j];
-      double val = ARvalue[j];
 
       assert(col < static_cast<HighsInt>(col_lower_.size()));
 
       HighsInt tmp;
       double lb = getColLowerPos(col, infeasible_pos - 1, tmp);
       double ub = getColUpperPos(col, infeasible_pos - 1, tmp);
-      HighsCDouble contributionmin = activityContributionMax(val, lb, ub);
-
-      if (contributionmin == kHighsInf)
-        ++ninfmax;
-      else
-        activitymax += contributionmin;
+      addToActivity<false>(ARvalue[j], lb, ub, ninf, activity);
     }
   } else {
-    activitymax = 0.0;
-    ninfmax = 0;
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex[j];
-      double val = ARvalue[j];
 
       assert(col < static_cast<HighsInt>(col_lower_.size()));
 
-      HighsCDouble contributionmin =
-          activityContributionMax(val, col_lower_[col], col_upper_[col]);
-
-      if (contributionmin == kHighsInf)
-        ++ninfmax;
-      else
-        activitymax += contributionmin;
+      addToActivity<false>(ARvalue[j], col_lower_[col], col_upper_[col], ninf,
+                           activity);
     }
   }
-  activitymax.renormalize();
+  activity.renormalize();
+  activitymax = activity;
+  ninfmax = ninf;
 }
 
 double HighsDomain::adjustedUb(HighsInt col, HighsCDouble boundVal,

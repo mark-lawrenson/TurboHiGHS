@@ -524,7 +524,7 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
       getRow(row, len, inds, vals);
       HighsCDouble sum = 0.0;
       for (HighsInt j = 0; j < len; ++j)
-        sum += static_cast<HighsCDouble>(vals[j]) * solution.col_value[inds[j]];
+        sum += HighsCDouble::product(vals[j], solution.col_value[inds[j]]);
       activity = {sum, rowRoundingError(row, globaldom)};
     }
     return activity;
@@ -585,7 +585,7 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         if (fixedCols) {
           for (HighsInt j = 0; j < len; ++j)
             row_ap.add(inds[j],
-                       static_cast<HighsCDouble>(row_ep.array[iRow]) * vals[j]);
+                       HighsCDouble::product(row_ep.array[iRow], vals[j]));
         } else {
           for (HighsInt j = 0; j < len; ++j) {
             const HighsInt col = inds[j];
@@ -1428,7 +1428,7 @@ void HighsLpRelaxation::storeDualInfProof() {
     getRow(iRow, len, inds, vals);
 
     for (HighsInt j = 0; j < len; ++j)
-      row_ap.add(inds[j], static_cast<HighsCDouble>(weight) * vals[j]);
+      row_ap.add(inds[j], HighsCDouble::product(weight, vals[j]));
     roundingError += std::fabs(weight) * rowRoundingError(iRow, globaldomain);
   }
 
@@ -3517,8 +3517,7 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
           }
 
           for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
-            objsum +=
-                static_cast<HighsCDouble>(roundsol[i]) * mipsolver.colCost(i);
+            objsum += HighsCDouble::product(roundsol[i], mipsolver.colCost(i));
 
           roundNodeLpPoint(roundsol, static_cast<double>(objsum));
           if (!mipsolver.mipdata_->parallelLockActive() || !worker_) {
@@ -3532,8 +3531,8 @@ HighsLpRelaxation::Status HighsLpRelaxation::resolveLp(HighsDomain* domain) {
         }
 
         for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
-          objsum += static_cast<HighsCDouble>(sol.col_value[i]) *
-                    mipsolver.colCost(i);
+          objsum +=
+              HighsCDouble::product(sol.col_value[i], mipsolver.colCost(i));
 
         if (fractionalints.empty() && unscaledPrimalFeasible(status))
           roundNodeLpPoint(const_cast<std::vector<double>&>(sol.col_value),

@@ -10,17 +10,10 @@
 #include <algorithm>
 #include <cstring>
 
-// direction * bound * coefficient with direction = +1 or -1. For a nonzero
-// bound, direction * HighsCDouble(bound) is exactly {direction * bound, +0}:
-// the error term of the product with +1 or -1 and the low part times the
-// direction cancel to +0. Starting from that value saves one double-double
-// product and gives the same bits. A zero bound keeps the full expression, so
-// that no sign of zero changes.
+// direction * bound * coefficient with direction = +1 or -1
 static HighsCDouble directedTerm(HighsInt direction, double bound,
                                  double coefficient) {
-  if (bound == 0.0)
-    return direction * static_cast<HighsCDouble>(bound) * coefficient;
-  return static_cast<HighsCDouble>(direction * bound) * coefficient;
+  return HighsCDouble::product(direction * bound, coefficient);
 }
 
 void HighsLinearSumBounds::clear(HighsInt sum) {
