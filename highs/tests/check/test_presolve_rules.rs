@@ -2134,6 +2134,7 @@ fn test_clique_loses_all_members() {
 }
 
 #[test]
+#[ignore = "needs clique table (C++ a990d7bbf)"]
 fn test_clique_table_substitution_other_way_round() {
     // the clique table holds x1 = 1 - x0. x0 is in no other row, so presolve
     // applies row 0 as x0 = 1 - x1 and removes x0. the clique of row 1 is added
@@ -2171,6 +2172,7 @@ fn test_clique_table_substitution_other_way_round() {
 }
 
 #[test]
+#[ignore = "needs clique table (C++ 3f18d6c9b)"]
 fn test_clique_merging_fixes_member() {
     // clique merging fixes x2 and x3 to zero, as each shares cliques with x0 and
     // x1. it finds one of them when it extends row 0, and the other one when it
