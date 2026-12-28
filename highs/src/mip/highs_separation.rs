@@ -376,6 +376,7 @@ impl<'a> SeparationRound<'a> {
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
                 let propdomain = local.as_deref_mut().unwrap_or(self.global);
                 round_view!(mipsolver, self, solver);
+                // PORT-LATER: C++ passes the LP's proven `getObjectiveBound()`; `record_root_redcost` reads `get_objective()`
                 fixing.add_root_redcost_with_view(mipsolver, self.cutpool, self.lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.upper_limit != kHighsInf {
                     let state = self.implications.state(self.global_limit, self.serial.is_none());
@@ -531,6 +532,7 @@ impl<'a> SeparationRound<'a> {
 
             // only for the master domain.
             if self.serial.as_ref().is_some_and(|s| s.root) && let Some(fixing) = &mut self.redcost && HighsLpRelaxation::unscaled_dual_feasible(*status) {
+                // PORT-LATER: C++ passes the LP's proven `getObjectiveBound()`; `record_root_redcost` reads `get_objective()`
                 fixing.add_root_redcost_with_view(mipsolver, self.cutpool, lp, propdomain, self.integral_cols, self.lower_bound, self.feastol);
                 if self.global_limit != kHighsInf {
                     let ctx = self.implications.state(self.global_limit, self.serial.is_none()).with_cliques(&self.cliques);
