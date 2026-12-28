@@ -1495,9 +1495,7 @@ void HighsMipSolverData::runSetup() {
       if (integral && fraction != 0.0) {
         double maxabscol = std::max(std::fabs(model.col_lower_[col]),
                                     std::fabs(model.col_upper_[col]));
-        if (maxabscol != kHighsInf ||
-            !HighsIntegers::isStorageError(fraction, ARvalue_[j]))
-          maxfraction += fraction * maxabscol;
+        maxfraction += fraction * maxabscol;
       }
 
       maxabsval = std::max(maxabsval, std::abs(ARvalue_[j]));

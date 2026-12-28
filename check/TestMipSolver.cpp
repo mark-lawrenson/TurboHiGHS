@@ -4067,6 +4067,29 @@ TEST_CASE("round-row-small-coefficient-difference", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 19635);
 }
 
+TEST_CASE("integral-row-with-fraction-on-open-column",
+          "[highs_test_mip_solver]") {
+  // min b
+  // (5099 + 2^-38) x - 5099 y + b = 2^-10,  x + c = 2^28 + 4
+  // x = y = 2^28 is a solution with b = 0. The fraction 2^-38 is a few last
+  // bits of the coefficient, but counts 2^-10 there. The setup of the MIP
+  // solver left it out, since x has no bound, and rounded the sides to 1 <= 0
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 10, 10};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {std::ldexp(1.0, -10), std::ldexp(1.0, 28) + 4};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 3};
+  lp.a_matrix_.value_ = {5099 + std::ldexp(1.0, -38), -5099, 1, 1, 1};
+  checkOptimumOfPresolve(lp, 0);
+}
+
 TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
   // presolve scales a row and rounds its coefficients to integers. What that
   // changes in the activity depends on the bounds of the columns
