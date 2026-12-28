@@ -611,6 +611,7 @@ impl HPresolve<'_> {
             let on = self.start_rule(kPresolveRuleInitialSweep as HighsInt);
             let mut sweep = HPresolveInitialSweep {
                 lp_: self.input.model_mut(),
+                log_options_: &self.log_options,
                 dual_feastol_: options.dual_feasibility_tolerance,
                 allow_rule_: &self.allow_rule_,
                 primal_feastol_: self.primal_feastol,

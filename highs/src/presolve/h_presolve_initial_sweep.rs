@@ -2,11 +2,13 @@
 use super::h_presolve::Result;
 use super::h_presolve_utils::{compute_singleton_row_bounds, SingletonRowResult::*};
 use super::highs_postsolve_stack::HighsPostsolveStack;
+use crate::io::highs_io::{highs_log_user, HighsLogOptions};
 use crate::lp_data::{h_const::*, highs_lp::HighsLp};
 use crate::util::{highs_c_double::HighsCDouble, highs_int::HighsInt};
 
 pub struct HPresolveInitialSweep<'a> {
     pub lp_: &'a mut HighsLp,
+    pub log_options_: &'a HighsLogOptions,
     pub dual_feastol_: f64,
     pub allow_rule_: &'a [bool],
     pub primal_feastol_: f64,
@@ -33,6 +35,53 @@ fn side_magnitude(row_magnitude: f64, lower: f64, upper: f64) -> f64 {
 
 impl HPresolveInitialSweep<'_> {
     pub fn run(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        let (original_num_col, original_num_row) = (self.lp_.num_col_, self.lp_.num_row_);
+        let mut num_empty_col = 0;
+        let mut num_empty_row = 0;
+        let mut num_singleton_row = 0;
+        let result = self.sweep(stack, &mut num_empty_col, &mut num_empty_row, &mut num_singleton_row);
+        if result != Result::kOk {
+            return result;
+        }
+        let (num_col, num_row) = (self.num_deleted_cols_, self.num_deleted_rows_);
+        if num_col > 0 {
+            highs_log_user(
+                self.log_options_,
+                HighsLogType::kInfo,
+                &format!(
+                    "Initial sweep removes {} + {} = {} / {} empty + fixed columns\n",
+                    num_empty_col,
+                    num_col - num_empty_col,
+                    num_col,
+                    original_num_col
+                ),
+            );
+        }
+        if num_row > 0 {
+            highs_log_user(
+                self.log_options_,
+                HighsLogType::kInfo,
+                &format!(
+                    "Initial sweep identifies {} + {} + {} = {} / {} empty + singleton + redundant rows\n",
+                    num_empty_row,
+                    num_singleton_row,
+                    num_row - num_empty_row - num_singleton_row,
+                    num_row,
+                    original_num_row
+                ),
+            );
+        }
+        result
+    }
+
+    /// The part of `run` before the log lines.
+    fn sweep(
+        &mut self,
+        stack: &mut HighsPostsolveStack,
+        num_empty_col: &mut HighsInt,
+        num_empty_row: &mut HighsInt,
+        num_singleton_row: &mut HighsInt,
+    ) -> Result {
         let lp = &mut self.lp_;
         let allow = |rule: i32| self.allow_rule_[rule as usize];
         let tol = self.primal_feastol_;
@@ -76,6 +125,7 @@ impl HPresolveInitialSweep<'_> {
                 };
                 stack.removed_model_fixed_col(c as HighsInt, fixval, cost, 0, &[], &[]);
                 lp.offset_ += cost * fixval;
+                *num_empty_col += 1;
                 self.num_deleted_cols_ += 1;
             } else if allow(kPresolveRuleFixedCol) && fixed {
                 stack.removed_model_fixed_col(
@@ -165,12 +215,14 @@ impl HPresolveInitialSweep<'_> {
             let side_error =
                 |row_magnitude: &[f64]| kHighsTiny * side_magnitude(row_magnitude[r], lower, upper).max(1.0);
             if allow(kPresolveRuleEmptyRow) && row_count[r] == 0 {
+                *num_empty_row += 1;
                 let tolerance = tol.max(side_error(row_magnitude));
                 if upper < -tolerance || lower > tolerance {
                     return Result::kPrimalInfeasible;
                 }
                 stack.redundant_row(r as HighsInt);
             } else if allow(kPresolveRuleSingletonRow) && row_count[r] == 1 {
+                *num_singleton_row += 1;
                 let c = col_of_row[r] as usize;
                 let v = val_of_row[r];
                 match compute_singleton_row_bounds(

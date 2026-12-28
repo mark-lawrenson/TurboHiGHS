@@ -666,11 +666,11 @@ impl HPresolve<'_> {
     }
 
     /// The simple probing on a single equation of `rowPresolve`: returns the
-    /// position of the binary column that replaces all others, and what the
-    /// tests let the row miss. See section 3.6 "Simple probing on a single
+    /// stored row, the position of the binary column that replaces all others,
+    /// and what the tests let the row miss. See section 3.6 "Simple probing on a single
     /// equation", Achterberg et al., Presolve Reductions in Mixed Integer
     /// Programming, INFORMS Journal on Computing 32(2):473-506.
-    fn find_probing_column(&mut self, r: usize) -> Option<(usize, f64)> {
+    fn find_probing_column(&mut self, r: usize) -> Option<(Vec<usize>, usize, f64)> {
         let row = r as HighsInt;
         let small = self.options.small_matrix_value;
         let row_upper = self.model().row_upper_[r];
@@ -710,7 +710,7 @@ impl HPresolve<'_> {
         // the row is removed with the other columns, so either all are
         // substituted or none
         let bin_col = self.a_col[bin];
-        for p in positions {
+        for &p in &positions {
             let col = self.a_col[p];
             let c = col as usize;
             if col == bin_col || self.model().col_lower_[c] == self.model().col_upper_[c] {
@@ -723,14 +723,22 @@ impl HPresolve<'_> {
                 return None;
             }
         }
-        Some((bin, miss))
+        // the tests above splay the tree of the row, so its order can be another one
+        // than that of the stored row by now
+        Some((positions, bin, miss))
     }
 
     /// Substitutes all columns of an equation by the binary one at position
     /// `bin`.
-    fn probe_single_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize, bin: usize, miss: f64) -> Result {
+    fn probe_single_equation(
+        &mut self,
+        stack: &mut HighsPostsolveStack,
+        r: usize,
+        positions: &[usize],
+        bin: usize,
+        miss: f64,
+    ) -> Result {
         let row = r as HighsInt;
-        let positions = self.get_row_positions(r);
         let bin_col = self.a_col[bin];
         let bin_coef = self.a_value[bin];
         // Snapshot bounds as they may change when removing or substituting a
@@ -783,8 +791,8 @@ impl HPresolve<'_> {
 
     /// The part of `rowPresolve` for equations with integer columns.
     fn presolve_integer_equation(&mut self, stack: &mut HighsPostsolveStack, r: usize) -> Result {
-        if let Some((bin, miss)) = self.find_probing_column(r) {
-            return self.probe_single_equation(stack, r, bin, miss);
+        if let Some((positions, bin, miss)) = self.find_probing_column(r) {
+            return self.probe_single_equation(stack, r, &positions, bin, miss);
         }
         if self.rowsize_integer[r] + self.rowsize_impl_int[r] < self.rowsize[r] - 1 {
             return Result::kOk;
