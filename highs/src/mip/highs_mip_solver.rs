@@ -8,7 +8,7 @@ use crate::lp_data::highs_status::HighsStatus;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::h_struct::HighsSolution;
-use crate::mip::highs_early_search::HighsEarlySolution;
+use crate::mip::highs_early_search::{Beside, HighsEarlySearch, HighsEarlySolution};
 use crate::mip::highs_independent_parts::HighsIndependentParts;
 use crate::mip::highs_search_control::HighsSearchPolicy;
 use crate::mip::highs_clique_table::{CliqueUpdates, HighsCliqueTable};
@@ -53,6 +53,7 @@ use crate::parallel::highs_task_executor::HighsTaskExecutor;
 use crate::util::highs_c_double::std_ldexp;
 use crate::util::highs_integers::HighsIntegers;
 use std::cell::{Cell, RefCell, RefMut};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub type TerminationRecord = Arc<[OnceLock<HighsModelStatus>]>;
@@ -224,7 +225,8 @@ pub struct HighsMipSolver {
     pub(super) callback: HighsCallback,
     options: HighsOptions,
     model: Box<HighsLp>,
-    original: Option<Box<HighsLp>>,
+    // The search beside presolve reads it too
+    original: Option<Arc<HighsLp>>,
     // Serial limit checks can set status through a shared solver borrow.
     // Parallel jobs have only their own termination records.
     pub modelstatus_: Cell<HighsModelStatus>,
@@ -274,10 +276,10 @@ pub struct HighsMipSolver {
     /// The number of nodes at which a repeated solve ends without a result. The
     /// small matrix values can make the search endless
     pub node_budget_: i64,
+    early_search_: RefCell<Option<Rc<HighsEarlySearch>>>,
     /// The best solution of the search beside presolve. The MIP search never sees
-    /// it
-    // PORT-LATER: early search. Nothing sets it, so it never exists
-    pub early_solution_: HighsEarlySolution,
+    /// it: see HighsEarlySearch
+    pub early_solution_: RefCell<HighsEarlySolution>,
     /// The solution that a repeated solve has from the one before
     pub start_solution_: HighsEarlySolution,
     /// Whether this solve claims that the MIP has no solution, although it has that
@@ -341,7 +343,8 @@ impl HighsMipSolver {
             solves_again_: false,
             keeps_small_terms_: false,
             node_budget_: i64::MAX,
-            early_solution_: HighsEarlySolution::default(),
+            early_search_: RefCell::default(),
+            early_solution_: RefCell::default(),
             start_solution_: HighsEarlySolution::default(),
             denies_start_solution_: false,
             pscostinit: None,
@@ -520,14 +523,14 @@ impl HighsMipSolver {
                 last_run.progress.give_back_tolerance(self);
             }
             if let Some(original) = self.original.take() {
-                self.model = original;
+                self.model = Box::new(Arc::unwrap_or_clone(original));
             }
             let no_solution = || OriginalSolution { objective: kHighsInf, ..Default::default() };
             if !self.have_feasible_solution() {
                 *self.original_solution.get_mut().unwrap() = no_solution();
             }
-            if early_denies && self.is_better(&self.early_solution_) {
-                self.use_solution(&self.early_solution_);
+            if early_denies && self.is_better(&self.early_solution_.borrow()) {
+                self.use_solution(&self.early_solution_.borrow());
                 self.reported_objective_.set(self.solution_objective());
             }
             if self.have_feasible_solution() {
@@ -559,11 +562,20 @@ impl HighsMipSolver {
         self.profiling().unwrap().stop(kMipClockInit as HighsInt);
         self.profiling().unwrap().start(kMipClockRunPresolve as HighsInt, false);
         data.merge_columns = !self.submip && self.options().mip_merge_columns;
-        // PORT-LATER: early search. C++ starts it here in the first solve of the main MIP
-        // if there is more than one worker, presolve is on, no solution is given and
-        // the matrix has a size in its range (kMinNonzeros to kMaxNonzeros), unless
-        // mip_heuristic_run_early_search is set to false. Its default is
-        // true: HighsOptions.h starts the field at false, but its record sets it
+        if self.options.mip_heuristic_run_early_search
+            && !self.submip
+            && !again
+            && self.solution_objective() == kHighsInf
+            && self.options.presolve != kHighsOffString
+            && self.get_max_num_workers() > 1
+            && (HighsEarlySearch::kMinNonzeros..=HighsEarlySearch::kMaxNonzeros)
+                .contains(&self.orig_model().a_matrix_.num_nz())
+        {
+            // The copy of the original model that presolve makes anyway: see
+            // prepare_presolve
+            let original = Arc::new(self.orig_model().clone());
+            *self.early_search_.get_mut() = Some(Rc::new(HighsEarlySearch::new(original, &self.options)));
+        }
         if !self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit) {
             data = self.data_without_aggregator(&data, whole);
             self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit);
@@ -684,6 +696,14 @@ impl HighsMipSolver {
                 self.cleanup_solve(md);
                 return false;
             }
+            // The user can solve another MIP to find a solution, and that needs a
+            // scheduler without open tasks
+            if let Some(search) = self.early_search()
+                && self.callback.user_callback.is_some()
+                && self.callback.active[kCallbackMipUserSolution as usize] != 0
+            {
+                search.stop();
+            }
             // Possibly query existence of an external solution
             if !self.submip {
                 md.query_external_solution(self, kExternalMipSolutionQueryOriginAfterSetup);
@@ -708,9 +728,12 @@ impl HighsMipSolver {
                 self.cleanup_solve(md);
                 return false;
             }
-            // End of pre-root-node heuristics
-            // PORT-LATER: early search. C++ stops it here, and also before the user is asked
-            // for a solution above, and takes what it has found
+            // End of pre-root-node heuristics. The parallel search only gives its tasks
+            // threads of their own if no other task is open: see own_threads
+            if let Some(search) = self.early_search() {
+                search.stop();
+                self.report_early_solution(md);
+            }
             self.log_timing("starting evaluate root node");
             self.profiling().unwrap().start(kMipClockEvaluateRootNode as HighsInt, false);
             md.evaluate_root_node(self);
@@ -812,7 +835,7 @@ impl HighsMipSolver {
                 num_col
             ),
         );
-        // PORT-LATER: early search. C++ ends it here
+        self.end_early_search(md);
 
         // The user sees the model as a whole: what its data were at the start of the
         // turn, and the counts of the part when its data had been added to them
@@ -1240,13 +1263,54 @@ impl HighsMipSolver {
     /// Whether the solution of the search beside presolve shows that the model
     /// status is wrong
     pub(crate) fn early_solution_denies_result(&self, md: &HighsMipSolverData) -> bool {
-        let objective = self.early_solution_.strict_objective;
+        let objective = self.early_solution_.borrow().strict_objective;
         if objective == kHighsInf {
             return false;
         }
         self.modelstatus_.get() == HighsModelStatus::kInfeasible
             || (self.modelstatus_.get() == HighsModelStatus::kOptimal
                 && md.progress.clearly_better(self, self.sense() * objective - self.model.offset_, md.progress.upper_bound))
+    }
+
+    fn early_search(&self) -> Option<Rc<HighsEarlySearch>> {
+        self.early_search_.borrow().clone()
+    }
+
+    /// `HighsEarlySearch::beside` where the root node calls it: the search goes on
+    /// until the result is dropped
+    pub(super) fn search_beside(&self, num_free: HighsInt) -> Option<Beside> {
+        // It goes on while it has the only solution, or there is none
+        self.early_search()
+            .filter(|_| self.is_better(&self.early_solution_.borrow()) || !self.have_feasible_solution())
+            .map(|search| search.beside(num_free))
+    }
+
+    /// Ends the search beside presolve, and reports what it has found last
+    pub(super) fn end_early_search(&self, md: &HighsMipSolverData) {
+        let Some(search) = self.early_search() else { return };
+        search.stop();
+        self.report_early_solution(md);
+        self.early_search_.take();
+    }
+
+    /// Takes the best solution of the search beside presolve, and tells the user
+    /// about it if it is better than the incumbent
+    pub(crate) fn report_early_solution(&self, md: &HighsMipSolverData) {
+        let Some(search) = self.early_search() else { return };
+        let last_objective = self.early_solution_.borrow().objective;
+        if search.has_news() {
+            self.early_solution_.replace(search.take());
+        }
+        let solution = self.early_solution_.borrow();
+        let is_better = self.is_better(&solution);
+        if self.have_feasible_solution() && !is_better {
+            search.request_stop();
+        }
+        if solution.objective == last_objective || !is_better {
+            return;
+        }
+        md.progress.report_improving_solution(self, solution.objective, solution.x.clone());
+        md.print_display_line(self, solution.source);
     }
 
     /// Makes the solution the incumbent in the original space
@@ -1331,7 +1395,7 @@ impl HighsMipSolver {
         for worker in &mipdata.workers {
             debug_assert!(worker.solutions_.is_empty());
         }
-        // PORT-LATER: early search. C++ ends it here, and reports what it found last
+        self.end_early_search(mipdata);
         if self.terminator_.concurrency() > 0 {
             if self.terminator_terminated() {
                 // Indicate that this instance has been interrupted
@@ -1378,11 +1442,11 @@ impl HighsMipSolver {
         // result is no limit: after it the MIP is solved again, and must not start
         // from what the early search has found in its time
         let status = self.modelstatus_.get();
-        if self.is_better(&self.early_solution_)
+        if self.is_better(&self.early_solution_.borrow())
             && status != kUnknown
             && (status == kObjectiveTarget || highs_status_from_highs_model_status(status) == HighsStatus::kWarning)
         {
-            self.use_solution(&self.early_solution_);
+            self.use_solution(&self.early_solution_.borrow());
             mipdata.progress.upper_bound = mipdata.progress.reported_upper_bound(self);
         }
         // The solution of the solve before uses the tolerances, so presolve can cut
@@ -1515,10 +1579,10 @@ impl HighsMipSolver {
 
         // No other solve follows one without presolve, and it need not have started
         // from the early solution. If that denies the result, then nothing is proven
-        if self.options.presolve == kHighsOffString && self.is_better(&self.early_solution_) {
+        if self.options.presolve == kHighsOffString && self.is_better(&self.early_solution_.borrow()) {
             let denied = self.early_solution_denies_result(mipdata);
             if denied || self.modelstatus_.get() == kUnknown {
-                self.use_solution(&self.early_solution_);
+                self.use_solution(&self.early_solution_.borrow());
                 havesolution = true;
                 feasible = true;
                 self.modelstatus_.set(kUnknown);
@@ -1561,7 +1625,7 @@ impl HighsMipSolver {
         // by the gap or the tolerance. The last one reported is the one returned
         if self.modelstatus_.get() == kOptimal
             && self.have_feasible_solution()
-            && self.is_better(&self.early_solution_)
+            && self.is_better(&self.early_solution_.borrow())
             && !self.result_in_doubt(mipdata)
         {
             self.reported_objective_.set(self.solution_objective());
@@ -1755,7 +1819,8 @@ impl HighsMipSolver {
         // start from the original model with new data. A sub-MIP, which has tables
         // to start from, never gets here
         debug_assert!(!self.submip);
-        self.model = self.original.take().expect("presolve keeps the original model");
+        let original = self.original.take().expect("presolve keeps the original model");
+        self.model = Box::new(Arc::unwrap_or_clone(original));
         let mut data = HighsMipSolverData::new(self);
         data.init_with_tables(self, whole, None, None);
         data.aggregator_loses_symmetry = true;
@@ -2108,7 +2173,8 @@ impl PresolveMip<'_> {
 
     pub fn prepare_presolve(&mut self) {
         if self.solver.original.is_none() {
-            self.solver.original = Some(self.solver.model.clone());
+            let shared = self.solver.early_search().map(|search| search.original().clone());
+            self.solver.original = Some(shared.unwrap_or_else(|| Arc::new((*self.solver.model).clone())));
         } else {
             let (model, data) = self.model_and_data_mut();
             model.col_lower_.clone_from(&data.get_domain().col_lower_);
@@ -2328,9 +2394,9 @@ mod early_solution_tests {
             let mut solver = solver(&quiet(), &HighsSolution::default());
             solver.mipdata = Some(HighsMipSolverData::new(&solver));
             solver.modelstatus_.set(HighsModelStatus::kInfeasible);
-            solver.early_solution_ = early(2.);
+            solver.early_solution_ = RefCell::new(early(2.));
             if strict {
-                solver.early_solution_.strict_objective = 2.;
+                solver.early_solution_.get_mut().strict_objective = 2.;
             }
             solver.solves_again_ = true;
             solver.run_again();
@@ -2350,7 +2416,7 @@ mod early_solution_tests {
         for limit in [false, true] {
             options.mip_max_nodes = if limit { 0 } else { kHighsIInf };
             let mut solver = solver(&options, &HighsSolution::default());
-            solver.early_solution_ = early(0.5);
+            solver.early_solution_ = RefCell::new(early(0.5));
             if !limit {
                 solver.node_budget_ = 0;
             }
@@ -2369,9 +2435,9 @@ mod early_solution_tests {
         options.presolve = kHighsOffString.to_string();
         for strict in [false, true] {
             let mut solver = solver(&options, &HighsSolution::default());
-            solver.early_solution_ = early(0.5);
+            solver.early_solution_ = RefCell::new(early(0.5));
             if strict {
-                solver.early_solution_.strict_objective = 0.5;
+                solver.early_solution_.get_mut().strict_objective = 0.5;
             }
             solver.run();
             let status = if strict { HighsModelStatus::kUnknown } else { HighsModelStatus::kOptimal };

@@ -108,13 +108,21 @@ struct AnalyticCenter {
     profile: HighsProfiling,
 }
 
+/// When the last line of the progress table was printed, and how many were
+#[derive(Default)]
+pub struct DisplayClock {
+    pub disptime: f64,
+    pub last_disptime: f64,
+    pub num_disp_lines: i64,
+}
+
 pub struct MipProgress {
     pub objective_function: HighsObjectiveFunction,
     pub post_solve_stack: HighsPostsolveStack,
     pub feastol: f64,
     pub epsilon: f64,
-    pub disptime: f64,
-    pub last_disptime: f64,
+    /// Behind a mutex, as a line can be printed where the progress is only read
+    pub display: std::sync::Mutex<DisplayClock>,
     pub num_nodes: i64,
     pub num_leaves: i64,
     pub num_leaves_before_run: i64,
@@ -122,7 +130,6 @@ pub struct MipProgress {
     pub total_repair_lp_feasible: i64,
     pub total_repair_lp_iterations: i64,
     pub total_lp_iterations: i64,
-    pub num_disp_lines: i64,
     pub num_improving_sols: HighsInt,
     /// Solutions of the reduced model that would improve on the incumbent, but
     /// violate the model, or are clearly worse once that is repaired: their
@@ -554,8 +561,7 @@ impl HighsMipSolverData {
                 post_solve_stack: HighsPostsolveStack::default(),
                 feastol: 0.0,
                 epsilon: 0.0,
-                disptime: 0.0,
-                last_disptime: 0.0,
+                display: Default::default(),
                 num_nodes: 0,
                 num_leaves: 0,
                 num_leaves_before_run: 0,
@@ -563,7 +569,6 @@ impl HighsMipSolverData {
                 total_repair_lp_feasible: 0,
                 total_repair_lp_iterations: 0,
                 total_lp_iterations: 0,
-                num_disp_lines: 0,
                 num_improving_sols: 0,
                 num_dropped_sols: 0,
                 dropped_objective: kHighsInf,
@@ -1421,7 +1426,7 @@ impl HighsMipSolverData {
         self.discarded_lp_iterations = 0;
         self.discarded_heuristic_lp_iterations = 0;
         self.discarded_sepa_lp_iterations = 0;
-        self.progress.num_disp_lines = 0;
+        self.progress.display.get_mut().unwrap().num_disp_lines = 0;
         self.num_clique_entries_after_presolve = 0;
         self.num_clique_entries_after_first_presolve = 0;
         self.cliques_extracted = false;
@@ -1578,7 +1583,7 @@ impl MipProgress {
             return;
         }
         // The user already has a better one from the search beside presolve
-        if ms.is_better(&ms.early_solution_) {
+        if ms.is_better(&ms.early_solution_.borrow()) {
             return;
         }
         // or from the solve before
@@ -1593,12 +1598,13 @@ impl MipProgress {
     /// `reportedUpperBound`: the upper bound that the user sees: that of the search,
     /// or of the solution of the search beside presolve if that is better
     pub fn reported_upper_bound(&self, ms: &HighsMipSolver) -> f64 {
-        if !ms.early_solution_.exists() {
+        let early_solution = ms.early_solution_.borrow();
+        if !early_solution.exists() {
             return self.upper_bound;
         }
         dmin(
             self.upper_bound,
-            ms.orig_model().sense_ as HighsInt as f64 * ms.early_solution_.objective - ms.model().offset_,
+            ms.orig_model().sense_ as HighsInt as f64 * early_solution.objective - ms.model().offset_,
         )
     }
 
@@ -1886,8 +1892,7 @@ impl HighsMipSolverData {
         // Indicate that the first LP has not been solved
         self.lps[0].set_solved_first_lp(false);
 
-        self.progress.last_disptime = -kHighsInf;
-        self.progress.disptime = 0.0;
+        self.progress.reset_display_time();
 
         // Transform the reference of the objective limit and lower/upper
         // bounds from the original model to the current model, undoing the
@@ -3656,9 +3661,13 @@ impl HighsMipSolverData {
                 lp.set_option_value("presolve", if ms.options().mip_root_presolve_only { kHighsOffString } else { kHighsOnString });
             }
             if ms.options().highs_debug_level != 0 { lp.set_option_value("output_flag", ms.options().output_flag); }
-            // PORT-LATER: early search. C++ solves the first root LP beside it while the
-            // search beside presolve has the only solution, or there is none
+            // The LP can start an interior point solve beside simplex, on one thread
+            let centring = compute_centre && !self.analytic_center_computed;
+            let num_busy = 1 + self.detect_symmetries as HighsInt + centring as HighsInt;
+            let beside = ms.search_beside(ms.get_max_num_workers() - num_busy - 1);
             let mut status = self.evaluate_root_lp(ms);
+            drop(beside);
+            ms.end_early_search(self);
             if self.num_restarts == 0 { self.firstrootlpiters = self.progress.total_lp_iterations; }
             let lp = self.get_lp_mut().get_lp_solver_mut();
             lp.set_option_value("output_flag", false);
@@ -3692,8 +3701,7 @@ impl HighsMipSolverData {
             }
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));
             // make sure first line after solving root LP is printed
-            self.progress.last_disptime = -kHighsInf;
-            self.progress.disptime = 0.0;
+            self.progress.reset_display_time();
             let (heuristics, lp, mut active) = self.root_heuristics(ms);
             let first = active.context.plan().firstlpsol;
             if ms.options().mip_heuristic_run_zi_round {
@@ -3954,7 +3962,7 @@ impl HighsMipSolverData {
             sol, solobj, solution_source, print_display_line, is_user_solution)
     }
 
-    pub fn print_display_line(&mut self, ms: &HighsMipSolver, source: i32) {
+    pub fn print_display_line(&self, ms: &HighsMipSolver, source: i32) {
         self.progress.print_display_line(ms, &self.nodequeue, self.pruned_treeweight, self.lps[0].num_rows(),
             self.cutpools[0].get_num_cuts(), self.conflictpools[0].get_num_conflicts(), source);
     }
@@ -4033,7 +4041,13 @@ impl MipProgress {
             highs_log_user(log, HighsLogType::kInfo, &format!("{}{}\n", ss, if line < to_line - 1 { ";" } else { "" }));
         }
     }
-    pub fn print_display_line(&mut self, ms: &HighsMipSolver, queue: &HighsNodeQueue, treeweight: HighsCDouble, rows: HighsInt, cuts: HighsInt, conflicts: HighsInt, solution_source: i32) {
+    fn reset_display_time(&mut self) {
+        let display = self.display.get_mut().unwrap();
+        display.last_disptime = -kHighsInf;
+        display.disptime = 0.0;
+    }
+
+    pub fn print_display_line(&self, ms: &HighsMipSolver, queue: &HighsNodeQueue, treeweight: HighsCDouble, rows: HighsInt, cuts: HighsInt, conflicts: HighsInt, solution_source: i32) {
         // MIP logging method
         //
         // Note that if the original problem is a maximization, the cost
@@ -4050,16 +4064,23 @@ impl MipProgress {
         }
 
         let timeless_log = opts.timeless_log;
-        self.disptime = if timeless_log { self.disptime + 1.0 } else { ms.timer_.read(0) };
-        if solution_source == kSolutionSourceNone && self.disptime - self.last_disptime < opts.mip_min_logging_interval {
-            return;
-        }
-        self.last_disptime = self.disptime;
-        let time_string = if timeless_log { String::new() } else { format!(" {:7.1}s", self.disptime) };
+        let (disptime, num_disp_lines) = {
+            let mut display = self.display.lock().unwrap();
+            display.disptime = if timeless_log { display.disptime + 1.0 } else { ms.timer_.read(0) };
+            if solution_source == kSolutionSourceNone
+                && display.disptime - display.last_disptime < opts.mip_min_logging_interval
+            {
+                return;
+            }
+            display.last_disptime = display.disptime;
+            display.num_disp_lines += 1;
+            (display.disptime, display.num_disp_lines - 1)
+        };
+        let time_string = if timeless_log { String::new() } else { format!(" {:7.1}s", disptime) };
         let log = &opts.log_options;
 
-        if self.num_disp_lines % 20 == 0 {
-            if self.num_disp_lines == 0 {
+        if num_disp_lines % 20 == 0 {
+            if num_disp_lines == 0 {
                 self.print_solution_source_key(ms);
             }
             let work_string0 = if timeless_log { "   Work" } else { "      Work      " };
@@ -4073,8 +4094,6 @@ impl MipProgress {
                 ),
             );
         }
-
-        self.num_disp_lines += 1;
 
         let print_nodes = convert_to_print_string_i64(self.num_nodes);
         let queue_nodes = convert_to_print_string_i64(queue.num_active_nodes());
@@ -4145,6 +4164,9 @@ impl HighsMipSolverData {
     }
 
     pub fn check_limits(&self, ms: &HighsMipSolver, node_offset: i64) -> bool {
+        if !ms.submip && !self.parallel_lock_active() {
+            ms.report_early_solution(self);
+        }
         self.search_inputs().check_limits(ms, self.get_domain(), node_offset)
     }
 }
@@ -4160,9 +4182,9 @@ impl SearchInputs<'_> {
         let options = ms.options();
         let log = &options.log_options;
 
-        // PORT-LATER: early search. C++ calls reportEarlySolution here in the main MIP
-        // outside of rounds. It does nothing without a search beside presolve
-
+        // C++ calls reportEarlySolution here. The search beside presolve has ended
+        // before the tree search and the root's heuristics, so it is left to the callers
+        // that can be earlier: check_limits of the data, and Feasibility Jump
         // This MIP instance may have been terminated
         if ms.terminator_.concurrency() > 0 && ms.terminator_terminated() {
             return true;

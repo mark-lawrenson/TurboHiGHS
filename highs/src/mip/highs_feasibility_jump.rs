@@ -142,11 +142,13 @@ impl HighsMipSolverData {
                 col_value = solution[..status.num_vars as usize].to_vec();
                 objective_function_value = offset + sense_multiplier * status.solution_objective_value;
             }
+            // `check_limits_message` leaves this to its callers
+            let report = || if !ms.submip { ms.report_early_solution(self) };
             // The effort budget grows with the nonzeros, so a large model can
             // spend longer than the time limit here
             if status.effort_since_last_improvement > k_max_effort_since_last_improvement
                 || status.total_effort > k_max_total_effort
-                || limits.check_limits_message(ms, self.get_domain(), 0, "MIP feasibility jump")
+                || { report(); limits.check_limits_message(ms, self.get_domain(), 0, "MIP feasibility jump") }
             {
                 CallbackControlFlow::Terminate
             } else {
