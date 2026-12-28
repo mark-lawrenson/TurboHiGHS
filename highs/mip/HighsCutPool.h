@@ -213,6 +213,10 @@ class HighsCutPool {
     ageDistribution.resize(std::max(agelim_, HighsInt{1}) + 1);
   }
 
+  bool isInLp(HighsInt cut) const {
+    return numLps_[cut].load(std::memory_order_relaxed) > 0;
+  }
+
   void increaseNumLps(HighsInt cut, HighsInt n) {
     assert(numLps_[cut] >= 1);
     numLps_[cut].fetch_add(n, std::memory_order_relaxed);

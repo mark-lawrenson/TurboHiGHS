@@ -156,9 +156,12 @@ double HighsTransformedLp::computeLpRowTerms(HighsInt row) const {
 double HighsTransformedLp::getTerms(const HighsLpAggregator& lpAggregator) {
   // Bounds can change during cut generation
   const size_t numBoundChanges = globaldom_.getDomainChangeStack().size();
-  if (lpRowTerms.empty() || numBoundChanges != lpRowTermsBoundChanges) {
+  const HighsInt numLostActivities = globaldom_.getNumLostCutActivities();
+  if (lpRowTerms.empty() || numBoundChanges != lpRowTermsBoundChanges ||
+      numLostActivities != lpRowTermsLostActivities) {
     lpRowTerms.assign(lprelaxation.numRows(), -1.0);
     lpRowTermsBoundChanges = numBoundChanges;
+    lpRowTermsLostActivities = numLostActivities;
   }
 
   double terms = 0.0;

@@ -572,8 +572,11 @@ void HighsDomain::CutpoolPropagation::cutDeleted(
     return;
   }
 
-  if (cut < static_cast<HighsInt>(propagatecutflags_.size()))
+  if (cut < static_cast<HighsInt>(propagatecutflags_.size())) {
+    if ((propagatecutflags_[cut] & 2) == 0 && cutpool->isInLp(cut))
+      ++domain->numLostCutActivities_;
     propagatecutflags_[cut] |= 2;
+  }
 }
 
 void HighsDomain::CutpoolPropagation::markPropagateCut(HighsInt cut) {

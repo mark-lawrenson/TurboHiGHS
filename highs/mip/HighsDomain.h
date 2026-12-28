@@ -545,6 +545,7 @@ class HighsDomain {
   std::vector<HighsInt> largeEntries_;
 
   std::vector<HighsDomainChange> domchgstack_;
+  HighsInt numLostCutActivities_ = 0;
   std::vector<Reason> domchgreason_;
   std::vector<std::pair<double, HighsInt>> prevboundval_;
 
@@ -945,6 +946,10 @@ class HighsDomain {
   }
 
   HighsInt getNumDomainChanges() const { return domchgstack_.size(); }
+
+  /// how often a cut in an LP has lost its minimal activity here, which bounds
+  /// its slack, because the pool no longer propagates it
+  HighsInt getNumLostCutActivities() const { return numLostCutActivities_; }
 
   bool colBoundsAreGlobal(HighsInt col) const {
     return colLowerPos_[col] == -1 && colUpperPos_[col] == -1;

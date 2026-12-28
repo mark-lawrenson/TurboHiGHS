@@ -54,6 +54,7 @@ class HighsTransformedLp {
   // aggregation with weight 1. Negative until it is needed
   std::vector<double> lpRowTerms;
   size_t lpRowTermsBoundChanges = 0;
+  HighsInt lpRowTermsLostActivities = 0;
 
   double computeLpRowTerms(HighsInt row) const;
 
