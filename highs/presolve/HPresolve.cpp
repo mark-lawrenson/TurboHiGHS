@@ -4038,9 +4038,12 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
           // the rounding error of its decimals, and a larger one if presolve
           // has changed it. a small coefficient magnifies them in the column
           auto sideFits = [&]() {
+            const double sideMiss =
+                fractionality(rowUpper * intScale) / intScale;
+            if (!costBearsMiss(continuousCol, continuousCoef, sideMiss))
+              return false;
             double miss =
-                std::max(fractionality(rowUpper * intScale) / intScale,
-                         kHighsMacheps * std::abs(rowUpper));
+                std::max(sideMiss, kHighsMacheps * std::abs(rowUpper));
             if (rowMagnitude[row] != 0.0) miss = std::max(miss, sideError(row));
             return miss <= primal_feastol * std::abs(continuousCoef);
           };

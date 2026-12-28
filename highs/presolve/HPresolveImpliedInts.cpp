@@ -115,7 +115,8 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
            fraction <= primal_feastol &&
            (fraction <= 1e-12 ||
             HighsIntegers::isStorageError(fraction, value)) &&
-           miss * std::abs(scale) * maxAbsCoef <= primal_feastol;
+           miss * std::abs(scale) * maxAbsCoef <= primal_feastol &&
+           costBearsMiss(col, val, miss);
   };
 
   bool runDualDetection = true;
@@ -173,6 +174,15 @@ HPresolve::StatusResult HPresolve::isImpliedInteger(HighsInt col) const {
   }
 
   return StatusResult(true);
+}
+
+bool HPresolve::costBearsMiss(HighsInt col, double val, double miss) const {
+  // substituting a column with a small coefficient can leave a cost of 1e10 on
+  // this one. then a miss that no row notices changes the objective. the
+  // rounding error that the side can have as well doesn't count: rounding the
+  // column to the integer takes that away
+  return mipsolver == nullptr || miss * std::abs(model->col_cost_[col]) <=
+                                     primal_feastol * std::abs(val);
 }
 
 void HPresolve::recordImpliedIntegerMiss(HighsInt col) {

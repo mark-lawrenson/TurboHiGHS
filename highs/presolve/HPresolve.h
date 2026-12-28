@@ -372,6 +372,11 @@ class HPresolve {
 
   StatusResult isImpliedInteger(HighsInt col) const;
 
+  // whether the cost of column col can bear that its value is rounded to an
+  // integer. val is its coefficient in the row that gives the value, and miss
+  // is how far the side is from one that gives an integer
+  bool costBearsMiss(HighsInt col, double val, double miss) const;
+
   // give the rows of a column that becomes an implied integer room for what its
   // value can miss the integer by
   void recordImpliedIntegerMiss(HighsInt col);
