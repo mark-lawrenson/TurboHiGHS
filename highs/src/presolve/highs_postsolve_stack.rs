@@ -35,6 +35,28 @@ pub enum RowType {
     kEq,
 }
 
+/// columns of the presolved model that became one column: the sum of the
+/// members if they are integer, and their common value otherwise
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct MergedClass {
+    /// of each member
+    pub cost: f64,
+    pub col: HighsInt,
+    pub size: HighsInt,
+    pub integral: bool,
+}
+
+/// member of a merged class. in a class of integer columns it is an arc of the
+/// network that splits the sums, with node 0 for the outside
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct MergedMember {
+    pub col: HighsInt,
+    pub tail: HighsInt,
+    pub head: HighsInt,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Nonzero {
@@ -256,6 +278,12 @@ pub struct ZeroObjSingletonContinuousCol {
     pub row: HighsInt,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergedColumns {
+    pub num_node: HighsInt,
+}
+
 /// tags for reduction
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -277,6 +305,7 @@ pub enum ReductionType {
     kZeroObjSingletonContinuousCol,
     kFourierMotzkinBlock,
     kFourierMotzkinObjCol,
+    kMergedColumns,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -317,6 +346,9 @@ pub struct HighsPostsolveStack {
     pub num_appended_rows: HighsInt,
     pub next_row_index: HighsInt,
     pub next_col_index: HighsInt,
+    /// the columns that `merged_columns` added have these indices
+    pub first_merged_col: HighsInt,
+    pub num_merged_col: HighsInt,
 }
 
 impl Default for HighsPostsolveStack {
@@ -340,6 +372,8 @@ impl Default for HighsPostsolveStack {
             num_appended_rows: 0,
             next_row_index: -1,
             next_col_index: -1,
+            first_merged_col: 0,
+            num_merged_col: 0,
         }
     }
 }
@@ -377,6 +411,7 @@ impl HighsPostsolveStack {
             ReductionType::kZeroObjSingletonContinuousCol => "Zero obj singleton continuous col",
             ReductionType::kFourierMotzkinBlock => "Fourier-Motzkin block",
             ReductionType::kFourierMotzkinObjCol => "Fourier-Motzkin obj col",
+            ReductionType::kMergedColumns => "Merged columns",
         }
         .to_string()
     }
@@ -399,11 +434,18 @@ impl HighsPostsolveStack {
         self.orig_col_index[col as usize] < self.orig_num_col
     }
 
-    /// Returns presolved-space indices of columns from the original model
+    pub fn is_merged_col(&self, col: HighsInt) -> bool {
+        let orig = self.orig_col_index[col as usize];
+        orig >= self.first_merged_col && orig < self.first_merged_col + self.num_merged_col
+    }
+
+    /// Returns presolved-space indices of the columns that a restart keeps what it
+    /// has learned for: those from the original model and those that stand for the
+    /// sum of some of them
     pub fn get_orig_cols(&self) -> Vec<HighsInt> {
         let mut cols = Vec::new();
         for i in 0..self.orig_col_index.len() as HighsInt {
-            if self.is_orig_col(i) {
+            if self.is_orig_col(i) || self.is_merged_col(i) {
                 cols.push(i);
             }
         }
@@ -1063,7 +1105,45 @@ impl HighsPostsolveStack {
         true
     }
 
-    pub fn get_reduced_primal_solution(&mut self, orig_primal_solution: &[f64]) -> Vec<f64> {
+    /// classes of interchangeable columns became one column each: a new one if
+    /// the class is integral, or its first member. the index maps give the new
+    /// index of each row and column, or -1 if it is gone. new columns come last
+    pub fn merged_columns(
+        &mut self,
+        num_node: HighsInt,
+        mut classes: Vec<MergedClass>,
+        mut members: Vec<MergedMember>,
+        new_row_index: &[HighsInt],
+        new_col_index: &[HighsInt],
+    ) {
+        debug_assert!(self.num_merged_col == 0);
+        self.first_merged_col = self.next_col_index;
+        for merged in &mut classes {
+            if merged.integral {
+                merged.col = self.first_merged_col + self.num_merged_col;
+                self.num_merged_col += 1;
+            } else {
+                merged.col = self.orig_col_index[merged.col as usize];
+                self.linearly_transformable[merged.col as usize] = 0;
+            }
+        }
+        for member in &mut members {
+            member.col = self.orig_col_index[member.col as usize];
+        }
+        self.reduction_values.push_vec(&members);
+        self.reduction_values.push_vec(&classes);
+        self.reduction_values.push(&MergedColumns { num_node });
+        self.reduction_added(ReductionType::kMergedColumns);
+
+        self.compress_index_maps(new_row_index, new_col_index);
+        for _ in 0..self.num_merged_col {
+            self.append_col_to_model();
+        }
+    }
+
+    pub fn get_reduced_primal_solution(&self, orig_primal_solution: &[f64]) -> Vec<f64> {
+        // Reading changes the position in the data, and several threads can be here
+        let mut reduction_values = self.reduction_values.clone();
         let mut reduced_solution = orig_primal_solution.to_vec();
         reduced_solution.resize(self.next_col_index as usize, 0.0);
 
@@ -1071,15 +1151,25 @@ impl HighsPostsolveStack {
             match type_ {
                 ReductionType::kDuplicateColumn => {
                     let mut duplicate_col_reduction = DuplicateColumn::default();
-                    self.reduction_values.set_position(position);
-                    self.reduction_values.pop(&mut duplicate_col_reduction);
+                    reduction_values.set_position(position);
+                    reduction_values.pop(&mut duplicate_col_reduction);
                     duplicate_col_reduction.transform_to_presolved_space(&mut reduced_solution);
                 }
                 ReductionType::kLinearTransform => {
-                    self.reduction_values.set_position(position);
+                    reduction_values.set_position(position);
                     let mut linear_transform = LinearTransform::default();
-                    self.reduction_values.pop(&mut linear_transform);
+                    reduction_values.pop(&mut linear_transform);
                     linear_transform.transform_to_presolved_space(&mut reduced_solution);
+                }
+                ReductionType::kMergedColumns => {
+                    reduction_values.set_position(position);
+                    let mut merged_columns = MergedColumns::default();
+                    let mut classes: Vec<MergedClass> = Vec::new();
+                    let mut members: Vec<MergedMember> = Vec::new();
+                    reduction_values.pop(&mut merged_columns);
+                    reduction_values.pop_vec(&mut classes);
+                    reduction_values.pop_vec(&mut members);
+                    MergedColumns::transform_to_presolved_space(&classes, &members, &mut reduced_solution);
                 }
                 _ => continue,
             }
@@ -1556,15 +1646,33 @@ impl RedundantRow {
 }
 
 impl ImpliedEquation {
-    pub fn undo(&self, row_values: &[Nonzero], solution: &mut HighsSolution) {
+    pub fn undo(&self, options: &HighsOptions, row_values: &[Nonzero], solution: &mut HighsSolution, basis: &mut HighsBasis) {
         if !solution.dual_valid {
             return;
         }
-        let old_dual = solution.row_dual[self.row as usize];
+        let row = self.row as usize;
+        let old_dual = solution.row_dual[row];
         if if self.at_lower { old_dual < 0.0 } else { old_dual > 0.0 } {
-            solution.row_dual[self.row as usize] = 0.0;
+            solution.row_dual[row] = 0.0;
             for nz in row_values {
                 solution.col_dual[nz.index as usize] += nz.value * old_dual;
+            }
+
+            // a basic column that now has a nonzero reduced cost is at a bound: make
+            // it nonbasic, and the row basic in its place
+            if !basis.valid || basis.row_status[row] == HighsBasisStatus::kBasic {
+                return;
+            }
+            for nz in row_values {
+                let status = &mut basis.col_status[nz.index as usize];
+                if *status != HighsBasisStatus::kBasic {
+                    continue;
+                }
+                compute_status_in_place(solution.col_dual[nz.index as usize], status, options.dual_feasibility_tolerance);
+                if *status != HighsBasisStatus::kBasic {
+                    basis.row_status[row] = HighsBasisStatus::kBasic;
+                    return;
+                }
             }
         }
     }
@@ -1800,7 +1908,12 @@ impl DuplicateColumn {
             if fractionality(solution.col_value[duplicate_col], None) > options.mip_feasibility_tolerance {
                 // Prospective value is not integer, so trim it to the integer
                 // value and force recalculation of col_value[col]
-                solution.col_value[duplicate_col] = solution.col_value[duplicate_col].floor();
+                let round_up = (col_scale < 0.0) == (self.col_lower != -kHighsInf);
+                solution.col_value[duplicate_col] = if round_up {
+                    solution.col_value[duplicate_col].ceil()
+                } else {
+                    solution.col_value[duplicate_col].floor()
+                };
                 recompute_col = true;
             }
         }
@@ -1972,7 +2085,6 @@ impl DuplicateColumn {
     pub fn undo_fix(&self, options: &HighsOptions, solution: &mut HighsSolution, merge_value: f64) {
         let mip_feasibility_tolerance = options.mip_feasibility_tolerance;
         let primal_feasibility_tolerance = options.primal_feasibility_tolerance;
-        let allow_assert = false;
 
         let is_integer = |v: f64| fractionality(v, None) <= mip_feasibility_tolerance;
 
@@ -1993,51 +2105,41 @@ impl DuplicateColumn {
         let mut x_v = merge_value;
         let mut y_v = -kHighsInf;
 
-        // returns (z_0, z_d, z_1, z_free)
-        let check_int_var = |z_lo: f64, z_up: f64| -> (f64, f64, f64, bool) {
-            let value_max = 1000.0;
-            if z_lo <= -kHighsInf {
-                if z_up >= kHighsInf {
-                    // z is free
-                    (0.0, 1.0, value_max, true)
-                } else {
-                    // z is (-int, u]
-                    (z_up, -1.0, -value_max, false)
-                }
-            } else {
-                // z is [l, u] or [l, inf) respectively
-                (z_lo, 1.0, if z_up >= kHighsInf { value_max } else { z_up }, false)
-            }
-        };
-
         let compute_value = |value: f64| dbl((cd(merge_value) - value) / scale);
 
         let compute_inv_value = |value: f64| dbl(cd(merge_value) - cd(value) * scale);
 
-        let find_value = |z_value: &mut f64,
-                          z_0: f64,
-                          z_1: f64,
-                          z_delta: f64,
-                          other_value: &mut f64,
-                          other_lower: f64,
-                          other_upper: f64,
-                          other_int: bool|
-         -> bool {
-            let eps = 1e-8;
-            *z_value = z_0;
-            loop {
-                *other_value = compute_value(*z_value);
-                if is_feasible(other_lower, *other_value, other_upper) && (!other_int || is_integer(*other_value)) {
-                    return true;
-                }
-                if z_delta > 0.0 && *z_value + z_delta >= z_1 + eps {
-                    return false;
-                }
-                if z_delta < 0.0 && *z_value + z_delta <= z_1 - eps {
-                    return false;
-                }
-                *z_value += z_delta;
+        // Finds the first value of the integer column x or y, counted from its finite
+        // bound or from zero, that puts the other column in its bounds. The range of
+        // the integer column can be far too large to try one value after the other.
+        // Returns (x_v, y_v)
+        let find_value = |find_x: bool| -> (f64, f64) {
+            let (lower, upper) = if find_x { (x_lo, x_up) } else { (y_lo, y_up) };
+            let other_lower = (if find_x { y_lo } else { x_lo }) - primal_feasibility_tolerance;
+            let other_upper = (if find_x { y_up } else { x_up }) + primal_feasibility_tolerance;
+            let value_of = |other: f64| if find_x { compute_inv_value(other) } else { compute_value(other) };
+            let other_of = |value: f64| if find_x { compute_value(value) } else { compute_inv_value(value) };
+            // The least and the largest value for which the other column is in its
+            // bounds. If the scale is positive, one falls as the other grows
+            let at_first = if scale > 0.0 { other_upper } else { other_lower };
+            let at_last = if scale > 0.0 { other_lower } else { other_upper };
+            let first = if at_first.abs() < kHighsInf { value_of(at_first) } else { -kHighsInf };
+            let last = if at_last.abs() < kHighsInf { value_of(at_last) } else { kHighsInf };
+            let up = lower > -kHighsInf || (upper >= kHighsInf && last >= 0.0);
+            let mut value = if up {
+                first.ceil().max(if lower > -kHighsInf { lower } else { 0.0 })
+            } else {
+                last.floor().min(if upper < kHighsInf { upper } else { 0.0 })
+            };
+            let mut other = other_of(value);
+            if find_x && y_int && !is_integer(other) {
+                // The scale is integer, so the next integer value of y gives one of x
+                other = if up == (scale > 0.0) { other.floor() } else { other.ceil() };
+                value = value_of(other).round();
+                other = other_of(value);
             }
+            // No negative zeros
+            ((if find_x { value } else { other }) + 0.0, (if find_x { other } else { value }) + 0.0)
         };
 
         let set_x_value = |value: f64, x_v: &mut f64, y_v: &mut f64| {
@@ -2050,22 +2152,8 @@ impl DuplicateColumn {
             *x_v = compute_inv_value(value);
         };
 
-        if x_int {
-            let (x_0, x_d, x_1, _x_free) = check_int_var(x_lo, x_up);
-            // x is integer, so look through its possible values to find a
-            // suitable y
-            let found_y = find_value(&mut x_v, x_0, x_1, x_d, &mut y_v, y_lo, y_up, y_int);
-            if allow_assert {
-                assert!(found_y);
-            }
-        } else if y_int {
-            let (y_0, y_d, y_1, _y_free) = check_int_var(y_lo, y_up);
-            // y is integer, so look through its possible values to find a
-            // suitable x
-            let found_x = find_value(&mut y_v, y_0, y_1, y_d, &mut x_v, x_lo, x_up, x_int);
-            if allow_assert {
-                assert!(found_x);
-            }
+        if x_int || y_int {
+            (x_v, y_v) = find_value(x_int);
         } else {
             // x and y are both continuous
             let v_m_a_ylo = if y_lo <= -kHighsInf {
@@ -2191,6 +2279,225 @@ impl FourierMotzkinObjCol {
             solution.col_dual[entry.index as usize] += entry.value * z_dual;
         }
         solution.col_dual[self.col as usize] = 0.0;
+    }
+}
+
+impl MergedColumns {
+    pub fn transform_to_presolved_space(classes: &[MergedClass], members: &[MergedMember], primal_sol: &mut [f64]) {
+        let mut member = members.iter();
+        for merged in classes {
+            let mut sum = cd(0.0);
+            for _ in 0..merged.size {
+                let value = primal_sol[member.next().unwrap().col as usize];
+                sum += if merged.integral { value.round() } else { value };
+            }
+            primal_sol[merged.col as usize] = dbl(if merged.integral { sum } else { sum / merged.size as f64 });
+        }
+    }
+
+    pub fn undo(&self, options: &HighsOptions, classes: &[MergedClass], members: &[MergedMember], solution: &mut HighsSolution) {
+        // Equal values for the members of a class satisfy all rows that the merged
+        // columns satisfy, at the same cost. The members of an integer class are arcs
+        // of a network, in which every node has a whole net flow, or a row that also
+        // holds if its activity is rounded in either direction. So the fractional
+        // parts can be moved around cycles of arcs that are not whole, always in the
+        // direction that costs no more, and at least one arc becomes whole each time.
+        struct Arc {
+            /// fractional part of the value, 0 or 1 if it is whole
+            part: f64,
+            cost: f64,
+            tail: usize,
+            head: usize,
+            /// -1 for the slack of a row
+            col: HighsInt,
+        }
+        // parts this close to 0 or 1 are rounding errors
+        const kPartTolerance: f64 = 1e-9;
+        let num_node = self.num_node as usize;
+        let mut arcs: Vec<Arc> = Vec::new();
+        let mut net_flow = vec![cd(0.0); num_node + 1];
+
+        let mut first_member = 0usize;
+        for merged in classes {
+            let class_members = &members[first_member..first_member + merged.size as usize];
+            first_member += merged.size as usize;
+            let size = merged.size as f64;
+            let value = solution.col_value[merged.col as usize];
+            let sum = value.round();
+            if !merged.integral || (value - sum).abs() > options.mip_feasibility_tolerance {
+                // a fractional sum only occurs in a solution of the relaxation
+                let share = if merged.integral { value / size } else { value };
+                for member in class_members {
+                    solution.col_value[member.col as usize] = share;
+                }
+                continue;
+            }
+            let whole = (sum / size).floor();
+            let part = (sum - whole * size) / size;
+            // what the sum misses the whole number by, within the tolerance, is shared
+            // equally, so that the rows are not violated by more than before
+            let error = (value - sum) / size;
+            for member in class_members {
+                solution.col_value[member.col as usize] = whole + error;
+                if part == 0.0 {
+                    continue;
+                }
+                if member.tail == member.head {
+                    // the member is in no row of the network
+                    if merged.cost < 0.0 {
+                        solution.col_value[member.col as usize] += 1.0;
+                    }
+                    continue;
+                }
+                arcs.push(Arc {
+                    part,
+                    cost: merged.cost,
+                    tail: member.tail as usize,
+                    head: member.head as usize,
+                    col: member.col,
+                });
+                net_flow[member.tail as usize] += part;
+                net_flow[member.head as usize] -= part;
+            }
+        }
+        if arcs.is_empty() {
+            return;
+        }
+
+        for node in 1..=num_node {
+            let flow = dbl(net_flow[node]);
+            let part = flow.ceil() - flow;
+            if part > kPartTolerance && part < 1.0 - kPartTolerance {
+                arcs.push(Arc { part, cost: 0.0, tail: node, head: 0, col: -1 });
+            }
+        }
+
+        // the arcs of each node, of which the first ones up to node_end may not be
+        // whole
+        let num_arc = arcs.len();
+        let mut node_start = vec![0usize; num_node + 2];
+        for arc in &arcs {
+            node_start[arc.tail + 1] += 1;
+            node_start[arc.head + 1] += 1;
+        }
+        for i in 1..node_start.len() {
+            node_start[i] += node_start[i - 1];
+        }
+        let mut node_end: Vec<usize> = node_start[..num_node + 1].to_vec();
+        let mut node_arcs = vec![0usize; 2 * num_arc];
+        for (i, arc) in arcs.iter().enumerate() {
+            for node in [arc.tail, arc.head] {
+                node_arcs[node_end[node]] = i;
+                node_end[node] += 1;
+            }
+        }
+
+        const kNone: usize = usize::MAX;
+        let is_whole = |arcs: &[Arc], arc: usize| arcs[arc].part == 0.0 || arcs[arc].part == 1.0;
+
+        // an arc of the node that isn't whole, other than the given one
+        let mut next_arc = |arcs: &[Arc], node: usize, last_arc: usize| -> usize {
+            let start = node_start[node];
+            let end = &mut node_end[node];
+            while *end != start && is_whole(arcs, node_arcs[*end - 1]) {
+                *end -= 1;
+            }
+            if *end == start {
+                return kNone;
+            }
+            if node_arcs[*end - 1] != last_arc {
+                return node_arcs[*end - 1];
+            }
+            while *end - 1 != start {
+                if !is_whole(arcs, node_arcs[*end - 2]) {
+                    return node_arcs[*end - 2];
+                }
+                node_arcs[*end - 2] = last_arc;
+                *end -= 1;
+            }
+            kNone
+        };
+
+        // a path of arcs that are not whole, until it closes a cycle
+        let mut path_arcs: Vec<usize> = Vec::new();
+        let mut path_nodes: Vec<usize> = Vec::new();
+        let mut path_position = vec![kNone; num_node + 1];
+        let shorten_path =
+            |length: usize, path_arcs: &mut Vec<usize>, path_nodes: &mut Vec<usize>, path_position: &mut Vec<usize>| {
+                while path_arcs.len() > length {
+                    path_arcs.pop();
+                    path_position[path_nodes.pop().unwrap()] = kNone;
+                }
+            };
+        for start in 0..=num_node {
+            path_nodes.clear();
+            path_nodes.push(start);
+            path_position[start] = 0;
+            loop {
+                let node = *path_nodes.last().unwrap();
+                let arc = next_arc(&arcs, node, path_arcs.last().copied().unwrap_or(kNone));
+                if arc == kNone {
+                    let Some(&last) = path_arcs.last() else { break };
+                    // the last arc is alone, so only rounding errors keep it from being
+                    // whole
+                    let part = &mut arcs[last].part;
+                    debug_assert!((*part - part.round()).abs() <= 1e-6);
+                    *part = part.round();
+                    let length = path_arcs.len() - 1;
+                    shorten_path(length, &mut path_arcs, &mut path_nodes, &mut path_position);
+                    continue;
+                }
+                let next = if arcs[arc].tail == node { arcs[arc].head } else { arcs[arc].tail };
+                if path_position[next] == kNone {
+                    path_position[next] = path_nodes.len();
+                    path_arcs.push(arc);
+                    path_nodes.push(next);
+                    continue;
+                }
+                // more flow along the cycle increases the arcs that point along it, and
+                // decreases the others
+                let first = path_position[next];
+                let length = path_arcs.len();
+                path_arcs.push(arc);
+                let points_along = |arcs: &[Arc], i: usize| arcs[path_arcs[i]].tail == path_nodes[i];
+                let mut cost = 0.0;
+                for i in first..=length {
+                    let c = arcs[path_arcs[i]].cost;
+                    cost += if points_along(&arcs, i) { c } else { -c };
+                }
+                let along = cost <= 0.0;
+                let mut step: f64 = 1.0;
+                for i in first..=length {
+                    let part = arcs[path_arcs[i]].part;
+                    step = step.min(if points_along(&arcs, i) == along { 1.0 - part } else { part });
+                }
+                let mut first_whole = length + 1;
+                for i in (first..=length).rev() {
+                    let same = points_along(&arcs, i) == along;
+                    let part = &mut arcs[path_arcs[i]].part;
+                    *part += if same { step } else { -step };
+                    if *part <= kPartTolerance {
+                        *part = 0.0;
+                    }
+                    if *part >= 1.0 - kPartTolerance {
+                        *part = 1.0;
+                    }
+                    if is_whole(&arcs, path_arcs[i]) {
+                        first_whole = i;
+                    }
+                }
+                debug_assert!(first_whole <= length);
+                path_arcs.pop();
+                shorten_path(first_whole.min(length), &mut path_arcs, &mut path_nodes, &mut path_position);
+            }
+            path_position[start] = kNone;
+        }
+
+        for arc in &arcs {
+            if arc.col != -1 {
+                solution.col_value[arc.col as usize] += arc.part;
+            }
+        }
     }
 }
 
@@ -2359,38 +2666,79 @@ impl HighsPostsolveStack {
 
         let num_steps = steps.len();
 
+        /// a limit on the eliminated column from a row side or a bound, with the
+        /// absolute value of the column's coefficient (one for a bound)
+        struct Limit {
+            value: f64,
+            abs_coef: f64,
+        }
+        let mut lower_limits: Vec<Limit> = Vec::new();
+        let mut upper_limits: Vec<Limit> = Vec::new();
+
         // primal postsolve (Algorithm 3): process in reverse elimination order
         for s in (0..num_steps).rev() {
             let step = &steps[s];
             let col = step.header.col as usize;
-            let mut lower = step.header.col_lower;
-            let mut upper = step.header.col_upper;
+            let mut lower = -kHighsInf;
+            let mut upper = kHighsInf;
+            lower_limits.clear();
+            upper_limits.clear();
 
-            let tighten_bounds = |rows: &[FmeParentRow], lower_bound: &mut f64, upper_bound: &mut f64, col_value: &[f64]| {
+            let add_lower = |limits: &mut Vec<Limit>, lower: &mut f64, value: f64, abs_coef: f64| {
+                limits.push(Limit { value, abs_coef });
+                *lower = lower.max(value);
+            };
+            let add_upper = |limits: &mut Vec<Limit>, upper: &mut f64, value: f64, abs_coef: f64| {
+                limits.push(Limit { value, abs_coef });
+                *upper = upper.min(value);
+            };
+
+            if step.header.col_lower != -kHighsInf {
+                add_lower(&mut lower_limits, &mut lower, step.header.col_lower, 1.0);
+            }
+            if step.header.col_upper != kHighsInf {
+                add_upper(&mut upper_limits, &mut upper, step.header.col_upper, 1.0);
+            }
+            for rows in [&step.plus_rows, &step.minus_rows] {
                 for row in rows {
                     let aij = row.coef;
                     let mut sum = cd(0.0);
                     for nz in &row.entries {
-                        sum += cd(nz.value) * col_value[nz.index as usize];
+                        sum += cd(nz.value) * solution.col_value[nz.index as usize];
                     }
                     let direction: f64 = if aij > 0.0 { 1.0 } else { -1.0 };
                     let rhs_upper = if direction > 0.0 { row.header.row_upper } else { row.header.row_lower };
                     let rhs_lower = if direction > 0.0 { row.header.row_lower } else { row.header.row_upper };
                     if direction * rhs_upper != kHighsInf {
-                        let bound = dbl((rhs_upper - sum) / aij);
-                        *upper_bound = f64::min(*upper_bound, bound);
+                        add_upper(&mut upper_limits, &mut upper, dbl((rhs_upper - sum) / aij), aij.abs());
                     }
                     if direction * rhs_lower != -kHighsInf {
-                        let bound = dbl((rhs_lower - sum) / aij);
-                        *lower_bound = f64::max(*lower_bound, bound);
+                        add_lower(&mut lower_limits, &mut lower, dbl((rhs_lower - sum) / aij), aij.abs());
                     }
                 }
-            };
+            }
 
-            tighten_bounds(&step.plus_rows, &mut lower, &mut upper, &solution.col_value);
-            tighten_bounds(&step.minus_rows, &mut lower, &mut upper, &solution.col_value);
-
-            if lower <= tol && upper >= -tol {
+            if lower - upper > kHighsTiny * f64::max(1.0, lower.abs()) {
+                // the limits cross, since a new row can be missed by up to the
+                // feasibility tolerance. a value at one limit would put the whole miss on
+                // the other side, multiplied by its coefficient. take the value that
+                // minimises the largest violation instead: two of the limits determine
+                // it, and it violates both by what their new row was missed by
+                let mut max_violation = 0.0;
+                let mut value = lower;
+                for l in &lower_limits {
+                    for u in &upper_limits {
+                        let shift = (l.value - u.value) * l.abs_coef / (l.abs_coef + u.abs_coef);
+                        let violation = shift * u.abs_coef;
+                        if violation <= max_violation {
+                            continue;
+                        }
+                        max_violation = violation;
+                        value = u.value + shift;
+                    }
+                }
+                solution.col_value[col] = value;
+            } else if lower <= tol && upper >= -tol {
                 solution.col_value[col] = 0.0;
             } else if lower > 0.0 {
                 solution.col_value[col] = lower;
@@ -2840,7 +3188,7 @@ impl HighsPostsolveStack {
                     let mut reduction = ImpliedEquation::default();
                     reduction_values_.pop_vec(row_values_);
                     reduction_values_.pop(&mut reduction);
-                    reduction.undo(row_values_, solution);
+                    reduction.undo(options, row_values_, solution, basis);
                 }
                 ReductionType::kForcingRow => {
                     let mut reduction = ForcingRow::default();
@@ -2886,6 +3234,15 @@ impl HighsPostsolveStack {
                     let mut reduction = FourierMotzkinObjCol::default();
                     reduction_values_.pop(&mut reduction);
                     reduction.undo(&cost_entries, solution);
+                }
+                ReductionType::kMergedColumns => {
+                    let mut reduction = MergedColumns::default();
+                    let mut classes: Vec<MergedClass> = Vec::new();
+                    let mut members: Vec<MergedMember> = Vec::new();
+                    reduction_values_.pop(&mut reduction);
+                    reduction_values_.pop_vec(&mut classes);
+                    reduction_values_.pop_vec(&mut members);
+                    reduction.undo(options, &classes, &members, solution);
                 }
             }
             i -= 1;

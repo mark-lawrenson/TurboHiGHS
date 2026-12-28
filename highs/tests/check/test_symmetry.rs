@@ -58,7 +58,7 @@ fn parallel_detection_uses_the_loaded_graph() {
     let mut lp = build_assignment_model();
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
-    assert!(detection.initialize_detection());
+    assert!(detection.initialize_detection(None, f64::INFINITY));
     // Reusing the source LP must not change the graph handed to the task.
     lp.integrality_.fill(HighsVarType::kContinuous);
 
@@ -89,7 +89,7 @@ fn symmetry_orbitope_detection() {
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
 
-    let initialized = detection.initialize_detection();
+    let initialized = detection.initialize_detection(None, f64::INFINITY);
     assert!(initialized);
 
     // run symmetry detection
@@ -135,7 +135,7 @@ fn symmetry_get_branching_column() {
 
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
-    assert!(detection.initialize_detection());
+    assert!(detection.initialize_detection(None, f64::INFINITY));
 
     let mut symmetries = HighsSymmetries::default();
     detection.run(&mut symmetries, None, kHighsInf);
@@ -195,7 +195,7 @@ fn symmetry_orbital_fixing() {
     // Detect symmetry
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
-    assert!(detection.initialize_detection());
+    assert!(detection.initialize_detection(None, f64::INFINITY));
 
     let mut symmetries = HighsSymmetries::default();
     detection.run(&mut symmetries, None, kHighsInf);
@@ -247,7 +247,7 @@ fn symmetry_orbital_fixing_full_orbitope() {
     // Detect symmetry
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
-    assert!(detection.initialize_detection());
+    assert!(detection.initialize_detection(None, f64::INFINITY));
 
     let mut symmetries = HighsSymmetries::default();
     detection.run(&mut symmetries, None, kHighsInf);
@@ -294,7 +294,7 @@ fn symmetry_propagate_orbitopes() {
 
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(&lp, 1e-8);
-    assert!(detection.initialize_detection());
+    assert!(detection.initialize_detection(None, f64::INFINITY));
 
     let mut symmetries = HighsSymmetries::default();
     detection.run(&mut symmetries, None, kHighsInf);
@@ -345,7 +345,7 @@ fn issue_3166() {
     let mut detection = HighsSymmetryDetection::default();
     detection.load_model_as_graph(lp, 1e-8);
 
-    let initialized = detection.initialize_detection();
+    let initialized = detection.initialize_detection(None, f64::INFINITY);
     assert!(initialized);
 
     let mut symmetries = HighsSymmetries::default();

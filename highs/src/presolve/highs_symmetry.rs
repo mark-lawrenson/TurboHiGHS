@@ -449,14 +449,21 @@ impl HighsOrbitopeMatrix {
         let num_rows = self.num_rows as usize;
         let mut m_minimal: Vec<i8> = vec![-1; ndr * row_length];
 
+        // Negated set packing rows are ordered by their negated columns, as in
+        // orbital_fixing_for_packing_orbitope. That was used higher up in the tree if
+        // all rows were set packing rows, and the order must not change on the way.
+        let entry_for_bound = |i: usize, bound: i8| -> i8 {
+            if self.row_is_set_packing[rows[i] as usize] == Self::kRowPackingNegated { 1 - bound } else { bound }
+        };
+
         for j in 0..row_length {
             for i in 0..ndr {
                 let r = rows[i] as usize;
                 let colij = self.matrix[r + j * num_rows] as usize;
                 if domain.col_lower_[colij] == 1.0 {
-                    m_minimal[i + j * ndr] = 1;
+                    m_minimal[i + j * ndr] = entry_for_bound(i, 1);
                 } else if domain.col_upper_[colij] == 0.0 {
-                    m_minimal[i + j * ndr] = 0;
+                    m_minimal[i + j * ndr] = entry_for_bound(i, 0);
                 }
             }
         }
@@ -570,7 +577,7 @@ impl HighsOrbitopeMatrix {
                 }
 
                 num_fixed += 1;
-                if m_minimal[col + i] == 1 {
+                if m_minimal[col + i] == entry_for_bound(i, 1) {
                     domain.change_bound_col(ctx, HighsBoundType::kLower, colrj, 1.0, Reason::unspecified());
                 } else {
                     domain.change_bound_col(ctx, HighsBoundType::kUpper, colrj, 0.0, Reason::unspecified());
@@ -851,6 +858,7 @@ struct Node {
     certificate_end: HighsInt,
     target_cell: HighsInt,
     last_distiguished: HighsInt,
+    num_displaced: HighsInt,
 }
 
 type GraphTriplets = HighsHashTable<(HighsInt, HighsInt, HighsUInt)>;
@@ -888,7 +896,27 @@ pub struct HighsSymmetryDetection {
     first_leave_partition: Vec<HighsInt>,
     best_leave_partition: Vec<HighsInt>,
 
-    vertex_hash: HighsHashTable<HighsInt, u64>,
+    /// position of each vertex in the first leave, and the number of vertices in
+    /// cells with more than one vertex whose position there is outside their cell
+    first_leave_position: Vec<HighsInt>,
+    num_displaced: HighsInt,
+    moved_vertices: Vec<HighsInt>,
+    is_moved: Vec<bool>,
+
+    /// where each vertex stands in `current_partition`
+    partition_position: Vec<HighsInt>,
+
+    // The vertices touched by the current refinement, which have a neighbour in a
+    // new cell, and their hash values, which are zero for all others. Each cell
+    // counts its touched vertices. It also links them, so that they are found
+    // without a scan, unless all of its vertices are touched.
+    vertex_hash: Vec<u64>,
+    is_touched: Vec<bool>,
+    touched_vertices: Vec<HighsInt>,
+    num_touched: Vec<HighsInt>,
+    first_touched: Vec<HighsInt>,
+    next_touched: Vec<HighsInt>,
+
     first_leave_graph: GraphTriplets,
     best_leave_graph: GraphTriplets,
 
@@ -904,6 +932,13 @@ pub struct HighsSymmetryDetection {
     num_active_cols: HighsInt,
 
     node_stack: Vec<Node>,
+
+    /// Vertices refined and edges touched by the search, a deterministic count,
+    /// and the count at which `initialize_detection` and `run` stop. `run` reports
+    /// `work_limit_reached` then
+    pub work: i64,
+    pub work_limit: f64,
+    pub work_limit_reached: bool,
 }
 
 impl Default for HighsSymmetryDetection {
@@ -932,7 +967,17 @@ impl Default for HighsSymmetryDetection {
             best_leave_certificate: Vec::new(),
             first_leave_partition: Vec::new(),
             best_leave_partition: Vec::new(),
-            vertex_hash: HighsHashTable::default(),
+            first_leave_position: Vec::new(),
+            num_displaced: 0,
+            moved_vertices: Vec::new(),
+            is_moved: Vec::new(),
+            partition_position: Vec::new(),
+            vertex_hash: Vec::new(),
+            is_touched: Vec::new(),
+            touched_vertices: Vec::new(),
+            num_touched: Vec::new(),
+            first_touched: Vec::new(),
+            next_touched: Vec::new(),
             first_leave_graph: HighsHashTable::default(),
             best_leave_graph: HighsHashTable::default(),
             first_leave_prefix_len: 0,
@@ -945,6 +990,9 @@ impl Default for HighsSymmetryDetection {
             num_vertices: 0,
             num_active_cols: 0,
             node_stack: Vec::new(),
+            work: 0,
+            work_limit: f64::INFINITY,
+            work_limit_reached: false,
         }
     }
 }
@@ -1057,6 +1105,7 @@ impl HighsSymmetryDetection {
 
                 // store the start index of the cell, not its number
                 self.update_cell_membership(i as HighsInt, cell_start, false);
+                self.partition_position[vertex as usize] = i as HighsInt;
             }
 
             // the link of the last started cell points past the end
@@ -1132,15 +1181,19 @@ impl HighsSymmetryDetection {
         orbit
     }
 
-    fn initialize_hash_values(&mut self) {
+    fn initialize_hash_values(&mut self, timer: Option<&HighsTimer>, time_limit: f64) -> bool {
         for i in 0..self.num_vertices as usize {
+            if i % 1024 == 0 && timer.is_some_and(|t| t.read(0) >= time_limit) {
+                return false;
+            }
             let cell = self.vertex_to_cell[i];
             for j in self.g_start[i] as usize..self.g_end[i] as usize {
                 let (dst, color) = self.g_edge[j];
-                HighsHashHelpers::sparse_combine(self.vertex_hash.index_mut(&dst), cell, color as u64);
+                HighsHashHelpers::sparse_combine(self.touch_vertex(dst), cell, color as u64);
             }
             self.mark_cell_for_refinement(cell);
         }
+        true
     }
 
     fn update_cell_membership(&mut self, i: HighsInt, cell: HighsInt, mark_for_refinement: bool) -> bool {
@@ -1154,13 +1207,14 @@ impl HighsSymmetryDetection {
 
             // update hashes of affected rows
             if mark_for_refinement {
+                self.work += (self.g_end[vertex as usize] - self.g_start[vertex as usize]) as i64;
                 for j in self.g_start[vertex as usize] as usize..self.g_end[vertex as usize] as usize {
                     let (dst, color) = self.g_edge[j];
                     let edge_destination_cell = self.vertex_to_cell[dst as usize];
                     if self.cell_size(edge_destination_cell) == 1 {
                         continue;
                     }
-                    HighsHashHelpers::sparse_combine(self.vertex_hash.index_mut(&dst), cell, color as u64);
+                    HighsHashHelpers::sparse_combine(self.touch_vertex(dst), cell, color as u64);
                     self.mark_cell_for_refinement(edge_destination_cell);
                 }
             }
@@ -1231,18 +1285,64 @@ impl HighsSymmetryDetection {
             self.cell_in_refinement_queue[c as usize] = 0;
         }
         self.refinement_queue.clear();
-        self.vertex_hash.clear();
+        self.clear_touched();
+    }
+
+    /// marks the vertex as touched, and returns its hash value
+    fn touch_vertex(&mut self, vertex: HighsInt) -> &mut u64 {
+        let v = vertex as usize;
+        if !self.is_touched[v] {
+            self.is_touched[v] = true;
+            self.touched_vertices.push(vertex);
+            let cell = self.vertex_to_cell[v] as usize;
+            self.next_touched[v] = self.first_touched[cell];
+            self.first_touched[cell] = vertex;
+            self.num_touched[cell] += 1;
+        }
+        &mut self.vertex_hash[v]
+    }
+
+    fn swap_in_partition(&mut self, i: HighsInt, j: HighsInt) {
+        self.current_partition.swap(i as usize, j as usize);
+        self.partition_position[self.current_partition[i as usize] as usize] = i;
+        self.partition_position[self.current_partition[j as usize] as usize] = j;
+    }
+
+    fn clear_touched(&mut self) {
+        for &vertex in &self.touched_vertices {
+            let v = vertex as usize;
+            self.is_touched[v] = false;
+            self.vertex_hash[v] = 0;
+            self.num_touched[self.vertex_to_cell[v] as usize] = 0;
+            self.first_touched[self.vertex_to_cell[v] as usize] = -1;
+        }
+        self.touched_vertices.clear();
     }
 
     fn get_vertex_hash(&self, v: HighsInt) -> u64 {
-        match self.vertex_hash.find(&v) {
-            Some(&h) => h,
-            None => 0,
-        }
+        self.vertex_hash[v as usize]
     }
 
-    fn partition_refinement(&mut self) -> bool {
+    fn partition_refinement(&mut self, max_work: f64, timer: Option<&HighsTimer>, time_limit: f64) -> bool {
+        // the first refinement of a large model takes minutes
+        let mut next_time_check = self.work;
+        let mut limit_reached = |work: i64| -> bool {
+            if work as f64 >= max_work {
+                return true;
+            }
+            let Some(timer) = timer else { return false };
+            if work < next_time_check {
+                return false;
+            }
+            next_time_check = work + 1000000;
+            timer.read(0) >= time_limit
+        };
+
         while !self.refinement_queue.is_empty() {
+            if limit_reached(self.work) {
+                return false;
+            }
+
             pop_heap_by(&mut self.refinement_queue, |a, b| a > b);
 
             let mut cell_start = *self.refinement_queue.last().unwrap();
@@ -1255,32 +1355,40 @@ impl HighsSymmetryDetection {
             }
             let cell_end = self.current_partition_links[cell_start as usize];
             debug_assert!(cell_end >= cell_start);
+            self.work += (cell_end - cell_start) as i64;
 
             let start_creation_stack_size = self.cell_creation_stack.len();
             let start_certificate_size = self.curr_node_certificate.len();
 
-            // first put the vertices with updated hash values to the end of
-            // the partition
-            let refine_start = {
-                let vh = &self.vertex_hash;
-                cell_start
-                    + partition(&mut self.current_partition[cell_start as usize..cell_end as usize], |v| {
-                        vh.find(v).is_none()
-                    }) as HighsInt
-            };
-
-            // if there are none there is nothing to refine
+            // if no vertex has an updated hash value there is nothing to refine
+            let refine_start = cell_end - self.num_touched[cell_start as usize];
             if refine_start == cell_end {
                 continue;
             }
 
+            // put the vertices that have updated hash values to the end of the cell
+            if refine_start != cell_start {
+                let mut pos = cell_end;
+                let mut v = self.first_touched[cell_start as usize];
+                while v != -1 {
+                    pos -= 1;
+                    self.swap_in_partition(self.partition_position[v as usize], pos);
+                    v = self.next_touched[v as usize];
+                }
+                debug_assert!(pos == refine_start);
+            }
+            self.num_touched[cell_start as usize] = 0;
+            self.first_touched[cell_start as usize] = -1;
+
             // sort the vertices that have updated hash values by their hash values
             {
-                let vh = &mut self.vertex_hash;
-                pdqsort_by(&mut self.current_partition[refine_start as usize..cell_end as usize], |v1, v2| {
-                    let h1 = *vh.index_mut(v1);
-                    h1 < *vh.index_mut(v2)
+                let vh = &self.vertex_hash;
+                pdqsort_by(&mut self.current_partition[refine_start as usize..cell_end as usize], |&v1, &v2| {
+                    vh[v1 as usize] < vh[v2 as usize]
                 });
+            }
+            for j in refine_start..cell_end {
+                self.partition_position[self.current_partition[j as usize] as usize] = j;
             }
 
             // if not all vertices have updated hash values directly create the
@@ -1299,11 +1407,12 @@ impl HighsSymmetryDetection {
             // now update the remaining vertices
             let mut prune = false;
             let first_vertex = self.current_partition[cell_start as usize];
-            let mut last_hash = *self.vertex_hash.index_mut(&first_vertex);
+            debug_assert!(self.is_touched[first_vertex as usize]);
+            let mut last_hash = self.vertex_hash[first_vertex as usize];
             let mut i = cell_start + 1;
             while i < cell_end {
                 let vertex = self.current_partition[i as usize];
-                let hash = *self.vertex_hash.index_mut(&vertex);
+                let hash = self.vertex_hash[vertex as usize];
 
                 if hash != last_hash {
                     // hash values do not match -> start of new cell
@@ -1319,6 +1428,9 @@ impl HighsSymmetryDetection {
 
                 // update membership of vertex to new cell
                 self.update_cell_membership(i, cell_start, true);
+                if limit_reached(self.work) {
+                    return false;
+                }
                 i += 1;
             }
 
@@ -1344,10 +1456,113 @@ impl HighsSymmetryDetection {
             }
 
             debug_assert!(self.current_partition_links[cell_start as usize] == cell_end);
+            // all vertices of the cells from refine_start on have hash values
+            let mut cell = refine_start;
+            while cell != cell_end {
+                self.num_touched[cell as usize] = self.cell_size(cell);
+                cell = self.current_partition_links[cell as usize];
+            }
+            if self.cell_creation_stack.len() != start_creation_stack_size {
+                self.update_displaced(first_cell_start, refine_start, cell_end);
+            }
         }
 
-        self.vertex_hash.clear();
+        self.clear_touched();
 
+        true
+    }
+
+    fn update_displaced(&mut self, cell_start: HighsInt, refine_start: HighsInt, cell_end: HighsInt) {
+        // the vertices from refine_start on have left the cell from cell_start to
+        // cell_end for new cells, and the ones before refine_start have stayed
+        if self.first_leave_position.is_empty() {
+            return;
+        }
+        let position = &self.first_leave_position;
+        let is_outside = |vertex: HighsInt, start: HighsInt, end: HighsInt| -> HighsInt {
+            (position[vertex as usize] < start || position[vertex as usize] >= end) as HighsInt
+        };
+
+        let mut num_displaced = self.num_displaced;
+        for i in refine_start..cell_end {
+            let vertex = self.current_partition[i as usize];
+            let cell = self.vertex_to_cell[vertex as usize];
+            num_displaced -= is_outside(vertex, cell_start, cell_end);
+            if self.cell_size(cell) > 1 {
+                num_displaced += is_outside(vertex, cell, self.current_partition_links[cell as usize]);
+            }
+        }
+
+        if refine_start == cell_start + 1 {
+            num_displaced -= is_outside(self.current_partition[cell_start as usize], cell_start, cell_end);
+        } else if refine_start > cell_start {
+            for i in refine_start as usize..cell_end as usize {
+                num_displaced +=
+                    (self.vertex_to_cell[self.first_leave_partition[i] as usize] == cell_start) as HighsInt;
+            }
+        }
+        self.num_displaced = num_displaced;
+    }
+
+    /// When every cell with more than one vertex holds the same vertices as on the
+    /// way to the first leave, the search below this node repeats the choices made
+    /// there. If the map that takes the single vertices to those of the first
+    /// leave and leaves all others in place is an automorphism, the leave below
+    /// this node yields the same map. So it can be recorded here, and it suffices
+    /// to look at the edges of the vertices that it moves.
+    fn find_early_automorphism(&mut self) -> bool {
+        let mut moved = std::mem::take(&mut self.moved_vertices);
+        moved.clear();
+        // all cells that changed since the search left the first path are next to one
+        // that was created since
+        let from = self.node_stack[self.first_path_depth as usize - 1].stack_start as usize;
+        for i in from..self.cell_creation_stack.len() {
+            let created = self.cell_creation_stack[i];
+            let before = self.vertex_to_cell[self.current_partition[created as usize - 1] as usize];
+            for cell in [created, before] {
+                if self.cell_size(cell) != 1 {
+                    continue;
+                }
+                let vertex = self.current_partition[cell as usize];
+                if vertex == self.first_leave_partition[cell as usize] || self.is_moved[vertex as usize] {
+                    continue;
+                }
+                self.is_moved[vertex as usize] = true;
+                moved.push(vertex);
+            }
+        }
+
+        let is_automorphism = moved.iter().all(|&vertex| self.keeps_edges(vertex));
+        for &vertex in &moved {
+            self.is_moved[vertex as usize] = false;
+        }
+        self.moved_vertices = moved;
+        is_automorphism
+    }
+
+    fn keeps_edges(&self, vertex: HighsInt) -> bool {
+        let v = vertex as usize;
+        let cell = self.vertex_to_cell[v];
+        // the map is one to one when it takes the moved vertices to each other
+        if !self.is_moved[self.first_leave_partition[cell as usize] as usize] {
+            return false;
+        }
+        for j in self.g_start[v]..self.g_start[v + 1] {
+            // edges from g_end on lead to vertices that are fixed and hold their cell
+            let (mut other, color) = self.g_edge[j as usize];
+            if j < self.g_end[v] {
+                let other_cell = self.vertex_to_cell[other as usize];
+                other = if self.cell_size(other_cell) == 1 {
+                    other_cell
+                } else {
+                    self.first_leave_position[other as usize]
+                };
+            }
+            let edge = if vertex < self.num_col { (other, cell, color) } else { (cell, other, color) };
+            if !self.first_leave_graph.contains(&edge) {
+                return false;
+            }
+        }
         true
     }
 
@@ -1452,7 +1667,7 @@ impl HighsSymmetryDetection {
         debug_assert!(self.distinguish_cands.len() == 1);
         let target_cell_end = self.current_partition_links[target_cell as usize];
         let new_cell = target_cell_end - 1;
-        self.current_partition.swap(self.distinguish_cands[0], new_cell as usize);
+        self.swap_in_partition(self.distinguish_cands[0] as HighsInt, new_cell);
         self.node_stack.last_mut().unwrap().last_distiguished = self.current_partition[new_cell as usize];
 
         if !self.split_cell(target_cell, new_cell) {
@@ -1460,6 +1675,7 @@ impl HighsSymmetryDetection {
         }
 
         self.update_cell_membership(new_cell, new_cell, true);
+        self.update_displaced(target_cell, new_cell, target_cell_end);
 
         true
     }
@@ -1528,6 +1744,7 @@ impl HighsSymmetryDetection {
             certificate_end: self.curr_node_certificate.len() as HighsInt,
             target_cell: -1,
             last_distiguished: -1,
+            num_displaced: self.num_displaced,
         });
     }
 
@@ -1661,8 +1878,21 @@ impl HighsSymmetryDetection {
             self.current_partition_links[i] = cell_start;
         }
 
-        // the link of the last started cell points past the end
-        self.current_partition_links[cell_start as usize] = self.num_vertices;
+        // the link of the last started cell points past the end. an empty model
+        // has no cell
+        if nv > 0 {
+            self.current_partition_links[cell_start as usize] = self.num_vertices;
+        }
+
+        self.partition_position.resize(nv, 0);
+        for i in 0..nv {
+            self.partition_position[self.current_partition[i] as usize] = i as HighsInt;
+        }
+        self.vertex_hash = vec![0; nv];
+        self.is_touched = vec![false; nv];
+        self.num_touched = vec![0; nv];
+        self.first_touched = vec![-1; nv];
+        self.next_touched.resize(nv, 0);
     }
 
     fn dump_current_graph(&self) -> GraphTriplets {
@@ -1699,6 +1929,7 @@ impl HighsSymmetryDetection {
             self.first_leave_prefix_len = curr_node.certificate_end.min(self.first_leave_prefix_len);
             self.best_leave_prefix_len = curr_node.certificate_end.min(self.best_leave_prefix_len);
             self.curr_node_certificate.truncate(curr_node.certificate_end as usize);
+            self.num_displaced = curr_node.num_displaced;
             if !self.determine_next_to_distinguish() {
                 self.node_stack.pop();
                 if self.node_stack.is_empty() {
@@ -1722,7 +1953,7 @@ impl HighsSymmetryDetection {
                 continue;
             }
 
-            if !self.partition_refinement() {
+            if !self.partition_refinement(f64::INFINITY, None, f64::INFINITY) {
                 stack_end = self.cell_creation_stack.len() as HighsInt;
                 continue;
             }
@@ -2037,11 +2268,47 @@ impl HighsSymmetryDetection {
         true
     }
 
-    pub fn initialize_detection(&mut self) -> bool {
-        self.initialize_hash_values();
-        self.partition_refinement();
+    /// false if no columns are interchangeable, or if `work_limit` or the time limit
+    /// is reached, after which the object can't be used
+    pub fn initialize_detection(&mut self, timer: Option<&HighsTimer>, time_limit: f64) -> bool {
+        if !self.initialize_hash_values(timer, time_limit)
+            || !self.partition_refinement(self.work_limit, timer, time_limit)
+        {
+            return false;
+        }
         self.remove_fix_points();
         self.num_active_cols != 0
+    }
+
+    /// whether color refinement leaves binary columns that may be interchangeable
+    pub fn has_binary_candidates(&self) -> bool {
+        (0..self.num_active_cols).any(|i| self.is_from_binary_column(i))
+    }
+
+    fn record_moved_vertices(&mut self, symmetries: &mut HighsSymmetries, max_perms: HighsInt) -> bool {
+        let k = (self.num_automorphisms & 63) as usize;
+        self.num_automorphisms += 1;
+        let nv = self.num_vertices as usize;
+        let base = k * nv;
+        self.automorphisms[base..base + nv].copy_from_slice(&self.vertex_ground_set[..nv]);
+
+        let mut report = false;
+        for i in 0..self.moved_vertices.len() {
+            let vertex = self.moved_vertices[i];
+            let image = self.first_leave_partition[self.vertex_to_cell[vertex as usize] as usize];
+            self.automorphisms[base + self.vertex_position[vertex as usize] as usize] = image;
+            if self.merge_orbits(image, vertex) && vertex < self.num_col {
+                report = true;
+            }
+        }
+
+        if !report {
+            return false;
+        }
+        let nac = self.num_active_cols as usize;
+        symmetries.permutations.extend_from_slice(&self.automorphisms[base..base + nac]);
+        symmetries.num_perms += 1;
+        symmetries.num_perms == max_perms
     }
 
     /// `recordAutomorphism`, with the leave partition taken out of `self`.
@@ -2103,10 +2370,34 @@ impl HighsSymmetryDetection {
                     break;
                 }
             }
+            if self.work as f64 >= self.work_limit {
+                self.work_limit_reached = true;
+                break;
+            }
             let target_cell = self.select_target_cell();
+            if self.num_displaced == 0
+                && !self.first_leave_position.is_empty()
+                && self.node_stack.len() as HighsInt > self.first_path_depth
+                && self.first_leave_prefix_len == self.curr_node_certificate.len() as HighsInt
+                && self.find_early_automorphism()
+            {
+                if self.record_moved_vertices(symmetries, max_perms) {
+                    break;
+                }
+                self.switch_to_next_node(self.first_path_depth);
+                continue;
+            }
             if target_cell == -1 {
                 if self.first_leave_partition.is_empty() {
                     self.first_leave_partition = self.current_partition.clone();
+                    // a search with a work limit keeps to what the limit was set for
+                    if self.work_limit == f64::INFINITY {
+                        self.first_leave_position.resize(self.vertex_to_cell.len(), 0);
+                        for i in 0..self.num_vertices as usize {
+                            self.first_leave_position[self.current_partition[i] as usize] = i as HighsInt;
+                        }
+                        self.is_moved = vec![false; self.vertex_to_cell.len()];
+                    }
                     self.first_leave_certificate = self.curr_node_certificate.clone();
                     self.best_leave_certificate = self.curr_node_certificate.clone();
                     self.first_leave_graph = self.dump_current_graph();
@@ -2208,7 +2499,7 @@ impl HighsSymmetryDetection {
                     self.switch_to_next_node(self.node_stack.len() as HighsInt - 1);
                     continue;
                 }
-                if !self.partition_refinement() {
+                if !self.partition_refinement(f64::INFINITY, None, f64::INFINITY) {
                     self.switch_to_next_node(self.node_stack.len() as HighsInt);
                     continue;
                 }

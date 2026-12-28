@@ -12,6 +12,23 @@ pub struct HPresolveInitialSweep<'a> {
     pub primal_feastol_: f64,
     pub num_deleted_rows_: HighsInt,
     pub num_deleted_cols_: HighsInt,
+    /// gets, for each row that is left, the largest side that the row has had, or
+    /// 0 if the sweep hasn't changed its sides
+    pub row_magnitude_: Vec<f64>,
+}
+
+fn increase_magnitude(magnitude: &mut f64, value: f64) {
+    if value.abs() != kHighsInf {
+        *magnitude = magnitude.max(value.abs());
+    }
+}
+
+/// the largest side that a row has had
+fn side_magnitude(row_magnitude: f64, lower: f64, upper: f64) -> f64 {
+    let mut magnitude = row_magnitude;
+    increase_magnitude(&mut magnitude, lower);
+    increase_magnitude(&mut magnitude, upper);
+    magnitude
 }
 
 impl HPresolveInitialSweep<'_> {
@@ -20,6 +37,8 @@ impl HPresolveInitialSweep<'_> {
         let allow = |rule: i32| self.allow_rule_[rule as usize];
         let tol = self.primal_feastol_;
         let n = lp.num_row_ as usize;
+        self.row_magnitude_ = vec![0.0; n];
+        let row_magnitude = &mut self.row_magnitude_;
         let mut new_col_index = vec![-1; lp.num_col_ as usize];
         let mut row_count = vec![0; n];
         let mut col_of_row = vec![-1; n];
@@ -69,6 +88,11 @@ impl HPresolveInitialSweep<'_> {
                 );
                 for p in start..end {
                     let r = a.index_[p] as usize;
+                    // a row whose sides stay as they are remains exact
+                    if a.value_[p] * lower != 0.0 {
+                        row_magnitude[r] = side_magnitude(row_magnitude[r], lp.row_lower_[r], lp.row_upper_[r]);
+                        increase_magnitude(&mut row_magnitude[r], a.value_[p] * lower);
+                    }
                     if lp.row_lower_[r] != -kHighsInf {
                         lp.row_lower_[r] -= a.value_[p] * lower;
                     }
@@ -138,8 +162,11 @@ impl HPresolveInitialSweep<'_> {
         let mut redundant = false;
         for r in 0..n {
             let (lower, upper) = (lp.row_lower_[r], lp.row_upper_[r]);
+            let side_error =
+                |row_magnitude: &[f64]| kHighsTiny * side_magnitude(row_magnitude[r], lower, upper).max(1.0);
             if allow(kPresolveRuleEmptyRow) && row_count[r] == 0 {
-                if upper < -tol || lower > tol {
+                let tolerance = tol.max(side_error(row_magnitude));
+                if upper < -tolerance || lower > tolerance {
                     return Result::kPrimalInfeasible;
                 }
                 stack.redundant_row(r as HighsInt);
@@ -154,6 +181,7 @@ impl HPresolveInitialSweep<'_> {
                     lp.col_upper_[c],
                     tol,
                     lp.integrality_[c] != HighsVarType::kContinuous,
+                    side_error(row_magnitude),
                 ) {
                     kRedundant => stack.redundant_row(r as HighsInt),
                     kPrimalInfeasible => return Result::kPrimalInfeasible,
@@ -164,6 +192,17 @@ impl HPresolveInitialSweep<'_> {
                         upper_tightened,
                     } => {
                         stack.singleton_row(r as HighsInt, c as HighsInt, v, lower_tightened, upper_tightened);
+                        // the row gives the column its value, so its rounding error
+                        // goes on to the other rows of the column
+                        if lb == ub && lower_tightened && upper_tightened {
+                            for p in a.start_[c] as usize..a.start_[c + 1] as usize {
+                                let magnitude = side_magnitude(row_magnitude[r], lower, upper);
+                                increase_magnitude(
+                                    &mut row_magnitude[a.index_[p] as usize],
+                                    a.value_[p] / v * magnitude,
+                                );
+                            }
+                        }
                         lp.col_lower_[c] = lb;
                         lp.col_upper_[c] = ub;
                     }
@@ -225,6 +264,12 @@ impl HPresolveInitialSweep<'_> {
         lp.row_lower_.truncate(num_row);
         lp.row_upper_.truncate(num_row);
         lp.row_names_.truncate(num_row);
+        for r in 0..n {
+            if new_row_index[r] >= 0 {
+                row_magnitude[new_row_index[r] as usize] = row_magnitude[r];
+            }
+        }
+        row_magnitude.truncate(num_row);
         lp.num_row_ = num_row as HighsInt;
         a.num_row_ = lp.num_row_;
         a.index_.truncate(nnz);

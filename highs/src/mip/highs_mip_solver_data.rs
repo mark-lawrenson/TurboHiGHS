@@ -860,7 +860,8 @@ impl HighsMipSolverData {
         }
         let mut detection = HighsSymmetryDetection::default();
         detection.load_model_as_graph(ms.model(), ms.options().small_matrix_value);
-        self.detect_symmetries = detection.initialize_detection();
+        // PORT-LATER: C++ passes the timer and the time limit here
+        self.detect_symmetries = detection.initialize_detection(None, f64::INFINITY);
         if !self.detect_symmetries {
             return None;
         }

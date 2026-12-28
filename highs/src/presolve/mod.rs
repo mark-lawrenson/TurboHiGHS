@@ -22,6 +22,7 @@ pub mod h_presolve_test;
 pub mod h_presolve_utils;
 pub mod h_presolve_var_bnd_aggregation;
 pub mod h_presolve_zero_cost_singleton;
+pub mod highs_column_merging;
 pub mod highs_postsolve_stack;
 pub mod highs_symmetry;
 pub mod i_crash;
