@@ -1746,9 +1746,12 @@ impl Basics {
     /// The C++ takes four or two positions at a time, and one at the end if num
     /// is odd. That one is skipped where the column is zero. The others take in a
     /// tau that isn't finite even there, so these two loops differ like that
+    ///
+    /// # Safety
+    /// The positions of `at` are those of the basis, and `of_col` and `of_tau` ask for places in `col` and `t`
     #[allow(private_bounds, clippy::too_many_arguments, unsafe_code)] // see sure.rs
     #[inline(never)]
-    pub(crate) fn step<P: Places, C: Reads, T: Reads>(
+    pub unsafe fn step<P: Places, C: Reads, T: Reads>(
         &mut self,
         num: usize,
         at: P,
@@ -4332,9 +4335,11 @@ impl HighsNodeLp {
         let t = self.tau.a.cut();
         // The order of the infeasible rows decides ties
         if aq.ascending && 2 * aq_nk > na {
-            self.b.step(na, All, All, aq.a.raw(), All, t.raw(), thp, nw, kai);
+            // SAFETY: P, V
+            unsafe { self.b.step(na, All, All, aq.a.raw(), All, t.raw(), thp, nw, kai) };
         } else {
-            self.b.step(aq_nk, active, active, aq.a.raw(), active, t.raw(), thp, nw, kai);
+            // SAFETY: P, V
+            unsafe { self.b.step(aq_nk, active, active, aq.a.raw(), active, t.raw(), thp, nw, kai) };
         }
         if by_row <= by_col {
             let sum = &mut self.ta[..num];
@@ -4358,7 +4363,8 @@ impl HighsNodeLp {
                 }
                 *sum = v;
             }
-            self.b.step(num, slack, All, &aq.sl, All, sum, thp, nw, kai);
+            // SAFETY: P, V
+            unsafe { self.b.step(num, slack, All, &aq.sl, All, sum, thp, nw, kai) };
             for &p in &self.s.sbuf[..self.s.nsl] {
                 self.tau.a[p] = 0.0;
             }
@@ -4376,7 +4382,8 @@ impl HighsNodeLp {
                 self.s.slack_sums(&self.f, &mut self.tau, stream);
             }
             let t = &mut self.tau.a;
-            self.b.step(num, slack, All, &aq.sl, NotTiny(rows), t.raw(), thp, nw, kai);
+            // SAFETY: P, V
+            unsafe { self.b.step(num, slack, All, &aq.sl, NotTiny(rows), t.raw(), thp, nw, kai) };
             if !list {
                 t.raw_mut()[cap..cap + m].fill(0.0);
             }

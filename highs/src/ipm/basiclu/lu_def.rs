@@ -3,6 +3,7 @@
 //! BASICLU gives several names to the same workspace slots. Borrow the
 //! stores for one call and share individual cells, never mutable references.
 use std::cell::Cell;
+use std::marker::PhantomData;
 
 /// `lu_int` is `int64_t` with `HIGHSINT64` and `int` otherwise, as `HighsInt` is.
 pub type lu_int = crate::util::highs_int::HighsInt;
@@ -16,18 +17,31 @@ pub const SETUP_BUMP: lu_int = 2;
 pub const FACTORIZE_BUMP: lu_int = 3;
 pub const BUILD_FACTORS: lu_int = 4;
 
-/// Missing arguments are distinct from present, zero-length arrays.
-#[derive(Clone, Copy, Default)]
-pub enum View<'a, T> {
-    #[default]
-    Missing,
-    Input(&'a [T]),
-    Workspace(&'a [Cell<T>]),
+/// A store that the caller lends to read, one that several names can write to, or none.
+/// Every access is checked against the length, which is zero if the store is missing
+#[derive(Clone, Copy)]
+pub struct View<'a, T> {
+    ptr: *const Cell<T>,
+    len: usize,
+    writable: bool,
+    store: PhantomData<&'a Cell<T>>,
 }
 
+impl<T> Default for View<'_, T> {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+#[allow(unsafe_code)]
 impl<'a, T: Copy> View<'a, T> {
+    pub fn Input(values: &'a [T]) -> Self {
+        View { ptr: values.as_ptr().cast(), len: values.len(), writable: false, store: PhantomData }
+    }
+
     pub fn of(values: &'a mut [T]) -> Self {
-        Self::Workspace(Cell::from_mut(values).as_slice_of_cells())
+        let cells = Cell::from_mut(values).as_slice_of_cells();
+        View { ptr: cells.as_ptr(), len: cells.len(), writable: true, store: PhantomData }
     }
 
     pub fn of_opt(values: Option<&'a mut [T]>) -> Self {
@@ -35,39 +49,40 @@ impl<'a, T: Copy> View<'a, T> {
     }
 
     pub fn is_missing(self) -> bool {
-        matches!(self, Self::Missing)
+        self.ptr.is_null()
     }
 
     pub fn tail(self, offset: lu_int) -> Self {
-        match self {
-            Self::Input(values) => Self::Input(&values[offset as usize..]),
-            Self::Workspace(values) => Self::Workspace(&values[offset as usize..]),
-            Self::Missing => panic!("missing BASICLU store"),
-        }
+        let offset = offset as usize;
+        assert!(!self.is_missing() && offset <= self.len);
+        // SAFETY: the offset is within the store or at its end
+        View { ptr: unsafe { self.ptr.add(offset) }, len: self.len - offset, ..self }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(self, i: lu_int) -> T {
-        match self {
-            Self::Input(values) => values[i as usize],
-            Self::Workspace(values) => values[i as usize].get(),
-            Self::Missing => panic!("missing BASICLU store"),
-        }
+        let i = i as usize;
+        assert!(i < self.len);
+        // SAFETY: the place is in the store, which is borrowed for 'a. Nobody writes to it, or all do through cells
+        // of this thread: View is not Sync
+        unsafe { self.ptr.cast::<T>().add(i).read() }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn set(self, i: lu_int, value: T) {
-        let Self::Workspace(values) = self else {
-            panic!("expected writable BASICLU store")
-        };
-        values[i as usize].set(value);
+        let i = i as usize;
+        assert!(i < self.len && self.writable);
+        // SAFETY: as in get(), and of() has made this of cells
+        unsafe { (*self.ptr.add(i)).set(value) }
     }
 
+    /// The two may overlap
     pub fn copy_from(self, source: Self, n: lu_int) {
-        // Compaction may move a range within the same store.
-        let original: Vec<_> = (0..n).map(|i| source.get(i)).collect();
-        for (i, value) in original.into_iter().enumerate() {
-            self.set(i as lu_int, value);
+        let n = n.max(0) as usize;
+        assert!(n <= self.len && n <= source.len && (self.writable || n == 0));
+        if n > 0 {
+            // SAFETY: both ranges are in their stores, and copy() allows for an overlap
+            unsafe { std::ptr::copy(source.ptr.cast::<T>(), self.ptr.cast_mut().cast::<T>(), n) }
         }
     }
 
@@ -76,6 +91,9 @@ impl<'a, T: Copy> View<'a, T> {
             self.set(i, value);
         }
     }
+}
+impl<T> View<'_, T> {
+    pub const Missing: Self = View { ptr: std::ptr::null(), len: 0, writable: false, store: PhantomData };
 }
 
 #[inline]

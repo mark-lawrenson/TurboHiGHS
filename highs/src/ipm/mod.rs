@@ -1,5 +1,5 @@
 //! Port of the C++ in `ipm`: see rust/PORTING.md.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // see basiclu::lu_def
 pub mod basiclu;
 pub mod hipo;
 pub mod ipx;

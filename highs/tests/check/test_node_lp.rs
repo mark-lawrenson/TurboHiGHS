@@ -1683,11 +1683,15 @@ fn node_lp_step_same_bits() {
         num_tail += (num % 4 != 0) as i32;
 
         let at = Listed(&order);
-        match kind {
-            0 => b.step(num, All, All, &col, All, &tau, thp, nw, kai),
-            1 => b.step(num, at, at, &col, at, &tau, thp, nw, kai),
-            2 => b.step(num, at, All, &col, All, &tau, thp, nw, kai),
-            _ => b.step(num, at, All, &col, NotTiny(&order), &tau, thp, nw, kai),
+        // SAFETY: order lists positions, and the arrays have a value for each
+        #[allow(unsafe_code)]
+        unsafe {
+            match kind {
+                0 => b.step(num, All, All, &col, All, &tau, thp, nw, kai),
+                1 => b.step(num, at, at, &col, at, &tau, thp, nw, kai),
+                2 => b.step(num, at, All, &col, All, &tau, thp, nw, kai),
+                _ => b.step(num, at, All, &col, NotTiny(&order), &tau, thp, nw, kai),
+            }
         }
         assert!(same(b.xb.raw(), x.raw()));
         assert!(same(b.w.raw(), w.raw()));

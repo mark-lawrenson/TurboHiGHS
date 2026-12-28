@@ -1,6 +1,6 @@
 //! HiGHS's own test suite (`check/` in this repository), ported to Rust.
 //! One module per C++ file, one #[test] per Catch2 TEST_CASE: see PORTING.md.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(non_snake_case, dead_code, unused_variables, unused_mut, unused_imports, clippy::all)]
 
 /// The path of a file in `check/instances`.
