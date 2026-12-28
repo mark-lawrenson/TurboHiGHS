@@ -719,6 +719,7 @@ impl HighsMipSolver {
                             node.lower_bound,
                             node.estimate,
                             node.depth,
+                            node.warm_basis,
                         );
                         if count {
                             worker.search_mut().treeweight += tmp_tree_weight;

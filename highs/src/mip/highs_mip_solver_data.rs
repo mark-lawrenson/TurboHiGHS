@@ -1216,7 +1216,7 @@ impl HighsMipSolverData {
         }
     }
     fn check_obj_integrality(&mut self, log: &crate::io::highs_io::HighsLogOptions) {
-        self.progress.objective_function.check_integrality(self.progress.epsilon);
+        self.progress.objective_function.check_integrality(self.progress.epsilon, self.progress.feastol, &self.domains[0].col_lower_, &self.domains[0].col_upper_);
         if self.progress.objective_function.is_integral() && self.num_restarts == 0 {
             highs_log_user(
                 log,
@@ -2591,7 +2591,7 @@ impl HighsMipSolverData {
                 let estimate = if HighsLpRelaxation::scaled_optimal(status) {
                     self.get_lp().compute_best_estimate(MipView::Serial(ms, &search_inputs!(self, false)), &self.pseudocosts[0])
                 } else { self.progress.lower_bound };
-                self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.progress.lower_bound, estimate, 1);
+                self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.progress.lower_bound, estimate, 1, None);
             }
             return;
         }

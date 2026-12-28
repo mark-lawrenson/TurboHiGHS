@@ -22,6 +22,7 @@ pub const kCliqueSepaString: &str = "Separation: Clique";
 pub const kTableauSepaString: &str = "Separation: Tableau";
 pub const kPathAggrSepaString: &str = "Separation: Path aggregation";
 pub const kModKSepaString: &str = "Separation: Mod-k";
+pub const kNetworkSepaString: &str = "Separation: Network cut-set";
 pub const kMachineSchedSepaString: &str = "Separation: Single Machine Scheduling";
 
 #[derive(Clone, Debug)]
@@ -84,6 +85,12 @@ impl<'a> CutView<'a> {
     }
     pub fn parallel_master_cuts(self) -> Option<&'a HighsCutPool> {
         match self { Self::Serial(..) => None, Self::Search(ms) => ms.parallel_master_cuts() }
+    }
+    pub fn timer(self) -> &'a crate::util::highs_timer::HighsTimer {
+        match self { Self::Serial(ms, ..) => &ms.timer_, Self::Search(ms) => ms.timer() }
+    }
+    pub fn submip(self) -> bool {
+        match self { Self::Serial(ms, ..) => ms.submip, Self::Search(ms) => ms.submip() }
     }
     pub fn num_col(self) -> HighsInt { self.model().num_col_ }
     pub fn num_row(self) -> HighsInt { self.model().num_row_ }

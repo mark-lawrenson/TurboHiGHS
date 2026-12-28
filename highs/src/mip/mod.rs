@@ -20,6 +20,7 @@ pub mod highs_mip_solver;
 pub mod highs_mip_solver_data;
 pub mod highs_mip_worker;
 pub mod highs_modk_separator;
+pub mod highs_network_cut_separator;
 pub mod highs_node_queue;
 pub mod highs_objective_function;
 pub mod highs_path_separator;

@@ -2403,7 +2403,7 @@ fn issue_2900() {
 fn bounding_preserves_both_queue_orders_and_counts_pruned_weight_once() {
     let mut queue = HighsNodeQueue::default();
     for (bound, estimate, depth) in [(4., 5., 4), (1., 9., 5), (7., 8., 3), (2., 3., 5), (6., 7., 4)] {
-        queue.emplace_node(vec![], vec![], bound, estimate, depth);
+        queue.emplace_node(vec![], vec![], bound, estimate, depth, None);
     }
     queue.set_optimality_limit(4.);
     assert_eq!(queue.perform_bounding(7.), 0.5);

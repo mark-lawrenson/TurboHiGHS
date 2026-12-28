@@ -3128,61 +3128,6 @@ impl HighsCliqueTable {
                     return false;
                 }
 
-                if !md.nodequeue.empty() {
-                    let v1_nodes = if cliquevars[i].val() == 1 {
-                        md.nodequeue.get_up_nodes(cliquevars[i].col())
-                    } else {
-                        md.nodequeue.get_down_nodes(cliquevars[i].col())
-                    };
-                    let v2_nodes = if cliquevars[j].val() == 1 {
-                        md.nodequeue.get_up_nodes(cliquevars[j].col())
-                    } else {
-                        md.nodequeue.get_down_nodes(cliquevars[j].col())
-                    };
-
-                    if !v1_nodes.is_empty() && !v2_nodes.is_empty() {
-                        // general integer variables can become binary during the
-                        // search and the cliques might be discovered. The node
-                        // sets then hold redundant bound changes too, so only the
-                        // nodes fixing the variable to its clique value count:
-                        // pairs (val, kHighsIInf) bracket them as in the C++.
-                        let key1 = OrdF64(cliquevars[i].val() as f64);
-                        let key2 = OrdF64(cliquevars[j].val() as f64);
-                        let iinf = kHighsIInf as i64;
-                        let r1: Vec<i64> = v1_nodes
-                            .range((key1, iinf)..)
-                            .take_while(|e| e.0 <= key1 && !(e.0 == key1 && e.1 > iinf))
-                            .map(|e| e.1)
-                            .collect();
-                        let r2: Vec<i64> = v2_nodes
-                            .range((key2, iinf)..)
-                            .take_while(|e| e.0 <= key2 && !(e.0 == key2 && e.1 > iinf))
-                            .map(|e| e.1)
-                            .collect();
-
-                        if !r1.is_empty() && !r2.is_empty() && (r1[0] <= *r2.last().unwrap() || r2[0] <= *r1.last().unwrap()) {
-                            // node ranges overlap, check for nodes that can be pruned
-                            let (mut a, mut b) = (0usize, 0usize);
-                            let mut pruned: Vec<i64> = Vec::new();
-                            while a < r1.len() && b < r2.len() {
-                                if r1[a] < r2[b] {
-                                    a += 1;
-                                } else if r2[b] < r1[a] {
-                                    b += 1;
-                                } else {
-                                    pruned.push(r2[b]);
-                                    a += 1;
-                                    b += 1;
-                                }
-                            }
-                            for pruned_node in pruned {
-                                let w = md.nodequeue.prune_node(pruned_node);
-                                *md.pruned_treeweight += w;
-                            }
-                        }
-                    }
-                }
-
                 if iscover {
                     for k in 0..numcliquevars {
                         if k == i || k == j {

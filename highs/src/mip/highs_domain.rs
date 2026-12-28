@@ -2459,7 +2459,15 @@ impl HighsDomain {
         conflictPool.add_reconvergence_cut(self, &frontier, domchg);
     }
 
+    // PORT-LATER: C++ has the HighsCDouble version alone. This one goes once the
+    // dual proofs of the LP relaxation keep their side as a HighsCDouble
     pub fn tighten_coefficients(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut f64) {
+        let mut side = HighsCDouble::from(*rhs);
+        self.tighten_coefficients_cd(inds, vals, &mut side);
+        *rhs = f64::from(side);
+    }
+
+    pub fn tighten_coefficients_cd(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut HighsCDouble) {
         let len = inds.len();
         let mut maxactivity = HighsCDouble::from(0.0);
 
@@ -2469,18 +2477,18 @@ impl HighsDomain {
                 if self.col_upper_[c] == kHighsInf {
                     return;
                 }
-                maxactivity += HighsCDouble::from(self.col_upper_[c]) * vals[i];
+                maxactivity += HighsCDouble::product(self.col_upper_[c], vals[i]);
             } else {
                 if self.col_lower_[c] == -kHighsInf {
                     return;
                 }
-                maxactivity += HighsCDouble::from(self.col_lower_[c]) * vals[i];
+                maxactivity += HighsCDouble::product(self.col_lower_[c], vals[i]);
             }
         }
 
         let maxabscoef = maxactivity - *rhs;
         if maxabscoef > self.feastol() {
-            let mut upper = HighsCDouble::from(*rhs);
+            let mut upper = *rhs;
             let mut tightened: HighsInt = 0;
             let mac = f64::from(maxabscoef);
             for i in 0..len {
@@ -2502,7 +2510,7 @@ impl HighsDomain {
             }
 
             if tightened != 0 {
-                *rhs = f64::from(upper);
+                *rhs = upper;
             }
         }
     }

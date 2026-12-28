@@ -55,6 +55,7 @@ pub(super) struct PresolveOptions {
     presolve_rule_test: HighsInt,
     mip_pool_age_limit: HighsInt,
     mip_pool_soft_limit: HighsInt,
+    mip_warm_install: bool,
 }
 
 #[derive(Default)]
@@ -186,6 +187,7 @@ impl<'a> HPresolve<'a> {
             presolve_rule_test: options.presolve_rule_test,
             mip_pool_age_limit: options.mip_pool_age_limit,
             mip_pool_soft_limit: options.mip_pool_soft_limit,
+            mip_warm_install: options.mip_warm_install,
         };
         // Clock zero runs uninterrupted during presolve. Its copy reads the
         // same monotonic clock from the same start time.

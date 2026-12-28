@@ -9,7 +9,7 @@ use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_separator::{kTableauSepaString, HighsSeparator, Separator, SeparatorDomain};
+use crate::mip::highs_separator::{kTableauSepaString, CutView, HighsSeparator, Separator, SeparatorDomain};
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
 use crate::util::h_vector::HVector;
@@ -49,6 +49,77 @@ fn pair_greater(a: (f64, u64), b: (f64, u64)) -> bool {
     b.0 < a.0 || (!(a.0 < b.0) && b.1 < a.1)
 }
 
+/// The C++ lambda `tooLong`. size_t arithmetic: a negative difference wraps.
+#[inline]
+fn too_long(num_nonzeros: usize, num_col: HighsInt) -> bool {
+    10usize.wrapping_mul(num_nonzeros) > 10000 + num_col as usize
+}
+
+/// The C++ lambda `isSurelyTooLong`: whether a row of the tableau is certain to
+/// be too long. Most are if the LP has long rows, and their first columns show
+/// it for a fraction of the work. It isn't worth trying if that takes more than
+/// a quarter of the columns at best, nor going on with more than half of them
+fn is_surely_too_long(
+    mip: CutView<'_>,
+    cutpool: &HighsCutPool,
+    lp_relaxation: &HighsLpRelaxation,
+    row_ep: &[(HighsInt, f64)],
+    sums: &mut Vec<f64>,
+) -> bool {
+    let num_col = lp_relaxation.num_cols() as f64;
+    let most_nonzeros = 1000.0 + 0.1 * mip.num_col() as f64;
+    let most_cols = 0.5 * num_col;
+    if most_nonzeros > 0.25 * num_col {
+        return false;
+    }
+    let mut work = 0.0;
+    let mut max_term = 0.0;
+    for &(row, weight) in row_ep {
+        work += lp_relaxation.get_row_len(mip, cutpool, row) as f64;
+        max_term = max_f(max_term, weight.abs() * lp_relaxation.get_max_abs_row_val(mip, cutpool, row));
+    }
+    // get_current_aggregation() keeps an entry above the drop tolerance. The sums
+    // here have larger rounding errors
+    let terms = row_ep.len() as f64 + 1.0;
+    let least = 1.01 * mip.options().small_matrix_value + 1.2e-16 * terms * terms * max_term;
+
+    // Take as many columns as are enough if the entries of the LP rows are
+    // spread evenly, and then as many as the entries so far ask for
+    let mut end_col = most_nonzeros / (1.0 - (-work / num_col).exp());
+    let mut num_nonzeros: usize = 0;
+    let mut from: HighsInt = 0;
+    loop {
+        end_col = 1.25 * end_col + 100.0;
+        if !(end_col < most_cols) {
+            return false;
+        }
+        let to = end_col as HighsInt;
+        sums.clear();
+        sums.resize((to - from) as usize, 0.0);
+        for &(row, weight) in row_ep {
+            let (mut inds, mut vals) = lp_relaxation.get_row(mip, cutpool, row);
+            // the rows of the model are in the order of their columns
+            if lp_relaxation.is_model_row(row) {
+                let first = inds.partition_point(|&col| col < from);
+                let last = first + inds[first..].partition_point(|&col| col < to);
+                inds = &inds[first..last];
+                vals = &vals[first..last];
+            }
+            for (&col, &val) in inds.iter().zip(vals) {
+                if col >= from && col < to {
+                    sums[(col - from) as usize] += weight * val;
+                }
+            }
+        }
+        num_nonzeros += sums.iter().filter(|sum| sum.abs() > least).count();
+        if too_long(num_nonzeros, mip.num_col()) {
+            return true;
+        }
+        from = to;
+        end_col = most_nonzeros * to as f64 / max_f(num_nonzeros as f64, 1.0);
+    }
+}
+
 pub struct HighsTableauSeparator {
     base: HighsSeparator,
     num_tries: i64,
@@ -79,7 +150,8 @@ impl Separator for HighsTableauSeparator {
         domain: &mut SeparatorDomain<'_, '_>,
         cutpool: &mut HighsCutPool,
     ) {
-        if !lp_relaxation.get_lp_solver().has_invert() {
+        let nk = lp_relaxation.has_node_lp_inverse();
+        if !nk && !lp_relaxation.get_lp_solver().has_invert() {
             return;
         }
 
@@ -99,7 +171,8 @@ impl Separator for HighsTableauSeparator {
         let mut fractional_basisvars: Vec<FractionalInteger> = Vec::with_capacity(num_row as usize);
         {
             let lp_solution = lp_relaxation.get_solution();
-            let basisinds = lp_relaxation.get_lp_solver().get_basic_variables_array();
+            let basisinds =
+                if nk { lp_relaxation.node_lp_basic_variables() } else { lp_relaxation.get_lp_solver().get_basic_variables_array() };
             for i in 0..num_row {
                 let my_fractionality;
                 let bi = basisinds[i as usize];
@@ -147,7 +220,8 @@ impl Separator for HighsTableauSeparator {
 
         if fractional_basisvars.len() as i64 > max_tries {
             let num_tries = self.num_tries;
-            let edge_wt = lp_relaxation.get_lp_solver().get_dual_edge_weights();
+            let edge_wt =
+                if nk { lp_relaxation.node_lp_edge_weights() } else { lp_relaxation.get_lp_solver().get_dual_edge_weights() };
             // an empty slice is the C++ null pointer
             if !edge_wt.is_empty() {
                 pdqsort_by(&mut fractional_basisvars, |f1, f2| {
@@ -175,8 +249,16 @@ impl Separator for HighsTableauSeparator {
 
         self.num_tries += fractional_basisvars.len() as i64;
 
+        if nk {
+            let basisinds = lp_relaxation.node_lp_basic_variables();
+            let vars: Vec<HighsInt> = fractional_basisvars.iter().map(|f| basisinds[f.basis_index as usize]).collect();
+            lp_relaxation.start_node_lp_inverse_rows(&vars);
+        }
+
         for fracvar in fractional_basisvars.iter_mut() {
-            if lp_relaxation.get_lp_solver_mut().get_basis_inverse_row_sparse(fracvar.basis_index, &mut row_ep_buffer)
+            if nk {
+                lp_relaxation.next_node_lp_inverse_row(&mut row_ep_buffer);
+            } else if lp_relaxation.get_lp_solver_mut().get_basis_inverse_row_sparse(fracvar.basis_index, &mut row_ep_buffer)
                 != HighsStatus::kOk
             {
                 continue;
@@ -232,6 +314,8 @@ impl Separator for HighsTableauSeparator {
         let num_cuts = cut_gen.num_cuts();
         let best_score_fac = [0.0025, 0.01];
 
+        let mut sums: Vec<f64> = Vec::new();
+
         for fracvar in &fractional_basisvars {
             let added = cut_gen.num_cuts() - num_cuts;
             if added >= 1000 {
@@ -242,17 +326,18 @@ impl Separator for HighsTableauSeparator {
                 break;
             }
 
+            if is_surely_too_long(mip, cut_gen.cutpool(), lp_relaxation, &fracvar.row_ep, &mut sums) {
+                continue;
+            }
+
             debug_assert!(lp_aggregator.is_empty());
             for row_weight in &fracvar.row_ep {
                 lp_aggregator.add_row(mip, cut_gen.cutpool(), lp_relaxation, row_weight.0, row_weight.1);
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+            let mut rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
 
-            // size_t arithmetic: the difference wraps when negative
-            if 10usize.wrapping_mul(base_row_inds.len().wrapping_sub(fracvar.row_ep.len()))
-                > 10000 + mip.num_col() as usize
-            {
+            if too_long(base_row_inds.len().wrapping_sub(fracvar.row_ep.len()), mip.num_col()) {
                 lp_aggregator.clear();
                 continue;
             }
@@ -279,15 +364,13 @@ impl Separator for HighsTableauSeparator {
                 &base_row_vals,
             );
 
-            let mut rhs = 0.;
-            cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+            cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
             if domain.global.infeasible() {
                 break;
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
-            rhs = 0.;
-            cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+            rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+            cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
             if domain.global.infeasible() {
                 break;
             }

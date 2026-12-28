@@ -15,6 +15,7 @@ impl HighsIntegers {
     }
 
     /// `mod(double a, double m)`
+    // PORT-LATER: goes with its last caller in h_presolve.rs
     #[inline]
     pub fn mod_f64(a: f64, m: f64) -> f64 {
         (a % m).trunc() + (a < 0.0) as i32 as f64 * m
@@ -23,6 +24,12 @@ impl HighsIntegers {
     #[inline]
     pub fn nearest_integer(x: f64) -> i64 {
         (x + 0.5f64.copysign(x)) as i64
+    }
+
+    /// the same as `x == round(x)`. From 2^53 on, all doubles are integers
+    #[inline]
+    pub fn is_integer(x: f64) -> bool {
+        x.abs() >= 9007199254740992.0 || x == (x as i64) as f64
     }
 
     #[inline]
@@ -134,6 +141,14 @@ impl HighsIntegers {
             return m[2];
         }
         m[3]
+    }
+
+    /// whether a change of a coefficient can come from storing decimals such as
+    /// 0.7 as doubles alone. on an unbounded column any other change counts
+    /// without limit
+    #[inline]
+    pub fn is_storage_error(change: f64, coef: f64) -> bool {
+        change.abs() <= 4.0 * f64::EPSILON * coef.abs()
     }
 
     /// Both C++ overloads: `integralScale(const double*, HighsInt, ...)` and
