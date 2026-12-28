@@ -733,3 +733,39 @@ TEST_CASE("study-factor", "[highs_test_factor]") {
   heading(text);
   REQUIRE(updateOk(kOrthogonalTo2, pivot_row));
 }
+
+TEST_CASE("Factor-get-iterate-after-clear-solver", "[highs_test_factor]") {
+  // Clearing the solver empties the vector that the dual edge weights are
+  // scattered into. A solve that starts optimal leaves it empty, and then
+  // getIterate brings back the weights alone, so the next INVERT wrote beyond
+  // the end of the vector
+  Highs highs;
+  if (!dev_run) highs.setOptionValue("output_flag", false);
+  highs.readModel(std::string(HIGHS_DIR) + "/check/instances/adlittle.mps");
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  const double objective = highs.getInfo().objective_function_value;
+  REQUIRE(highs.putIterate() == HighsStatus::kOk);
+  const HighsBasis basis = highs.getBasis();
+  REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+  REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getInfo().simplex_iteration_count == 0);
+  REQUIRE(highs.getIterate() == HighsStatus::kOk);
+  // Leave the dual simplex solver something to do
+  HighsInt iCol = 0;
+  while (highs.getBasis().col_status[iCol] != HighsBasisStatus::kBasic) iCol++;
+  const double lower = highs.getLp().col_lower_[iCol];
+  const double upper = highs.getLp().col_upper_[iCol];
+  const double value = highs.getSolution().col_value[iCol];
+  highs.changeColBounds(iCol, lower, std::max(lower, value - 1));
+  highs.run();
+  highs.changeColBounds(iCol, lower, upper);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - objective) <=
+          1e-8 * std::max(1.0, std::fabs(objective)));
+  highs.resetThreadScheduler(true);
+}

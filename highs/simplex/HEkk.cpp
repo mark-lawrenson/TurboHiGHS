@@ -4437,6 +4437,9 @@ HighsStatus HEkk::getIterate() {
   // The weights were stored only when they were valid
   if (iterate.dual_edge_weight_.size()) {
     this->dual_edge_weight_ = iterate.dual_edge_weight_;
+    // Clearing the solver empties the vector that the weights are scattered
+    // into, and the solvers size it only when there are no weights
+    this->scattered_dual_edge_weight_.resize(num_tot);
     this->status_.has_dual_steepest_edge_weights = true;
   } else {
     this->status_.has_dual_steepest_edge_weights = false;
