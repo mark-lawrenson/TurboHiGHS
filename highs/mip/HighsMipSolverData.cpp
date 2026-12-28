@@ -3300,7 +3300,8 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
   };
   const bool withLanes = mipsolver.options_mip_->mip_heuristic_run_lanes &&
                          mipsolver.getMaxNumWorkers() > 1 &&
-                         mipsolver.ownThreads();
+                         (mipsolver.ownThreads() ||
+                          mipsolver.simulatesThreads());
   // Does a part of the root's work with lanes on the threads that it leaves
   // idle. Returns whether they have brought a better incumbent.
   const auto numIdle = [&]() {

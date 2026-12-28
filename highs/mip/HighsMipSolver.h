@@ -305,6 +305,12 @@ class HighsMipSolver {
            highs::parallel::thread_num() == 0 &&
            HighsTaskExecutor::getThisWorkerDeque()->getCurrentHead() == 0;
   }
+  // Whether this thread does the work of all threads of the deterministic
+  // search, one after the other. Nothing may then wait for another thread
+  bool simulatesThreads() const {
+    return !submip && !options_mip_->mip_opportunistic_search &&
+           options_mip_->mip_search_simulate_concurrency;
+  }
 };
 
 std::array<char, 128> getGapString(const double gap_,

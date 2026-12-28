@@ -203,9 +203,10 @@ class HighsLanes {
       count(HighsWorkClock::read() - before);
       return false;
     }
-    HighsRoundEnd roundEnd(1, 1, 1 + num);
+    const bool simulated = mipsolver_.simulatesThreads();
+    HighsRoundEnd roundEnd(1, 1, simulated ? 1 : 1 + num);
     highs::parallel::TaskGroup tg;
-    for (HighsInt i = 1; i <= num; ++i)
+    for (HighsInt i = 1; i <= num && !simulated; ++i)
       tg.spawn([this, i, &roundEnd]() {
         roundEnd.start();
         run(i, roundEnd);
@@ -215,6 +216,8 @@ class HighsLanes {
       work();
     }
     tg.taskWait();
+    // On one thread the lanes come last, as they run until the window ends
+    for (HighsInt i = 1; i <= num && simulated; ++i) run(i, roundEnd);
     count(roundEnd.longest());
     mipdata_.telemetry.addToPath(roundEnd.longest());
     const double old = mipdata_.upper_bound;

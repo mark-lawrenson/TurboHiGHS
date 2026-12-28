@@ -724,27 +724,32 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   const HighsInt numFinishedToEndRound =
       std::max(HighsInt{4}, numWorkersInRound / 2);
   const bool ownThreads = mipsolver.ownThreads();
+  const bool simulated = mipsolver.simulatesThreads();
   const bool endsEarly = ownThreads &&
                          numWorkersInRound > numFinishedToEndRound &&
                          options_mip_->mip_search_early_round_end;
   // With lanes every thread gets a task, in which a lane follows the worker, if
   // there is one. So no task is left that could end up on top of another one.
   HighsLanes* const lanes = mipdata_->lanes.get();
-  const bool withLanes = ownThreads && lanes && numWorkersInRound > 0 &&
+  const bool withLanes = (ownThreads || simulated) && lanes &&
+                         numWorkersInRound > 0 &&
                          lanes->open(0, max_num_workers);
   const HighsInt numTasks = withLanes ? max_num_workers : numWorkersInRound;
   std::unique_ptr<HighsRoundEnd> roundEnd;
   if (endsEarly || withLanes)
     roundEnd.reset(
-        new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound, numTasks));
+        new HighsRoundEnd(numWorkersInRound, numFinishedToEndRound,
+                          simulated ? HighsInt{1} : numTasks));
   // A thread without a worker solves trials of strong branching ahead of those
-  // that have one, also while it has a lane
+  // that have one, also while it has a lane. A simulated round has no such
+  // threads, but counts the work that they could have done
   HighsTrialHelpers* helpers = nullptr;
-  if (ownThreads && max_num_workers > 1 && options_mip_->mip_node_lp_kernel) {
+  if ((ownThreads || simulated) && max_num_workers > 1 &&
+      options_mip_->mip_node_lp_kernel) {
     if (!mipdata_->trialHelpers)
       mipdata_->trialHelpers = std::make_shared<HighsTrialHelpers>(
           highs::parallel::num_threads(),
-          options_mip_->mip_search_trials_ahead);
+          options_mip_->mip_search_trials_ahead && !simulated);
     helpers = mipdata_->trialHelpers.get();
     helpers->beginRound(max_num_workers - numWorkersInRound);
   }
@@ -916,13 +921,15 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
 
   // This thread takes the first worker itself rather than sync, so the others
   // are all stolen
+  auto runWorker = [&](const HighsInt i) {
+    HighsRoundEnd::Participation participation(*roundEnd, i);
+    processWorkerNodes(i);
+  };
   auto takePart = [&](const HighsInt i) {
-    if (i < numWorkersInRound) {
-      HighsRoundEnd::Participation participation(*roundEnd, i);
-      processWorkerNodes(i);
-    } else {
+    if (i < numWorkersInRound)
+      runWorker(i);
+    else
       roundEnd->start();
-    }
     // The worker has left its work clock, so nothing that a lane does changes
     // when the round ends
     if (withLanes) lanes->run(i, *roundEnd);
@@ -934,10 +941,16 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   // A group of this scope: an exception from takePart(0) must wait here for the
   // other tasks, which use roundEnd and takePart
   highs::parallel::TaskGroup others;
-  for (HighsInt i = 1; i < numTasks; ++i)
-    others.spawn([&takePart, i] { takePart(i); });
-  takePart(0);
-  others.taskWait();
+  if (simulated) {
+    // A lane runs until the round is over, so the lanes come last
+    for (HighsInt i = 0; i < numWorkersInRound; ++i) runWorker(i);
+    for (HighsInt i = 0; i < numTasks; ++i) lanes->run(i, *roundEnd);
+  } else {
+    for (HighsInt i = 1; i < numTasks; ++i)
+      others.spawn([&takePart, i] { takePart(i); });
+    takePart(0);
+    others.taskWait();
+  }
   mipsolver.setParallelLock(false);
   if (helpers) helpers->endRound();
   for (HighsInt i = 0; i != numWorkersInRound; ++i)

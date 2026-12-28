@@ -1692,7 +1692,8 @@ TEST_CASE("parallel-mip-determinism", "[highs_test_mip_solver]") {
     highs.setOptionValue("mip_rel_gap", 0);
     highs.setOptionValue("threads", 2);
     highs.setOptionValue("parallel", kHighsOnString);
-    if (i % 2 == 0) highs.setOptionValue("mip_search_simulate_concurrency", 1);
+    REQUIRE(highs.setOptionValue("mip_search_simulate_concurrency",
+                                 i % 2 == 0) == HighsStatus::kOk);
     highs.readModel(filename);
     const HighsModelStatus require_model_status = HighsModelStatus::kOptimal;
     const double optimal_objective = 8966406.491519;

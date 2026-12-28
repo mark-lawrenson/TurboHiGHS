@@ -44,13 +44,14 @@ class HighsRoundEnd {
   // would otherwise run another one on top, which could then wait for the clock
   // of the worker underneath. Since all wait for all, nothing may throw between
   // the first spawn and this call. A spawn doesn't: the deque holds the task,
-  // and nothing is allocated.
+  // and nothing is allocated. In a round that one thread simulates, numTasks is
+  // one, so that nobody waits.
   void start() {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (++numStarted_ == numTasks_)
+    if (++numStarted_ >= numTasks_)
       changed_.notify_all();
     else
-      changed_.wait(lock, [&] { return numStarted_ == numTasks_; });
+      changed_.wait(lock, [&] { return numStarted_ >= numTasks_; });
   }
 
   // A worker's part in a round, on the thread that runs the worker. The work
