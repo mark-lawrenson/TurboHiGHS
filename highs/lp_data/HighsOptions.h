@@ -748,7 +748,7 @@ struct HighsOptionsStruct {
         mip_root_presolve_only(false),
         mip_merge_columns(true),
         mip_solve_parts(true),
-        mip_subtour_cuts(false),
+        mip_subtour_cuts(true),
         mip_root_lp_handoff(true),
         mip_root_lp_handoff_work(1.25e10),
         mip_lifting_for_probing(-1),
@@ -1302,7 +1302,7 @@ class HighsOptions : public HighsOptionsStruct {
         "mip_subtour_cuts",
         "Whether the MIP root separates subtour rows for tours and routes that "
         "the model orders by times",
-        advanced, &mip_subtour_cuts, false);
+        advanced, &mip_subtour_cuts, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(
