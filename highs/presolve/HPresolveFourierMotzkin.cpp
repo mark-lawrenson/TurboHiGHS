@@ -140,6 +140,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
     double upper;
     // the largest side that went into upper
     double magnitude;
+    // the terms that the row and those it comes from have lost
+    double lostTerms;
     // whether upper can have a rounding error
     bool rounded;
     HighsInt plusIndex;
@@ -154,6 +156,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     double plusScale;
     double minusScale;
     double magnitude;
+    double lostTerms;
     bool rounded;
   };
 
@@ -793,6 +796,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
             std::max({std::abs(pScale * pBound), std::abs(mScale * mBound),
                       pScale * pMagnitude + mScale * mMagnitude});
         magnitude += lostTerms / kHighsTiny;
+        if (pRow >= 0) lostTerms += pScale * rowLostTerms[pRow];
+        if (mRow >= 0) lostTerms += mScale * rowLostTerms[mRow];
         const bool rounded =
             lostTerms != 0.0 || !isShort(pScale) || !isShort(mScale) ||
             !isShort(pBound) || !isShort(mBound) || !isShort(new_upper) ||
@@ -800,8 +805,9 @@ HPresolve::Result HPresolve::fourierMotzkin(
             (mRow >= 0 && rowRounded[mRow]) ||
             (pRow == kUpperBoundRow && colUpperError[col] != 0.0) ||
             (mRow == kLowerBoundRow && colLowerError[col] != 0.0);
-        newRows.push_back({newRowEntries, new_upper, magnitude, rounded, pRow,
-                           mRow, pDirection * pScale, mDirection * mScale});
+        newRows.push_back({newRowEntries, new_upper, magnitude, lostTerms,
+                           rounded, pRow, mRow, pDirection * pScale,
+                           mDirection * mScale});
 
         // clear vector
         newRowEntries.clear();
@@ -849,7 +855,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
       rowValues.push_back(std::move(values));
       rowErrors.push_back(std::move(errors));
       newRowOrigins.push_back({nr.plusIndex, nr.minusIndex, nr.plusScale,
-                               nr.minusScale, nr.magnitude, nr.rounded});
+                               nr.minusScale, nr.magnitude, nr.lostTerms,
+                               nr.rounded});
     }
 
     // serialize row data for postsolve before addToMatrix invalidates slices
@@ -880,6 +887,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
       HighsInt newModelRow = firstNewRow + k;
       const auto& origin = newRowOrigins[k];
       increaseRowMagnitude(newModelRow, origin.magnitude, origin.rounded);
+      rowLostTerms[newModelRow] = origin.lostTerms;
       if (origin.plusRow >= 0)
         inheritShrinkage(newModelRow, origin.plusRow, origin.plusScale);
       if (origin.minusRow >= 0)

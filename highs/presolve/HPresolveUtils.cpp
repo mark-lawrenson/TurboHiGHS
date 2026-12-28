@@ -23,7 +23,8 @@ PresolveProbingScope::~PresolveProbingScope() {
 SingletonRowResult computeSingletonRowBounds(
     double val, double rowLower, double rowUpper, double colLower,
     double colUpper, double primalFeastol, bool isIntegral, double& lb,
-    double& ub, bool& lowerTightened, bool& upperTightened, double sideError) {
+    double& ub, bool& lowerTightened, bool& upperTightened, double sideError,
+    double lostTerms) {
   if (val > 0) {
     if (colUpper * val <= rowUpper + primalFeastol &&
         colLower * val >= rowLower - primalFeastol)
@@ -60,7 +61,8 @@ SingletonRowResult computeSingletonRowBounds(
       {boundTol, std::min(1e-9 / std::abs(val), 1e-2),
        std::min(sideError, primalFeastol) / std::abs(val),
        std::min(sideError / std::abs(val), 0.5),
-       0.1 * sideError / std::abs(val)});
+       0.1 * sideError / std::abs(val)}) +
+                             lostTerms / std::abs(val);
 
   lowerTightened = newColLower > colLower + boundTol;
   upperTightened = newColUpper < colUpper - boundTol;

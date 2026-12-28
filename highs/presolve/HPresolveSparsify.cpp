@@ -321,6 +321,7 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
       addToRowLower(row, static_cast<HighsCDouble>(scale) * rhs);
       addToRowUpper(row, static_cast<HighsCDouble>(scale) * rhs);
       increaseRowMagnitude(row, scale * rowMagnitude[eqrow], rowRounded[eqrow]);
+      inheritLostTerms(row, eqrow, scale);
 
       for (HighsInt pos : rowpositions) {
         const double error = errorOfMultiple(pos, scale);

@@ -65,6 +65,11 @@ class HPresolve {
   // the largest side that presolve has given a row or taken from it, without
   // the errors that other rows and columns passed on to rowMagnitude
   std::vector<double> rowLargestSide;
+  // the sum of the terms that each row has lost since the start of this
+  // presolve: a point of the model can miss the row by that. rowMagnitude has
+  // these too, as a part of an error bound that is far larger for a row whose
+  // sides were large
+  std::vector<double> rowLostTerms;
   // what a value of one in the row was before the row was scaled down to
   // integers, or one. as long as the row is integral, such a scale hides nothing
   std::vector<double> rowUnit;
@@ -593,6 +598,12 @@ class HPresolve {
     if (rounded && value != 0.0) rowRounded[row] = true;
   }
 
+  // a row gets a multiple of another one, and with it what that one has lost
+  void inheritLostTerms(HighsInt row, HighsInt from, double scale) {
+    if (rowLostTerms[from] != 0.0)
+      rowLostTerms[row] += std::abs(scale) * rowLostTerms[from];
+  }
+
   // whether a value has so few binary digits that no rounding has reached it. a
   // rounded result has all 53 of them, unless the exact one is as short. so if
   // values are short and so is their sum or product, then that is exact
@@ -624,9 +635,12 @@ class HPresolve {
     return magnitude;
   }
 
-  // bound on the rounding error of the sides of a row
+  // bound on the rounding error of the sides of a row. a row that is added to
+  // another one leaves the larger error of the two there, but what they have
+  // lost adds up
   double sideError(HighsInt row) const {
-    return kHighsTiny * std::max(1.0, sideMagnitude(row));
+    return std::max(kHighsTiny * std::max(1.0, sideMagnitude(row)),
+                    rowLostTerms[row]);
   }
 
   // whether the coefficient at pos has a larger error than one of the model,
@@ -975,6 +989,10 @@ class HPresolve {
       increaseRowMagnitude(nonzero.index(),
                            nonzero.value() * (sideMagnitude(row) / val),
                            rounded || rowRounded[row]);
+    if (rowLostTerms[row] != 0.0)
+      for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+        if (nonzero.index() != row)
+          inheritLostTerms(nonzero.index(), row, nonzero.value() / val);
   }
 
   // the value of column col can be off by this error. its rows get as much room

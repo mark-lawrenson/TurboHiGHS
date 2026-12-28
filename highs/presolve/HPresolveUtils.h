@@ -58,7 +58,7 @@ SingletonRowResult computeSingletonRowBounds(
     double val, double rowLower, double rowUpper, double colLower,
     double colUpper, double primalFeastol, bool isIntegral, double& lb,
     double& ub, bool& lowerTightened, bool& upperTightened,
-    double sideError = 0.0);
+    double sideError = 0.0, double lostTerms = 0.0);
 
 }  // namespace presolve
 #endif

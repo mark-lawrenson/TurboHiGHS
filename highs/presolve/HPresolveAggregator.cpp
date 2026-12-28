@@ -361,6 +361,7 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
     addToRowLower(colrow, static_cast<HighsCDouble>(scale) * rhs);
     addToRowUpper(colrow, static_cast<HighsCDouble>(scale) * rhs);
     increaseRowMagnitude(colrow, scale * rowMagnitude[row], rowRounded[row]);
+    inheritLostTerms(colrow, row, scale);
 
     for (HighsInt rowiter : rowpositions) {
       assert(Arow[rowiter] == row);

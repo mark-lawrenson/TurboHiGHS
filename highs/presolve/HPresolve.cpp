@@ -148,6 +148,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
     if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
     if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
+    if (!okResize(rowLostTerms, model->num_row_, 0.0)) return false;
     for (HighsInt col = static_cast<HighsInt>(costError.size());
          col < model->num_col_; ++col)
       costError.push_back(kCoefficientError * std::abs(model->col_cost_[col]));
@@ -1697,6 +1698,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         rowLargestSide[newRowIndex[i]] = rowLargestSide[i];
         rowUnit[newRowIndex[i]] = rowUnit[i];
         rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
+        rowLostTerms[newRowIndex[i]] = rowLostTerms[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
         rowDualUpper[newRowIndex[i]] = rowDualUpper[i];
         implRowDualLower[newRowIndex[i]] = implRowDualLower[i];
@@ -1762,6 +1764,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   rowLargestSide.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
   rowShrinkage.resize(model->num_row_);
+  rowLostTerms.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
   rowDualUpper.resize(model->num_row_);
   implRowDualLower.resize(model->num_row_);
@@ -1887,9 +1890,12 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
   mipsolver->mipdata_->rowCoefError.assign(model->num_row_, 0.0);
   for (HighsInt row = 0; row != num_row; ++row)
-    if (merging.newRowIndex()[row] != -1)
+    if (merging.newRowIndex()[row] != -1) {
       rowShrinkage[merging.newRowIndex()[row]] = rowShrinkage[row];
+      rowLostTerms[merging.newRowIndex()[row]] = rowLostTerms[row];
+    }
   rowShrinkage.resize(model->num_row_);
+  rowLostTerms.resize(model->num_row_);
   colLowerError = merging.mergeBoundErrors(colLowerError);
   colUpperError = merging.mergeBoundErrors(colUpperError);
   colLowerValueError = merging.mergeBoundErrors(colLowerValueError);
@@ -1935,10 +1941,14 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
                                  std::abs(model->col_upper_[col])) *
                         (std::abs(val) + 0.05 * error);
     // most coefficients that cancel to zero are zero. one that counts for less
-    // than the rounding error of a side doesn't mark the row as rounded
-    if (val == 0.0 && term <= sideError(row)) return;
+    // than the rounding error of a side doesn't mark the row as rounded. but if
+    // the row has lost a term, then its error has that too, and such ones can
+    // add up to more
+    if (val == 0.0 && rowLostTerms[row] == 0.0 && term <= sideError(row))
+      return;
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
     rowRounded[row] = true;
+    rowLostTerms[row] += term;
     return;
   }
   // a side has a rounding error of its own, which must not outweigh the term.
@@ -2119,6 +2129,7 @@ bool HPresolve::addToMatrix(
   if (!okResize(rowLargestSide, model->num_row_, 0.0)) return false;
   if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
   if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
+  if (!okResize(rowLostTerms, model->num_row_, 0.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
   if (!okResize(rowsize, model->num_row_, HighsInt{0})) return false;
   if (!okResize(rowsizeInteger, model->num_row_, HighsInt{0})) return false;
@@ -3032,6 +3043,7 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
   if (sides[1] != model->row_upper_[row]) changeRowUpper(row, sides[1]);
   // the sides no longer have the error of the ones they were reduced from
   rowMagnitude[row] = 0.0;
+  rowLostTerms[row] = 0.0;
   rowLargestSide[row] = 0.0;
   rowRounded[row] = false;
 }
@@ -3075,6 +3087,7 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
   rowMagnitude[row] *= std::abs(scale);
+  rowLostTerms[row] *= std::abs(scale);
   rowLargestSide[row] *= std::abs(scale);
   implRowDualLower[row] /= scale;
   implRowDualUpper[row] /= scale;
@@ -3355,10 +3368,11 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     stayImplLower = std::ceil(stayImplLower - tolerance);
     stayImplUpper = std::floor(stayImplUpper + tolerance);
   } else if (mipsolver != nullptr) {
-    if (stayError > primal_feastol) {
-      stayImplLower -= stayError;
-      stayImplUpper += stayError;
-    }
+    const double room = stayError > primal_feastol
+                            ? stayError
+                            : rowLostTerms[row] / std::abs(staycoef);
+    stayImplLower -= room;
+    stayImplUpper += room;
   } else {
     // an LP uses the bounds as they are, but one that crosses the other bound
     // of the column by no more than that error doesn't prove infeasibility
@@ -3500,6 +3514,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   // printf("singleton row\n");
   // debugPrintRow(row);
   const double rowError = std::max(sideError(row), termError(row, col));
+  const double lostTerms = rowLostTerms[row];
   // delete row singleton nonzero directly, we have all information that we
   // need in local variables
   markRowDeleted(row);
@@ -3516,7 +3531,7 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
       val, model->row_lower_[row], model->row_upper_[row],
       model->col_lower_[col], model->col_upper_[col], primal_feastol,
       model->integrality_[col] != HighsVarType::kContinuous, lb, ub,
-      lowerTightened, upperTightened, rowError);
+      lowerTightened, upperTightened, rowError, lostTerms);
   if (sr == SingletonRowResult::kRedundant) {
     postsolve_stack.redundantRow(row);
     analysis_.logging_on_ = logging_on;
@@ -3539,14 +3554,18 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
   // feasibility tolerance only
   const double error = sideError(row) / std::abs(val);
   double boundError = error;
-  if (mipsolver != nullptr && error > primal_feastol &&
+  if (mipsolver != nullptr && (error > primal_feastol || lostTerms != 0.0) &&
       model->integrality_[col] == HighsVarType::kContinuous) {
     // error is a multiple of the rounding error. A small part of it covers
     // that, and if it is more than the tolerance, the solution is dropped
     const double room =
-        std::min(error, std::max(0.1 * primal_feastol, 0.05 * sideError(row)) /
-                            std::abs(val));
-    boundError = room;
+        std::max(lostTerms / std::abs(val),
+                 error > primal_feastol
+                     ? std::min(error, std::max(0.1 * primal_feastol,
+                                                0.05 * sideError(row)) /
+                                           std::abs(val))
+                     : 0.0);
+    boundError = std::max(room, std::min(error, primal_feastol));
     if (lowerTightened) lb = std::max(lb - room, model->col_lower_[col]);
     if (upperTightened) ub = std::min(ub + room, model->col_upper_[col]);
     lowerTightened = lb > model->col_lower_[col];
@@ -6194,6 +6213,7 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
     rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
     if (!rowUnit.empty()) rowUnit[newRowIndex[i]] = rowUnit[i];
     if (!rowShrinkage.empty()) rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
+    if (!rowLostTerms.empty()) rowLostTerms[newRowIndex[i]] = rowLostTerms[i];
     sideMagnitudes[newRowIndex[i]] = sideMagnitudes[i];
     coefErrors[newRowIndex[i]] = coefErrors[i];
     roundings[newRowIndex[i]] = roundings[i];
@@ -6395,8 +6415,13 @@ HighsModelStatus HPresolve::run(HighsPostsolveStack& postsolve_stack) {
     // than the tolerance. The sides of a part have the room already
     for (HighsInt row = 0; row != model->num_row_; ++row) {
       if (mipsolver->mipdata_->isPresolvedPart()) break;
-      const double room = 2.5e-16 * rowMagnitude[row];
-      if (room <= primal_feastol) continue;
+      double room = 2.5e-16 * rowMagnitude[row];
+      if (room <= primal_feastol) room = 0.0;
+      // what the row has lost is no bound of an error but a part of the row, so
+      // a smaller one counts too: a small coefficient of an integer column
+      // magnifies it
+      if (!rowLostTerms.empty()) room = std::max(room, rowLostTerms[row]);
+      if (room == 0.0) continue;
       model->row_lower_[row] -= room;
       model->row_upper_[row] += room;
     }
@@ -6483,12 +6508,14 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
       substitutionError(substcol, staycol, offset, scale, row);
   double offsetMagnitude = 0.0;
   bool offsetRounded = false;
+  double offsetLost = 0.0;
   if (row != -1) {
     // the offset is the side of the row divided by a coefficient
     const HighsInt substpos = findNonzero(row, substcol);
     assert(substpos != -1);
     offsetMagnitude = rowMagnitude[row] / std::abs(Avalue[substpos]);
     offsetRounded = rowRounded[row];
+    offsetLost = rowLostTerms[row] / std::abs(Avalue[substpos]);
     removeRow(row);
   }
 
@@ -6523,6 +6550,7 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     addToRowLower(colrow, -static_cast<HighsCDouble>(colval) * offset);
     addToRowUpper(colrow, -static_cast<HighsCDouble>(colval) * offset);
     increaseRowMagnitude(colrow, colval * offsetMagnitude, offsetRounded);
+    rowLostTerms[colrow] += std::abs(colval) * offsetLost;
 
     addToMatrix(colrow, staycol, unroundedMultiple(scale, colval, error),
                 error);

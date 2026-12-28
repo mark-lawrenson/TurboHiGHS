@@ -668,8 +668,10 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
         // the sides can be so large that their rounding error is more than the
         // feasibility tolerance
-        const double tolerance = std::max(rowTolerance(parallelRowCand),
-                                          std::abs(rowScale) * sideError(i));
+        const double tolerance = std::max(
+            {rowTolerance(parallelRowCand), std::abs(rowScale) * sideError(i),
+             rowLostTerms[parallelRowCand] +
+                 std::abs(rowScale) * rowLostTerms[i]});
         if (newUpper < model->row_upper_[parallelRowCand]) {
           if (newUpper < model->row_lower_[parallelRowCand] - tolerance)
             return Result::kPrimalInfeasible;
@@ -727,9 +729,13 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
           }
         }
 
-        if (rowUpperTightened || rowLowerTightened)
+        if (rowUpperTightened || rowLowerTightened) {
           increaseRowMagnitude(parallelRowCand, rowScale * rowMagnitude[i],
                                rowRounded[i]);
+          rowLostTerms[parallelRowCand] =
+              std::max(rowLostTerms[parallelRowCand],
+                       std::abs(rowScale) * rowLostTerms[i]);
+        }
         inheritShrinkage(parallelRowCand, i, rowScale);
 
         postsolve_stack.duplicateRow(parallelRowCand, rowUpperTightened,
@@ -912,6 +918,7 @@ HPresolve::Result HPresolve::equalityRowAddition(
                 static_cast<HighsCDouble>(scale) * model->row_upper_[stayrow]);
   increaseRowMagnitude(removerow, scale * rowMagnitude[stayrow],
                        rowRounded[stayrow]);
+  inheritLostTerms(removerow, stayrow, scale);
   // equalityRowAddition changes the size of removerow (unlink for
   // common nonzeros, addToMatrix for the rest), so removerow must be
   // re-keyed in the size-ordered equations set, otherwise the next

@@ -4830,8 +4830,25 @@ TEST_CASE("cancelled-coefficient-of-far-column", "[highs_test_presolve]") {
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   double optimum = -3;
 
-  SECTION("Fourier-Motzkin") {
+  SECTION("substitution") {
     // f = (-93264193264599.88, -18652838652920), b = (3, 0) is optimal
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0, -1, 1};
+    lp.col_lower_ = {-kHighsInf, -2e13, 0, 0};
+    lp.col_upper_ = {kHighsInf, 2e13, 3, 1};
+    lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                       HighsVarType::kInteger, HighsVarType::kContinuous};
+    lp.row_lower_ = {1.6640602182419, -kHighsInf};
+    lp.row_upper_ = {1.6640602182419, -0.7268258804838};
+    lp.a_matrix_.start_ = {0, 3, 7};
+    lp.a_matrix_.index_ = {0, 1, 3, 0, 1, 2, 3};
+    lp.a_matrix_.value_ = {-1.664130331,     8.3206516549999, 1, 0.7269661060,
+                           -3.6348305299998, 0.96,            1};
+  }
+
+  SECTION("Fourier-Motzkin") {
+    // The same with two inequalities and no bound on f_1
     lp.num_col_ = 4;
     lp.num_row_ = 2;
     lp.col_cost_ = {0, 0, -1, 1};
@@ -4916,6 +4933,85 @@ TEST_CASE("cancelled-coefficient-of-far-column", "[highs_test_presolve]") {
                            -2.17065423830585,
                            6.40712378704956,
                            -3.691399120449359};
+  }
+
+  SECTION("substitution, terms that add up") {
+    // The same with an equation, so that a substitution takes out g_0 and h.
+    // The terms that a row has lost have to go with it into the next one. The
+    // columns are g_0, f_0 to f_2, h, g_1, f_3 to f_5 and b
+    lp.num_col_ = 10;
+    lp.num_row_ = 4;
+    lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, -1};
+    lp.col_lower_ = {
+        -kHighsInf, -1514536077, -460667625,  -485138484,  -kHighsInf,
+        -kHighsInf, -2368501216, -2142250035, -3138395255, 0};
+    lp.col_upper_ = {kHighsInf, 1514536077, 460667625,  485138484,  kHighsInf,
+                     kHighsInf, 2368501216, 2142250035, 3138395255, 3};
+    lp.integrality_.assign(10, HighsVarType::kContinuous);
+    lp.integrality_[9] = HighsVarType::kInteger;
+    lp.row_lower_ = {-kHighsInf, 0, -kHighsInf, -kHighsInf};
+    lp.row_upper_ = {-2.836135, 0, -0.127341, 2.7890615590746566};
+    lp.a_matrix_.start_ = {0, 5, 10, 15, 19};
+    lp.a_matrix_.index_ = {0, 1, 2, 3, 9, 0, 1, 2, 3, 4,
+                           4, 5, 6, 7, 8, 5, 6, 7, 8};
+    lp.a_matrix_.value_ = {1.190845634,
+                           -2.765392984505,
+                           6.060522885082,
+                           -7.054434840446,
+                           0.0001,
+                           -1.773039346851894,
+                           4.117368726092696,
+                           -9.023457978892795,
+                           10.503284544026686,
+                           1,
+                           -1,
+                           2.9167398986,
+                           4.617476346367,
+                           6.375783352651,
+                           -1.317397418348,
+                           -1.8701727886237396,
+                           -2.9606611886216254,
+                           -4.08806302475285,
+                           0.8446967810808597};
+  }
+
+  SECTION("substitution, lost terms of two rows") {
+    // Three steps, each with an equation. The rows of a step lose terms, and
+    // what is left of them is added to the next one. The error of its side took
+    // the larger one of the two losses, not their sum, and presolve called the
+    // model infeasible
+    lp.num_col_ = 9;
+    lp.num_row_ = 6;
+    lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 0, -1};
+    lp.col_lower_ = {-kHighsInf, -5313358784,  -kHighsInf,
+                     -kHighsInf, -2614596990,  -kHighsInf,
+                     -kHighsInf, -10722249505, 0};
+    lp.col_upper_ = {kHighsInf, 5313358784, kHighsInf,   kHighsInf, 2614596990,
+                     kHighsInf, kHighsInf,  10722249505, 3};
+    lp.integrality_.assign(9, HighsVarType::kContinuous);
+    lp.integrality_[8] = HighsVarType::kInteger;
+    lp.row_lower_ = {-2.714227,  -kHighsInf, -2.060103,
+                     -kHighsInf, 0.37041,    -kHighsInf};
+    lp.row_upper_ = {-2.714227, 0, -2.060103, 0, 0.37041, 11.736428896721062};
+    lp.a_matrix_.start_ = {0, 3, 6, 9, 12, 15, 17};
+    lp.a_matrix_.index_ = {0, 1, 8, 0, 1, 2, 2, 3, 4, 3, 4, 5, 5, 6, 7, 6, 7};
+    lp.a_matrix_.value_ = {1.2908109898,
+                           -6.048910243662,
+                           0.0001,
+                           -1.3264644801492655,
+                           6.215987193502326,
+                           1,
+                           -1,
+                           0.5725767165,
+                           6.259962311382,
+                           -1.1396607045586156,
+                           -12.459872804310727,
+                           1,
+                           -1,
+                           2.5290028793,
+                           -8.765540811021,
+                           -3.1986626097156057,
+                           11.086585893452744};
   }
 
   Highs h;
