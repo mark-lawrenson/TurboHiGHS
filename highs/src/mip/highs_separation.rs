@@ -21,7 +21,10 @@ use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::mip::highs_modk_separator::HighsModkSeparator;
 use crate::mip::highs_network_cut_separator::HighsNetworkCutSeparator;
 use crate::mip::highs_path_separator::HighsPathSeparator;
+use crate::mip::highs_round_end::HighsRoundEnd;
+use crate::mip::highs_search_control::{HighsSearchView, Part};
 use crate::mip::highs_separator::{CutView, Separator};
+use crate::mip::highs_work_clock::{Cost, HighsWorkClock};
 use crate::mip::highs_tableau_separator::HighsTableauSeparator;
 use crate::mip::highs_transformed_lp::HighsTransformedLp;
 use crate::util::highs_int::HighsInt;
@@ -298,7 +301,10 @@ impl<'a> SeparationRound<'a> {
     fn resolve(&mut self, solver: RoundSolver<'_>, local: Option<&mut HighsDomain>, worker: &mut HighsMipWorker) -> Status {
         if let RoundSolver::Parallel(..) = solver {
             let (lp, mut active) = self.search(solver, worker);
-            return lp.resolve_worker_lp(&active, local).finish_worker(&mut active);
+            let status = lp.resolve_worker_lp(&active, local).finish_worker(&mut active);
+            // C++ reads the worker's limit live
+            self.upper_limit = worker.upper_limit;
+            return status;
         }
         let rows = self.lp.num_rows();
         let domain = match local {
@@ -483,7 +489,7 @@ impl<'a> SeparationRound<'a> {
             global: self.global, global_pool: self.global_pool.as_deref(), serial,
         };
 
-        // PORT-LATER: HighsWorkClock::add(kSeparationEntry, number of nonzeros of the LP)
+        HighsWorkClock::add(Cost::kSeparationEntry, lp.get_lp().a_matrix_.num_nz() as i64);
 
         // Mod-k cuts change the bound of a node round almost never once the node
         // has branching bounds, so at nodes the separator is skipped.
@@ -492,8 +498,8 @@ impl<'a> SeparationRound<'a> {
             if skip_modk_at_node && index == kModkSeparator {
                 continue;
             }
-            // PORT-LATER: HighsRoundEnd::publishWorkClock() after each separator
             separator.run(lp, &mut lp_aggregator, &mut trans_lp, &mut domain, self.cutpool);
+            HighsRoundEnd::publish_work_clock();
             if domain.global.infeasible() {
                 *status = Status::kInfeasible;
                 return 0;
@@ -555,7 +561,6 @@ impl<'a> SeparationRound<'a> {
             self.updates.as_mut().unwrap().upper_limit = self.global_limit;
         }
         self.upper_limit = worker.upper_limit;
-        let optimality_limit = worker.optimality_limit;
         let (max_rounds, progress_factor) = {
             let options = mipsolver.cuts(self.serial.as_ref()).options();
             (options.mip_node_sepa_max_rounds, options.mip_node_sepa_progress_factor)
@@ -563,11 +568,12 @@ impl<'a> SeparationRound<'a> {
         let mut status = self.lp.get_status();
         if HighsLpRelaxation::scaled_optimal(status) && !self.lp.get_fractional_integers().is_empty() {
             let firstobj = self.root_obj;
-            // PORT-LATER: the search policy's nodeCutRound() can end the rounds, and
-            // the payoffs of the worker get the gain, the LP iterations and the work
-            // of all rounds at the node
+            let clock = HighsWorkClock::read();
+            let nodeobj = self.lp.get_objective();
+            let mut all_lp_iters = 0;
+
             let mut nrounds: HighsInt = 0;
-            while self.lp.get_objective() < optimality_limit && nrounds < max_rounds {
+            while self.lp.get_objective() < worker.optimality_limit && nrounds < max_rounds {
                 nrounds += 1;
                 let lastobj = self.lp.get_objective();
                 let mut nlpiters = -self.lp.get_num_lp_iterations();
@@ -578,6 +584,7 @@ impl<'a> SeparationRound<'a> {
                     ncuts
                 });
                 nlpiters += self.lp.get_num_lp_iterations();
+                all_lp_iters += nlpiters;
 
                 if let Some(serial) = &mut self.serial {
                     *serial.sepa_iters += nlpiters;
@@ -594,7 +601,21 @@ impl<'a> SeparationRound<'a> {
                 if (self.lp.get_objective() - firstobj) <= max_f(lastobj - firstobj, self.feastol) * progress_factor {
                     break;
                 }
+                round_view!(ms, self, mipsolver);
+                let inputs = ms.mipdata();
+                let view = HighsSearchView { state: inputs.telemetry, own: &worker.payoffs, submip_level: ms.submip_level() };
+                if inputs.search_policy.is_some_and(|policy| !policy.node_cut_round(&view, nrounds)) {
+                    break;
+                }
             }
+
+            let gain = if HighsLpRelaxation::scaled_optimal(status) { self.lp.get_objective() - nodeobj } else { 0.0 };
+            worker.payoffs[Part::kNodeCuts].add_call(
+                gain > self.feastol || status == Status::kInfeasible,
+                gain,
+                all_lp_iters,
+                HighsWorkClock::read() - clock,
+            );
         } else {
             round_view!(ms, self, mipsolver);
             self.lp.perform_aging(ms, Some(LpCutPools { local: self.cutpool, global: self.global_pool }), self.global);
