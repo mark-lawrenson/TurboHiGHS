@@ -1,4 +1,4 @@
-//! Arrays that are read and written without a check of the place: the only unsafe code of the kernel.
+//! Arrays that are read and written without a check of the place: used by the node LP kernel and other hot loops.
 //!
 //! A hot loop takes its arrays as `Sure` once, in an `unsafe` block whose SAFETY comment names the rules below that
 //! keep its places inside. Indexing looks the same afterwards. A build with debug assertions checks every place, and the
@@ -17,7 +17,10 @@
 //!   positions below CAP + m, tj variables below N, nbl columns below n
 //! - B (bits): there is a bit for each position below CAP, in whole words
 //!
-//! Every array here is private to the crate or written by it alone, so no caller can break a rule from safe code.
+//! Outside the kernel, the SAFETY comments where a `Sure` is made name their own rules.
+//!
+//! The compiler doesn't hold anyone to these rules: some of the arrays are `pub` fields, which safe code of the crate
+//! can change. The suite and whole solves in a build with debug assertions are the check.
 #![allow(unsafe_code)]
 
 use std::marker::PhantomData;
