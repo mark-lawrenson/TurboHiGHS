@@ -7,6 +7,7 @@ use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_implications::{HighsImplications, Probing};
+use crate::mip::highs_trials_ahead::Lendable;
 use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpCutPools, LpDomain, Status};
 use crate::mip::highs_machine_sched_separator::HighsMachineSchedSeparator;
@@ -92,8 +93,8 @@ pub(crate) struct SeparationRound<'a> {
     global_pool: Option<&'a HighsCutPool>,
     conflicts: &'a mut HighsConflictPool,
     pc: &'a mut HighsPseudocost,
-    cliques: SeparationInput<'a, HighsCliqueTable>,
-    implications: SeparationInput<'a, HighsImplications>,
+    cliques: SeparationInput<'a, Lendable<HighsCliqueTable>>,
+    implications: SeparationInput<'a, Lendable<HighsImplications>>,
     updates: Option<CliqueUpdates<'a>>,
     master_domain: Option<&'a mut HighsDomain>,
     initial_entries: HighsInt,

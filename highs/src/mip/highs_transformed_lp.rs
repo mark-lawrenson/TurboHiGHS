@@ -10,6 +10,7 @@ use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_separator::CutView;
 use crate::mip::highs_separation::SeparationInput;
+use crate::mip::highs_trials_ahead::Lendable;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_integers::HighsIntegers;
@@ -198,7 +199,7 @@ impl HighsTransformedLp {
         nodequeue: &super::highs_node_queue::HighsNodeQueue,
         local: &HighsCutPool,
         lprelaxation: &HighsLpRelaxation,
-        implications: &mut SeparationInput<'_, HighsImplications>,
+        implications: &mut SeparationInput<'_, Lendable<HighsImplications>>,
         globaldom: &mut HighsDomain,
         mut master: Option<&mut HighsDomain>,
         cliques: &crate::mip::highs_clique_table::HighsCliqueTable,

@@ -52,5 +52,6 @@ pub mod highs_separator;
 pub mod highs_tableau_separator;
 pub mod highs_transformed_lp;
 pub mod highs_tree_search;
+pub mod highs_trials_ahead;
 pub mod highs_work_clock;
 pub mod mip_timer;

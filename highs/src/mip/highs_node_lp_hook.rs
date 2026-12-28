@@ -25,6 +25,7 @@ use crate::mip::highs_lp_proof::{proves_infeasible, prove_lp, HighsLpProof, High
 use crate::mip::highs_node_index::{Pos, Row, Var};
 use crate::mip::highs_node_lp::{kCut, kFail, kInfeas, kIter, kOpt, smax, smin, HighsNodeLp, INF};
 use crate::mip::highs_node_lp_rows::InverseRows;
+use crate::mip::highs_trials_ahead::Ahead;
 use crate::mip::highs_work_clock::{Cost, HighsWorkClock};
 use crate::simplex::simplex_const::{kInfeasibilityProofMargin, LpAction};
 use crate::util::highs_c_double::HighsCDouble;
@@ -444,8 +445,10 @@ impl NodeLpHook {
     /// absolute, and so are those of the conflict that HighsLpRelaxation derives from
     /// the multipliers.
     ///
+    /// If taken is true, K does not stand at the basis of the result.
+    ///
     /// Written so that a NaN fails: each test is of the form !(value <= limit).
-    fn certify(&mut self, lp: &HighsLp, options: &HighsOptions, status: i32, branching: bool) -> Certificate {
+    fn certify(&mut self, lp: &HighsLp, options: &HighsOptions, status: i32, branching: bool, taken: bool) -> Certificate {
         let (n, m) = (lp.num_col_ as usize, lp.num_row_ as usize);
         let a = &lp.a_matrix_;
         let optimal = status == kOpt;
@@ -584,7 +587,7 @@ impl NodeLpHook {
             return Certificate::kBasis;
         }
         let mut proof = terms.proof();
-        if proof.bound == -kHighsInf {
+        if proof.bound == -kHighsInf && !taken {
             proof = self.refined_proof(lp, status);
         }
         if infeasible {
@@ -643,9 +646,14 @@ impl NodeLpHook {
     /// refused it, HiGHS then starts from the kernel's last basis. If branching is
     /// true, the final basis is not worth a snapshot. If fixed is true, the LP starts
     /// from the snapshot of its basis, and nothing that was solved since that was
-    /// taken changes the result.
-    // PORT-LATER: trials ahead: with them other threads can have solved it ahead
+    /// taken changes the result. Then other threads can have solved it ahead.
     pub fn solve(&mut self, highs: &mut Highs, lp_version: i64, branching: bool, fixed: bool) -> bool {
+        self.solve_ahead(highs, lp_version, branching, fixed, None)
+    }
+
+    pub(super) fn solve_ahead(
+        &mut self, highs: &mut Highs, lp_version: i64, branching: bool, fixed: bool, ahead: Option<Ahead<'_>>,
+    ) -> bool {
         let lp = &highs.model_.lp_;
         let basis = &highs.basis_;
         if !basis.valid
@@ -661,13 +669,43 @@ impl NodeLpHook {
         highs.timer_.start(0);
         let (before, began, time_limit) = (highs.timer_.read(0), Instant::now(), highs.options_.time_limit);
         self.K.outOfTime = Some(Arc::new(move || before + began.elapsed().as_secs_f64() > time_limit));
-        let solved = self.solve_timed(highs, lp_version, branching, fixed);
+        let solved = self.solve_timed(highs, lp_version, branching, fixed, ahead);
         highs.timer_.stop(0);
         self.K.outOfTime = None;
         solved
     }
 
-    fn solve_timed(&mut self, highs: &mut Highs, lp_version: i64, branching: bool, fixed: bool) -> bool {
+    /// Takes the result of another thread for the LP that would start from the snapshot
+    /// with this serial, if there is one and it passes, and returns its status. K would
+    /// have ended with the same bits, and would have counted the same work
+    fn take_ahead(
+        &mut self, lp: &HighsLp, options: &HighsOptions, ahead: Ahead<'_>, serial: i64, limit: HighsInt, branching: bool,
+    ) -> Option<i32> {
+        let trial = ahead.take(serial, lp, self.K.cutoff, limit)?;
+        let (mut status, mut iterations, mut work) = (kFail, 0, 0);
+        trial.with_result(|result| {
+            std::mem::swap(&mut self.K.ox, &mut result.value);
+            std::mem::swap(&mut self.K.od, &mut result.dual);
+            std::mem::swap(&mut self.K.ray, &mut result.ray);
+            self.K.rayUnit = result.ray_unit;
+            self.claim_.clear();
+            self.claim_.extend(result.basis.iter().map(|&s| basis_status(s)));
+            (status, iterations, work) = (result.status, result.iterations, result.work);
+        });
+        let used = self.certify(lp, options, status, branching, true) == Certificate::kOk
+            && !(status == kOpt && self.drifted());
+        ahead.give(&trial, used);
+        if !used {
+            return None;
+        }
+        self.K.its += iterations;
+        HighsWorkClock::add_read(work);
+        Some(status)
+    }
+
+    fn solve_timed(
+        &mut self, highs: &mut Highs, lp_version: i64, branching: bool, fixed: bool, ahead: Option<Ahead<'_>>,
+    ) -> bool {
         // Highs::addRows can leave the LP row-wise. Separators and dual proofs read
         // it column-wise, which a solve by HiGHS would ensure
         highs.model_.lp_.ensure_colwise();
@@ -675,6 +713,9 @@ impl NodeLpHook {
         let options = &highs.options_;
         let (n, m) = (lp.num_col_ as usize, lp.num_row_ as usize);
         if self.version != lp_version || self.K.n != n || self.K.m != m || self.cost_ != lp.col_cost_ {
+            if let Some(ahead) = ahead {
+                ahead.lp_changes();
+            }
             self.load(lp);
             HighsWorkClock::add(Cost::kNodeLpLoadEntry, n as i64 + m as i64 + lp.a_matrix_.num_nz() as i64);
             self.version = lp_version;
@@ -686,6 +727,8 @@ impl NodeLpHook {
         let first_limit = limit.min(kMaxIteration);
         let mut status = kFail;
         let mut ok;
+        let mut taken = false;
+        let (work0, began) = (HighsWorkClock::read(), Instant::now());
         if !fixed {
             self.K.sorted = 0; // the next trials start somewhere else
         }
@@ -693,9 +736,19 @@ impl NodeLpHook {
             ok = true;
             self.K.set_bounds(&lp.col_lower_, &lp.col_upper_);
         } else if let Some(snapshot) = self.K.find(&self.flags_) {
-            ok = self.K.restore(snapshot, fixed);
-            if ok {
-                self.K.set_bounds(&lp.col_lower_, &lp.col_upper_);
+            let serial = self.K.snaps[snapshot].serial;
+            if let Some(ahead) = ahead
+                && let Some(result) = self.take_ahead(lp, options, ahead, serial, first_limit, branching)
+            {
+                (ok, taken, status) = (true, true, result);
+            } else {
+                ok = self.K.restore(snapshot, fixed);
+                if ok {
+                    if let Some(ahead) = ahead {
+                        ahead.freeze(&self.K, first_limit);
+                    }
+                    self.K.set_bounds(&lp.col_lower_, &lp.col_upper_);
+                }
             }
         } else {
             self.stat_.clear();
@@ -708,14 +761,20 @@ impl NodeLpHook {
             if ok && fixed {
                 ok = self.K.restore(self.K.snaps.len() - 1, true);
             }
+            if ok && let Some(ahead) = ahead {
+                ahead.freeze(&self.K, first_limit);
+            }
         }
         self.live = false;
+
+        // From here on neither the LP nor the domain changes
+        let _opening = ahead.and_then(|ahead| ahead.open(lp));
 
         let mut certificate = Certificate::kOk;
         let mut singular = false;
         let mut second = false;
         let mut pass = 0;
-        while ok {
+        while ok && !taken {
             if second {
                 let most = kSecondIteration.max((self.K.its - iteration0) as HighsInt / 4);
                 let next = if status == kOpt {
@@ -751,7 +810,7 @@ impl NodeLpHook {
             if status == kIter {
                 break;
             }
-            certificate = self.certify(lp, options, status, branching);
+            certificate = self.certify(lp, options, status, branching, false);
             if certificate == Certificate::kOk && !(status == kOpt && self.drifted()) {
                 break;
             }
@@ -775,6 +834,14 @@ impl NodeLpHook {
                 break;
             }
             ok = false;
+        }
+        if let Some(ahead) = ahead {
+            if !taken {
+                ahead.timed(began.elapsed().as_secs_f64());
+            }
+            if ok {
+                ahead.counted(HighsWorkClock::read() - work0);
+            }
         }
         // The kernel has invalidated what the simplex solver knew about the basis
         highs.ekk_instance_.update_status(LpAction::kNewBasis);
@@ -824,7 +891,7 @@ impl NodeLpHook {
         }
         self.set_claimed_basis(&mut highs.basis_);
         set_flags(&highs.basis_, &mut self.now_);
-        self.live = true;
+        self.live = !taken;
         if optimal && !branching {
             self.K.snapshot(&self.now_);
         }

@@ -295,13 +295,34 @@ pub struct CutpoolPropagation {
     apart: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct CutActivity {
     pub activitycuts_: Vec<HighsCDouble>,
     pub activitycutsinf_: Vec<HighsInt>,
     pub propagatecutflags_: Vec<u8>,
     pub propagatecutinds_: Vec<HighsInt>,
     pub capacity_threshold_: Vec<f64>,
+}
+
+// A copy into a domain that has had one keeps its memory, as the C++ assignment does
+impl Clone for CutActivity {
+    fn clone(&self) -> Self {
+        CutActivity {
+            activitycuts_: self.activitycuts_.clone(),
+            activitycutsinf_: self.activitycutsinf_.clone(),
+            propagatecutflags_: self.propagatecutflags_.clone(),
+            propagatecutinds_: self.propagatecutinds_.clone(),
+            capacity_threshold_: self.capacity_threshold_.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.activitycuts_.clone_from(&other.activitycuts_);
+        self.activitycutsinf_.clone_from(&other.activitycutsinf_);
+        self.propagatecutflags_.clone_from(&other.propagatecutflags_);
+        self.propagatecutinds_.clone_from(&other.propagatecutinds_);
+        self.capacity_threshold_.clone_from(&other.capacity_threshold_);
+    }
 }
 
 /// `HighsDomain::ConflictPoolPropagation::WatchedLiteral`.
@@ -328,10 +349,25 @@ pub struct WatchEntry {
 /// bound of a column, in the order they were linked; visited from the back, so
 /// that the latest linked comes first. An unlinked literal leaves an entry with
 /// pos -1 until the list is compacted.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct WatchList {
     pub entries: Vec<WatchEntry>,
     pub num_unlinked: HighsInt,
+}
+
+// A copy into a domain that has had one keeps its memory, as the C++ assignment does
+impl Clone for WatchList {
+    fn clone(&self) -> Self {
+        WatchList {
+            entries: self.entries.clone(),
+            num_unlinked: self.num_unlinked.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.entries.clone_from(&other.entries);
+        self.num_unlinked.clone_from(&other.num_unlinked);
+    }
 }
 
 /// `HighsDomain::ConflictPoolPropagation`.
@@ -365,7 +401,6 @@ impl Default for LastScan {
     }
 }
 
-#[derive(Clone)]
 struct ConflictWatches {
     pub col_lower_watched_: Vec<WatchList>,
     pub col_upper_watched_: Vec<WatchList>,
@@ -373,6 +408,29 @@ struct ConflictWatches {
     pub propagate_conflict_inds_: Vec<HighsInt>,
     pub watched_literals_: Vec<WatchedLiteral>,
     pub last_scan_: Vec<LastScan>,
+}
+
+// A copy into a domain that has had one keeps its memory, as the C++ assignment does
+impl Clone for ConflictWatches {
+    fn clone(&self) -> Self {
+        ConflictWatches {
+            col_lower_watched_: self.col_lower_watched_.clone(),
+            col_upper_watched_: self.col_upper_watched_.clone(),
+            conflict_flag_: self.conflict_flag_.clone(),
+            propagate_conflict_inds_: self.propagate_conflict_inds_.clone(),
+            watched_literals_: self.watched_literals_.clone(),
+            last_scan_: self.last_scan_.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.col_lower_watched_.clone_from(&other.col_lower_watched_);
+        self.col_upper_watched_.clone_from(&other.col_upper_watched_);
+        self.conflict_flag_.clone_from(&other.conflict_flag_);
+        self.propagate_conflict_inds_.clone_from(&other.propagate_conflict_inds_);
+        self.watched_literals_.clone_from(&other.watched_literals_);
+        self.last_scan_.clone_from(&other.last_scan_);
+    }
 }
 
 /// `HighsDomain::DualFixProbingPropagation::RowSide`.
@@ -1637,29 +1695,29 @@ impl HighsDomain {
         if std::ptr::eq(self, other) {
             return;
         }
-        self.changedcolsflags_ = other.changedcolsflags_.clone();
-        self.changedcols_ = other.changedcols_.clone();
-        self.domchgstack_ = other.domchgstack_.clone();
-        self.domchgreason_ = other.domchgreason_.clone();
-        self.prevboundval_ = other.prevboundval_.clone();
-        self.activitymin_ = other.activitymin_.clone();
-        self.activitymax_ = other.activitymax_.clone();
-        self.activitymininf_ = other.activitymininf_.clone();
-        self.activitymaxinf_ = other.activitymaxinf_.clone();
-        self.capacity_threshold_ = other.capacity_threshold_.clone();
+        self.changedcolsflags_.clone_from(&other.changedcolsflags_);
+        self.changedcols_.clone_from(&other.changedcols_);
+        self.domchgstack_.clone_from(&other.domchgstack_);
+        self.domchgreason_.clone_from(&other.domchgreason_);
+        self.prevboundval_.clone_from(&other.prevboundval_);
+        self.activitymin_.clone_from(&other.activitymin_);
+        self.activitymax_.clone_from(&other.activitymax_);
+        self.activitymininf_.clone_from(&other.activitymininf_);
+        self.activitymaxinf_.clone_from(&other.activitymaxinf_);
+        self.capacity_threshold_.clone_from(&other.capacity_threshold_);
         self.global_activities_ = GlobalActivities::default();
-        self.propagateflags_ = other.propagateflags_.clone();
-        self.propagateinds_ = other.propagateinds_.clone();
-        self.obj_prop_ = other.obj_prop_.clone();
-        self.model = other.model.clone();
+        self.propagateflags_.clone_from(&other.propagateflags_);
+        self.propagateinds_.clone_from(&other.propagateinds_);
+        self.obj_prop_.clone_from(&other.obj_prop_);
+        self.model.clone_from(&other.model);
         self.infeasible_ = other.infeasible_;
         self.infeasible_reason = other.infeasible_reason;
-        self.col_lower_pos_ = other.col_lower_pos_.clone();
-        self.col_upper_pos_ = other.col_upper_pos_.clone();
-        self.branch_pos_ = other.branch_pos_.clone();
+        self.col_lower_pos_.clone_from(&other.col_lower_pos_);
+        self.col_upper_pos_.clone_from(&other.col_upper_pos_);
+        self.branch_pos_.clone_from(&other.branch_pos_);
         self.num_relaxed_ = other.num_relaxed_;
-        self.col_lower_ = other.col_lower_.clone();
-        self.col_upper_ = other.col_upper_.clone();
+        self.col_lower_.clone_from(&other.col_lower_);
+        self.col_upper_.clone_from(&other.col_upper_);
         self.copy_propagations_from(other, locked, apart);
         self.dual_fix_probing_active_ = false;
         self.dual_fix_probing_propagation.end_probing();

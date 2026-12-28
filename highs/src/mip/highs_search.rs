@@ -20,10 +20,11 @@ use crate::lp_data::h_const::HighsLogType;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
 use crate::mip::highs_node_queue::OpenNode;
-use crate::mip::highs_pseudocost::HighsPseudocost;
+use crate::mip::highs_pseudocost::{HighsPseudocost, ScoreDenominators};
 use crate::mip::highs_round_end::HighsRoundEnd;
+use crate::mip::highs_trials_ahead::{Call, HighsTrialsAhead, Lendable};
 use crate::mip::highs_work_clock::HighsWorkClock;
-use crate::presolve::highs_symmetry::{StabilizerOrbitWorkspace, StabilizerOrbits};
+use crate::presolve::highs_symmetry::{HighsSymmetries, StabilizerOrbitWorkspace, StabilizerOrbits};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
@@ -129,7 +130,7 @@ impl SearchStatistics {
 }
 
 pub struct HighsSearch {
-    pub localdom: Box<HighsDomain>,
+    pub localdom: Lendable<HighsDomain>,
     // RENS and RINS learn branching costs on a private copy.
     heuristic_costs: Option<HighsPseudocost>,
     pub random: HighsRandom,
@@ -159,8 +160,8 @@ pub struct HighsSearch {
     strip: Strip,
     pub stabilizer_orbit_workspace: StabilizerOrbitWorkspace,
     pub reliableatnode: HighsHashTable<HighsInt, i32>,
-    // PORT-LATER: trials ahead. `trialsAhead`, the trials of
-    // select_branching_candidate that threads without a worker solve
+    /// the trials of select_branching_candidate that threads without a worker solve
+    trials_ahead: Option<HighsTrialsAhead>,
     /// mip_warm_install: the basis stash_open_nodes took off the stack
     stashed_basis: Option<Arc<StoredBasis>>,
     /// mip_warm_install: the last basis stashed and its copy with its rows
@@ -183,7 +184,7 @@ impl HighsSearch {
         debug_assert!(!localdom.infeasible());
         localdom.set_domain_change_stack(propagation, &[]);
         HighsSearch {
-            localdom,
+            localdom: localdom.into(),
             heuristic_costs: None,
             random: HighsRandom::default(),
             nnodes: 0,
@@ -207,6 +208,7 @@ impl HighsSearch {
             strip: Strip::default(),
             stabilizer_orbit_workspace: StabilizerOrbitWorkspace::default(),
             reliableatnode: HighsHashTable::new(),
+            trials_ahead: None,
             stashed_basis: None,
             carry_source: None,
             carried: None,
@@ -608,12 +610,16 @@ impl HighsSearch {
 
     pub(super) fn select_branching_candidate(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, max_sb_iters: i64, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
         let mut sb = std::mem::take(&mut self.sb_buffers);
-        let candidate = self.select_branching_candidate_with(worker, lp, max_sb_iters, &mut sb, down_node_lb, up_node_lb);
+        let helpers = worker.context.plan().trial_helpers;
+        let trials = self.trials_ahead.take().or_else(|| helpers.cloned().map(HighsTrialsAhead::new));
+        let ahead = trials.map(HighsTrialsAhead::begin);
+        let candidate = self.select_branching_candidate_with(worker, lp, max_sb_iters, &mut sb, ahead.as_ref(), down_node_lb, up_node_lb);
+        self.trials_ahead = ahead.map(Call::end);
         self.sb_buffers = sb;
         candidate
     }
 
-    fn select_branching_candidate_with(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, max_sb_iters: i64, sb: &mut SbScores, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
+    fn select_branching_candidate_with(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation, max_sb_iters: i64, sb: &mut SbScores, ahead: Option<&Call>, down_node_lb: &mut f64, up_node_lb: &mut f64) -> HighsInt {
         debug_assert!(!lp.get_fractional_integers().is_empty());
         // the C++ holds a reference; only `resolveLp` changes the list, and
         // strong branching solves with `run`
@@ -653,9 +659,8 @@ impl HighsSearch {
         }
 
         let mut min_score = feastol;
-        let mut playground = lp.playground(worker);
-        // PORT-LATER: trials ahead. `HighsTrialsAhead::Call` starts here and `askAhead`
-        // comes before each trial. With mip_search_trials_ahead off nothing is asked
+        // Its end, which solves the LP of the node again, ends the work ahead first
+        let mut playground = lp.playground(worker, ahead);
 
         loop {
             let worker = &mut *playground.worker;
@@ -683,10 +688,85 @@ impl HighsSearch {
             let (u0, u1) = (sb.upscore[cu], pc.get_avg_inferences_up(col));
             let down_not_less = !(d0 < u0 || (!(u0 < d0) && d1 < u1));
             let upbranch = !(!sb.downscorereliable[cu] && (sb.upscorereliable[cu] || down_not_less));
+            if let Some(ahead) = ahead {
+                self.ask_ahead(playground.worker, ahead, &fracints, sb, min_score, best_first, cu, upbranch);
+            }
             if self.strong_branch(&mut playground, &fracints, sb, candidate, upbranch) {
                 return -1;
             }
         }
+    }
+
+    /// The lambda `askAhead`: asks for the trials that the loop comes to if the next one
+    /// has no effect on other scores: every side without a score, in the order in which
+    /// `select_best_score` takes the candidates that have one
+    #[allow(clippy::too_many_arguments)]
+    fn ask_ahead(
+        &self, worker: &ActiveWorker<'_>, ahead: &Call, fracints: &[(HighsInt, f64)], sb: &mut SbScores, min_score: f64,
+        best_first: bool, candidate: usize, upbranch: bool,
+    ) {
+        if !ahead.has_room() {
+            return;
+        }
+        let pc = self.pc(worker);
+        let orbits = &self.nodestack.last().unwrap().stabilizer_orbits;
+        let untested = |sb: &SbScores, k: usize| {
+            (sb.upscore[k] == kHighsInf || sb.downscore[k] == kHighsInf)
+                && sb.upscore[k] > min_score
+                && sb.downscore[k] > min_score
+        };
+        // False if no thread is free any more
+        let ask_for = |sb: &SbScores, k: usize| {
+            let up = sb.upscore[k] == kHighsInf;
+            let down = sb.downscore[k] == kHighsInf;
+            let (col, fracval) = fracints[k];
+            let down_first = down && (!up || pc.get_avg_inferences_down(col) >= pc.get_avg_inferences_up(col));
+            [!down_first, down_first].into_iter().all(|upside| {
+                if !(if upside { up } else { down }) || (k == candidate && upside == upbranch) {
+                    return true;
+                }
+                let branch = if upside {
+                    HighsDomainChange::new(fracval.ceil(), col, HighsBoundType::kLower)
+                } else {
+                    HighsDomainChange::new(fracval.floor(), col, HighsBoundType::kUpper)
+                };
+                ahead.ask(branch, orbits.clone().filter(|_| self.orbits_valid_in_child_node(worker, &branch)))
+            })
+        };
+        if !best_first {
+            let _ = (0..fracints.len()).filter(|&k| untested(sb, k)).all(|k| ask_for(sb, k));
+            return;
+        }
+        // The best expected score first, and the first candidate of those with equal
+        // ones. A heap, since few of them find a thread
+        let denominators = pc.get_score_denominators();
+        let mut queue = std::mem::take(&mut sb.askqueue);
+        queue.clear();
+        for (k, &frac) in fracints.iter().enumerate() {
+            if untested(sb, k) {
+                queue.push(AskEntry(Self::expected_score(pc, &denominators, frac, sb.upscore[k], sb.downscore[k]), k));
+            }
+        }
+        let mut queue = std::collections::BinaryHeap::from(queue);
+        while let Some(AskEntry(_, k)) = queue.pop() {
+            if !ask_for(sb, k) {
+                break;
+            }
+        }
+        sb.askqueue = queue.into_vec();
+    }
+
+    /// The score to expect of a candidate that has a side without one. On a tie, finish
+    /// the candidate that has one side known
+    fn expected_score(pc: &HighsPseudocost, denominators: &ScoreDenominators, frac: (HighsInt, f64), up: f64, down: f64) -> f64 {
+        let (up_known, down_known) = (up != kHighsInf, down != kHighsInf);
+        let expected = pc.get_score_with(
+            denominators,
+            frac.0,
+            if up_known { up } else { Self::expected_gain(pc, frac, true) },
+            if down_known { down } else { Self::expected_gain(pc, frac, false) },
+        );
+        if up_known || down_known { expected } else { expected - 1e-9 }
     }
 
     /// The errors that `selectBranchingCandidate` logs for a value that is integral
@@ -1985,17 +2065,7 @@ impl HighsSearch {
             };
 
             if best_first && score == kHighsInf {
-                // The score to expect of a candidate that has a side without one. On a
-                // tie, finish the candidate that has one side known
-                let mut expected = pc.get_score_with(
-                    &denominators,
-                    col,
-                    if up_known { sb.upscore[k] } else { Self::expected_gain(pc, (col, fracval), true) },
-                    if down_known { sb.downscore[k] } else { Self::expected_gain(pc, (col, fracval), false) },
-                );
-                if !up_known && !down_known {
-                    expected -= 1e-9;
-                }
+                let expected = Self::expected_score(pc, &denominators, (col, fracval), sb.upscore[k], sb.downscore[k]);
                 if best_untested == -1 || expected > best_untested_score {
                     best_untested_score = expected;
                     best_untested = k as HighsInt;
@@ -2040,6 +2110,12 @@ impl HighsSearch {
     /// The lambda `strongBranch` of `selectBranchingCandidate`: true if the
     /// node was branched on its result, or closed.
     fn strong_branch(&mut self, playground: &mut Playground<'_, '_>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, candidate: HighsInt, upbranch: bool) -> bool {
+        let ahead = playground.ahead;
+        let pools_change = || {
+            if let Some(ahead) = ahead {
+                ahead.pools_change();
+            }
+        };
         let worker = &mut *playground.worker;
         let cu = candidate as usize;
         let (col, fracval) = fracints[cu];
@@ -2053,10 +2129,11 @@ impl HighsSearch {
 
         let orbits = self.nodestack.last().unwrap().stabilizer_orbits.clone();
         let orbits = orbits.filter(|_| self.orbits_valid_in_child_node(worker, &domchg));
-        Self::apply_branch(worker, &mut self.localdom, domchg, orbits.as_deref());
+        Self::apply_branch(worker.mipdata().propagation(), worker.context.plan().symmetries, &mut self.localdom, domchg, orbits.as_deref());
 
         inferences += self.localdom.get_domain_change_stack().len() as i64;
         if self.localdom.infeasible() {
+            pools_change();
             self.analyze_conflict(worker);
             self.pc_mut(worker).add_cutoff_observation(col, upbranch);
             self.localdom.backtrack(worker.mipdata().progress.upper_limit);
@@ -2080,6 +2157,9 @@ impl HighsSearch {
 
         self.pc_mut(worker).add_inference_observation(col, inferences as HighsInt, upbranch);
 
+        if let Some(ahead) = ahead {
+            ahead.set_next(&domchg);
+        }
         let status = self.solve_trial(playground);
         let worker = &mut *playground.worker;
         let lp = &mut *playground.lp;
@@ -2107,11 +2187,12 @@ impl HighsSearch {
                 self.mark_branching_var_down_reliable_at_node(col);
             }
             self.pc_mut(worker).add_observation(col, delta, objdelta);
-            self.analyze_solution(worker, fracints, sb, col, objdelta, sol);
+            self.analyze_solution(worker, ahead, fracints, sb, col, objdelta, sol);
 
             if HighsLpRelaxation::unscaled_primal_feasible(status) && integerfeasible {
                 let cutoffbnd = self.get_cutoff_bound(worker);
                 let source = if self.heuristic_costs.is_some() { kSolutionSourceHeuristic } else { kSolutionSourceBranching };
+                pools_change();
                 worker.publish(&lp.get_lp_solver().get_solution().col_value, solobj, source, true);
                 if worker.get_upper_limit() < cutoffbnd {
                     lp.set_objective_limit(worker.context.view(&worker.context.inputs()), worker.get_upper_limit());
@@ -2126,6 +2207,7 @@ impl HighsSearch {
                     sb.downbound[cu] = solbound;
                 }
                 if solbound > worker.get_optimality_limit() {
+                    pools_change();
                     self.add_bound_exceeding_conflict(worker, lp);
 
                     let pruned = solbound > self.get_cutoff_bound(worker);
@@ -2142,6 +2224,7 @@ impl HighsSearch {
                     return true;
                 }
             } else if solobj > self.get_cutoff_bound(worker) {
+                pools_change();
                 self.add_bound_exceeding_conflict(worker, lp);
                 self.localdom.propagate(worker.mipdata().propagation());
                 if self.localdom.infeasible() {
@@ -2153,6 +2236,7 @@ impl HighsSearch {
             }
         } else if status == Status::kInfeasible {
             worker.context.plan().debug_solution.node_pruned(&self.localdom, self.get_cutoff_bound(worker));
+            pools_change();
             self.add_infeasible_conflict(worker, lp);
             self.pc_mut(worker).add_cutoff_observation(col, upbranch);
             self.localdom.backtrack(worker.mipdata().progress.upper_limit);
@@ -2227,7 +2311,7 @@ impl HighsSearch {
     /// One side of the lambda `analyzeSolution`: fixes `col` to `bound` by
     /// `boundtype`, propagates, and says whether the strong branching solution
     /// stays valid under the implied changes (false also when infeasible).
-    fn probe_other_fixing(&mut self, worker: &mut ActiveWorker<'_>, boundtype: HighsBoundType, col: HighsInt, bound: f64, sol: &[f64]) -> bool {
+    fn probe_other_fixing(&mut self, worker: &mut ActiveWorker<'_>, ahead: Option<&Call>, boundtype: HighsBoundType, col: HighsInt, bound: f64, sol: &[f64]) -> bool {
         let feastol = worker.mipdata().progress.feastol;
         let num_changed_cols = self.localdom.get_changed_cols().len();
         let domchg_stack_size = self.localdom.get_domain_change_stack().len();
@@ -2238,6 +2322,9 @@ impl HighsSearch {
             self.localdom.propagate(worker.mipdata().propagation());
         }
         if self.localdom.infeasible() {
+            if let Some(ahead) = ahead {
+                ahead.pools_change();
+            }
             self.analyze_conflict(worker);
             self.localdom.backtrack(worker.mipdata().progress.upper_limit);
             self.localdom.clear_changed_cols_from(num_changed_cols);
@@ -2266,7 +2353,7 @@ impl HighsSearch {
     }
 
     /// The lambda `analyzeSolution` of `selectBranchingCandidate`.
-    fn analyze_solution(&mut self, worker: &mut ActiveWorker<'_>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, col: HighsInt, objdelta: f64, sol: &[f64]) {
+    fn analyze_solution(&mut self, worker: &mut ActiveWorker<'_>, ahead: Option<&Call>, fracints: &[(HighsInt, f64)], sb: &mut SbScores, col: HighsInt, objdelta: f64, sol: &[f64]) {
         let feastol = worker.mipdata().progress.feastol;
         for k in 0..fracints.len() {
             let (kcol, otherfracval) = fracints[k];
@@ -2283,7 +2370,7 @@ impl HighsSearch {
                     continue;
                 }
                 if self.localdom.col_upper_[kc] > otherdownval + feastol
-                    && !self.probe_other_fixing(worker, HighsBoundType::kUpper, kcol, otherdownval, sol)
+                    && !self.probe_other_fixing(worker, ahead, HighsBoundType::kUpper, kcol, otherdownval, sol)
                 {
                     continue;
                 }
@@ -2297,7 +2384,7 @@ impl HighsSearch {
                     continue;
                 }
                 if self.localdom.col_lower_[kc] < otherupval - feastol
-                    && !self.probe_other_fixing(worker, HighsBoundType::kLower, kcol, otherupval, sol)
+                    && !self.probe_other_fixing(worker, ahead, HighsBoundType::kLower, kcol, otherupval, sol)
                 {
                     continue;
                 }
@@ -2346,14 +2433,12 @@ impl HighsSearch {
     /// `applyBranch`: changes a bound of a copy of the node's domain as the search
     /// does for a branch, and propagates it. The orbits are those of the node if they
     /// are valid in this child, else None
-    fn apply_branch(worker: &ActiveWorker<'_>, domain: &mut HighsDomain, branch: HighsDomainChange, orbits: Option<&StabilizerOrbits>) {
-        let ctx = worker.mipdata().propagation();
+    pub(super) fn apply_branch(ctx: Propagation<'_>, sym: &HighsSymmetries, domain: &mut HighsDomain, branch: HighsDomainChange, orbits: Option<&StabilizerOrbits>) {
         domain.change_bound(ctx, branch, Reason::branching());
         domain.propagate(ctx);
         if domain.infeasible() {
             return;
         }
-        let sym = worker.context.plan().symmetries;
         match orbits {
             Some(orbits) => {
                 orbits.orbital_fixing(ctx, sym, domain);
@@ -2400,6 +2485,26 @@ struct SbScores {
     downscorereliable: Vec<bool>,
     upbound: Vec<f64>,
     downbound: Vec<f64>,
+    /// the candidates to ask for ahead, by their expected score
+    askqueue: Vec<AskEntry>,
+}
+
+/// An expected score and its candidate: `std::pair<double, HighsInt>` with -k
+#[derive(Clone, Copy, PartialEq)]
+struct AskEntry(f64, usize);
+
+impl Eq for AskEntry {}
+
+impl PartialOrd for AskEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AskEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
+    }
 }
 
 impl SbScores {
