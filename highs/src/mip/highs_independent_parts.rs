@@ -1,9 +1,6 @@
 //! Port of `highs/mip/HighsIndependentParts.cpp`, `highs/mip/HighsIndependentParts.h`:
 //! finds the parts of a model that share no row, so that each can be solved
 //! alone.
-//!
-//! PORT-LATER: nothing calls this yet. Its callers are HighsMipSolver and
-//! HighsCliqueTable.
 #![forbid(unsafe_code)]
 
 use crate::lp_data::h_const::{MatrixFormat, ObjSense};

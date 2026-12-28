@@ -419,6 +419,11 @@ impl HighsMipSolver {
         &self.options
     }
 
+    /// For a solve that follows one with a result in doubt
+    pub(crate) fn turn_off_presolve(&mut self) {
+        self.options.presolve = kHighsOffString.to_string();
+    }
+
     #[inline]
     pub fn model(&self) -> &HighsLp {
         &self.model

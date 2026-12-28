@@ -182,7 +182,6 @@ impl HPresolveCliqueTable {
                 continue;
             }
             q.num_zero_fixed += 1;
-            // PORT-LATER: table->markChangedClique(cliqueId) (clique table)
             q.origin = -1;
             q.equality = false;
             t.mark_changed_clique(id);

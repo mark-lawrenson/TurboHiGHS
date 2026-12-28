@@ -3009,8 +3009,7 @@ impl HighsCliqueTable {
     }
 
     /// `buildFrom(init, parts, part, domain)`: the cliques of the model as a whole that
-    /// hold for one of its independent parts.
-    /// PORT-LATER: the MIP solver calls it for the solve of a part
+    /// hold for one of its independent parts
     pub fn build_from_whole(&mut self, init: &HighsCliqueTable, parts: &HighsIndependentParts<'_>, part: HighsInt, domain: &HighsDomain) {
         let mut clique: Vec<CliqueVar> = Vec::new();
         // Each clique comes up at each of its literals, and is taken at the first

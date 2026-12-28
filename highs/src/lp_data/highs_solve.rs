@@ -14,6 +14,7 @@ use crate::lp_data::highs_solution::{
 use crate::lp_data::highs_solution_debug::debug_highs_lp_solution;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
 use crate::lp_data::h_struct::{HighsBasis, HighsSolution};
+use crate::mip::highs_work_clock::HighsWorkClock;
 use crate::simplex::h_app::solve_lp_simplex;
 use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::util::highs_int::HighsInt;
@@ -1023,6 +1024,122 @@ pub fn check_optimality(
     HighsStatus::kError
 }
 
+/// The solves of `solveMip`: the MIP is solved again while its result is in doubt
+fn solve_mip_until_certain(
+    solver: &mut crate::mip::highs_mip_solver::HighsMipSolver,
+    options: &HighsOptions,
+    solved_again: &mut bool,
+) {
+    // Without presolve there is no other solve to try. A drop closes no node, so
+    // the status and the bound stand
+    let warn_if_dropped_better = |solver: &crate::mip::highs_mip_solver::HighsMipSolver| {
+        if solver.modelstatus_.get() == HighsModelStatus::kOptimal && solver.dropped_better_solution(&solver.mipdata().progress) {
+            highs_log_user(
+                &options.log_options,
+                HighsLogType::kWarning,
+                "MIP solver dropped a better solution, because it violates the MIP by more than the tolerance. So the result may depend on the tolerances\n",
+            );
+        }
+    };
+    solver.run();
+    // Each step of presolve may let a row miss by the feasibility
+    // tolerance, and the misses can add up to more. The MIP solver drops a
+    // solution of the reduced model that violates the model. If the result
+    // does not account for it, then it says nothing about the model. A
+    // rounding error in presolve can also cut off every solution. A result
+    // in doubt never stands: the MIP is solved again without presolve, and
+    // whatever ends that solve, HiGHS returns its status and bounds. So an
+    // exception from here on must not return the bound of the first solve
+    solver.global_lower_bound_.set(-kHighsInf);
+    // The first solve leaves out the small matrix values of columns without
+    // a bound, so a second one has to have them. It is a solve like any
+    // other, but the solution of the first is returned if it is better.
+    // If the second claims that there is none, one of them is wrong
+    // The values can also leave the reduced model a ray that the model does
+    // not have. Only a solve without presolve checks a ray against the rows
+    // of the model, so one that denies an optimal solution needs that solve
+    let mut optimal_without_values = false;
+    let mut extra_nodes: i64 = 0;
+    if solver.dropped_terms_can_count(solver.mipdata()) {
+        *solved_again = true;
+        let status = solver.modelstatus_.get();
+        optimal_without_values = status == HighsModelStatus::kOptimal && options.presolve != kHighsOffString;
+        highs_log_user(
+            &options.log_options,
+            HighsLogType::kInfo,
+            &format!(
+                "MIP solver ended with \"{}\" without small matrix values that can matter. Solving the MIP again with them\n",
+                util_model_status_to_string(status)
+            ),
+        );
+        solver.keeps_small_terms_ = true;
+        // With the values, a node can leave an integer column free however
+        // often the search branches on it. A search that takes many more
+        // nodes than the first has no result, and is in doubt like any other
+        // then
+        if status == HighsModelStatus::kOptimal {
+            extra_nodes = 10 * solver.node_count_ + 5000;
+            solver.node_budget_ = solver.node_count_ + extra_nodes;
+        }
+        solver.run_again();
+        solver.global_lower_bound_.set(-kHighsInf);
+    }
+    let status = solver.modelstatus_.get();
+    let infeasible_in_doubt =
+        if solver.denies_start_solution_ { options.presolve != kHighsOffString } else { solver.infeasible_in_doubt(None) };
+    let ray_in_doubt = optimal_without_values
+        && matches!(status, HighsModelStatus::kUnbounded | HighsModelStatus::kUnboundedOrInfeasible);
+    // A solution from the search beside presolve can show that the result
+    // is wrong
+    let denied = solver.early_solution_denies_result(solver.mipdata());
+    if !infeasible_in_doubt && !ray_in_doubt && !solver.result_in_doubt(solver.mipdata()) {
+        warn_if_dropped_better(solver);
+        return;
+    }
+    *solved_again = true;
+    let reason = if status == HighsModelStatus::kPresolveError {
+        "an error in presolve"
+    } else if ray_in_doubt {
+        "an optimal solve without small matrix values"
+    } else if solver.denies_start_solution_ {
+        "it denied the solution that it started with"
+    } else if infeasible_in_doubt {
+        "presolve, which is in doubt"
+    } else if denied {
+        "the search beside presolve found a better solution"
+    } else if status == HighsModelStatus::kUnknown {
+        "it left a part of the search tree without a proof"
+    } else {
+        "it dropped a solution that violates the MIP"
+    };
+    highs_log_user(
+        &options.log_options,
+        HighsLogType::kWarning,
+        &format!(
+            "MIP solver ended with \"{}\" after {}. Solving the MIP again without presolve\n",
+            util_model_status_to_string(status),
+            reason
+        ),
+    );
+    solver.turn_off_presolve();
+    solver.solves_again_ = true;
+    // The count of nodes goes on from the solves before
+    if extra_nodes != 0 {
+        solver.node_budget_ = solver.node_count_ + extra_nodes;
+    }
+    solver.run_again();
+    // A solution that violates the model is not returned
+    if !solver.have_feasible_solution() {
+        solver.original_solution.get_mut().unwrap().objective = kHighsInf;
+    }
+    // An LP without bound does not show whether presolve or a solution
+    // within the tolerances is right
+    if status == HighsModelStatus::kInfeasible && solver.modelstatus_.get() == HighsModelStatus::kUnbounded {
+        solver.modelstatus_.set(HighsModelStatus::kUnboundedOrInfeasible);
+    }
+    warn_if_dropped_better(solver);
+}
+
 pub fn solve_mip(
     solver_object: &mut crate::lp_data::highs_mip_solver_object::HighsMipSolverObject,
     _message: &str,
@@ -1076,12 +1193,10 @@ pub fn solve_mip(
     if !lp.mods_.save_tightened_semi_variable_upper_bound_index.is_empty() {
         options.mip_heuristic_run_early_search = false;
     }
-    // PORT-LATER: solving a MIP again when small matrix values were dropped or
-    // the result is in doubt, the warning of a dropped better solution, and the
-    // info values mip_discarded_*, mip_solved_again and mip_serial_work
-    // (HighsWorkClock) need the MIP solver
+    let mut solved_again = false;
+    let work_before = HighsWorkClock::read();
     let (solver_modelstatus, solver_solution_objective, solver_solution, solver_saved, node_count, dual_bound, gap,
-        primal_dual_integral, total_lp_iterations, row_violation, bound_violation, integrality_violation) = {
+        primal_dual_integral, total_lp_iterations, discarded, serial_work, row_violation, bound_violation, integrality_violation) = {
         let mip: &HighsLp = match &use_lp {
             Some(l) => l,
             None => lp,
@@ -1090,9 +1205,10 @@ pub fn solve_mip(
         profiling.start(kSubSolverMip as HighsInt, false);
         let mut modelstatus = solver.modelstatus_.get();
         solve_catch_call(&options.log_options, "MIP solver", &mut modelstatus, || {
-            solver.with_profiling(profiling, HighsMipSolver::run);
+            solver.with_profiling(profiling, |solver| solve_mip_until_certain(solver, options, &mut solved_again));
             HighsStatus::kOk
         });
+        let serial_work = HighsWorkClock::read() - work_before;
         let original = solver.original_solution.get_mut().unwrap();
         (
             solver.modelstatus_.get(),
@@ -1104,6 +1220,13 @@ pub fn solve_mip(
             solver.gap_,
             solver.primal_dual_integral_,
             solver.total_lp_iterations_,
+            [
+                solver.discarded_nodes_,
+                solver.discarded_lp_iterations_,
+                solver.discarded_heuristic_lp_iterations_,
+                solver.discarded_sepa_lp_iterations_,
+            ],
+            serial_work,
             original.violation.row_violation,
             original.violation.bound_violation,
             original.violation.integrality_violation,
@@ -1113,13 +1236,6 @@ pub fn solve_mip(
     options.mip_heuristic_run_early_search = saved_early_search;
     if objective_bound_changed {
         options.objective_bound = saved_objective_bound;
-    }
-    if solver_modelstatus == HighsModelStatus::kSolveError {
-        solution.clear();
-        saved_objective_and_solution.clear();
-        info.invalidate();
-        solver_object.model_status_ = solver_modelstatus;
-        return HighsStatus::kError;
     }
     let mut return_status = crate::lp_data::highs_model_utils::highs_status_from_highs_model_status(solver_modelstatus);
     let mut model_status = solver_modelstatus;
@@ -1151,6 +1267,14 @@ pub fn solve_mip(
     info.mip_dual_bound = dual_bound;
     info.mip_gap = gap;
     info.primal_dual_integral = primal_dual_integral;
+    [
+        info.mip_discarded_nodes,
+        info.mip_discarded_lp_iterations,
+        info.mip_discarded_heuristic_lp_iterations,
+        info.mip_discarded_sepa_lp_iterations,
+    ] = discarded;
+    info.mip_solved_again = solved_again as HighsInt;
+    info.mip_serial_work = serial_work;
     info.simplex_iteration_count =
         if total_lp_iterations > kHighsIInf as i64 { -1 } else { total_lp_iterations as HighsInt };
     info.valid = true;

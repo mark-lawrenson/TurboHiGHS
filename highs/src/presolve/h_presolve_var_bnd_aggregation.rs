@@ -4,19 +4,10 @@ use super::h_presolve_errors::{std_max, std_min, K_COEFFICIENT_ERROR};
 use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::lp_data::h_const::*;
 use crate::mip::highs_clique_table::CliqueVar;
+use crate::mip::highs_domain::HighsDomain;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
-
-// PORT-LATER: HighsDomain::looseRowShift, which rc-domain ports
-/// How far a bound that a row implies for a column moves out so that it holds
-/// also for points that violate the row by the tolerance.
-fn loose_row_shift(is_integral: bool, change: f64, val: f64, feastol: f64) -> f64 {
-    if !is_integral && val.abs() * change >= 1000.0 * feastol {
-        return 0.0;
-    }
-    feastol / val.abs()
-}
 
 impl HPresolve<'_> {
     pub(super) fn extract_var_bounds(&mut self, stack: &HighsPostsolveStack, r: usize) {
@@ -93,9 +84,9 @@ impl HPresolve<'_> {
             // column can be due to the binary or to the bound of the column, which
             // may be loose so far
             let lo_shift =
-                loose_row_shift(int, std_min(lo + std_max(coef, 0.) - lower, coef.abs()), a, feastol);
+                HighsDomain::loose_row_shift(int, std_min(lo + std_max(coef, 0.) - lower, coef.abs()), a, feastol);
             let hi_shift =
-                loose_row_shift(int, std_min(upper - hi - std_min(coef, 0.), coef.abs()), a, feastol);
+                HighsDomain::loose_row_shift(int, std_min(upper - hi - std_min(coef, 0.), coef.abs()), a, feastol);
             // only record origin for size-2 one-sided rows that can be safely
             // rewritten. a cut row cannot, since the row that replaces rows of the
             // model must stay, and neither can a row that says more than its bound
