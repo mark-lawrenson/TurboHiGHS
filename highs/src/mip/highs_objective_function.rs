@@ -113,11 +113,33 @@ impl HighsObjectiveFunction {
         }
     }
 
-    pub fn check_integrality(&mut self, epsilon: f64) {
+    pub fn check_integrality(&mut self, epsilon: f64, feastol: f64, col_lower: &[f64], col_upper: &[f64]) {
         if self.num_integral == self.objective_nonzeros.len() as HighsInt {
             if self.num_integral != 0 {
                 self.obj_int_scale = HighsIntegers::integral_scale(&self.objective_vals, epsilon, epsilon);
                 if self.obj_int_scale * kHighsTiny > epsilon {
+                    self.obj_int_scale = 0.0;
+                }
+                if self.obj_int_scale == 0.0 {
+                    return;
+                }
+                // integral_scale ignores a small part of each cost, or a tiny cost
+                // as a whole. The objective is only a multiple of 1 / obj_int_scale
+                // if these parts can't move it by more than the tolerance of its
+                // rounding, however large the columns get
+                let max = |a: f64, b: f64| if a < b { b } else { a };
+                let tolerance = feastol * max(1.0, 1.0 / self.obj_int_scale);
+                let mut miss = 0.0;
+                for (&col, &val) in self.objective_nonzeros.iter().zip(&self.objective_vals) {
+                    let units = val * self.obj_int_scale;
+                    let ignored = units - units.round();
+                    if HighsIntegers::is_storage_error(ignored, units) {
+                        continue;
+                    }
+                    let c = col as usize;
+                    miss += ignored.abs() / self.obj_int_scale * max(col_lower[c].abs(), col_upper[c].abs());
+                }
+                if miss > tolerance {
                     self.obj_int_scale = 0.0;
                 }
             } else {

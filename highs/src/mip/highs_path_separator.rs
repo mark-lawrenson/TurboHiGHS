@@ -299,7 +299,12 @@ impl Separator for HighsPathSeparator {
         let mut base_row_inds: Vec<HighsInt> = Vec::new();
         let mut base_row_vals: Vec<f64> = Vec::new();
         let mut current_path: [HighsInt; maxPathLen] = [0; maxPathLen];
-        let mut aggregated_path: Vec<(Vec<HighsInt>, Vec<f64>)> = Vec::new();
+        // the rows of a path, whose memory the next path uses again
+        let mut aggregated_path: [(Vec<HighsInt>, Vec<f64>); maxPathLen] = Default::default();
+        let mut aggregated_path_rhs: Vec<f64> = Vec::new();
+        let mut aggregated_path_terms: Vec<f64> = Vec::new();
+        // Entries of aggregated rows since the clock was last read
+        let mut num_entries: usize = 0;
         let mut scales: [f64; 2] = [0.0; 2];
         let randgen = &mut self.randgen;
         for i in 0..num_row {
@@ -330,11 +335,24 @@ impl Separator for HighsPathSeparator {
                 let max_weight = 1. / feastol;
                 let min_weight = feastol;
 
-                aggregated_path.clear();
+                aggregated_path_rhs.clear();
+                aggregated_path_terms.clear();
 
                 while curr_path_len != maxPathLen {
-                    lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
+                    let mut rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, false);
                     let base_row_len = base_row_inds.len();
+
+                    // If many paths reach a long row, then they can take hours. The
+                    // cuts found so far stay
+                    num_entries += base_row_len;
+                    if num_entries >= 1000000 {
+                        num_entries = 0;
+                        if mip.timer().read(0) >= mip.options().time_limit {
+                            lp_aggregator.clear();
+                            return;
+                        }
+                    }
+
                     let mut added_substitution_rows = false;
 
                     let mut best_out_arc_col: HighsInt = -1;
@@ -415,18 +433,26 @@ impl Separator for HighsPathSeparator {
                         continue;
                     }
 
-                    // generate cut
-                    let mut rhs = 0.;
-                    success = cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
-
-                    lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
-                    if !aggregated_path.is_empty() || best_out_arc_col != -1 || best_in_arc_col != -1 {
-                        aggregated_path.push((base_row_inds.clone(), base_row_vals.clone()));
+                    // generate cut. Few rows give one, and generate_cut() changes the row
+                    if cut_gen.rules_out_cut(trans_lp, domain.global, &base_row_inds, &base_row_vals, rhs) {
+                        success = false;
+                        rhs = lp_aggregator.negate_current_aggregation(&mut base_row_vals);
+                    } else {
+                        success = cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+                        rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut base_row_inds, &mut base_row_vals, true);
+                    }
+                    if !aggregated_path_rhs.is_empty() || best_out_arc_col != -1 || best_in_arc_col != -1 {
+                        let path_row = &mut aggregated_path[aggregated_path_rhs.len()];
+                        path_row.0.clone_from(&base_row_inds);
+                        path_row.1.clone_from(&base_row_vals);
+                        aggregated_path_rhs.push(rhs);
+                        aggregated_path_terms.push(trans_lp.get_terms(mip, cut_gen.cutpool(), lp_relaxation, domain.global, lp_aggregator));
                     }
 
                     // generate reverse cut
-                    rhs = 0.;
-                    success |= cut_gen.generate_cut(trans_lp, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+                    if !cut_gen.rules_out_cut(trans_lp, domain.global, &base_row_inds, &base_row_vals, rhs) {
+                        success |= cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut base_row_inds, &mut base_row_vals, &mut rhs, false);
+                    }
 
                     if success || (best_out_arc_col == -1 && best_in_arc_col == -1) {
                         break;
@@ -476,8 +502,30 @@ impl Separator for HighsPathSeparator {
 
                 // if the path has length at least 2 try to separate a path
                 // mixing cut
-                let mut path_len = aggregated_path.len();
+                let mut path_len = aggregated_path_rhs.len();
+
+                // also for a path that ends early: a type of bound that is left over
+                // from an earlier row changes how transform() treats a later one
                 if path_len > 1 {
+                    trans_lp.init_multi_row_transform();
+                }
+
+                // most paths end below at their first or second row, which bounds on
+                // the right hand sides show without transforming the rows
+                let mut ends_early = || {
+                    let mut bound_rhs = |k: usize| {
+                        let (inds, vals) = &aggregated_path[k];
+                        trans_lp.bound_path_rhs(mip, cut_gen.cutpool(), lp_relaxation, domain.global, inds, vals, aggregated_path_rhs[k])
+                    };
+                    let Some((lower, upper)) = bound_rhs(0) else { return false };
+                    if lower > kHighsTiny {
+                        return true;
+                    }
+                    let max_first = if upper < -feastol { upper } else { 0.0 };
+                    bound_rhs(1).is_some_and(|(lower, _)| lower >= max_first - feastol)
+                };
+
+                if path_len > 1 && !ends_early() {
                     // generate path mixing cut
                     let mut index_pos: HighsHashTable<HighsInt, HighsInt> = HighsHashTable::default();
 
@@ -487,13 +535,11 @@ impl Separator for HighsPathSeparator {
                     let mut upper: Vec<f64> = Vec::with_capacity(cap);
                     let mut is_integral: Vec<bool> = Vec::with_capacity(cap);
 
-                    let mut rhs: Vec<f64> = vec![0.0; path_len];
+                    let mut rhs: Vec<f64> = aggregated_path_rhs.clone();
                     let mut tmp_upper: Vec<f64> = Vec::new();
                     let mut tmp_solval: Vec<f64> = Vec::new();
 
                     let mut delta = 1.0;
-
-                    trans_lp.init_multi_row_transform();
 
                     for k in 0..path_len {
                         let mut integral_positive = false;
@@ -600,16 +646,30 @@ impl Separator for HighsPathSeparator {
                                 viol *= delta;
 
                                 if viol > 10. * feastol {
+                                    // std::max_element
+                                    let mut row_terms = aggregated_path_terms[0];
+                                    for &terms in &aggregated_path_terms[1..=k] {
+                                        row_terms = max_f(row_terms, terms);
+                                    }
+
                                     scale = -delta;
                                     let mut rhs = f64::from(cut_rhs) * scale;
                                     for j in 0..num_inds {
                                         cut_vals[j] *= scale;
+                                        // 1 + gj is rounded by up to a quarter of epsilon
+                                        if is_integral[j] && upper[j] != kHighsInf {
+                                            row_terms += 0.25 * delta * upper[j];
+                                        }
                                     }
+
+                                    // drop only zeros: a tiny coefficient can still matter on a
+                                    // column or slack with a large range. The calls below relax
+                                    // small coefficients with the bounds of the column.
 
                                     let mut j = num_inds as HighsInt - 1;
                                     while j >= 0 {
                                         let ju = j as usize;
-                                        if cut_vals[ju].abs() <= epsilon {
+                                        if cut_vals[ju] == 0.0 {
                                             num_inds -= 1;
                                             cut_vals.swap(ju, num_inds);
                                             inds.swap(ju, num_inds);
@@ -626,6 +686,7 @@ impl Separator for HighsPathSeparator {
                                             &mut inds,
                                             &mut cut_vals,
                                             &mut rhs,
+                                            row_terms,
                                         );
                                     }
 

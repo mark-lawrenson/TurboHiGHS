@@ -133,7 +133,8 @@ impl HPresolveCliqueTable {
                     continue;
                 }
                 q.num_zero_fixed += 1;
-                // PORT-LATER: table->markChangedClique(cliqueId) (clique table)
+                t.mark_changed_clique(id);
+                let q = &t.cliques[id as usize];
                 if q.num_active() <= 1 {
                     if q.equality {
                         if q.num_active() == 0 {
@@ -184,6 +185,8 @@ impl HPresolveCliqueTable {
             // PORT-LATER: table->markChangedClique(cliqueId) (clique table)
             q.origin = -1;
             q.equality = false;
+            t.mark_changed_clique(id);
+            let q = &t.cliques[id as usize];
             if q.num_active() <= 1 {
                 t.remove_clique(id, false);
             } else if !t.in_presolve_probing {

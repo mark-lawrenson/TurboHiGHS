@@ -12,15 +12,17 @@ use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_lp_aggregator::HighsLpAggregator;
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
 use crate::mip::highs_separator::CutView;
 use crate::mip::highs_separator::SeparatorDomain;
-use crate::mip::highs_transformed_lp::HighsTransformedLp;
+use crate::mip::highs_transformed_lp::{HighsTransformedLp, Screen};
 use crate::util::highs_c_double::{std_frexp, std_ldexp, HighsCDouble};
 use crate::util::highs_hash::HighsHashHelpers;
 use crate::util::highs_int::{HighsInt, HighsUInt};
 use crate::util::highs_integers::HighsIntegers;
 use crate::util::highs_random::HighsRandom;
+use crate::util::highs_utils::rounded_terms;
 use crate::util::std_algo;
 
 /// `std::min` on doubles: `(b < a) ? b : a`.
@@ -98,6 +100,8 @@ pub struct HighsCutGeneration<'a> {
     vals: Vec<f64>,
     inds: Vec<HighsInt>,
     rhs: HighsCDouble,
+    /// How far rounding can have moved the right hand side, in the scale of vals
+    rhs_error: f64,
     integral_support: bool,
     integral_coefficients: bool,
     rowlen: HighsInt,
@@ -147,6 +151,7 @@ impl<'a> HighsCutGeneration<'a> {
             vals: Vec::new(),
             inds: Vec::new(),
             rhs: cd(0.0),
+            rhs_error: 0.0,
             integral_support: false,
             integral_coefficients: false,
             rowlen: 0,
@@ -1027,10 +1032,19 @@ impl HighsCutGeneration<'_> {
 
         let scale = 1.0 / cd(bestdelta);
         let scalrhs = self.rhs * scale;
-        let downrhs = d(scalrhs).floor();
+        // the floor is taken without a cast to double, since a cast of 1e14 or
+        // more can round up to the next integer. A negative f0 gives an invalid cut
+        let downrhs = d(scalrhs.floor());
 
         let f0 = scalrhs - downrhs;
+        // the loops above work in doubles, so their f0 can be another one
+        if f0 < f0min || f0 > f0max {
+            return false;
+        }
         let oneoveroneminusf0 = 1.0 / (1.0 - f0);
+
+        // an error in the row acts as a continuous column with coefficient -1
+        self.rhs_error *= d(oneoveroneminusf0);
 
         self.rhs = cd(downrhs * bestdelta);
         self.integral_support = true;
@@ -1097,6 +1111,7 @@ impl HighsCutGeneration<'_> {
 
         // Scale rhs
         self.rhs = self.rhs.ldexp(expshift);
+        self.rhs_error = std_ldexp(self.rhs_error, expshift);
 
         // A normal power of two scales every coefficient exactly as ldexp does.
         // Avoid multiplying by a subnormal factor on flush-to-zero systems.
@@ -1140,7 +1155,12 @@ impl HighsCutGeneration<'_> {
 
         if self.integral_support && self.integral_coefficients {
             // if the cut is known to be integral no postprocessing is needed and
-            // we simply remove zero coefficients
+            // we simply remove zero coefficients. It is exact if rounding cannot have
+            // made the cover, which exceeds the row by at least 10 * feastol
+            if self.rhs_error > feastol {
+                return false;
+            }
+            self.rhs_error = 0.0;
             self.remove_zeros();
             return true;
         }
@@ -1218,6 +1238,7 @@ impl HighsCutGeneration<'_> {
                 // the exponent.
                 self.rhs.renormalize();
                 self.rhs *= intscale;
+                self.rhs_error *= intscale;
                 max_abs_value = HighsIntegers::nearest_integer(max_abs_value * intscale) as f64;
                 for i in 0..rowlen {
                     let scaleval = intscale * cd(self.vals[i]);
@@ -1225,6 +1246,12 @@ impl HighsCutGeneration<'_> {
                     let delta = d(scaleval - intval);
 
                     self.vals[i] = intval;
+
+                    // an exactly integral coefficient needs no bound, so do not
+                    // reject the cut if the column has none
+                    if delta == 0.0 {
+                        continue;
+                    }
 
                     // if the coefficient would be strengthened by rounding, we add
                     // the upperbound constraint to make it exactly integral
@@ -1250,7 +1277,8 @@ impl HighsCutGeneration<'_> {
                 // most cases small errors for which the upper bound constraints
                 // where used and the right hand side was weakened, do not weaken
                 // the final cut.
-                self.rhs = (self.rhs + feastol).floor();
+                self.rhs = (self.rhs + max_f(feastol, self.rhs_error)).floor();
+                self.rhs_error = 0.0;
 
                 if intscale * max_abs_value * feastol < 0.5 {
                     // integral scale leads to small enough values, accept scale
@@ -1277,6 +1305,31 @@ impl HighsCutGeneration<'_> {
         }
 
         true
+    }
+
+    /// tightens the coefficients of the cut and returns the side to store
+    fn tighten_cut(&mut self, globaldom: &HighsDomain) -> f64 {
+        // without room, the cut is exact. A large side can have more digits than a
+        // double has once the cut was scaled down
+        let exact = self.rhs_error == 0.0;
+        if !exact {
+            self.rhs = cd(d(self.rhs));
+        }
+        let rowlen = self.rowlen as usize;
+        globaldom.tighten_coefficients_cd(&mut self.inds[..rowlen], &mut self.vals[..rowlen], &mut self.rhs);
+
+        // the pool, the LP and the cuts that are made from this one take the stored
+        // side as exact, so it must not be below the side of the cut
+        let side = d(self.rhs);
+        if exact && self.rhs - side > 0.0 {
+            return side.next_up();
+        }
+        side + self.rhs_error
+    }
+
+    /// the most terms that preprocess_base_inequality() leaves in a row
+    fn max_row_len(&self) -> HighsInt {
+        (100.0 + 0.15 * self.lp_relaxation.num_cols() as f64) as HighsInt
     }
 
     fn preprocess_base_inequality(
@@ -1380,7 +1433,7 @@ impl HighsCutGeneration<'_> {
             }
         }
 
-        let max_len = (100.0 + 0.15 * lp_relaxation.num_cols() as f64) as HighsInt;
+        let max_len = self.max_row_len();
 
         if self.rowlen - num_zeros > max_len {
             let num_cancel = self.rowlen - num_zeros - max_len;
@@ -1446,16 +1499,45 @@ impl HighsCutGeneration<'_> {
         maxact > self.rhs
     }
 
-    /// separates the LP solution for the given single row relaxation
+    /// checks whether it is clear that generate_cut() gives no cut for this row,
+    /// which costs far less than the call. If so, nothing else is left to do.
+    pub(super) fn rules_out_cut(
+        &mut self,
+        trans_lp: &mut HighsTransformedLp,
+        globaldom: &HighsDomain,
+        inds: &[HighsInt],
+        vals: &[f64],
+        rhs: f64,
+    ) -> bool {
+        let result = trans_lp.screen(self.mipsolver, self.cutpool, self.lp_relaxation, globaldom, inds, vals, rhs);
+        // draw the random number that the search for a cover would have drawn
+        if result == Screen::kNoCutDraw {
+            self.randgen.integer();
+        }
+        result != Screen::kOpen
+    }
+
+    /// separates the LP solution for the given single row relaxation, which is
+    /// the current aggregation of the given aggregator or its negation
     pub fn generate_cut(
         &mut self,
         trans_lp: &mut HighsTransformedLp,
+        lp_aggregator: &HighsLpAggregator,
         domain: &mut SeparatorDomain<'_, '_>,
         inds_: &mut Vec<HighsInt>,
         vals_: &mut Vec<f64>,
         rhs_: &mut f64,
         only_initial_cmir_scale: bool,
     ) -> bool {
+        // Without this check a row with too many terms is only given up once it is
+        // transformed. For a row of a few hundred terms that is hardly more work
+        let max_len = self.max_row_len();
+        if inds_.len() as HighsInt > max_len.max(1000)
+            && trans_lp.is_surely_too_long(self.mipsolver, self.cutpool, self.lp_relaxation, domain.global, inds_, vals_, max_len)
+        {
+            return false;
+        }
+
         let mut ints_positive = true;
         if !trans_lp.transform(self.mipsolver, self.cutpool, self.lp_relaxation, domain.global, vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false, false) {
             return false;
@@ -1465,7 +1547,7 @@ impl HighsCutGeneration<'_> {
         // into inds_/vals_
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
-        let result = self.generate_cut_on_row(trans_lp, domain, rhs_, only_initial_cmir_scale, ints_positive);
+        let result = self.generate_cut_on_row(trans_lp, lp_aggregator, domain, rhs_, only_initial_cmir_scale, ints_positive);
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
         result
@@ -1474,6 +1556,7 @@ impl HighsCutGeneration<'_> {
     fn generate_cut_on_row(
         &mut self,
         trans_lp: &mut HighsTransformedLp,
+        lp_aggregator: &HighsLpAggregator,
         domain: &mut SeparatorDomain<'_, '_>,
         rhs_: &mut f64,
         only_initial_cmir_scale: bool,
@@ -1484,6 +1567,9 @@ impl HighsCutGeneration<'_> {
 
         self.rowlen = self.inds.len() as HighsInt;
         self.rhs = cd(*rhs_);
+        // the error for terms of size 1. Few rows give a cut, so the size of the
+        // terms is computed once there is one
+        self.rhs_error = f64::EPSILON;
         self.complementation.clear();
         let mut has_unbounded_ints = false;
         let mut has_general_ints = false;
@@ -1541,6 +1627,7 @@ impl HighsCutGeneration<'_> {
 
         self.rowlen = self.inds.len() as HighsInt;
         self.rhs = cd(*rhs_);
+        self.rhs_error *= trans_lp.get_terms(self.mipsolver, self.cutpool, self.lp_relaxation, domain.global, lp_aggregator);
 
         mipsolver.plan().debug_solution.check_cut(&self.inds, &self.vals, *rhs_);
         // apply cut postprocessing including scaling and removal of small
@@ -1575,7 +1662,7 @@ impl HighsCutGeneration<'_> {
             return false;
         }
 
-        domain.global.tighten_coefficients(&mut self.inds[..rowlen], &mut self.vals[..rowlen], rhs_);
+        *rhs_ = self.tighten_cut(domain.global);
 
         // if the cut is violated by a small factor above the feasibility
         // tolerance, add it to the cutpool
@@ -1620,8 +1707,10 @@ impl HighsCutGeneration<'_> {
         self.solval.resize(rowlen, 0.0);
 
         let mut activity = 0.0;
+        let mut row_terms = proofrhs.abs();
         for i in 0..rowlen {
             let col = self.inds[i] as usize;
+            row_terms += rounded_terms(self.vals[i], globaldom.col_lower_[col], globaldom.col_upper_[col]);
 
             self.upper[i] = globaldom.col_upper_[col] - globaldom.col_lower_[col];
 
@@ -1644,6 +1733,8 @@ impl HighsCutGeneration<'_> {
 
             activity += self.solval[i] * self.vals[i];
         }
+
+        self.rhs_error = row_terms * f64::EPSILON;
 
         if activity > self.rhs {
             let sol_scale = d(self.rhs) / activity;
@@ -1694,11 +1785,10 @@ impl HighsCutGeneration<'_> {
         let rowlen = self.rowlen as usize;
         self.vals.resize(rowlen, 0.0);
         self.inds.resize(rowlen, 0);
-        *proofrhs = d(self.rhs);
 
         let cutintegral = self.integral_support && self.integral_coefficients;
 
-        globaldom.tighten_coefficients(&mut self.inds, &mut self.vals, proofrhs);
+        *proofrhs = self.tighten_cut(globaldom);
 
         let cutindex = self.cutpool.insert_cut(
             mipsolver.model(), mipsolver.plan().debug_solution, mipsolver.parallel_master_cuts(),
@@ -1711,23 +1801,25 @@ impl HighsCutGeneration<'_> {
     }
 
     /// applies postprocessing to an externally generated cut and adds it to the
-    /// cutpool if it is violated enough
+    /// cutpool if it is violated enough. row_terms is the largest
+    /// HighsTransformedLp::get_terms of the aggregations that the cut comes from
     pub fn finalize_and_add_cut(
         &mut self,
         domain: &mut SeparatorDomain<'_, '_>,
         inds_: &mut Vec<HighsInt>,
         vals_: &mut Vec<f64>,
         rhs_: &mut f64,
+        row_terms: f64,
     ) -> bool {
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
-        let result = self.finalize_and_add_cut_on_row(domain, rhs_);
+        let result = self.finalize_and_add_cut_on_row(domain, rhs_, row_terms);
         std::mem::swap(&mut self.inds, inds_);
         std::mem::swap(&mut self.vals, vals_);
         result
     }
 
-    fn finalize_and_add_cut_on_row(&mut self, domain: &mut SeparatorDomain<'_, '_>, rhs_: &mut f64) -> bool {
+    fn finalize_and_add_cut_on_row(&mut self, domain: &mut SeparatorDomain<'_, '_>, rhs_: &mut f64, mut row_terms: f64) -> bool {
         let lp_relaxation = self.lp_relaxation;
         let mipsolver = self.mipsolver;
         self.complementation.clear();
@@ -1747,9 +1839,12 @@ impl HighsCutGeneration<'_> {
                 self.vals[iu] = self.vals[rl];
             } else {
                 self.integral_support &= lp_relaxation.is_col_integral(self.mipsolver, self.cutpool, self.inds[iu]);
+                let col = self.inds[iu] as usize;
+                row_terms += rounded_terms(self.vals[iu], domain.global.col_lower_[col], domain.global.col_upper_[col]);
             }
             i -= 1;
         }
+        self.rhs_error = row_terms * f64::EPSILON;
 
         self.vals.resize(self.rowlen as usize, 0.0);
         self.inds.resize(self.rowlen as usize, 0);

@@ -133,9 +133,9 @@ impl HPresolve<'_> {
                         continue;
                     }
                     // the cliques and bounds found here can outlive the rows
-                    // PORT-LATER: domain.setPropagateLooseRows(true) around the
-                    // propagation (domain)
+                    domain.set_propagate_loose_rows(true);
                     domain.propagate(state.with_cliques(table));
+                    domain.set_propagate_loose_rows(false);
                     if !domain.infeasible() {
                         if count == 0 {
                             changed.extend_from_slice(domain.get_changed_cols());

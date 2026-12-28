@@ -249,7 +249,8 @@ impl HighsSearch {
         let mut branch_positions: Vec<HighsInt> = Vec::new();
         let domchg_stack = self.localdom.get_reduced_domain_change_stack(&mut branch_positions);
         worker.state.processed_nodes
-            .push((OpenNode::new(domchg_stack, branch_positions, lb, estimate, depth), self.count_tree_weight));
+            // PORT-LATER: the node's warm basis, once the search keeps one
+            .push((OpenNode::new(domchg_stack, branch_positions, lb, estimate, depth, None), self.count_tree_weight));
     }
 
     pub fn set_rins_neighbourhood(&mut self, worker: &ActiveWorker<'_>, basesol: &[f64], relaxsol: &[f64]) {

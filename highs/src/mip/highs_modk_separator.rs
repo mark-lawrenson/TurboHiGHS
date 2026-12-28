@@ -138,10 +138,10 @@ impl Separator for HighsModkSeparator {
             inds.extend_from_slice(rowinds);
             vals.clear();
             if leq_row {
-                rhs = lp.row_upper_[row];
+                rhs = lp_relaxation.mip_row_upper(mipsolver, row as HighsInt);
                 vals.extend_from_slice(rowvals);
             } else {
-                rhs = -lp.row_lower_[row];
+                rhs = -lp_relaxation.mip_row_lower(mipsolver, row as HighsInt);
                 vals.extend(rowvals.iter().map(|&x| -x));
             }
 
@@ -239,10 +239,8 @@ impl Separator for HighsModkSeparator {
                 lp_aggregator.add_row(mipsolver, cut_gen.cutpool(), lp_relaxation, row, weight);
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, false);
-
-            let mut rhs = 0.0;
-            cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);
+            let mut rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, false);
+            cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut inds, &mut vals, &mut rhs, true);
 
             if k != 2 {
                 lp_aggregator.clear();
@@ -253,10 +251,8 @@ impl Separator for HighsModkSeparator {
                 }
             }
 
-            lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, true);
-
-            rhs = 0.0;
-            cut_gen.generate_cut(trans_lp, domain, &mut inds, &mut vals, &mut rhs, true);
+            rhs = lp_aggregator.get_current_aggregation(domain.solver, domain.global, lp_relaxation, &mut inds, &mut vals, true);
+            cut_gen.generate_cut(trans_lp, lp_aggregator, domain, &mut inds, &mut vals, &mut rhs, true);
 
             lp_aggregator.clear();
         };

@@ -67,7 +67,7 @@ impl HighsPseudocostInitialization {
         maxCount: HighsInt,
         postsolve_stack: &crate::presolve::highs_postsolve_stack::HighsPostsolveStack,
     ) -> Self {
-        let n = postsolve_stack.get_orig_num_col() as usize;
+        let n = postsolve_stack.get_next_col_index() as usize;
         let mut s = HighsPseudocostInitialization {
             pseudocostup: vec![0.0; n],
             pseudocostdown: vec![0.0; n],
@@ -144,6 +144,16 @@ impl Default for HighsPseudocostDelta {
     }
 }
 
+/// `HighsPseudocost::ScoreDenominators`: the parts of `getScore` that do not
+/// depend on the column, for scoring many columns against the same statistics.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreDenominators {
+    pub cost: f64,
+    pub inferences: f64,
+    pub cutoffs: f64,
+    pub conflicts: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HighsPseudocost {
     pub pseudocostup: Vec<f64>,
@@ -172,6 +182,7 @@ pub struct HighsPseudocost {
     pub ncutoffstotal: i64,
     pub delta_nsamplestotal: i64,
     pub delta_ninferencestotal: i64,
+    pub delta_nconflicts: i64,
     pub minreliable: HighsInt,
     pub degeneracy_factor: f64,
 }
@@ -232,6 +243,7 @@ impl HighsPseudocost {
             ncutoffstotal: 0,
             delta_nsamplestotal: 0,
             delta_ninferencestotal: 0,
+            delta_nconflicts: 0,
             minreliable,
             degeneracy_factor: 1.0,
         }
@@ -279,6 +291,7 @@ impl HighsPseudocost {
     }
 
     pub fn increase_conflict_weight(&mut self) {
+        self.delta_nconflicts += 1;
         self.conflict_weight *= 1.02;
 
         if self.conflict_weight > 1000.0 {
@@ -484,27 +497,39 @@ impl HighsPseudocost {
         self.conflictscoredown[col as usize] / self.conflict_weight
     }
 
-    /// `getScore(col, upcost, downcost)`.
-    pub fn get_score_costs(&self, col: HighsInt, upcost: f64, downcost: f64) -> f64 {
+    pub fn get_score_denominators(&self) -> ScoreDenominators {
+        let avgCutoffs = self.ncutoffstotal as f64 / max(1.0, self.ncutoffstotal as f64 + self.nsamplestotal as f64);
+        let conflictScoreAvg = self.conflict_avg_score / (self.conflict_weight * self.conflictscoreup.len() as f64);
+        ScoreDenominators {
+            cost: max(minThreshold, self.cost_total * self.cost_total),
+            inferences: max(minThreshold, self.inferences_total * self.inferences_total),
+            cutoffs: max(minThreshold, avgCutoffs * avgCutoffs),
+            conflicts: max(minThreshold, conflictScoreAvg * conflictScoreAvg),
+        }
+    }
+
+    /// `getScore(denominators, col, upcost, downcost)`.
+    pub fn get_score_with(&self, denominators: &ScoreDenominators, col: HighsInt, upcost: f64, downcost: f64) -> f64 {
         let c = col as usize;
-        let costScore = max(upcost, minThreshold) * max(downcost, minThreshold) / max(minThreshold, self.cost_total * self.cost_total);
-        let inferenceScore = max(self.inferencesup[c], minThreshold) * max(self.inferencesdown[c], minThreshold)
-            / max(minThreshold, self.inferences_total * self.inferences_total);
+        let costScore = max(upcost, minThreshold) * max(downcost, minThreshold) / denominators.cost;
+        let inferenceScore = max(self.inferencesup[c], minThreshold) * max(self.inferencesdown[c], minThreshold) / denominators.inferences;
 
         let cutOffScoreUp = self.ncutoffsup[c] as f64 / max(1.0, self.ncutoffsup[c] as f64 + self.nsamplesup[c] as f64);
         let cutOffScoreDown = self.ncutoffsdown[c] as f64 / max(1.0, self.ncutoffsdown[c] as f64 + self.nsamplesdown[c] as f64);
-        let avgCutoffs = self.ncutoffstotal as f64 / max(1.0, self.ncutoffstotal as f64 + self.nsamplestotal as f64);
 
-        let cutoffScore = max(cutOffScoreUp, minThreshold) * max(cutOffScoreDown, minThreshold) / max(minThreshold, avgCutoffs * avgCutoffs);
+        let cutoffScore = max(cutOffScoreUp, minThreshold) * max(cutOffScoreDown, minThreshold) / denominators.cutoffs;
 
         let conflictScoreUp = self.conflictscoreup[c] / self.conflict_weight;
         let conflictScoreDown = self.conflictscoredown[c] / self.conflict_weight;
-        let conflictScoreAvg = self.conflict_avg_score / (self.conflict_weight * self.conflictscoreup.len() as f64);
-        let conflictScore =
-            max(conflictScoreUp, minThreshold) * max(conflictScoreDown, minThreshold) / max(minThreshold, conflictScoreAvg * conflictScoreAvg);
+        let conflictScore = max(conflictScoreUp, minThreshold) * max(conflictScoreDown, minThreshold) / denominators.conflicts;
 
         map_score(costScore) / self.degeneracy_factor
             + self.degeneracy_factor * (1e-2 * map_score(conflictScore) + 1e-4 * (map_score(cutoffScore) + map_score(inferenceScore)))
+    }
+
+    /// `getScore(col, upcost, downcost)`.
+    pub fn get_score_costs(&self, col: HighsInt, upcost: f64, downcost: f64) -> f64 {
+        self.get_score_with(&self.get_score_denominators(), col, upcost, downcost)
     }
 
     /// `getScore(col, frac)`.
@@ -558,13 +583,18 @@ impl HighsPseudocost {
 
     pub fn flush_pseudo_cost(&mut self, pseudocost: &mut HighsPseudocost) {
         debug_assert!(pseudocost.ncutoffsup.len() == self.ncutoffsup.len());
+        // Older scores decay only through the growth of the weight, so it has to
+        // grow here by every conflict that the worker analysed
+        for _ in 0..pseudocost.delta_nconflicts {
+            self.increase_conflict_weight();
+        }
+        let conflict_scale = self.conflict_weight / pseudocost.conflict_weight;
         for delta in pseudocost.deltas.iter() {
             let col = delta.col as usize;
             add_delta_average_int(&mut self.pseudocostup[col], &mut self.nsamplesup[col], delta.pseudocostup_sum, delta.nsamplesup);
             add_delta_average_int(&mut self.pseudocostdown[col], &mut self.nsamplesdown[col], delta.pseudocostdown_sum, delta.nsamplesdown);
             add_delta_average_int(&mut self.inferencesup[col], &mut self.ninferencesup[col], delta.inferencesup_sum, delta.ninferencesup);
             add_delta_average_int(&mut self.inferencesdown[col], &mut self.ninferencesdown[col], delta.inferencesdown_sum, delta.ninferencesdown);
-            let conflict_scale = self.conflict_weight / pseudocost.conflict_weight;
             let conflict_delta_up = conflict_scale * delta.conflictscoreup_sum;
             let conflict_delta_down = conflict_scale * delta.conflictscoredown_sum;
             self.conflictscoreup[col] += conflict_delta_up;
@@ -618,5 +648,6 @@ impl HighsPseudocost {
         self.delta_inferences_sum = 0.0;
         self.delta_nsamplestotal = 0;
         self.delta_ninferencestotal = 0;
+        self.delta_nconflicts = 0;
     }
 }
