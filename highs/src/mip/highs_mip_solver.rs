@@ -7,6 +7,7 @@ use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::h_struct::HighsSolution;
+use crate::mip::highs_independent_parts::HighsIndependentParts;
 use crate::mip::highs_clique_table::{CliqueUpdates, HighsCliqueTable};
 use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_mip_solver_data::{HeuristicBudget, HighsMipSolverData};
@@ -188,6 +189,25 @@ impl OriginalSolution {
     }
 }
 
+
+/// `HighsMipSolver::Whole`: where the model as a whole is, for the solve of one
+/// of its independent parts.
+/// PORT-LATER: the MIP solver keeps it (`whole_`, with the data of the whole) and
+/// passes it to the clique table and the implications of the part
+#[derive(Clone, Copy)]
+pub struct Whole<'a> {
+    pub parts: &'a HighsIndependentParts<'a>,
+    pub part: HighsInt,
+    /// The rows of the part there
+    pub rows: &'a [HighsInt],
+}
+
+impl Whole<'_> {
+    /// The row of the part that is this row there, or -1
+    pub fn row_in_part(&self, row: HighsInt) -> HighsInt {
+        self.rows.binary_search(&row).map_or(-1, |i| i as HighsInt)
+    }
+}
 
 pub struct HighsMipSolver {
     pub(super) callback: HighsCallback,
@@ -728,6 +748,7 @@ impl HighsMipSolver {
                             node.lower_bound,
                             node.estimate,
                             node.depth,
+                            node.warm_basis,
                         );
                         if count {
                             worker.search_mut().treeweight += tmp_tree_weight;
@@ -1441,7 +1462,6 @@ impl HighsMipSolver {
         for conflictpool in mipdata.conflictpools.iter_mut() {
             conflictpool.set_age_lock(lock);
         }
-        mipdata.cliquetable.set_allow_parallel(!lock && !self.submip);
     }
 
     pub fn set_profiling(&mut self, profiling: HighsProfiling) {
@@ -1588,7 +1608,7 @@ impl PresolveMip<'_> {
         data.setup_propagation_rows(model);
         let mut domain = HighsDomain::new(self.solver);
         let data = self.mipdata();
-        domain.setup_propagation(self.solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+        domain.setup_propagation(self.solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None);
         let costs = new_pseudocost(self.solver, &data.progress.post_solve_stack);
         let data = self.mipdata_mut();
         data.pseudocosts[0] = costs;
@@ -1795,11 +1815,14 @@ impl RunState {
             nodequeue: &mut md.nodequeue,
             pruned_treeweight: &mut md.pruned_treeweight,
         };
+        // PORT-LATER: the sync of HighsTreeSearch.cpp, which clears the workers'
+        // pools in their own tasks
+        cuts.begin_sync();
         for &i in indices {
-            worker_conflicts[i as usize].sync_conflict_pool(conflicts);
-            worker_cuts[i as usize].sync_cut_pool(|inds, vals, rhs, integral| {
-                let row = cuts.insert_cut(model, &md.debug_solution, None, inds, vals, rhs, integral, true, false);
-                if row >= 0 && inds.len() <= 100 {
+            worker_conflicts[i as usize].copy_conflicts_to(conflicts);
+            worker_conflicts[i as usize].clear();
+            worker_cuts[i as usize].sync_cut_pool(model, &md.debug_solution, cuts, |inds, vals, rhs| {
+                if inds.len() <= 100 {
                     md.cliquetable.extract_cliques_from_cut(
                         &mut updates, &mut md.implications, &mut md.domains[0], md.progress.feastol,
                         md.num_clique_entries_after_presolve, inds, vals, rhs,
@@ -1807,7 +1830,9 @@ impl RunState {
                 }
             });
         }
+        cuts.end_sync();
         cuts.perform_aging();
+        // PORT-LATER: perform_aging(true), which applies the buffered age resets
         conflicts.perform_aging(false);
     }
 

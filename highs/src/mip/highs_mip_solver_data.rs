@@ -254,6 +254,7 @@ pub(super) struct SearchPlan<'a> {
     pub ar_value_: &'a [f64],
     pub rowintegral: &'a [u8],
     pub max_abs_row_coef: &'a [f64],
+    pub row_magnitude: &'a [f64],
     pub uplocks: &'a [HighsInt],
     pub downlocks: &'a [HighsInt],
     pub continuous_cols: &'a [HighsInt],
@@ -293,7 +294,7 @@ macro_rules! search_plan {
             firstlpsol: &$md.firstlpsol, analytic_center: &$md.analytic_center, avgrootlpiters: &$md.avgrootlpiters,
             worker_lp_iterations_stop: &$md.worker_lp_iterations_stop, unbounded_node_found: &$md.unbounded_node_found,
             ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
-            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef,
+            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude,
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
             firstrootbasis: &$md.firstrootbasis, firstrootlpiters: $md.firstrootlpiters,
@@ -594,6 +595,7 @@ impl HighsMipSolverData {
         let opts = ms.options();
         d.conflictpools.push(Box::new(HighsConflictPool::new(5 * opts.mip_pool_age_limit, opts.mip_pool_soft_limit)));
         d.cutpools.push(Box::new(HighsCutPool::new(ms.num_col(), opts.mip_pool_age_limit, opts.mip_pool_soft_limit, 0)));
+        d.cutpools[0].warm_install = opts.mip_warm_install;
         {
             let dd = &mut *d;
             let cutpool: &mut HighsCutPool = &mut dd.cutpools[0];
@@ -601,7 +603,6 @@ impl HighsMipSolverData {
             let conflictpool: &mut HighsConflictPool = &mut dd.conflictpools[0];
             dd.domains[0].add_conflict_pool(conflictpool);
         }
-        d.cliquetable.set_allow_parallel(!ms.submip);
         d.worker_lp_iterations_stop.store(i64::MAX, Ordering::Relaxed);
         d.unbounded_node_found.store(false, Ordering::Relaxed);
         d
@@ -1180,13 +1181,9 @@ impl HighsMipSolverData {
         if let Some(init) = cliques {
             self.cliquetable.build_from(ms.orig_model(), init);
         }
-        self.cliquetable.set_min_entries_for_parallelism(if num_threads() > 1 {
-            opts.mip_min_cliquetable_entries_for_parallelism
-        } else {
-            kHighsIInf
-        });
         if let Some(init) = implications {
-            self.implications.build_from(&self.domains[0], init);
+            // PORT-LATER: `Whole` if this model is a part of one
+            self.implications.build_from(&self.domains[0], init, None);
         }
         self.heuristic_effort = opts.mip_heuristic_effort;
         self.detect_symmetries = opts.mip_detect_symmetry;
@@ -1261,7 +1258,7 @@ impl HighsMipSolverData {
         }
     }
     fn check_obj_integrality(&mut self, log: &crate::io::highs_io::HighsLogOptions) {
-        self.progress.objective_function.check_integrality(self.progress.epsilon);
+        self.progress.objective_function.check_integrality(self.progress.epsilon, self.progress.feastol, &self.domains[0].col_lower_, &self.domains[0].col_upper_);
         if self.progress.objective_function.is_integral() && self.num_restarts == 0 {
             highs_log_user(
                 log,
@@ -1292,6 +1289,9 @@ impl HighsMipSolverData {
         let nrow = model.num_row_;
         self.resize_row_errors(nrow as usize);
         self.max_abs_row_coef.resize(nrow as usize, 0.0);
+        self.row_magnitude.resize(nrow as usize, 0.0);
+        self.row_side_magnitude.resize(nrow as usize, 0.0);
+        self.row_coef_error.resize(nrow as usize, 0.0);
         for i in 0..nrow as usize {
             let mut maxabsval = 0.0f64;
 
@@ -1659,6 +1659,9 @@ impl HighsMipSolverData {
         // compute the maximal absolute coefficients to filter propagation
         self.resize_row_errors(ms.num_row() as usize);
         self.max_abs_row_coef.resize(ms.num_row() as usize, 0.0);
+        self.row_magnitude.resize(ms.num_row() as usize, 0.0);
+        self.row_side_magnitude.resize(ms.num_row() as usize, 0.0);
+        self.row_coef_error.resize(ms.num_row() as usize, 0.0);
         for i in 0..ms.num_row() as usize {
             let mut maxabsval = 0.0f64;
 
@@ -1695,7 +1698,7 @@ impl HighsMipSolverData {
         // compute row activities and propagate all rows once
         let model = ms.model();
         self.progress.objective_function.setup_clique_partition(&model.col_cost_, &mut self.cliquetable);
-        self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, Some(&self.progress.objective_function));
+        self.domains[0].setup_propagation(ms, &self.ar_start_, &self.ar_index_, &self.ar_value_, &self.row_side_magnitude, &self.row_coef_error, Some(&self.progress.objective_function));
         self.propagate_global();
         if self.domains[0].infeasible() {
             ms.modelstatus_.set(HighsModelStatus::kInfeasible);
@@ -2642,7 +2645,7 @@ impl HighsMipSolverData {
                 let estimate = if HighsLpRelaxation::scaled_optimal(status) {
                     self.get_lp().compute_best_estimate(MipView::Serial(ms, &search_inputs!(self, false)), &self.pseudocosts[0])
                 } else { self.progress.lower_bound };
-                self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.progress.lower_bound, estimate, 1);
+                self.nodequeue.emplace_node(Vec::new(), Vec::new(), self.progress.lower_bound, estimate, 1, None);
             }
             return;
         }

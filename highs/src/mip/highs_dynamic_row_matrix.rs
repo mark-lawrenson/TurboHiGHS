@@ -2,6 +2,52 @@
 use crate::util::highs_int::HighsInt;
 use std::collections::BTreeSet;
 
+/// A nonzero of a linked row as its column stores it. The position of the
+/// nonzero in the row arrays finds its slot again
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColumnEntry {
+    pub value: f64,
+    pub row: HighsInt,
+    pub pos: HighsInt,
+}
+
+/// The place of a column's entries, and how many of them are left from rows
+/// that have been unlinked. Their row is -1. They stay until the column is
+/// tidied up
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Column {
+    pub start: HighsInt,
+    pub size: HighsInt,
+    pub capacity: HighsInt,
+    pub num_unlinked: HighsInt,
+}
+
+/// The columns with their entries of one sign, side by side in the order in
+/// which the rows were linked. They are visited from the back, the latest row
+/// first
+#[derive(Clone, Debug, Default)]
+pub struct Columns {
+    pub entries: Vec<ColumnEntry>,
+    pub cols: Vec<Column>,
+}
+
+impl Columns {
+    fn new(ncols: HighsInt) -> Self {
+        Columns { entries: Vec::new(), cols: vec![Column::default(); ncols as usize] }
+    }
+
+    #[inline]
+    fn for_each_entry<F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, mut f: F) {
+        let c = &self.cols[col as usize];
+        let start = c.start as usize;
+        for entry in self.entries[start..start + c.size as usize].iter().rev() {
+            if entry.row != -1 && !f(entry.row, entry.value) {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HighsDynamicRowMatrix {
     /// vector of index ranges in the index and value arrays of AR for each row
@@ -11,15 +57,11 @@ pub struct HighsDynamicRowMatrix {
     /// values for each nonzero in AR
     pub ar_value_: Vec<f64>,
 
-    pub ar_rowindex_: Vec<HighsInt>,
-    pub anext_pos_: Vec<HighsInt>,
-    pub aprev_pos_: Vec<HighsInt>,
-    pub anext_neg_: Vec<HighsInt>,
-    pub aprev_neg_: Vec<HighsInt>,
+    pub cols_pos_: Columns,
+    pub cols_neg_: Columns,
 
-    /// head of the nonzero block list for each column
-    pub ahead_pos_: Vec<HighsInt>,
-    pub ahead_neg_: Vec<HighsInt>,
+    /// slot in its column for each nonzero of a linked row
+    pub col_slot_: Vec<HighsInt>,
 
     pub cols_linked: Vec<u8>,
 
@@ -33,8 +75,8 @@ pub struct HighsDynamicRowMatrix {
 impl HighsDynamicRowMatrix {
     pub fn new(ncols: HighsInt) -> Self {
         HighsDynamicRowMatrix {
-            ahead_pos_: vec![-1; ncols as usize],
-            ahead_neg_: vec![-1; ncols as usize],
+            cols_pos_: Columns::new(ncols),
+            cols_neg_: Columns::new(ncols),
             ..Default::default()
         }
     }
@@ -63,11 +105,7 @@ impl HighsDynamicRowMatrix {
                 let e = end as usize;
                 self.ar_index_.resize(e, 0);
                 self.ar_value_.resize(e, 0.0);
-                self.ar_rowindex_.resize(e, 0);
-                self.aprev_pos_.resize(e, -1);
-                self.anext_pos_.resize(e, -1);
-                self.aprev_neg_.resize(e, -1);
-                self.anext_neg_.resize(e, -1);
+                self.col_slot_.resize(e, 0);
             }
             Some(freeslot) => {
                 self.freespaces_.remove(&freeslot);
@@ -96,7 +134,6 @@ impl HighsDynamicRowMatrix {
             let iu = i as usize;
             self.ar_index_[iu] = Rindex[(i - start) as usize];
             self.ar_value_[iu] = Rvalue[(i - start) as usize];
-            self.ar_rowindex_[iu] = rowindex;
         }
 
         // link the row values to the columns
@@ -105,62 +142,60 @@ impl HighsDynamicRowMatrix {
         }
 
         for i in start..end {
-            let iu = i as usize;
-            let col = self.ar_index_[iu] as usize;
-            if self.ar_value_[iu] > 0.0 {
-                self.aprev_pos_[iu] = -1;
-                let head = self.ahead_pos_[col];
-                self.ahead_pos_[col] = i;
-                self.anext_pos_[iu] = head;
-                if head != -1 {
-                    self.aprev_pos_[head as usize] = i;
-                }
-            } else {
-                self.aprev_neg_[iu] = -1;
-                let head = self.ahead_neg_[col];
-                self.ahead_neg_[col] = i;
-                self.anext_neg_[iu] = head;
-                if head != -1 {
-                    self.aprev_neg_[head as usize] = i;
-                }
-            }
+            self.link_entry(rowindex, i);
         }
 
         rowindex
     }
 
-    fn unlink_range(&mut self, start: HighsInt, end: HighsInt) {
-        for i in start..end {
-            let iu = i as usize;
-            let col = self.ar_index_[iu] as usize;
-            if self.ar_value_[iu] > 0.0 {
-                let prev = self.aprev_pos_[iu];
-                let next = self.anext_pos_[iu];
-                if next != -1 {
-                    debug_assert!(self.aprev_pos_[next as usize] == i);
-                    self.aprev_pos_[next as usize] = prev;
+    /// links the nonzero at the given position of the row arrays to its column
+    fn link_entry(&mut self, rowindex: HighsInt, pos: HighsInt) {
+        let p = pos as usize;
+        let value = self.ar_value_[p];
+        let columns = if value > 0.0 { &mut self.cols_pos_ } else { &mut self.cols_neg_ };
+        let entries = &mut columns.entries;
+        let col = &mut columns.cols[self.ar_index_[p] as usize];
+        if col.size == col.capacity {
+            // The column moves to the end with twice the room. The places it
+            // leaves behind are never more than those it has
+            let start = entries.len();
+            col.capacity = std::cmp::max(4, 2 * col.size);
+            entries.resize(start + col.capacity as usize, ColumnEntry::default());
+            let old = col.start as usize;
+            entries.copy_within(old..old + col.size as usize, start);
+            col.start = start as HighsInt;
+        }
+        self.col_slot_[p] = col.size;
+        entries[(col.start + col.size) as usize] = ColumnEntry { value, row: rowindex, pos };
+        col.size += 1;
+    }
+
+    /// takes the nonzeros of a linked row out of their columns
+    fn unlink_entries(&mut self, rowindex: HighsInt) {
+        let (start, end) = self.ar_range_[rowindex as usize];
+        for i in start as usize..end as usize {
+            let columns = if self.ar_value_[i] > 0.0 { &mut self.cols_pos_ } else { &mut self.cols_neg_ };
+            let col = &mut columns.cols[self.ar_index_[i] as usize];
+            let first = col.start as usize;
+            let entries = &mut columns.entries[first..first + col.size as usize];
+            let slot = self.col_slot_[i] as usize;
+            debug_assert!(entries[slot].row == rowindex);
+            entries[slot].row = -1;
+            col.num_unlinked += 1;
+            if 2 * col.num_unlinked > col.size {
+                // `dropUnlinked`: take the entries of unlinked rows out
+                let mut num_kept = 0;
+                for k in 0..entries.len() {
+                    let entry = entries[k];
+                    if entry.row == -1 {
+                        continue;
+                    }
+                    entries[num_kept] = entry;
+                    self.col_slot_[entry.pos as usize] = num_kept as HighsInt;
+                    num_kept += 1;
                 }
-                if prev != -1 {
-                    debug_assert!(self.anext_pos_[prev as usize] == i);
-                    self.anext_pos_[prev as usize] = next;
-                } else {
-                    debug_assert!(self.ahead_pos_[col] == i);
-                    self.ahead_pos_[col] = next;
-                }
-            } else {
-                let prev = self.aprev_neg_[iu];
-                let next = self.anext_neg_[iu];
-                if next != -1 {
-                    debug_assert!(self.aprev_neg_[next as usize] == i);
-                    self.aprev_neg_[next as usize] = prev;
-                }
-                if prev != -1 {
-                    debug_assert!(self.anext_neg_[prev as usize] == i);
-                    self.anext_neg_[prev as usize] = next;
-                } else {
-                    debug_assert!(self.ahead_neg_[col] == i);
-                    self.ahead_neg_[col] = next;
-                }
+                col.size = num_kept as HighsInt;
+                col.num_unlinked = 0;
             }
         }
     }
@@ -171,8 +206,7 @@ impl HighsDynamicRowMatrix {
             return;
         }
         self.cols_linked[r] = 0;
-        let (start, end) = self.ar_range_[r];
-        self.unlink_range(start, end);
+        self.unlink_entries(rowindex);
     }
 
     /// removes the row with the given index from the matrix, afterwards the
@@ -181,7 +215,7 @@ impl HighsDynamicRowMatrix {
         let r = rowindex as usize;
         let (start, end) = self.ar_range_[r];
         if self.cols_linked[r] != 0 {
-            self.unlink_range(start, end);
+            self.unlink_entries(rowindex);
         }
         self.deletedrows_.push(rowindex);
         self.freespaces_.insert((end - start, start));
@@ -193,28 +227,17 @@ impl HighsDynamicRowMatrix {
         self.ar_value_.len()
     }
 
-    /// Calls `f(row, value)` for each positive entry of the column until it
-    /// returns false.
-    pub fn for_each_positive_column_entry<F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, mut f: F) {
-        let mut iter = self.ahead_pos_[col as usize];
-        while iter != -1 {
-            let iu = iter as usize;
-            if !f(self.ar_rowindex_[iu], self.ar_value_[iu]) {
-                break;
-            }
-            iter = self.anext_pos_[iu];
-        }
+    /// `forEachColumnEntry<kPositive>`: calls `f(row, value)` for the positive
+    /// or the negative entries of the column until it returns false, the row
+    /// that was linked last first.
+    #[inline]
+    pub fn for_each_column_entry<const POSITIVE: bool, F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, f: F) {
+        if POSITIVE { &self.cols_pos_ } else { &self.cols_neg_ }.for_each_entry(col, f);
     }
 
-    pub fn for_each_negative_column_entry<F: FnMut(HighsInt, f64) -> bool>(&self, col: HighsInt, mut f: F) {
-        let mut iter = self.ahead_neg_[col as usize];
-        while iter != -1 {
-            let iu = iter as usize;
-            if !f(self.ar_rowindex_[iu], self.ar_value_[iu]) {
-                break;
-            }
-            iter = self.anext_neg_[iu];
-        }
+    /// Also counts entries of unlinked rows that the column still holds.
+    pub fn has_column_entries(&self, col: HighsInt) -> bool {
+        self.cols_pos_.cols[col as usize].size != 0 || self.cols_neg_.cols[col as usize].size != 0
     }
 
     pub fn get_num_rows(&self) -> HighsInt {

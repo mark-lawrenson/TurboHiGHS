@@ -70,17 +70,29 @@ pub struct Constraint {
     pub violated_idx: i32,
 }
 
+/// The violation of a constraint of the given sense by an LHS value
+#[inline(always)]
+fn violation(sense: RowType, lhs: f64, rhs: f64) -> f64 {
+    match sense {
+        RowType::Equal => (lhs - rhs).abs(),
+        RowType::Lte => std_max(0., lhs - rhs),
+        RowType::Gte => std_max(0., rhs - lhs),
+    }
+}
+
 impl Constraint {
     // Computes the constraint's contribution to the feasibility score:
     // If the constraint is satisfied by the given LHS value, returns 0.
     // If the constraint is violated by the given LHS value, returns -|lhs-rhs|.
     #[inline]
     pub fn score(&self, lhs: f64) -> f64 {
-        match self.sense {
-            RowType::Equal => -(lhs - self.rhs).abs(),
-            RowType::Lte => -(std_max(0., lhs - self.rhs)),
-            RowType::Gte => -(std_max(0., self.rhs - lhs)),
-        }
+        -violation(self.sense, lhs, self.rhs)
+    }
+
+    // score(new_lhs) - score(old_lhs)
+    #[inline]
+    pub fn score_change(&self, old_lhs: f64, new_lhs: f64) -> f64 {
+        violation(self.sense, old_lhs, self.rhs) - violation(self.sense, new_lhs, self.rhs)
     }
 }
 
@@ -97,14 +109,11 @@ impl Move {
     }
 }
 
-// Represents a modification of the LHS in a constraint, for a specific
-// variable/constraint combination. The `modify_move` function below is used to
-// update the score of a `Move` to reflect the LHS modification.
+// Represents a modification of the LHS in a constraint. It is used to update
+// the score of the moves of the constraint's other variables.
 #[derive(Clone, Copy, Debug)]
 pub struct LhsModification {
-    pub var_idx: u32,
     pub constraint_idx: u32,
-    pub coeff: f64,
     pub old_lhs: f64,
     pub new_lhs: f64,
 }
@@ -287,54 +296,67 @@ impl Problem {
             let old_lhs = self.constraints[ci].incumbent_lhs;
             let new_lhs = old_lhs + cstr_coeff.coeff * delta;
             self.constraints[ci].incumbent_lhs = new_lhs;
-            let new_cost = self.constraints[ci].score(new_lhs);
 
             // Add/remove from the violatedConstraints list.
-            if new_cost < -self.violation_tolerance && self.constraints[ci].violated_idx == -1 {
-                // Became violated.
-                self.constraints[ci].violated_idx = self.violated_constraints.len() as i32;
-                self.violated_constraints.push(cstr_coeff.idx);
-            }
-            if new_cost >= -self.violation_tolerance && self.constraints[ci].violated_idx != -1 {
-                // Became satisfied.
-                let last_violated_idx = self.violated_constraints.len() - 1;
-                let last_constraint_idx = self.violated_constraints[last_violated_idx];
-                let this_violated_idx = self.constraints[ci].violated_idx;
-                self.violated_constraints.swap(this_violated_idx as usize, last_violated_idx);
-                self.constraints[last_constraint_idx as usize].violated_idx = this_violated_idx;
-                self.constraints[ci].violated_idx = -1;
-                self.violated_constraints.pop();
+            let is_violated = self.constraints[ci].score(new_lhs) < -self.violation_tolerance;
+            if is_violated != (self.constraints[ci].violated_idx != -1) {
+                if is_violated {
+                    // Became violated.
+                    self.constraints[ci].violated_idx = self.violated_constraints.len() as i32;
+                    self.violated_constraints.push(cstr_coeff.idx);
+                } else {
+                    // Became satisfied.
+                    let last_violated_idx = self.violated_constraints.len() - 1;
+                    let last_constraint_idx = self.violated_constraints[last_violated_idx];
+                    let this_violated_idx = self.constraints[ci].violated_idx;
+                    self.violated_constraints.swap(this_violated_idx as usize, last_violated_idx);
+                    self.constraints[last_constraint_idx as usize].violated_idx = this_violated_idx;
+                    self.constraints[ci].violated_idx = -1;
+                    self.violated_constraints.pop();
+                }
             }
 
             // Now, report the changes in LHS for other variables.
             dt += self.constraints[ci].coeffs.len();
-            for k in 0..self.constraints[ci].coeffs.len() {
-                let var_coeff = self.constraints[ci].coeffs[k];
-                if var_coeff.idx != var_idx {
-                    let m = LhsModification {
-                        var_idx: var_coeff.idx,
-                        constraint_idx: cstr_coeff.idx,
-                        coeff: var_coeff.coeff,
-                        old_lhs,
-                        new_lhs,
-                    };
-                    f(self, m);
-                }
-            }
+            f(self, LhsModification { constraint_idx: cstr_coeff.idx, old_lhs, new_lhs });
         }
 
         dt
     }
 }
 
-fn modify_move(m: LhsModification, problem: &Problem, mv: &mut Move) {
-    let c = &problem.constraints[m.constraint_idx as usize];
-    let incumbent = problem.incumbent_assignment[m.var_idx as usize];
-    let old_modified_lhs = m.old_lhs + m.coeff * (mv.value - incumbent);
-    let old_score_term = c.weight * (c.score(old_modified_lhs) - c.score(m.old_lhs));
-    let new_modified_lhs = m.new_lhs + m.coeff * (mv.value - incumbent);
-    let new_score_term = c.weight * (c.score(new_modified_lhs) - c.score(m.new_lhs));
-    mv.score += new_score_term - old_score_term;
+/// `modifyMoves`: updates the moves of all variables of a constraint but
+/// `var_idx` when its LHS changes. What does not depend on the variable is read
+/// before the loop.
+#[inline(always)]
+fn modify_moves(
+    problem: &Problem,
+    moves: &mut [Move],
+    good_vars_set: &mut Vec<u32>,
+    good_vars_set_idx: &mut [i32],
+    m: LhsModification,
+    var_idx: u32,
+    sense: RowType,
+) {
+    let constraint = &problem.constraints[m.constraint_idx as usize];
+    let weight = constraint.weight;
+    let rhs = constraint.rhs;
+    let old_violation = violation(sense, m.old_lhs, rhs);
+    let new_violation = violation(sense, m.new_lhs, rhs);
+    for cell in &constraint.coeffs {
+        if cell.idx == var_idx {
+            continue;
+        }
+        let v = cell.idx as usize;
+        let mv = &mut moves[v];
+        let shift = cell.coeff * (mv.value - problem.incumbent_assignment[v]);
+        let old_term = weight * (old_violation - violation(sense, m.old_lhs + shift, rhs));
+        let new_term = weight * (new_violation - violation(sense, m.new_lhs + shift, rhs));
+        mv.score += new_term - old_term;
+        if (mv.score > 0.) == (good_vars_set_idx[v] == -1) {
+            update_good_moves(moves, good_vars_set, good_vars_set_idx, cell.idx as i32);
+        }
+    }
 }
 
 // Stores current moves and computes updated jump values for
@@ -355,85 +377,84 @@ impl JumpMove {
     }
 
     pub fn update_value(&mut self, problem: &Problem, var_idx: u32) {
-        let v = var_idx as usize;
-        self.best_shift_buffer.clear();
-        let var_incumbent_value = problem.incumbent_assignment[v];
-        let lower = problem.vars[v].lb;
-        let upper = problem.vars[v].ub;
-        let mut current_value = lower; // can be -inf!
+        let var = &problem.vars[var_idx as usize];
+        let var_incumbent_value = problem.incumbent_assignment[var_idx as usize];
+        let lower = var.lb; // can be -inf!
+        let upper = var.ub;
+        let is_integer = var.vartype == VarType::Integer;
+        let tol = self.equality_tolerance;
 
+        // The slope of the weighted violation at the lower bound
         let mut current_slope = 0.0;
 
-        for cell in &problem.vars[v].coeffs {
+        // Every shift added for a row is strictly between the bounds, so the bounds
+        // are the first and the last entry, and only the shifts need sorting
+        let buffer = &mut self.best_shift_buffer;
+        buffer.clear();
+        if lower.is_finite() {
+            buffer.push((lower, 0.0));
+        }
+        let first_shift = buffer.len();
+
+        for cell in &var.coeffs {
             let constraint = &problem.constraints[cell.idx as usize];
+            let weight = constraint.weight;
+            // The value of the variable at which the constraint holds with equality
+            let residual_incumbent = constraint.incumbent_lhs - cell.coeff * var_incumbent_value;
+            let shift = (1.0 / cell.coeff) * (constraint.rhs - residual_incumbent);
 
-            let mut constraint_bounds: [(f64, f64); 2] = [(0., 0.); 2];
-            let num_bounds;
-            if constraint.sense == RowType::Lte {
-                constraint_bounds[0] = (-f64::INFINITY, constraint.rhs);
-                num_bounds = 1;
-            } else if constraint.sense == RowType::Gte {
-                constraint_bounds[0] = (constraint.rhs, f64::INFINITY);
-                num_bounds = 1;
-            } else {
-                constraint_bounds[0] = (-f64::INFINITY, constraint.rhs);
-                constraint_bounds[1] = (constraint.rhs, f64::INFINITY);
-                num_bounds = 2;
-            }
-
-            for bound in &constraint_bounds[..num_bounds] {
-                let residual_incumbent = constraint.incumbent_lhs - cell.coeff * var_incumbent_value;
-
-                let (bound_for_valid_lower, bound_for_valid_upper) =
-                    if cell.coeff < 0. { (bound.1, bound.0) } else { (bound.0, bound.1) };
-                let mut valid_range = (
-                    (1.0 / cell.coeff) * (bound_for_valid_lower - residual_incumbent),
-                    (1.0 / cell.coeff) * (bound_for_valid_upper - residual_incumbent),
-                );
-
-                if problem.vars[v].vartype == VarType::Integer {
-                    valid_range = (
-                        (valid_range.0 - self.equality_tolerance).ceil(),
-                        (valid_range.1 + self.equality_tolerance).floor(),
-                    );
-                }
-
-                if valid_range.0 > current_value {
-                    current_slope -= constraint.weight;
-                    if valid_range.0 < upper {
-                        self.best_shift_buffer.push((valid_range.0, constraint.weight));
+            // The constraint is violated below the shift
+            let valid_from = |current_slope: &mut f64, buffer: &mut Vec<(f64, f64)>| {
+                let value = if is_integer { (shift - tol).ceil() } else { shift };
+                if value > lower {
+                    *current_slope -= weight;
+                    if value < upper {
+                        buffer.push((value, weight));
                     }
                 }
+            };
+            // The constraint is violated above the shift
+            let valid_up_to = |current_slope: &mut f64, buffer: &mut Vec<(f64, f64)>| {
+                let value = if is_integer { (shift + tol).floor() } else { shift };
+                if value <= lower {
+                    *current_slope += weight;
+                } else if value < upper {
+                    buffer.push((value, weight));
+                }
+            };
 
-                if valid_range.1 <= current_value {
-                    current_slope += constraint.weight;
-                } else if valid_range.1 < upper {
-                    self.best_shift_buffer.push((valid_range.1, constraint.weight));
+            let is_negative = cell.coeff < 0.;
+            if constraint.sense != RowType::Gte {
+                if is_negative {
+                    valid_from(&mut current_slope, buffer);
+                } else {
+                    valid_up_to(&mut current_slope, buffer);
+                }
+            }
+            if constraint.sense != RowType::Lte {
+                if is_negative {
+                    valid_up_to(&mut current_slope, buffer);
+                } else {
+                    valid_from(&mut current_slope, buffer);
                 }
             }
         }
 
-        if lower.is_finite() {
-            self.best_shift_buffer.push((lower, 0.));
+        if buffer.len() - first_shift > 1 {
+            std_algo::sort(&mut buffer[first_shift..]);
         }
         if upper.is_finite() {
-            self.best_shift_buffer.push((upper, 0.));
+            buffer.push((upper, 0.0));
         }
-        std_algo::sort(&mut self.best_shift_buffer);
 
         // We only care about relative scores, so can pick an arbitrary start level
         let mut current_score = 0.0;
-        current_value = if self.best_shift_buffer.is_empty() {
-            var_incumbent_value
-        } else {
-            self.best_shift_buffer[0].0
-        };
+        let mut current_value = if buffer.is_empty() { var_incumbent_value } else { buffer[0].0 };
 
         let mut best_score = current_score;
         let mut best_value = current_value;
 
-        let tol = self.equality_tolerance;
-        for item in &self.best_shift_buffer {
+        for item in buffer.iter() {
             current_score += (item.0 - current_value) * current_slope;
             current_slope += item.1;
             current_value = item.0;
@@ -456,7 +477,7 @@ impl JumpMove {
             }
         }
 
-        self.moves[v].value = best_value;
+        self.moves[var_idx as usize].value = best_value;
     }
 }
 
@@ -518,6 +539,9 @@ pub struct FeasibilityJumpSolver {
     n_bumps: usize,
 
     need_logging_header: bool,
+
+    /// The effort between two calls of the callback, without a new solution
+    pub callback_effort: usize,
 }
 
 // The probability of choosing a random positive-score variable.
@@ -563,6 +587,7 @@ impl FeasibilityJumpSolver {
             weight_update_increment: 1.0,
             n_bumps: 0,
             need_logging_header: true,
+            callback_effort: 500000,
         }
     }
 
@@ -762,13 +787,12 @@ impl FeasibilityJumpSolver {
 
                 let constraint = &problem.constraints[c_idx];
                 dt += constraint.coeffs.len();
+                let old_score = constraint.score(constraint.incumbent_lhs);
                 for cell in &constraint.coeffs {
                     let mv = &mut moves[cell.idx as usize];
                     let candidate_lhs = constraint.incumbent_lhs
                         + cell.coeff * (mv.value - problem.incumbent_assignment[cell.idx as usize]);
-                    let diff = self.weight_update_increment
-                        * (constraint.score(candidate_lhs) - constraint.score(constraint.incumbent_lhs));
-                    mv.score += diff;
+                    mv.score += self.weight_update_increment * (constraint.score(candidate_lhs) - old_score);
 
                     update_good_moves(
                         moves,
@@ -808,8 +832,12 @@ impl FeasibilityJumpSolver {
         let good_vars_set = &mut self.good_vars_set;
         let good_vars_set_idx = &mut self.good_vars_set_idx;
         self.total_effort += self.problem.set_value(var_idx, new_value, |problem, md| {
-            modify_move(md, problem, &mut moves[md.var_idx as usize]);
-            update_good_moves(moves, good_vars_set, good_vars_set_idx, md.var_idx as i32);
+            // one copy of the loop for each sense
+            match problem.constraints[md.constraint_idx as usize].sense {
+                RowType::Equal => modify_moves(problem, moves, good_vars_set, good_vars_set_idx, md, var_idx, RowType::Equal),
+                RowType::Lte => modify_moves(problem, moves, good_vars_set, good_vars_set_idx, md, var_idx, RowType::Lte),
+                RowType::Gte => modify_moves(problem, moves, good_vars_set, good_vars_set_idx, md, var_idx, RowType::Gte),
+            }
         });
 
         self.reset_moves(var_idx);
@@ -828,12 +856,11 @@ impl FeasibilityJumpSolver {
             * problem.vars[v].objective_coeff
             * (mv.value - problem.incumbent_assignment[v]);
 
+        let delta = mv.value - problem.incumbent_assignment[v];
         for cell in &problem.vars[v].coeffs {
             let constraint = &problem.constraints[cell.idx as usize];
-            let candidate_lhs =
-                constraint.incumbent_lhs + cell.coeff * (mv.value - problem.incumbent_assignment[v]);
             mv.score += constraint.weight
-                * (constraint.score(candidate_lhs) - constraint.score(constraint.incumbent_lhs));
+                * constraint.score_change(constraint.incumbent_lhs, constraint.incumbent_lhs + cell.coeff * delta);
         }
 
         update_good_moves(
@@ -851,8 +878,7 @@ impl FeasibilityJumpSolver {
         callback: &mut dyn FnMut(FJStatus) -> CallbackControlFlow,
         with_solution: bool,
     ) -> bool {
-        const CALLBACK_EFFORT: usize = 500000; // Originally 500000
-        if with_solution || self.total_effort - self.effort_at_last_callback > CALLBACK_EFFORT {
+        if with_solution || self.total_effort - self.effort_at_last_callback > self.callback_effort {
             // highsLogDev(kVerbose, "calling user termination.")
             self.effort_at_last_callback = self.total_effort;
 
