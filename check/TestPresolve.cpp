@@ -4384,4 +4384,15 @@ TEST_CASE("mip-implied-integer-that-misses", "[highs_test_presolve]") {
                     " RHS r2 47922.36\n RHS r3 110000.00665\nBOUNDS\n"
                     " FX BND v 572\n UP BND u0 11\n UP BND u1 4\n UP BND y 13\n"
                     " UP BND zy 98\nENDATA\n") > -332.501);
+  // The miss of y is less than the rounding error of the other side of its row,
+  // but the cost turns it into 0.009. The optimum is 9.991, and presolve ended
+  // at 10
+  REQUIRE(dualBound("NAME a\nROWS\n N obj\n L r2\n G r4\nCOLUMNS\n"
+                    " M 'MARKER' 'INTORG'\n u0 r2 -1\n u0 obj 1\n u0 r4 1\n"
+                    " u1 r2 -1\n u1 obj 1\n u1 r4 1\n M 'MARKER' 'INTEND'\n"
+                    " y r2 1\n y obj -10000000000\nRHS\n"
+                    " RHS r2 -9.9999999999991\n RHS r4 2\nRANGES\n"
+                    " RNG r2 99990.0000000000009\nBOUNDS\n UP BND u0 9\n"
+                    " UP BND u1 1\n LO BND y -5\n UP BND y 9\nENDATA\n") <
+          9.9915);
 }
