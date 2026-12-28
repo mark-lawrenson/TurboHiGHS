@@ -15908,3 +15908,82 @@ fn mip_limit_in_solve_without_small_terms() {
         }
     }
 }
+
+/// `mip-lanes`: a knapsack model whose tree has rounds with threads to spare
+fn knapsack_for_lanes() -> Highs {
+    let (num_col, num_row) = (35, 5);
+    let mut random = Mt19937::new(1);
+    let index: Vec<HighsInt> = (0..num_col).collect();
+    let mut cost = vec![0.0; num_col as usize];
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", DEV_RUN);
+    h.set_option_value("threads", 4);
+    h.set_option_value("parallel", kHighsOnString);
+    h.set_option_value("mip_rel_gap", 0.0);
+    h.set_option_value("mip_abs_gap", 0.0);
+    for i in 0..num_col {
+        h.add_var(0.0, 1.0);
+        h.change_col_integrality(i, HighsVarType::kInteger);
+    }
+    for _ in 0..num_row {
+        let weight: Vec<f64> = index.iter().map(|_| (1 + random.next() % 1000) as f64).collect();
+        for (cost, weight) in cost.iter_mut().zip(&weight) {
+            *cost -= weight / num_row as f64;
+        }
+        let sum: f64 = weight.iter().sum();
+        h.add_row(-kHighsInf, (sum / 2.0).floor(), num_col, &index, &weight);
+    }
+    for i in 0..num_col {
+        h.change_col_cost(i, (cost[i as usize] - (random.next() % 500) as f64).floor());
+    }
+    h
+}
+
+/// `mip-lanes`, "runs repeat, and lanes don't change the optimum"
+#[test]
+fn mip_lanes_repeat_and_keep_the_optimum() {
+    let mut h = knapsack_for_lanes();
+    let mut objective = [0.0; 2];
+    for lanes in [false, true] {
+        h.set_option_value("mip_heuristic_run_lanes", lanes);
+        let mut run = || {
+            h.clear_solver();
+            assert_eq!(h.run(), HighsStatus::kOk);
+            assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+            let info = h.get_info();
+            (info.mip_node_count, info.simplex_iteration_count, info.objective_function_value)
+        };
+        let first = run();
+        assert_eq!(first, run());
+        objective[lanes as usize] = first.2;
+    }
+    assert!((objective[0] - objective[1]).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+/// `mip-lanes`, "a callback that throws ends the solve with an error": lanes use
+/// what the round owns, so it can't unwind before they end
+#[test]
+fn mip_lanes_end_when_a_callback_panics() {
+    let mut h = knapsack_for_lanes();
+    let (num_call, throw_at) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicI32::new(0)));
+    let (calls, limit) = (num_call.clone(), throw_at.clone());
+    h.set_callback(move |_, _, _, _| {
+        if calls.fetch_add(1, Relaxed) + 1 == limit.load(Relaxed) {
+            panic!("test");
+        }
+    });
+    h.start_callback(kCallbackMipInterrupt);
+    assert_eq!(h.run(), HighsStatus::kOk);
+    let num_all = num_call.load(Relaxed);
+    assert!(num_all > 20);
+    for part in 1..10 {
+        num_call.store(0, Relaxed);
+        throw_at.store(part * num_all / 10, Relaxed);
+        h.clear_solver();
+        assert_eq!(h.run(), HighsStatus::kError);
+        assert!(num_call.load(Relaxed) >= throw_at.load(Relaxed));
+    }
+    h.stop_callback(kCallbackMipInterrupt);
+    Highs::reset_thread_scheduler(true);
+}

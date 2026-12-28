@@ -34,6 +34,18 @@ pub fn thread_num() -> HighsInt {
     HighsTaskExecutor::get_this_worker_deque().get_owner_id() as HighsInt
 }
 
+/// `yieldToAny`, for a worker that waits for something else than its own tasks:
+/// runs a task of an owned group that found no free worker. Returns whether there
+/// was one. A scoped group is not on that list: its owner runs what is left
+pub fn yield_to_any() -> bool {
+    let executor = HighsTaskExecutor::get_this_worker_deque().executor.upgrade();
+    let Some(group) = executor.and_then(|e| e.workers().next_waiting()) else { return false };
+    let task = group.lock().unwrap().pop_front();
+    let Some(task) = task else { return false };
+    task.run_stolen();
+    true
+}
+
 /// The tasks of a group that no worker has taken, the oldest first
 pub(super) type Pending<'a> = Arc<std::sync::Mutex<VecDeque<Arc<HighsTask<'a>>>>>;
 

@@ -18,6 +18,7 @@ pub mod highs_g_fk_solve;
 pub mod highs_implications;
 pub mod highs_independent_parts;
 pub mod highs_lane;
+pub(crate) mod highs_lanes;
 pub mod highs_lp_aggregator;
 pub mod highs_lp_proof;
 mod highs_lp_dual_proof;

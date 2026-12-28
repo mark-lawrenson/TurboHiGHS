@@ -19,6 +19,7 @@ use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
 use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_domain_change::HighsBoundType;
+use crate::mip::highs_lanes::{HighsLanes, kShareOfRound};
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status as LpStatus};
 use crate::mip::highs_mip_solver::{HighsMipSolver, new_pseudocost};
 use crate::mip::highs_mip_solver_data::{HeuristicBudget, HighsMipSolverData, kSolutionSourceNone, search_inputs};
@@ -93,8 +94,9 @@ pub struct HighsTreeSearch {
     max_num_workers: HighsInt,
     num_workers: HighsInt,
 
-    // PORT-LATER: lanes. `longestWorkerOfLanes`, the clock of the longest worker
-    // in a round that had lanes
+    /// The clock of the longest worker in a round that had lanes, until they are
+    /// closed
+    longest_worker_of_lanes: Option<i64>,
     /// The clocks at which the workers of the last round finished, and 0 for a
     /// thread without one
     finish: Vec<i64>,
@@ -134,6 +136,7 @@ impl HighsTreeSearch {
             finish: Vec::new(),
             num_huge_tree_estim: 0,
             num_nodes_last_check: md.progress.num_nodes,
+            longest_worker_of_lanes: None,
             next_check: md.progress.num_nodes,
             treeweight_last_check: 0.0,
             upper_lim_last_check: md.progress.upper_limit,
@@ -658,7 +661,13 @@ impl HighsTreeSearch {
         }
 
         Self::sync_solutions(ms, md);
-        // PORT-LATER: lanes. HighsLanes::close
+        if let Some(longest) = self.longest_worker_of_lanes.take()
+            && early_terminated_worker.is_none()
+            && let Some(mut lanes) = md.lanes.take()
+        {
+            lanes.close(ms, md, longest);
+            md.lanes = Some(lanes);
+        }
 
         if early_terminated_worker.is_none() {
             Self::update_lower_bound_from_queue(ms, md);
@@ -903,7 +912,7 @@ impl RoundStop {
 }
 
 /// The arguments of `processNodes` that are the same for all workers
-struct RoundLimits {
+struct RoundLimits<'a> {
     skip_separation: bool,
     node_lim: HighsInt,
     plunge_limit: HighsInt,
@@ -911,6 +920,8 @@ struct RoundLimits {
     /// `nodeLim == maxNodesPerWorkerLim`
     full_batch: bool,
     stop: RoundStop,
+    /// If they run in this round
+    lanes: Option<&'a HighsLanes>,
 }
 
 /// What a worker does with its nodes in a round
@@ -1152,7 +1163,7 @@ impl NodeBatch<'_> {
     /// main thread asks for after the round. Returns the number of stall nodes
     fn process_worker_nodes(
         &mut self, index: usize, solver: RoundSolver<'_>, round: &mut SeparationRound<'_>,
-        worker: &mut HighsMipWorker, limits: &RoundLimits,
+        worker: &mut HighsMipWorker, limits: &RoundLimits<'_>,
     ) -> HighsInt {
         let node_lim = limits.node_lim as i64;
         let mut stalls = 0;
@@ -1199,9 +1210,14 @@ impl NodeBatch<'_> {
                     break;
                 }
             }
-            // PORT-LATER: lanes. HighsLanes::notePoint
             let (lp, mut active) = round.search(solver, worker);
             let worker = &mut active;
+            if let Some(lanes) = limits.lanes
+                && consider_heuristics
+                && HighsLpRelaxation::scaled_optimal(lp.get_status())
+            {
+                lanes.note_point(index, &lp.get_solution().col_value, worker.context.model().num_col_ as usize);
+            }
             worker.conflicts.perform_aging(false);
             lp.set_iteration_limit(limits.iterlimit);
             loop {
@@ -1309,24 +1325,38 @@ impl HighsTreeSearch {
     /// Each worker takes its prepared_nodes in turn, and leaves the open nodes in
     /// its processed_nodes
     fn process_nodes(&mut self, ms: &HighsMipSolver, md: &mut HighsMipSolverData, plunge_limit: HighsInt) {
-        let options = ms.options();
         let active = self.search_indices.len();
         self.finish.clear();
         self.finish.resize(self.max_num_workers as usize, 0);
-        if active == 0 {
-            return;
+        // They are not in the data while the round borrows those
+        let mut lanes = md.lanes.take();
+        let longest = if active == 0 { 0 } else { self.run_round(ms, md, plunge_limit, lanes.as_deref_mut()) };
+        if let Some(lanes) = &mut lanes {
+            lanes.count(longest);
         }
+        md.lanes = lanes;
+    }
 
+    /// Returns the clock of the longest worker
+    fn run_round(
+        &mut self, ms: &HighsMipSolver, md: &mut HighsMipSolverData, plunge_limit: HighsInt, lanes: Option<&mut HighsLanes>,
+    ) -> i64 {
+        let options = ms.options();
+        let active = self.search_indices.len();
         let workers_to_end = if active > 1 && opportunistic(options) { (active / 2).max(4) } else { usize::MAX };
         let num_finished_to_end = (active / 2).max(4);
-        let ends_early = active > num_finished_to_end && options.mip_search_early_round_end && ms.own_threads();
-        // PORT-LATER: lanes. With them each of max_num_workers threads gets a task,
-        // and mip_heuristic_run_lanes (true by default) switches them off: until
-        // they are here, the path at two threads or more is the one of C++ with it off.
+        let own_threads = ms.own_threads();
+        let ends_early = active > num_finished_to_end && options.mip_search_early_round_end && own_threads;
+        // With lanes every thread gets a task, in which a lane follows the worker, if
+        // there is one. So no task is left that could end up on top of another one.
+        let max_num_workers = self.max_num_workers as usize;
+        let lanes = lanes.filter(|_| own_threads)
+            .and_then(|lanes| lanes.open(ms, md, 0, max_num_workers, kShareOfRound).then_some(&*lanes));
+        let num_tasks = if lanes.is_some() { max_num_workers } else { active };
         // PORT-LATER: trials ahead. Here C++ creates HighsTrialHelpers and begins its
         // round, also if mip_search_trials_ahead is off: then they are never asked.
         let round_end =
-            ends_early.then(|| Arc::new(HighsRoundEnd::new(active, num_finished_to_end as HighsInt, active as HighsInt)));
+            (ends_early || lanes.is_some()).then(|| Arc::new(HighsRoundEnd::new(active, num_finished_to_end as HighsInt, num_tasks as HighsInt)));
 
         let avgiter = md.get_lp().get_avg_solve_iters();
         let iterlimit = ((10.0 * max_f(avgiter, md.avgrootlpiters)) as HighsInt)
@@ -1338,7 +1368,8 @@ impl HighsTreeSearch {
             plunge_limit,
             iterlimit,
             full_batch: self.node_lim == self.max_nodes_per_worker_lim,
-            stop: RoundStop { by_clock: round_end.clone(), done: AtomicUsize::new(0), workers_to_end },
+            lanes,
+            stop: RoundStop { by_clock: round_end.clone().filter(|_| ends_early), done: AtomicUsize::new(0), workers_to_end },
         };
         let limits = &limits;
 
@@ -1348,7 +1379,24 @@ impl HighsTreeSearch {
             let mut process = || batch.process_worker_nodes(0, RoundSolver::Serial(ms), &mut round, worker, limits);
             // A sub-MIP has one worker, whose work is that of the worker that solves
             // the sub-MIP
-            let stalls = if ms.submip {
+            let stalls = if let (Some(lanes), Some(round_end)) = (lanes, &round_end) {
+                let stalls = TaskGroup::scope(|tasks| {
+                    for i in active..num_tasks {
+                        tasks.spawn_on_worker(move || {
+                            round_end.start();
+                            lanes.run(i, round_end);
+                        });
+                    }
+                    let participation = Participation::new(round_end, 0);
+                    let stalls = process();
+                    drop(participation);
+                    lanes.run(0, round_end);
+                    stalls
+                });
+                self.finish[0] = round_end.finish_of(0);
+                self.longest_worker_of_lanes = Some(round_end.longest());
+                stalls
+            } else if ms.submip {
                 process()
             } else {
                 let _clock = Scope::new(false);
@@ -1358,7 +1406,7 @@ impl HighsTreeSearch {
             };
             self.stall_nodes_per_worker[0] += stalls;
             self.worker_restart_votes[0] = self.worker_vote(ms, md, &md.workers[0]);
-            return;
+            return self.finish[0];
         }
 
         let mut results: Vec<_> = (0..active)
@@ -1372,21 +1420,36 @@ impl HighsTreeSearch {
             .map(|(i, ((worker, mut round, mut batch, inputs), (profile, result)))| move || {
                 let mut process = || batch.process_worker_nodes(i, RoundSolver::Parallel(&inputs, profile), &mut round, worker, limits);
                 let (stalls, finish) = if let Some(round_end) = round_end {
-                    let _participation = Participation::new(round_end, i);
-                    (process(), 0)
+                    let participation = Participation::new(round_end, i);
+                    let stalls = process();
+                    drop(participation);
+                    // The worker has left its work clock, so nothing that a lane does
+                    // changes when the round ends
+                    if let Some(lanes) = lanes {
+                        lanes.run(i, round_end);
+                    }
+                    (stalls, 0)
                 } else {
                     let _clock = Scope::new(false);
                     (process(), HighsWorkClock::read_alone())
                 };
                 *result = Some((stalls, finish, thread_num() as usize));
             });
-        if round_end.is_some() {
+        if let Some(round_end) = round_end {
             // This thread takes the first worker itself rather than sync, so the
             // others are all stolen
             let mut first = jobs.next().expect("the first worker has a node");
             TaskGroup::scope(|tasks| {
                 for job in jobs {
                     tasks.spawn_on_worker(job);
+                }
+                if let Some(lanes) = lanes {
+                    for i in active..num_tasks {
+                        tasks.spawn_on_worker(move || {
+                            round_end.start();
+                            lanes.run(i, round_end);
+                        });
+                    }
                 }
                 first();
             });
@@ -1401,6 +1464,11 @@ impl HighsTreeSearch {
             self.stall_nodes_per_worker[i] += stalls;
             self.worker_restart_votes[i] = self.worker_vote(ms, md, &md.workers[i]);
         }
+        let longest = round_end.map_or_else(|| self.finish.iter().copied().max().unwrap_or(0), |round_end| round_end.longest());
+        if lanes.is_some() {
+            self.longest_worker_of_lanes = Some(longest);
+        }
+        longest
     }
 }
 

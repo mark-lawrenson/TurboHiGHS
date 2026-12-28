@@ -286,7 +286,7 @@ pub struct HighsMipSolver {
 
     /// Standalone presolve, or a completed or paused solve. Search owns its data
     /// locally.
-    mipdata: Option<Box<HighsMipSolverData>>,
+    pub(super) mipdata: Option<Box<HighsMipSolverData>>,
     /// The tree search of a paused solve
     tree_search_: Option<HighsTreeSearch>,
 

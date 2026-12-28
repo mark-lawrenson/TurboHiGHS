@@ -40,6 +40,7 @@ use crate::lp_data::highs_model_utils::write_primal_solution;
 use crate::lp_data::h_const::{kCentringStatusSuccess, kHighsOffString, kSubSolverHipoAc, kSubSolverIpxAc, HighsLogType};
 use crate::lp_data::highs_options::{HighsOptions, kHipoString, kIpxString};
 use crate::mip::highs_domain::Reason;
+use crate::mip::highs_lanes::HighsLanes;
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::pdlp::cupdlp::cupdlp_utils::fmt_g;
 use crate::presolve::highs_symmetry::StabilizerOrbitWorkspace;
@@ -153,7 +154,7 @@ pub struct HighsMipSolverData {
     pub lps: Vec<Box<HighsLpRelaxation>>,
     pub parallel_lock: bool,
     /// The least work clock at which a worker of the round has ended the search
-    pub worker_clock_stop: AtomicI64,
+    pub worker_clock_stop: Arc<AtomicI64>,
     // Set when the search finds a node whose integer columns are all fixed
     // and whose LP is unbounded at a feasible point: the MIP is unbounded
     pub unbounded_node_found: AtomicBool,
@@ -256,6 +257,9 @@ pub struct HighsMipSolverData {
     pub nodequeue: HighsNodeQueue,
 
     pub telemetry: HighsSearchTelemetry,
+    /// What idle threads do beside the root and in the rounds of the search. They
+    /// are not here while they run
+    pub(super) lanes: Option<Box<HighsLanes>>,
     /// `HighsMipSolver::search_policy`, where the workers of a round can read it
     pub search_policy: Option<Arc<dyn HighsSearchPolicy>>,
 
@@ -575,7 +579,7 @@ impl HighsMipSolverData {
             cutpools: Vec::new(),
             lps: Vec::new(),
             parallel_lock: false,
-            worker_clock_stop: AtomicI64::new(i64::MAX),
+            worker_clock_stop: Arc::new(AtomicI64::new(i64::MAX)),
             unbounded_node_found: AtomicBool::new(false),
             heuristics: HighsPrimalHeuristics::new(ms),
             cliquetable: HighsCliqueTable::new(ms.num_col()),
@@ -646,6 +650,7 @@ impl HighsMipSolverData {
             discarded_sepa_lp_iterations: 0,
             nodequeue: HighsNodeQueue::default(),
             telemetry: HighsSearchTelemetry::default(),
+            lanes: None,
             search_policy: ms.search_policy.clone(),
             debug_solution: HighsDebugSol::new(),
         });
@@ -1133,7 +1138,7 @@ impl MipProgress {
     /// By how much the bound of an LP may exceed a multiple of the step of an
     /// integral objective and still stand for that multiple
     pub fn integral_objective_tolerance(&self) -> f64 {
-        self.feastol * dmax(1.0, 1.0 / self.objective_function.integral_scale())
+        integral_objective_tolerance(self.feastol, self.objective_function.integral_scale())
     }
 
     /// The least gain that counts in an objective that is not integral. The parts
@@ -1160,8 +1165,37 @@ impl MipProgress {
     }
 
     pub(super) fn upper_limit_with_offset(&self, offset: f64, ub: f64, mip_abs_gap: f64, mip_rel_gap: f64) -> f64 {
+        self.upper_limit_rule().new_limit(offset, ub, mip_abs_gap, mip_rel_gap)
+    }
+
+    pub(super) fn upper_limit_rule(&self) -> UpperLimit {
+        UpperLimit {
+            integral_scale: self.objective_function.integral_scale(),
+            feastol: self.feastol,
+            epsilon: self.epsilon,
+            least_gain: self.least_gain(),
+        }
+    }
+}
+
+fn integral_objective_tolerance(feastol: f64, integral_scale: f64) -> f64 {
+    feastol * dmax(1.0, 1.0 / integral_scale)
+}
+
+/// `computeNewUpperLimit`: what a better solution of the current model costs at
+/// most. It stays the same until presolve changes the model
+#[derive(Clone, Copy)]
+pub(super) struct UpperLimit {
+    /// 0 if the objective is not integral
+    integral_scale: f64,
+    feastol: f64,
+    epsilon: f64,
+    least_gain: f64,
+}
+
+impl UpperLimit {
+    pub(super) fn new_limit(&self, offset: f64, ub: f64, mip_abs_gap: f64, mip_rel_gap: f64) -> f64 {
         let mut new_upper_limit;
-        let of = &self.objective_function;
         // With an integral objective, every solution of the current model has an
         // objective that is a multiple of 1/integralScale(), and the limits below
         // are the multiples under ub. They assume ub is such a multiple, as it is
@@ -1169,19 +1203,19 @@ impl MipProgress {
         // restart need not be: presolve can move part of its objective into the
         // offset, and then rounding ub down to a multiple cuts off solutions
         // better than it (fix ba29f93).
-        if of.is_integral() && fractionality(of.integral_scale() * ub, None) <= self.feastol * of.integral_scale() {
-            new_upper_limit = (of.integral_scale() * ub - 0.5).floor() / of.integral_scale();
+        if self.integral_scale != 0.0 && fractionality(self.integral_scale * ub, None) <= self.feastol * self.integral_scale {
+            new_upper_limit = (self.integral_scale * ub - 0.5).floor() / self.integral_scale;
 
             if mip_rel_gap != 0.0 {
                 new_upper_limit = dmin(
                     new_upper_limit,
-                    ub - (mip_rel_gap * (ub + offset).abs() * of.integral_scale() - self.epsilon).ceil() / of.integral_scale(),
+                    ub - (mip_rel_gap * (ub + offset).abs() * self.integral_scale - self.epsilon).ceil() / self.integral_scale,
                 );
             }
 
             if mip_abs_gap != 0.0 {
                 new_upper_limit =
-                    dmin(new_upper_limit, ub - (mip_abs_gap * of.integral_scale() - self.epsilon).ceil() / of.integral_scale());
+                    dmin(new_upper_limit, ub - (mip_abs_gap * self.integral_scale - self.epsilon).ceil() / self.integral_scale);
             }
 
             // add feasibility tolerance so that the next best integer feasible
@@ -1189,9 +1223,9 @@ impl MipProgress {
             // above 1 it is relative to the step: the LP bounds of large costs have
             // rounding errors above feastol, and cleanupSolve rounds the dual bound
             // with the same tolerance
-            new_upper_limit += self.integral_objective_tolerance();
+            new_upper_limit += integral_objective_tolerance(self.feastol, self.integral_scale);
         } else {
-            new_upper_limit = dmin(ub - self.least_gain(), ub.next_down());
+            new_upper_limit = dmin(ub - self.least_gain, ub.next_down());
 
             if mip_rel_gap != 0.0 {
                 new_upper_limit = dmin(new_upper_limit, ub - mip_rel_gap * (ub + offset).abs());
@@ -3100,50 +3134,60 @@ impl SearchInputs<'_> {
 
     /// `checkSolution`: whether the solution is feasible in the reduced model
     pub fn check_solution(&self, model: &HighsLp, solution: &[f64]) -> bool {
-        let feastol = self.progress.feastol;
-        for i in 0..model.num_col_ as usize {
-            if solution[i] < model.col_lower_[i] - feastol {
-                return false;
-            }
-            if solution[i] > model.col_upper_[i] + feastol {
-                return false;
-            }
-            if model.integrality_[i] == HighsVarType::kInteger && fractionality(solution[i], None) > feastol {
-                return false;
-            }
-        }
-
-        self.solution_row_feasible(model, solution)
+        solution_feasible(model, (&self.ar_start_, &self.ar_index_, &self.ar_value_), self.progress.feastol, solution)
     }
 
     pub fn solution_row_feasible(&self, model: &HighsLp, solution: &[f64]) -> bool {
-        let feastol = self.progress.feastol;
-        for i in 0..model.num_row_ {
-            let (indices, values) = self.get_row(i);
-            let (lower, upper) = (model.row_lower_[i as usize], model.row_upper_[i as usize]);
-            let mut rowactivity = 0.0;
-            for (&col, &value) in indices.iter().zip(values) {
-                rowactivity += solution[col as usize] * value;
-            }
-
-            if rowactivity <= upper + feastol && rowactivity >= lower - feastol {
-                continue;
-            }
-
-            // the row has the room for rounding errors that it has in the check of
-            // the solution in the original space
-            let mut activity = HighsCDouble::from(0.0);
-            let mut sum = 0.0;
-            for (&col, &value) in indices.iter().zip(values) {
-                activity += HighsCDouble::from(solution[col as usize]) * value;
-                sum += (solution[col as usize] * value).abs();
-            }
-            if !mip_row_feasible(lower, f64::from(activity), upper, feastol, kRowRoundingError * sum) {
-                return false;
-            }
-        }
-        true
+        solution_row_feasible(model, (&self.ar_start_, &self.ar_index_, &self.ar_value_), self.progress.feastol, solution)
     }
+}
+
+/// A matrix by rows: starts, columns and values
+pub(super) type Rows<'a> = (&'a [HighsInt], &'a [HighsInt], &'a [f64]);
+
+pub(super) fn solution_feasible(model: &HighsLp, rows: Rows<'_>, feastol: f64, solution: &[f64]) -> bool {
+    for i in 0..model.num_col_ as usize {
+        if solution[i] < model.col_lower_[i] - feastol {
+            return false;
+        }
+        if solution[i] > model.col_upper_[i] + feastol {
+            return false;
+        }
+        if model.integrality_[i] == HighsVarType::kInteger && fractionality(solution[i], None) > feastol {
+            return false;
+        }
+    }
+
+    solution_row_feasible(model, rows, feastol, solution)
+}
+
+fn solution_row_feasible(model: &HighsLp, rows: Rows<'_>, feastol: f64, solution: &[f64]) -> bool {
+    for i in 0..model.num_row_ {
+        let row = rows.0[i as usize] as usize..rows.0[i as usize + 1] as usize;
+        let (indices, values) = (&rows.1[row.clone()], &rows.2[row]);
+        let (lower, upper) = (model.row_lower_[i as usize], model.row_upper_[i as usize]);
+        let mut rowactivity = 0.0;
+        for (&col, &value) in indices.iter().zip(values) {
+            rowactivity += solution[col as usize] * value;
+        }
+
+        if rowactivity <= upper + feastol && rowactivity >= lower - feastol {
+            continue;
+        }
+
+        // the row has the room for rounding errors that it has in the check of
+        // the solution in the original space
+        let mut activity = HighsCDouble::from(0.0);
+        let mut sum = 0.0;
+        for (&col, &value) in indices.iter().zip(values) {
+            activity += HighsCDouble::from(solution[col as usize]) * value;
+            sum += (solution[col as usize] * value).abs();
+        }
+        if !mip_row_feasible(lower, f64::from(activity), upper, feastol, kRowRoundingError * sum) {
+            return false;
+        }
+    }
+    true
 }
 
 impl SearchPlan<'_> {
@@ -3541,6 +3585,21 @@ impl HighsMipSolverData {
         tg.task_wait();
     }
 
+    /// Does a part of the root's work with lanes on the threads that it leaves
+    /// idle. Returns whether they have brought a better incumbent.
+    fn beside_lanes(&mut self, ms: &mut HighsMipSolver, work: impl FnOnce(&mut Self, &mut HighsMipSolver)) -> bool {
+        let Some(mut lanes) = self.lanes.take() else {
+            work(self, ms);
+            return false;
+        };
+        // The other tasks of the root can take a thread each
+        let centre = ms.options().mip_find_analytic_centre && !self.analytic_center_computed;
+        let num_busy = 1 + self.detect_symmetries as HighsInt + centre as HighsInt;
+        let better = lanes.beside(ms, self, ms.get_max_num_workers() - num_busy, |ms, md| work(md, ms));
+        self.lanes = Some(lanes);
+        better
+    }
+
     fn evaluate_root_node_with(&mut self, ms: &mut HighsMipSolver, tg: &TaskGroup<'static>) {
         use crate::lp_data::h_const::kHighsOnString;
         use crate::lp_data::highs_callback::*;
@@ -3551,11 +3610,7 @@ impl HighsMipSolverData {
         if self.num_restarts == 0 {
             max_rounds = max_rounds.min((ms.options().mip_root_sepa_rounds_factor * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
-        // PORT-LATER: lanes. C++ makes them here if there is more than one worker and
-        // each has a thread of its own, unless mip_heuristic_run_lanes is set to false.
-        // Its default is true: HighsOptions.h starts the field at false, but its record
-        // sets it. Each separation round, root reduced cost and RENS then run beside
-        // them, and an incumbent ends the root's heuristics
+        let with_lanes = ms.options().mip_heuristic_run_lanes && ms.get_max_num_workers() > 1 && ms.own_threads();
         let policy = self.search_policy.clone();
         // Asked where the search would start the root again
         let policy_restarts = |md: &Self, ms: &HighsMipSolver, fixing_rate: f64| match &policy {
@@ -3571,6 +3626,7 @@ impl HighsMipSolverData {
                 num_integer_cols: self.numintegercols,
             };
             self.telemetry.root_passes.push(pass);
+            self.lanes = with_lanes.then(|| Box::new(HighsLanes::new(ms.get_max_num_workers())));
             let symmetry = self.start_symmetry_detection(ms, tg);
             let mut centre = (compute_centre && !self.analytic_center_computed)
                 .then(|| self.start_analytic_center_computation(ms, tg));
@@ -3692,7 +3748,19 @@ impl HighsMipSolverData {
                 }
                 rounds += 1;
                 let mut ncuts = 0;
-                if self.root_separation_round(ms, &mut sepa, &mut ncuts, &mut status) { return; }
+                if let Some(lanes) = &self.lanes {
+                    let point = &self.get_lp().get_solution().col_value;
+                    lanes.note_point((rounds % ms.get_max_num_workers()) as usize, point, num_col);
+                }
+                let mut ended = false;
+                let new_incumbent = self.beside_lanes(ms, |md, ms| {
+                    ended = md.root_separation_round(ms, &mut sepa, &mut ncuts, &mut status);
+                });
+                if new_incumbent && !ended {
+                    status = self.evaluate_root_lp(ms);
+                    ended = status == LpStatus::kInfeasible;
+                }
+                if ended { return; }
                 if rounds >= 5 && !ms.submip && let Some(result) = centre.take() {
                     if self.check_limits(ms, 0) { return; }
                     self.finish_analytic_center_computation(ms, tg, result);
@@ -3782,19 +3850,26 @@ impl HighsMipSolverData {
             if self.check_limits(ms, 0) { return; }
             'heuristics: {
                 let allowed = |md: &Self, ms: &HighsMipSolver| md.more_heuristics_allowed(ms, &md.workers[0].payoffs);
-                if self.rootlpsol.is_empty() || (self.progress.upper_limit != kHighsInf && !allowed(self, ms)) { break 'heuristics; }
+                // Lanes replace the sub-MIPs of a root that has an incumbent by now
+                if self.rootlpsol.is_empty() || (self.progress.upper_limit != kHighsInf && (self.lanes.is_some() || !allowed(self, ms))) {
+                    break 'heuristics;
+                }
                 if ms.options().mip_heuristic_run_root_reduced_cost {
-                    let (heuristics, _, mut active) = self.root_heuristics(ms);
-                    heuristics.root_reduced_cost(&mut active);
+                    self.beside_lanes(ms, |md, ms| {
+                        let (heuristics, _, mut active) = md.root_heuristics(ms);
+                        heuristics.root_reduced_cost(&mut active);
+                    });
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 }
                 if self.check_limits(ms, 0) || self.reevaluate_root(ms, &mut sepa, &mut rounds, &mut status) { return; }
                 if self.progress.upper_limit != kHighsInf && !allowed(self, ms) { break 'heuristics; }
                 if self.check_limits(ms, 0) { return; }
                 if ms.options().mip_heuristic_run_rens {
-                    let (heuristics, lp, mut active) = self.root_heuristics(ms);
-                    let root = active.context.plan().rootlpsol;
-                    heuristics.RENS(&mut active, lp, root);
+                    self.beside_lanes(ms, |md, ms| {
+                        let (heuristics, lp, mut active) = md.root_heuristics(ms);
+                        let root = active.context.plan().rootlpsol;
+                        heuristics.RENS(&mut active, lp, root);
+                    });
                     HighsPrimalHeuristics::merge_statistics(ms, self, 0);
                 }
                 let before = rounds;
