@@ -9,7 +9,8 @@ use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::mip::highs_domain::{HighsDomain, ImplicationState, Propagation};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange, HighsSubstitution};
 use crate::mip::highs_lp_relaxation::HighsLpRelaxation;
-use crate::mip::highs_mip_solver::HighsMipSolver;
+use crate::mip::highs_mip_solver::{HighsMipSolver, Whole};
+use crate::util::highs_integers::HighsIntegers;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_int::HighsInt;
@@ -313,7 +314,10 @@ impl HighsImplications {
         };
 
         if !globaldomain.infeasible() {
+            // the implications found here are kept as cliques and variable bounds
+            globaldomain.set_propagate_loose_rows(true);
             globaldomain.propagate_with_lifting(ctx, Some(&mut store_lifting_opportunities));
+            globaldomain.set_propagate_loose_rows(false);
         }
         if dual_fix_probing_active {
             globaldomain.get_dual_fix_probing_propagation().end_probing();
@@ -476,26 +480,37 @@ impl HighsImplications {
     }
 
     pub fn strengthen_var_bound(&self, vbnd: &mut VarBound, multiplier: HighsInt) {
-        // try to strengthen variable bound constraint x + a * y <= b by computing
-        // MIR cut. since x is a general-integer variable (with integral bounds) and
-        // its coefficient is 1.0, it is not shifted (or complemented). similarly,
-        // since y is a binary variable (i.e., its lower bound is 0.0), it does not
-        // need to be shifted, and we also do not try to complement it.
-        if vbnd.coef.abs() == kHighsInf || vbnd.constant.abs() == kHighsInf {
+        // x is integral, so its bound can be rounded at each value of the binary y.
+        // Both ends have to be integral: HighsTransformedLp replaces x by its
+        // distance to this bound and takes that distance for an integral variable.
+        if vbnd.constant.abs() == kHighsInf {
             return;
         }
-        const F0MIN: f64 = 0.005;
-        const F0MAX: f64 = 0.995;
         let m = multiplier as f64;
-        let downrhs = (m * vbnd.constant).floor();
-        let f0 = m * vbnd.constant - downrhs;
-        if f0 < F0MIN || f0 > F0MAX {
-            return;
+        let mut loosened = false;
+        let mut round = |bound: HighsCDouble| {
+            let value = f64::from(m * bound);
+            let mut rounded = (value + self.rules.feastol).floor();
+            // from 1e9 on the rounding error of a division can be more than the
+            // tolerance, and it must not cut off the integer that the bound allows
+            let nearest = value.round();
+            if HighsIntegers::is_storage_error(nearest - value, value) {
+                rounded = max_f(rounded, nearest);
+            }
+            if rounded > value + kHighsTiny * max_f(1.0, value.abs()) {
+                loosened = true;
+            }
+            m * rounded
+        };
+        let at_zero = round(HighsCDouble::from(vbnd.constant));
+        if vbnd.coef.abs() != kHighsInf {
+            vbnd.coef = round(HighsCDouble::from(vbnd.constant) + vbnd.coef) - at_zero;
         }
-        let downaj = (-m * vbnd.coef + kHighsTiny).floor();
-        let fj = -m * vbnd.coef - downaj;
-        vbnd.constant = m * downrhs;
-        vbnd.coef = -m * (downaj + max_f(fj - f0, 0.0) / (1.0 - f0));
+        vbnd.constant = at_zero;
+        // presolve must not replace the row by a bound that allows more
+        if loosened {
+            vbnd.origin = -1;
+        }
     }
 
     /// `addVUB(col, vubcol, vubcoef, vubconstant, origin = -1)`.
@@ -554,8 +569,8 @@ impl HighsImplications {
             self.num_var_bounds += 1;
         }
 
-        if origin >= 0 {
-            self.row_to_var_bounds[origin as usize].insert(col, vubcol);
+        if vub.origin >= 0 {
+            self.row_to_var_bounds[vub.origin as usize].insert(col, vubcol);
         }
     }
 
@@ -615,8 +630,8 @@ impl HighsImplications {
             self.num_var_bounds += 1;
         }
 
-        if origin >= 0 {
-            self.row_to_var_bounds[origin as usize].insert(col, vlbcol);
+        if vlb.origin >= 0 {
+            self.row_to_var_bounds[vlb.origin as usize].insert(col, vlbcol);
         }
     }
 
@@ -1118,29 +1133,41 @@ impl HighsImplications {
         }
     }
 
-    pub fn build_from(&mut self, globaldomain: &HighsDomain, init: &HighsImplications) {
+    /// `init` is that of the model as a whole if this model is a part of one
+    /// (`whole`), and has the same columns and rows otherwise
+    pub fn build_from(&mut self, globaldomain: &HighsDomain, init: &HighsImplications, whole: Option<&Whole<'_>>) {
         let numcol = globaldomain.col_lower_.len() as HighsInt;
+        let own_col = |col: HighsInt| whole.map_or(col, |whole| whole.parts.col_in_part(whole.part, col));
+        let own_row = |row: HighsInt| match whole {
+            Some(whole) if row >= 0 => whole.row_in_part(row),
+            _ => row,
+        };
 
         for i in 0..numcol {
-            let iu = i as usize;
-            init.vubs[iu].for_each(|&vub_col, vub| {
-                if !globaldomain.is_binary(vub_col) {
+            let initcol = whole.map_or(i, |whole| whole.parts.col(whole.part, i));
+            init.vubs[initcol as usize].for_each(|&vub_col, vub| {
+                let vub_col = own_col(vub_col);
+                if vub_col == -1 || !globaldomain.is_binary(vub_col) {
                     return;
                 }
-                self.add_vub(globaldomain, i, vub_col, vub.coef, vub.constant, vub.origin);
+                self.add_vub(globaldomain, i, vub_col, vub.coef, vub.constant, own_row(vub.origin));
             });
 
-            init.vlbs[iu].for_each(|&vlb_col, vlb| {
-                if !globaldomain.is_binary(vlb_col) {
+            init.vlbs[initcol as usize].for_each(|&vlb_col, vlb| {
+                let vlb_col = own_col(vlb_col);
+                if vlb_col == -1 || !globaldomain.is_binary(vlb_col) {
                     return;
                 }
-                self.add_vlb(globaldomain, i, vlb_col, vlb.coef, vlb.constant, vlb.origin);
+                self.add_vlb(globaldomain, i, vlb_col, vlb.coef, vlb.constant, own_row(vlb.origin));
             });
 
             if globaldomain.is_binary(i) {
                 for val in 0..2 {
-                    init.implications[ImplIdx { col: i, val }.index()].for_each(|&impl_col, implic| {
-                        self.add_implication(ImplIdx { col: i, val }, impl_col, *implic);
+                    init.implications[ImplIdx { col: initcol, val }.index()].for_each(|&impl_col, implic| {
+                        let impl_col = own_col(impl_col);
+                        if impl_col != -1 {
+                            self.add_implication(ImplIdx { col: i, val }, impl_col, *implic);
+                        }
                     });
                 }
             }
@@ -1167,6 +1194,10 @@ impl HighsImplications {
                 let c = col as usize;
                 if globaldom.col_lower_[c] != 0.0 || globaldom.col_upper_[c] != 1.0 || (self.probed_before(col, false) && self.probed_before(col, true)) {
                     continue;
+                }
+                // In a large model this loop can take a minute
+                if ms.timer_.read(0) >= ms.options().time_limit {
+                    break;
                 }
 
                 if let Some(mut profiling) = ms.profiling() {

@@ -8,6 +8,7 @@ use crate::lp_data::h_const::HighsVarType;
 use crate::mip::highs_debug_sol::HighsDebugSol;
 use crate::mip::highs_domain::{HighsDomain, ImplicationState};
 use crate::mip::highs_implications::HighsImplications;
+use crate::mip::highs_independent_parts::HighsIndependentParts;
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_solver_data::HighsMipSolverData;
 use crate::mip::highs_node_queue::HighsNodeQueue;
@@ -19,13 +20,14 @@ use crate::util::highs_random::HighsRandom;
 use std::collections::BTreeSet;
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::mip::highs_domain::Reason;
-use crate::lp_data::h_const::kHighsInf;
+use crate::lp_data::h_const::{kHighsInf, kHighsTiny};
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::std_algo::partition;
 use crate::mip::highs_redcost_fixing::OrdF64;
 
-/// Adding an edge can prune open nodes as well as fix variables.
+/// What the callers of the clique table lend each other. The table itself no longer
+/// prunes nodes of the queue when it adds an edge.
 pub(crate) struct CliqueUpdates<'a> {
     pub debug_solution: &'a HighsDebugSol,
     pub nodequeue: &'a mut HighsNodeQueue,
@@ -47,6 +49,7 @@ pub(crate) struct CliqueExtraction<'a> {
     pub ar_start_: &'a [HighsInt],
     pub ar_index_: &'a [HighsInt],
     ar_value_: &'a [f64],
+    row_magnitude: &'a [f64],
     feastol: f64,
     epsilon: f64,
 }
@@ -67,6 +70,7 @@ impl HighsMipSolverData {
             ar_start_: &self.ar_start_,
             ar_index_: &self.ar_index_,
             ar_value_: &self.ar_value_,
+            row_magnitude: &self.row_magnitude,
             feastol: self.progress.feastol,
             epsilon: self.progress.epsilon,
         };
@@ -231,7 +235,9 @@ pub struct HighsCliqueTable {
     pub cliqueentries: Vec<CliqueVar>,
 
     pub inverted_hash_list: Vec<HighsHashTree<HighsInt, HighsInt>>,
-    pub inverted_hash_list_size_two: Vec<HighsHashTree<HighsInt>>,
+    // the size-two cliques of each literal, with the other literal of each, so
+    // that a walk over the neighbours need not look the cliques up
+    pub inverted_hash_list_size_two: Vec<HighsHashTree<HighsInt, CliqueVar>>,
     pub size_two_cliques: HighsHashTable<(CliqueVar, CliqueVar), HighsInt>,
     // the clique table may contain several size-two cliques on the same edge;
     // sizeTwoCliques stores one of them, and all of them are kept in a doubly
@@ -261,9 +267,7 @@ pub struct HighsCliqueTable {
     pub nfixings: HighsInt,
     pub num_entries: HighsInt,
     pub max_entries: HighsInt,
-    pub min_entries_for_parallelism: HighsInt,
     pub in_presolve_probing: bool,
-    pub allow_parallel: bool,
 
     pub num_neighbourhood_queries: i64,
 
@@ -286,6 +290,36 @@ pub struct HighsCliqueTable {
     // same members; the members are compared before the record is used
     pub maximal_cliques: HighsHashTable<u64, HighsInt>,
     pub member_mark: Vec<u8>,
+    // position of each literal in the set collect_cliques_for_subsumption
+    // collects for, -1 outside it
+    subset_pos: Vec<HighsInt>,
+    // size-two cliques in the table with a member fixed to zero; fixing one
+    // removes the clique at once, so this is 0 between such fixings
+    num_size_two_zero_fixed: HighsInt,
+    // Checking a set of literals for subsumption finds the cliques that hold
+    // each unfixed literal of a clique and no other (its subsets) and those
+    // that contain the set. A clique is a subset of a set only if the set
+    // holds all its members of undeleted columns, so a new subset can only
+    // come from a clique added with members no other clique has, or one that
+    // changed its members or fixed one, and each such change marks one of
+    // those members: set_epoch counts changes, and literal_set_epoch holds the
+    // last at each literal by a clique of size two and literal_set_epoch_large
+    // by a larger one. subset_free_sets holds for sets of literals the
+    // change after which a check last found no subset, and subset_free_set_index
+    // finds them by a hash of the set; members are compared before use.
+    set_epoch: i64,
+    literal_set_epoch: Vec<i64>,
+    literal_set_epoch_large: Vec<i64>,
+    subset_free_sets: Vec<SubsetFreeSet>,
+    subset_free_set_index: HighsHashTable<u64, HighsInt>,
+    // set while adding cliques whose changes are marked by the caller
+    adding_known_set: bool,
+}
+
+/// `HighsCliqueTable::SubsetFreeSet`.
+struct SubsetFreeSet {
+    epoch: i64,
+    members: Vec<CliqueVar>,
 }
 
 /// A hash of a set of literals that does not depend on their order: the sum
@@ -327,9 +361,7 @@ impl HighsCliqueTable {
             nfixings: 0,
             num_entries: 0,
             max_entries: kHighsIInf,
-            min_entries_for_parallelism: kHighsIInf,
             in_presolve_probing: false,
-            allow_parallel: true,
             num_neighbourhood_queries: 0,
             edge_epoch: 0,
             literal_edge_epoch: Vec::new(),
@@ -337,6 +369,14 @@ impl HighsCliqueTable {
             adding_known_edges: false,
             maximal_cliques: HighsHashTable::new(),
             member_mark: Vec::new(),
+            subset_pos: Vec::new(),
+            num_size_two_zero_fixed: 0,
+            set_epoch: 0,
+            literal_set_epoch: Vec::new(),
+            literal_set_epoch_large: Vec::new(),
+            subset_free_sets: Vec::new(),
+            subset_free_set_index: HighsHashTable::new(),
+            adding_known_set: false,
         };
         s.resize(ncols as usize);
         s
@@ -346,6 +386,8 @@ impl HighsCliqueTable {
         self.inverted_hash_list.resize_with(2 * ncols, Default::default);
         self.inverted_hash_list_size_two.resize_with(2 * ncols, Default::default);
         self.literal_edge_epoch.resize(2 * ncols, 0);
+        self.literal_set_epoch.resize(2 * ncols, 0);
+        self.literal_set_epoch_large.resize(2 * ncols, 0);
         self.numcliquesvar.resize(2 * ncols, 0);
         self.clq_var_pos.resize(2 * ncols, -1);
         self.colsubstituted.resize(ncols, 0);
@@ -393,6 +435,229 @@ impl HighsCliqueTable {
         for i in c.start..c.end {
             self.literal_edge_epoch[self.cliqueentries[i as usize].index() as usize] = epoch;
         }
+    }
+
+    /// Marks a clique that has new members or fewer unfixed ones.
+    pub(crate) fn mark_changed_clique(&mut self, cliqueid: HighsInt) {
+        // a set holds no literal of a deleted column, so the clique is a subset of
+        // a set only if the set holds each of its members whose column is not
+        // deleted. mark one, in as few cliques as possible
+        let mut marked: Option<usize> = None;
+        let members = self.members(cliqueid);
+        for v in members {
+            if self.col_deleted[v.col() as usize] != 0 {
+                continue;
+            }
+            let idx = v.index() as usize;
+            if marked.is_none_or(|marked| self.numcliquesvar[idx] < self.numcliquesvar[marked]) {
+                marked = Some(idx);
+            }
+        }
+        let size_two = members.len() == 2;
+        let Some(marked) = marked else { return };
+        self.set_epoch += 1;
+        if size_two {
+            self.literal_set_epoch[marked] = self.set_epoch;
+        } else {
+            self.literal_set_epoch_large[marked] = self.set_epoch;
+        }
+    }
+
+    /// The entries of a clique in the table.
+    fn members(&self, cliqueid: HighsInt) -> &[CliqueVar] {
+        let c = &self.cliques[cliqueid as usize];
+        &self.cliqueentries[c.start as usize..c.end as usize]
+    }
+
+    fn record_subset_free(&mut self, clique: &[CliqueVar], epoch: i64) {
+        let hash = literal_set_hash(clique);
+        if let Some(&index) = self.subset_free_set_index.find(&hash) {
+            // a set with the same hash takes the place of the one recorded
+            let set = &mut self.subset_free_sets[index as usize];
+            set.epoch = epoch;
+            set.members.clear();
+            set.members.extend_from_slice(clique);
+            return;
+        }
+        self.subset_free_set_index.insert(hash, self.subset_free_sets.len() as HighsInt);
+        self.subset_free_sets.push(SubsetFreeSet { epoch, members: clique.to_vec() });
+    }
+
+    /// Whether another clique has the same members and none of them fixed.
+    fn has_identical_clique(&mut self, cliqueid: HighsInt) -> bool {
+        let mut member_mark = std::mem::take(&mut self.member_mark);
+        member_mark.resize(self.inverted_hash_list.len(), 0);
+        let members = self.members(cliqueid);
+        let found = if members.len() == 2 {
+            // cliques on the same edge are linked
+            let SizeTwoLinks { prev, next } = self.size_two_links[cliqueid as usize];
+            [prev, next].iter().any(|&other| other != -1 && self.cliques[other as usize].num_zero_fixed == 0)
+        } else {
+            let mut fewest = members[0];
+            for &v in &members[1..] {
+                if self.num_cliques_var(v) < self.num_cliques_var(fewest) {
+                    fewest = v;
+                }
+            }
+            for v in members {
+                member_mark[v.index() as usize] = 1;
+            }
+            let found = self.inverted_hash_list[fewest.index() as usize].for_each_until(|&other, _| {
+                other != cliqueid && self.cliques[other as usize].num_zero_fixed == 0 && {
+                    let others = self.members(other);
+                    others.len() == members.len() && others.iter().all(|v| member_mark[v.index() as usize] != 0)
+                }
+            });
+            for v in members {
+                member_mark[v.index() as usize] = 0;
+            }
+            found
+        };
+        self.member_mark = member_mark;
+        found
+    }
+
+    /// The outcome of `clique_subsumption` for the given set if a recorded check
+    /// shows it has no subset in the table, without searching the cliques of every
+    /// member: whether the set is redundant, the dominating origin and the identical
+    /// clique, as `clique_subsumption` would set them.
+    fn subsumption_unchanged(&mut self, clique: &[CliqueVar]) -> Option<(bool, HighsInt, HighsInt)> {
+        if clique.is_empty() {
+            return None;
+        }
+        let &index = self.subset_free_set_index.find(&literal_set_hash(clique))?;
+        if self.subset_free_sets[index as usize].members.len() != clique.len() {
+            return None;
+        }
+        let mut member_mark = std::mem::take(&mut self.member_mark);
+        member_mark.resize(self.inverted_hash_list.len(), 0);
+        for v in clique {
+            member_mark[v.index() as usize] = 1;
+        }
+        let result = self.subsumption_since(clique, &self.subset_free_sets[index as usize], &member_mark);
+        for v in clique {
+            member_mark[v.index() as usize] = 0;
+        }
+        self.member_mark = member_mark;
+        result
+    }
+
+    /// `subsumption_unchanged` once the members of the set are marked.
+    fn subsumption_since(&self, clique: &[CliqueVar], record: &SubsetFreeSet, member_mark: &[u8]) -> Option<(bool, HighsInt, HighsInt)> {
+        let is_member = |v: &CliqueVar| member_mark[v.index() as usize] != 0;
+        if !record.members.iter().all(is_member) {
+            return None;
+        }
+        let num_vars = clique.len() as HighsInt;
+
+        // a subset that is new since the record holds a literal of the set marked
+        // since, so it is among the cliques of those literals. clique_subsumption
+        // counts the members of a clique in the set as its hits
+        let is_subset = |cliqueid: HighsInt| {
+            let members = self.members(cliqueid);
+            let num_zero_fixed = self.cliques[cliqueid as usize].num_zero_fixed;
+            let mut misses = 0;
+            for v in members {
+                if !is_member(v) {
+                    misses += 1;
+                    if misses > num_zero_fixed {
+                        return false;
+                    }
+                }
+            }
+            // a subset has as many hits as unfixed members; with as many as the set
+            // has members it contains the set
+            misses == num_zero_fixed && members.len() as HighsInt - misses != num_vars
+        };
+        // a clique of size two with both members in the set is a subset unless
+        // it is the set or has a member fixed; those on one edge are linked
+        let edge_is_subset = |v: CliqueVar, w: CliqueVar| {
+            if num_vars == 2 {
+                return false;
+            }
+            let mut c = self.size_two_cliques.find(&sorted_edge(v, w)).copied().unwrap_or(-1);
+            while c != -1 {
+                if self.cliques[c as usize].num_zero_fixed == 0 {
+                    return true;
+                }
+                c = self.size_two_links[c as usize].next;
+            }
+            false
+        };
+        for &v in clique {
+            let idx = v.index() as usize;
+            if self.literal_set_epoch_large[idx] > record.epoch && self.inverted_hash_list[idx].for_each_until(|&c, _| is_subset(c)) {
+                return None;
+            }
+            if self.literal_set_epoch[idx] > record.epoch {
+                let new_subset = if num_vars <= self.numcliquesvar[idx] {
+                    clique.iter().any(|&w| w != v && edge_is_subset(v, w))
+                } else {
+                    self.inverted_hash_list_size_two[idx].for_each_until(|&c, _| is_subset(c))
+                };
+                if new_subset {
+                    return None;
+                }
+            }
+        }
+
+        // every clique that contains the set contains each literal, so search
+        // those of the literal in the fewest cliques
+        let mut fewest = clique[0];
+        for &v in clique {
+            if self.num_cliques_var(v) < self.num_cliques_var(fewest) {
+                fewest = v;
+            }
+        }
+        let mut redundant = false;
+        let mut dominating_origin = kHighsIInf;
+        let mut identical: Vec<HighsInt> = Vec::new();
+        let mut check_superset = |cliqueid: HighsInt| {
+            let members = self.members(cliqueid);
+            let len = members.len() as HighsInt;
+            let mut misses = len - num_vars;
+            if misses < 0 {
+                return;
+            }
+            for v in members {
+                if !is_member(v) {
+                    misses -= 1;
+                    if misses < 0 {
+                        return;
+                    }
+                }
+            }
+            redundant = true;
+            if len == num_vars {
+                identical.push(cliqueid);
+            }
+            let origin = self.cliques[cliqueid as usize].origin;
+            if origin != kHighsIInf && origin != -1 {
+                dominating_origin = origin;
+            }
+        };
+        self.inverted_hash_list[fewest.index() as usize].for_each(|&c, _| check_superset(c));
+        if num_vars <= 2 {
+            self.inverted_hash_list_size_two[fewest.index() as usize].for_each(|&c, _| check_superset(c));
+        }
+        // clique_subsumption reports the last identical clique in the order it
+        // meets the cliques of the first literal
+        let mut identical_clique = -1;
+        if identical.len() == 1 {
+            identical_clique = identical[0];
+        } else if identical.len() > 1 {
+            let mut find_last = |cliqueid: HighsInt| {
+                if identical.contains(&cliqueid) {
+                    identical_clique = cliqueid;
+                }
+            };
+            let first = clique[0].index() as usize;
+            self.inverted_hash_list[first].for_each(|&c, _| find_last(c));
+            if num_vars <= 2 {
+                self.inverted_hash_list_size_two[first].for_each(|&c, _| find_last(c));
+            }
+        }
+        Some((redundant, dominating_origin, identical_clique))
     }
 
     pub fn member_set_hash(&self, cliqueid: HighsInt) -> u64 {
@@ -480,9 +745,10 @@ impl HighsCliqueTable {
             self.edge_epoch += 1;
             self.literal_edge_epoch[idx] = self.edge_epoch;
         }
-        let cliquelen = self.cliques[cliqueid as usize].end - self.cliques[cliqueid as usize].start;
-        if cliquelen == 2 {
-            self.inverted_hash_list_size_two[idx].insert(cliqueid, ());
+        let Clique { start, end, .. } = self.cliques[cliqueid as usize];
+        if end - start == 2 {
+            let other = self.cliqueentries[if pos == start { start + 1 } else { start } as usize];
+            self.inverted_hash_list_size_two[idx].insert(cliqueid, other);
         } else {
             self.inverted_hash_list[idx].insert(cliqueid, pos);
         }
@@ -567,7 +833,12 @@ impl HighsCliqueTable {
             let v_hash_lists_size_two = std::mem::take(&mut self.inverted_hash_list_size_two[v.complement().index() as usize]);
 
             v_hash_lists_size_two.for_each(|&cliqueid, _| {
-                self.cliques[cliqueid as usize].num_zero_fixed += 1;
+                let num_zero_fixed = &mut self.cliques[cliqueid as usize].num_zero_fixed;
+                if *num_zero_fixed == 0 {
+                    self.num_size_two_zero_fixed += 1;
+                }
+                *num_zero_fixed += 1;
+                self.mark_changed_clique(cliqueid);
                 self.fix_last_active_and_remove(state, globaldom, cliqueid);
             });
 
@@ -577,6 +848,7 @@ impl HighsCliqueTable {
             v_hash_lists.for_each(|&cliqueid, _| {
                 let cid = cliqueid as usize;
                 self.cliques[cid].num_zero_fixed += 1;
+                self.mark_changed_clique(cliqueid);
                 if self.cliques[cid].num_active() <= 1 {
                     self.fix_last_active_and_remove(state, globaldom, cliqueid);
                 } else if !in_presolve_probing
@@ -724,6 +996,7 @@ impl HighsCliqueTable {
         // loop sees the same members and gives the same epochs as in it
         for cliqueid in replaced {
             self.mark_new_edges(cliqueid);
+            self.mark_changed_clique(cliqueid);
         }
         // subst_list is dropped: substList.clear()
 
@@ -738,11 +1011,18 @@ impl HighsCliqueTable {
                 std::mem::swap(&mut pos, &mut other_pos);
             }
 
-            self.inverted_hash_list_size_two[ri].insert(cliqueid, ());
+            // the other literal may be the replacement or its complement, or the
+            // substituted one if an earlier substitution left it twice in the clique
+            let other = self.cliqueentries[other_pos as usize];
+            self.inverted_hash_list_size_two[ri].insert(cliqueid, other);
+            if let Some(stored_at_other) = self.inverted_hash_list_size_two[other.index() as usize].find_mut(&cliqueid) {
+                *stored_at_other = replacement_var;
+            }
             self.remove_size_two_clique(cliqueid);
             self.cliqueentries[pos as usize] = replacement_var;
             self.add_size_two_clique(cliqueid);
             self.mark_new_edges(cliqueid);
+            self.mark_changed_clique(cliqueid);
         }
     }
 
@@ -836,6 +1116,11 @@ impl HighsCliqueTable {
     /// Returns the id of the added clique, or -1 if none was added.
     pub fn do_add_clique(&mut self, cliquevars: &[CliqueVar], equality: bool, origin: HighsInt) -> HighsInt {
         let numcliquevars = cliquevars.len() as HighsInt;
+        // a clique without at least two members says nothing
+        if numcliquevars < 2 {
+            return -1;
+        }
+
         let cliqueid: HighsInt;
 
         if self.freeslots.is_empty() {
@@ -880,6 +1165,19 @@ impl HighsCliqueTable {
             let mut v = cliquevars[i];
 
             self.resolve_substitution(&mut v);
+            // presolve may have applied the substitution the other way round, and
+            // then the column that replaces this one is gone
+            if self.col_deleted[v.col() as usize] != 0 {
+                v = cliquevars[i];
+            }
+
+            // leave out a member whose column is deleted, since num_zero_fixed only
+            // counts those deleted from now on. the column need not be fixed to
+            // zero, so one of the others need not be one
+            if self.col_deleted[v.col() as usize] != 0 {
+                self.cliques[cid].equality = false;
+                continue;
+            }
 
             if fixtozero {
                 self.infeasvertexstack.push(v);
@@ -914,7 +1212,18 @@ impl HighsCliqueTable {
             // we can fix it to zero:  x + x + ... <= 1  <=>  2x <= 1 <=> x <= 0.5
             // <=> x = 0
             let inserted = if numcliquevars == 2 {
-                self.inverted_hash_list_size_two[v.index() as usize].insert(cliqueid, ())
+                let start = self.cliques[cid].start;
+                if k == start {
+                    // the second literal takes the place of this one below
+                    self.inverted_hash_list_size_two[v.index() as usize].insert(cliqueid, v)
+                } else {
+                    let first = self.cliqueentries[start as usize];
+                    let inserted = self.inverted_hash_list_size_two[v.index() as usize].insert(cliqueid, first);
+                    if inserted {
+                        *self.inverted_hash_list_size_two[first.index() as usize].find_mut(&cliqueid).unwrap() = v;
+                    }
+                    inserted
+                }
             } else {
                 self.inverted_hash_list[v.index() as usize].insert(cliqueid, k)
             };
@@ -978,6 +1287,11 @@ impl HighsCliqueTable {
         self.num_entries += clique_len;
         self.add_size_two_clique(cliqueid);
         self.mark_new_edges(cliqueid);
+        // a clique with the same members as one in the table gives no set a subset
+        // that it did not have
+        if !self.adding_known_set && !self.has_identical_clique(cliqueid) {
+            self.mark_changed_clique(cliqueid);
+        }
         cliqueid
     }
 
@@ -1000,7 +1314,7 @@ impl HighsCliqueTable {
                     *v = v.complement();
                 }
             }
-            let done = t.fix_all_vars_in_clique(updates, state, gd, cv, has_new_edge);
+            let done = t.fix_all_vars_in_clique(state, gd, cv, has_new_edge);
             if complement {
                 for v in cv.iter_mut() {
                     *v = v.complement();
@@ -1072,6 +1386,9 @@ impl HighsCliqueTable {
         debug_assert!(start != -1);
         let end = self.cliques[cid].end;
         let len = end - start;
+        if len == 2 && self.cliques[cid].num_zero_fixed != 0 {
+            self.num_size_two_zero_fixed -= 1;
+        }
         self.remove_size_two_clique(cliqueid);
 
         for i in start..end {
@@ -1152,10 +1469,6 @@ impl HighsCliqueTable {
 
     pub fn set_max_entries(&mut self, num_nz: HighsInt) {
         self.max_entries = 2000000 + 10 * num_nz;
-    }
-
-    pub fn set_min_entries_for_parallelism(&mut self, min_entries_for_parallelism: HighsInt) {
-        self.min_entries_for_parallelism = min_entries_for_parallelism;
     }
 
     pub fn is_full(&self) -> bool {
@@ -1448,6 +1761,10 @@ impl HighsCliqueTable {
                     return;
                 }
                 rhs = direction as f64 * (rhs - offset);
+                // the largest side or term tells how large the rounding error of
+                // the right-hand side is
+                let mut largest = dmax(dmax(1.0, rhs.abs()), md.row_magnitude[i as usize]);
+                let mut smallest = 1.0;
                 inds.clear();
                 vals.clear();
                 complementation.clear();
@@ -1458,38 +1775,45 @@ impl HighsCliqueTable {
                     let col = *entry.key();
                     let val = direction as f64 * *entry.value();
 
+                    if val == 0.0 {
+                        continue;
+                    }
+
+                    let bound = if val < 0.0 { globaldom.col_upper_[col as usize] } else { globaldom.col_lower_[col as usize] };
+                    freevar = bound.abs() == kHighsInf;
+                    if freevar {
+                        break;
+                    }
+
+                    rhs -= val * bound;
+                    largest = dmax(largest, (val * bound).abs());
+
+                    // a small coefficient is dropped only after the right-hand side
+                    // was relaxed by the least value of its term, which can be large
                     if val.abs() < md.epsilon {
                         continue;
                     }
 
                     if globaldom.is_binary(col) {
                         nbin += 1;
+                    } else if globaldom.variable_type(col) != HighsVarType::kContinuous {
+                        smallest = dmin(smallest, val.abs());
                     }
 
-                    if val < 0.0 {
-                        freevar = globaldom.col_upper_[col as usize] == kHighsInf;
-                        if freevar {
-                            break;
-                        }
-
-                        vals.push(-val);
-                        inds.push(col);
-                        complementation.push(-1);
-                        rhs -= val * globaldom.col_upper_[col as usize];
-                    } else {
-                        freevar = globaldom.col_lower_[col as usize] == -kHighsInf;
-                        if freevar {
-                            break;
-                        }
-
-                        vals.push(val);
-                        inds.push(col);
-                        complementation.push(1);
-                        rhs -= val * globaldom.col_lower_[col as usize];
-                    }
+                    vals.push(val.abs());
+                    inds.push(col);
+                    complementation.push(if val < 0.0 { -1 } else { 1 });
                 }
 
                 if !freevar && nbin != 0 {
+                    // an error above the tolerance would make cliques that the row
+                    // does not imply. A small coefficient magnifies it, and the
+                    // variable bound of an integer column must not lose an integer
+                    // to it
+                    let error = kHighsTiny * largest;
+                    if error > md.feastol * smallest {
+                        rhs += error;
+                    }
                     t.extract_cliques_row(updates, implics, globaldom, &mut inds, &mut vals, &mut complementation, rhs, nbin, &mut perm, &mut clique, md.feastol);
                 }
             };
@@ -1531,12 +1855,12 @@ impl HighsCliqueTable {
                 if globaldom.col_lower_[c] == -kHighsInf {
                     return;
                 }
-                minact += HighsCDouble::from(globaldom.col_lower_[c]) * vals[i];
+                minact += HighsCDouble::product(globaldom.col_lower_[c], vals[i]);
             } else {
                 if globaldom.col_upper_[c] == kHighsInf {
                     return;
                 }
-                minact += HighsCDouble::from(globaldom.col_upper_[c]) * vals[i];
+                minact += HighsCDouble::product(globaldom.col_upper_[c], vals[i]);
             }
         }
 
@@ -2122,45 +2446,30 @@ impl HighsCliqueTable {
             }
         }
 
-        let mut do_fixings = |cliqueid: HighsInt| -> bool {
-            let start = self.cliques[cliqueid as usize].start;
-            let end = self.cliques[cliqueid as usize].end;
-
-            for i in start..end {
-                let e = self.cliqueentries[i as usize];
-                if e.col() == v.col() || self.col_deleted[e.col() as usize] != 0 {
-                    continue;
-                }
-
-                if e.val() == 1 {
-                    if domain.col_upper_[e.col() as usize] == 0.0 {
-                        continue;
-                    }
-                    domain.change_bound_col(state.with_cliques(self), HighsBoundType::kUpper, e.col(), 0.0, Reason::clique_table(col, val));
-                    if domain.infeasible() {
-                        return true;
-                    }
-                } else {
-                    if domain.col_lower_[e.col() as usize] == 1.0 {
-                        continue;
-                    }
-                    domain.change_bound_col(state.with_cliques(self), HighsBoundType::kLower, e.col(), 1.0, Reason::clique_table(col, val));
-                    if domain.infeasible() {
-                        return true;
-                    }
-                }
+        // fixes a member of a clique of v to zero, and returns whether that is
+        // infeasible. a member that is zero already needs no look at col_deleted
+        let mut fix_to_zero = |u: CliqueVar| -> bool {
+            let uc = u.col() as usize;
+            if if u.val() == 1 { domain.col_upper_[uc] == 0.0 } else { domain.col_lower_[uc] == 1.0 } {
+                return false;
+            }
+            if u.col() == v.col() || self.col_deleted[uc] != 0 {
+                return false;
             }
 
-            false
+            let (boundtype, boundval) = if u.val() == 1 { (HighsBoundType::kUpper, 0.0) } else { (HighsBoundType::kLower, 1.0) };
+            domain.change_bound_col(state.with_cliques(self), boundtype, u.col(), boundval, Reason::clique_table(col, val));
+            domain.infeasible()
         };
 
-        let infeas = self.inverted_hash_list[v.index() as usize].for_each_until(|&c, _| do_fixings(c));
+        let infeas = self.inverted_hash_list[v.index() as usize]
+            .for_each_until(|&cliqueid, _| self.members(cliqueid).iter().any(|&u| fix_to_zero(u)));
 
         if infeas {
             return;
         }
 
-        self.inverted_hash_list_size_two[v.index() as usize].for_each_until(|&c, _| do_fixings(c));
+        self.inverted_hash_list_size_two[v.index() as usize].for_each_until(|_, &other| fix_to_zero(other));
     }
 
     pub fn get_num_implications(&self, col: HighsInt) -> HighsInt {
@@ -2204,6 +2513,7 @@ impl HighsCliqueTable {
 
     pub fn run_clique_merging(&mut self, state: ImplicationState<'_>, globaldomain: &mut HighsDomain) {
         let mut extensionvars: Vec<CliqueVar> = Vec::new();
+        let mut member_order: Vec<CliqueVar> = Vec::new();
         self.iscandidate.resize(self.inverted_hash_list.len(), 0);
         let mut neighbourhood_inds: Vec<HighsInt> = Vec::with_capacity(self.inverted_hash_list.len());
 
@@ -2258,19 +2568,27 @@ impl HighsCliqueTable {
                 self.iscandidate[v.index() as usize] = 0;
             }
 
-            let mut i = 0usize;
-            while i != numclqvars as usize && !extensionvars.is_empty() {
-                if clqvars[i] == extensionstart {
-                    i += 1;
+            // keep the candidates that share a clique with every member. each step
+            // keeps them in order, so the order of the members does not change the
+            // result; those in few cliques, with few neighbours, go first
+            if !extensionvars.is_empty() {
+                member_order.clone_from(&clqvars);
+                member_order.sort_by_key(|&v| self.num_cliques_var(v));
+            }
+            for &v in &member_order {
+                if extensionvars.is_empty() {
+                    break;
+                }
+                if v == extensionstart {
                     continue;
                 }
 
                 let mut nq = self.num_neighbourhood_queries;
-                let new_size = self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, clqvars[i], &mut extensionvars);
+                let new_size = self.shrink_to_neighbourhood(&mut neighbourhood_inds, &mut nq, v, &mut extensionvars);
                 self.num_neighbourhood_queries = nq;
                 extensionvars.truncate(new_size as usize);
-                i += 1;
             }
+            member_order.clear();
 
             let num_candidates = extensionvars.len();
             if !extensionvars.is_empty() {
@@ -2317,19 +2635,39 @@ impl HighsCliqueTable {
                     remove_if_clq(&mut extensionvars[num_extensions..], |c| cd[c.col() as usize] != 0)
                 };
                 extensionvars.truncate(num_extensions + n);
+                // the clique checks its own members, unfixed, if it found no extension
+                let own_members = num_extensions == 0 && self.cliques[ku].num_zero_fixed == 0 && extensionvars.len() as HighsInt == numclqvars;
                 self.remove_clique(k, true);
 
                 // check extension
                 let mut redundant = false;
                 let mut dominating_origin = kHighsIInf;
                 let mut identical_clique: HighsInt = -1;
-                self.clique_subsumption(
-                    &extensionvars,
-                    &mut redundant,
-                    &mut dominating_origin,
-                    &mut |t: &mut HighsCliqueTable, cliqueid| t.remove_clique(cliqueid, true),
-                    Some(&mut identical_clique),
-                );
+                let unchanged = self.subsumption_unchanged(&extensionvars);
+                let subset_free = if let Some(outcome) = unchanged {
+                    (redundant, dominating_origin, identical_clique) = outcome;
+                    true
+                } else {
+                    let num_infeasible = self.infeasvertexstack.len();
+                    let mut removed_subset = false;
+                    self.clique_subsumption(
+                        &extensionvars,
+                        &mut redundant,
+                        &mut dominating_origin,
+                        &mut |t: &mut HighsCliqueTable, cliqueid| {
+                            removed_subset = true;
+                            t.remove_clique(cliqueid, true);
+                        },
+                        Some(&mut identical_clique),
+                    );
+                    !removed_subset && self.infeasvertexstack.len() == num_infeasible
+                };
+                // the set has no subset in the table now
+                let num_set_vars = extensionvars.len();
+                if subset_free {
+                    self.set_epoch += 1;
+                    self.record_subset_free(&extensionvars, self.set_epoch);
+                }
                 // a clique with the same members is maximal too
                 if identical_clique != -1 && num_extensions == 0 && extensionvars.len() as HighsInt == numclqvars {
                     self.record_maximal(identical_clique, merge_epoch);
@@ -2344,12 +2682,18 @@ impl HighsCliqueTable {
                     extensionvars.truncate(n);
 
                     if extensionvars.len() > 1 {
-                        // the members of the merged clique share cliques pairwise
+                        // the members of the merged clique share cliques pairwise,
+                        // and a clique added again as it was changes no set's subsets
                         self.adding_known_edges = true;
+                        self.adding_known_set = own_members;
                         let newid = self.do_add_clique(&extensionvars, false, originrow);
                         self.adding_known_edges = false;
+                        self.adding_known_set = false;
                         if newid != -1 {
                             let nc = self.cliques[newid as usize];
+                            if own_members && (nc.end - nc.start) as usize != num_set_vars {
+                                self.mark_changed_clique(newid);
+                            }
                             if nc.end - nc.start == numclqvars + num_extensions as HighsInt
                                 && extensionvars[..] == self.cliqueentries[nc.start as usize..nc.end as usize]
                             {
@@ -2536,7 +2880,6 @@ impl HighsCliqueTable {
     pub fn rebuild(&mut self, ncols: HighsInt, post_solve_stack: &HighsPostsolveStack, globaldomain: &HighsDomain, c_index: &[HighsInt], _r_index: &[HighsInt]) {
         let mut new_clique_table = HighsCliqueTable::new(ncols);
         new_clique_table.set_in_presolve_probing_flag(self.in_presolve_probing);
-        new_clique_table.set_min_entries_for_parallelism(self.min_entries_for_parallelism);
         // the new table has a subset of the edges of this one, so the literals keep
         // their epochs and the cliques that keep all members their searches
         new_clique_table.edge_epoch = self.edge_epoch;
@@ -2548,7 +2891,33 @@ impl HighsCliqueTable {
             new_clique_table.literal_edge_epoch[2 * newcol] = self.literal_edge_epoch[2 * col];
             new_clique_table.literal_edge_epoch[2 * newcol + 1] = self.literal_edge_epoch[2 * col + 1];
         }
+        new_clique_table.set_epoch = self.set_epoch;
+        for (col, &newcol) in c_index.iter().enumerate() {
+            if newcol < 0 || newcol >= ncols {
+                continue;
+            }
+            for val in 0..2 {
+                let (new_index, index) = (2 * newcol as usize + val, 2 * col + val);
+                new_clique_table.literal_set_epoch[new_index] = self.literal_set_epoch[index];
+                new_clique_table.literal_set_epoch_large[new_index] = self.literal_set_epoch_large[index];
+            }
+        }
+        let mut members: Vec<CliqueVar> = Vec::new();
+        for record in &self.subset_free_sets {
+            members.clear();
+            for v in &record.members {
+                let newcol = c_index[v.col() as usize];
+                if newcol < 0 || newcol >= ncols {
+                    break;
+                }
+                members.push(CliqueVar::new(newcol, v.val()));
+            }
+            if members.len() == record.members.len() {
+                new_clique_table.record_subset_free(&members, record.epoch);
+            }
+        }
         new_clique_table.adding_known_edges = true;
+        new_clique_table.adding_known_set = true;
         for i in 0..self.cliques.len() {
             if self.cliques[i].start == -1 {
                 continue;
@@ -2589,10 +2958,17 @@ impl HighsCliqueTable {
                     new_clique_table.record_maximal(newid, self.clique_maximal_epoch[i]);
                 }
             }
+            // a clique that keeps its members and has none fixed changes no subset
+            if newid != -1 {
+                let nc = new_clique_table.cliques[newid as usize];
+                if self.cliques[i].num_zero_fixed != 0 || numvars != self.cliques[i].end - self.cliques[i].start || nc.end - nc.start != numvars {
+                    new_clique_table.mark_changed_clique(newid);
+                }
+            }
         }
         new_clique_table.adding_known_edges = false;
+        new_clique_table.adding_known_set = false;
 
-        new_clique_table.set_allow_parallel(self.allow_parallel);
         *self = new_clique_table;
     }
 
@@ -2601,7 +2977,6 @@ impl HighsCliqueTable {
         let ncols = init.colsubstituted.len() as HighsInt;
         let mut new_clique_table = HighsCliqueTable::new(ncols);
         new_clique_table.set_in_presolve_probing_flag(self.in_presolve_probing);
-        new_clique_table.set_min_entries_for_parallelism(self.min_entries_for_parallelism);
         let ncliques = init.cliques.len();
         let mut clq_buffer: Vec<CliqueVar> = Vec::with_capacity(2 * orig_model.num_col_ as usize);
         for i in 0..ncliques {
@@ -2630,9 +3005,37 @@ impl HighsCliqueTable {
 
         new_clique_table.colsubstituted = init.colsubstituted.clone();
         new_clique_table.substitutions = init.substitutions.clone();
-        // Currently assume buildFrom is always used for sub-mips
-        new_clique_table.set_allow_parallel(false);
         *self = new_clique_table;
+    }
+
+    /// `buildFrom(init, parts, part, domain)`: the cliques of the model as a whole that
+    /// hold for one of its independent parts.
+    /// PORT-LATER: the MIP solver calls it for the solve of a part
+    pub fn build_from_whole(&mut self, init: &HighsCliqueTable, parts: &HighsIndependentParts<'_>, part: HighsInt, domain: &HighsDomain) {
+        let mut clique: Vec<CliqueVar> = Vec::new();
+        // Each clique comes up at each of its literals, and is taken at the first
+        let mut take = |cliqueid: HighsInt, v: CliqueVar| {
+            let from = &init.cliques[cliqueid as usize];
+            if init.cliqueentries[from.start as usize] != v {
+                return;
+            }
+            clique.clear();
+            for entry in init.members(cliqueid) {
+                let col = parts.col_in_part(part, entry.col());
+                if col != -1 && domain.is_binary(col) && init.col_deleted[entry.col() as usize] == 0 {
+                    clique.push(CliqueVar::new(col, entry.val()));
+                }
+            }
+            let equality = from.equality && clique.len() as HighsInt == from.num_active();
+            self.do_add_clique(&clique, equality, if from.origin != kHighsIInf { -1 } else { kHighsIInf });
+        };
+        for i in 0..parts.num_cols(part) {
+            for val in 0..2 {
+                let v = CliqueVar::new(parts.col(part, i), val);
+                init.inverted_hash_list[v.index() as usize].for_each(|&cliqueid, _| take(cliqueid, v));
+                init.inverted_hash_list_size_two[v.index() as usize].for_each(|&cliqueid, _| take(cliqueid, v));
+            }
+        }
     }
 
     pub fn num_cliques(&self) -> HighsInt {
@@ -2647,10 +3050,6 @@ impl HighsCliqueTable {
     /// `numCliques(col, val)`.
     pub fn num_cliques_col(&self, col: HighsInt, val: bool) -> HighsInt {
         self.numcliquesvar[CliqueVar::new(col, val as HighsInt).index() as usize]
-    }
-
-    pub fn set_allow_parallel(&mut self, allow_parallel: bool) {
-        self.allow_parallel = allow_parallel;
     }
 
     /// `runCliqueSubsumption(globaldom, clique)`.
@@ -2697,7 +3096,9 @@ impl HighsCliqueTable {
     ) {
         // collect indices of cliques that contain variables from the
         // provided vector
-        self.collect_cliques(clique);
+        if !self.collect_cliques_for_subsumption(clique) {
+            self.collect_cliques(clique);
+        }
 
         // initialise
         *redundant = false;
@@ -2772,6 +3173,101 @@ impl HighsCliqueTable {
                     inds.push(cliqueid);
                 }
                 hits[cliqueid as usize] += 1;
+            });
+        }
+    }
+
+    /// `collect_cliques` for `clique_subsumption`, keeping of the size-two cliques only
+    /// those it would find to be subsets of the set, in the same order. False if it
+    /// does not apply, leaving nothing collected.
+    fn collect_cliques_for_subsumption(&mut self, clique: &[CliqueVar]) -> bool {
+        // A size-two clique is a subset if its members in the set are its members
+        // not fixed to zero; with none fixed to zero that is both members, and it
+        // is the set itself if that has two. collect_cliques meets it first at the
+        // member that comes first in the set, after the larger cliques of that
+        // member. So a member's size-two subsets that it meets first are the
+        // cliques on its edges to later members, and edge lookups find them
+        // without walking its cliques. Where they are two or more, their order is
+        // that of the walk
+        if clique.len() < 2 || self.num_size_two_zero_fixed != 0 {
+            return false;
+        }
+        if self.subset_pos.len() < self.inverted_hash_list.len() {
+            self.subset_pos.resize(self.inverted_hash_list.len(), -1);
+        }
+        let mut num_set = 0;
+        while num_set != clique.len() {
+            let pos = &mut self.subset_pos[clique[num_set].index() as usize];
+            if *pos != -1 {
+                break;
+            }
+            *pos = num_set as HighsInt;
+            num_set += 1;
+        }
+        // collect_cliques counts a literal twice if it occurs twice
+        let applies = num_set == clique.len();
+        if applies {
+            if self.cliquehits.len() < self.cliques.len() {
+                self.cliquehits.resize(self.cliques.len(), 0);
+            }
+            for p in 0..clique.len() {
+                self.collect_cliques_of_member(clique, p);
+            }
+        }
+        for v in &clique[..num_set] {
+            self.subset_pos[v.index() as usize] = -1;
+        }
+        applies
+    }
+
+    /// The part of `collect_cliques_for_subsumption` for the member at position `p`.
+    fn collect_cliques_of_member(&mut self, clique: &[CliqueVar], p: usize) {
+        let v = clique[p];
+        let hits = &mut self.cliquehits;
+        let inds = &mut self.cliquehitinds;
+        self.inverted_hash_list[v.index() as usize].for_each(|&cliqueid, _| {
+            if hits[cliqueid as usize] == 0 {
+                inds.push(cliqueid);
+            }
+            hits[cliqueid as usize] += 1;
+        });
+
+        let size_two = &self.inverted_hash_list_size_two[v.index() as usize];
+        if size_two.empty() {
+            return;
+        }
+        let num_collected = inds.len();
+        // look up the edges if there are fewer than the cliques of the member
+        let mut walk = self.numcliquesvar[v.index() as usize] <= (clique.len() - p - 1) as HighsInt;
+        if !walk {
+            'edges: for &w in &clique[p + 1..] {
+                if self.inverted_hash_list_size_two[w.index() as usize].empty() {
+                    continue;
+                }
+                let mut c = self.size_two_cliques.find(&sorted_edge(v, w)).copied().unwrap_or(-1);
+                while c != -1 {
+                    if self.cliques[c as usize].num_zero_fixed == 0 {
+                        if inds.len() != num_collected {
+                            walk = true;
+                            break 'edges;
+                        }
+                        inds.push(c);
+                        hits[c as usize] = 2;
+                    }
+                    c = self.size_two_links[c as usize].next;
+                }
+            }
+            if walk {
+                hits[inds[num_collected] as usize] = 0;
+                inds.truncate(num_collected);
+            }
+        }
+        if walk {
+            size_two.for_each(|&cliqueid, other| {
+                if self.subset_pos[other.index() as usize] > p as HighsInt && self.cliques[cliqueid as usize].num_zero_fixed == 0 {
+                    inds.push(cliqueid);
+                    hits[cliqueid as usize] = 2;
+                }
             });
         }
     }
@@ -2916,7 +3412,7 @@ impl HighsCliqueTable {
         let n = q.len() as HighsInt;
         let mut num_clique_entries: HighsInt = 0;
         let mut num_size_two_cliques = self.numcliquesvar[v.index() as usize];
-        let max_clique_entries = 8 * n;
+        let max_clique_entries = 16 * n;
         if !self.inverted_hash_list[v.index() as usize].for_each_until(|&cliqueid, _| {
             num_clique_entries += self.cliques[cliqueid as usize].end - self.cliques[cliqueid as usize].start;
             num_size_two_cliques -= 1;
@@ -2945,7 +3441,7 @@ impl HighsCliqueTable {
                     }
                 };
                 self.inverted_hash_list[v.index() as usize].for_each(|&c, _| mark_members(c));
-                self.inverted_hash_list_size_two[v.index() as usize].for_each(|&c, _| mark_members(c));
+                self.inverted_hash_list_size_two[v.index() as usize].for_each(|_, other| mark[other.index() as usize] = stamp);
 
                 for (i, &qi) in q.iter().enumerate() {
                     if qi.col() == v.col() {
@@ -2997,21 +3493,17 @@ impl HighsCliqueTable {
 
         // collect the candidates among the members of the cliques of v
         neighbourhood_inds.clear();
-        let mut add_neighbours = |cliqueid: HighsInt| {
-            let c = &self.cliques[cliqueid as usize];
-            for i in c.start..c.end {
-                let u = self.cliqueentries[i as usize];
-                if u.col() == v.col() {
-                    continue;
-                }
-                let pos = vars.pos[u.index() as usize];
-                if pos >= start && pos < end {
-                    neighbourhood_inds.push(pos - start);
-                }
+        let mut add_neighbour = |u: CliqueVar| {
+            if u.col() == v.col() {
+                return;
+            }
+            let pos = vars.pos[u.index() as usize];
+            if pos >= start && pos < end {
+                neighbourhood_inds.push(pos - start);
             }
         };
-        self.inverted_hash_list[v.index() as usize].for_each(|&c, _| add_neighbours(c));
-        self.inverted_hash_list_size_two[v.index() as usize].for_each(|&c, _| add_neighbours(c));
+        self.inverted_hash_list[v.index() as usize].for_each(|&c, _| self.members(c).iter().for_each(|&u| add_neighbour(u)));
+        self.inverted_hash_list_size_two[v.index() as usize].for_each(|_, &other| add_neighbour(other));
 
         // same order as queryNeighbourhood, without duplicates (a candidate may
         // share several cliques with v)
@@ -3073,7 +3565,6 @@ impl HighsCliqueTable {
     /// The lambda `fixAllVarsInClique` of `addClique`.
     fn fix_all_vars_in_clique(
         &mut self,
-        md: &mut CliqueUpdates<'_>,
         state: ImplicationState<'_>,
         globaldom: &mut HighsDomain,
         cliquevars: &[CliqueVar],
@@ -3214,7 +3705,16 @@ impl HighsCliqueTable {
 
                     let colub = HighsCDouble::from(globaldom.col_upper_[col as usize]) - globaldom.col_lower_[col as usize];
                     let mut implcolub = impliedub / vals[perm[j] as usize];
-                    if globaldom.variable_type(col) != HighsVarType::kContinuous {
+                    // the variable bound can outlive the row. what the row says about
+                    // the column can be due to the binary or to the bound of the column
+                    let is_integral = globaldom.variable_type(col) != HighsVarType::kContinuous;
+                    implcolub += HighsDomain::loose_row_shift(
+                        is_integral,
+                        dmin(f64::from(colub - implcolub), vals[perm[i] as usize] / vals[perm[j] as usize]),
+                        vals[perm[j] as usize],
+                        feastol,
+                    );
+                    if is_integral {
                         implcolub = HighsCDouble::from((f64::from(implcolub) + feastol).floor());
                     }
 
@@ -3415,6 +3915,16 @@ impl IndexedCliqueVars {
         for i in start..end {
             self.pos[self.entries[i as usize].index() as usize] = i;
         }
+    }
+}
+
+/// `std::min(a, b)` for doubles: `b` only if `b < a`.
+#[inline]
+fn dmin(a: f64, b: f64) -> f64 {
+    if b < a {
+        b
+    } else {
+        a
     }
 }
 

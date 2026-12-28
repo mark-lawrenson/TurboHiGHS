@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
-use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsTiny};
-use crate::mip::highs_conflict_pool::{ConflictEvent, ConflictRows, HighsConflictPool};
+use crate::lp_data::h_const::{HighsVarType, kHighsIInf, kHighsInf, kHighsInvMacheps, kHighsMacheps, kHighsTiny};
+use crate::mip::highs_conflict_pool::{kMaxConflictLen, ConflictEvent, ConflictRows, HighsConflictPool};
 use crate::mip::highs_cut_pool::{CutEvent, CutRows, HighsCutPool};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::mip::highs_mip_solver::HighsMipSolver;
@@ -24,6 +24,7 @@ use crate::mip::highs_node_queue::HighsNodeQueue;
 use crate::util::highs_hash_tree::HighsHashTree;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::mip::highs_pseudocost::HighsPseudocost;
+use crate::mip::highs_work_clock::{Cost, HighsWorkClock};
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_hash::HighsHashTable;
 use crate::util::highs_int::HighsInt;
@@ -63,6 +64,13 @@ impl<T> Inbox<T> {
         let events = self.events.lock().unwrap();
         self.pending.store(false, Ordering::Relaxed);
         Some(events)
+    }
+
+    /// Forget the events delivered so far.
+    fn discard(&self) {
+        if let Some(mut events) = self.take() {
+            events.clear();
+        }
     }
 }
 
@@ -106,6 +114,86 @@ impl<T> Drop for Subscription<T> {
             self.registrations.0.lock().unwrap().retain(|entry| !entry.ptr_eq(&own));
         }
     }
+}
+
+/// The room for rounding errors in a row, relative to the sum of its absolute
+/// terms.
+/// PORT-LATER: use the one of lp_data/highs_lp_utils.rs (rc-simplex)
+const kRowRoundingError: f64 = 2.0 * kHighsMacheps;
+
+/// `HighsDomain::RowError`: the rounding error that presolve can have left in a
+/// model row: that of its sides, and that of its coefficients, relative to the
+/// terms of the row
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RowError {
+    pub side: f64,
+    pub coef: f64,
+}
+
+/// `HighsDomain::TermErrors`: the sum of `term_error` over a row. The largest
+/// one, which can be infinite, is kept apart, so that the sum is known without
+/// the column that the row bounds
+#[derive(Clone, Copy, Debug)]
+pub struct TermErrors {
+    pub pos: HighsInt,
+    pub largest: f64,
+    pub others: f64,
+    /// how many terms have a coefficient or a bound that is no integer
+    pub num_fractional: HighsInt,
+}
+
+impl Default for TermErrors {
+    fn default() -> Self {
+        TermErrors { pos: -1, largest: 0.0, others: 0.0, num_fractional: 0 }
+    }
+}
+
+impl TermErrors {
+    fn add(&mut self, i: HighsInt, term: f64) {
+        if self.pos == -1 || term > self.largest {
+            self.others += self.largest;
+            self.largest = term;
+            self.pos = i;
+        } else {
+            self.others += term;
+        }
+    }
+
+    fn without(&self, i: HighsInt, term: f64) -> f64 {
+        if i == self.pos { self.others } else { self.largest + (self.others - term) }
+    }
+}
+
+/// `HighsDomain::ProofActivity`: the least activity of a proof in the global
+/// domain. It stays the same until the global domain has more bound changes
+#[derive(Clone, Copy, Debug)]
+pub struct ProofActivity {
+    pub finite: HighsCDouble,
+    pub num_inf: HighsInt,
+    pub num_domchgs: HighsInt,
+}
+
+impl Default for ProofActivity {
+    fn default() -> Self {
+        ProofActivity { finite: HighsCDouble::from(0.0), num_inf: 0, num_domchgs: -1 }
+    }
+}
+
+/// `HighsDomain::GlobalActivities`: the activities of the model rows at the last
+/// time that no local bound change was left. A probe that fixes many binary
+/// columns is undone by copying them back, see `is_large_probe`. A copy of a
+/// domain doesn't get them
+#[derive(Default)]
+struct GlobalActivities {
+    min: Vec<HighsCDouble>,
+    max: Vec<HighsCDouble>,
+    /// Rows whose capacity threshold was worked out while they were valid
+    threshold_rows: Vec<HighsInt>,
+    /// Whether adding and subtracting coefficients is exact for integers
+    exact: bool,
+    valid: bool,
+    /// Whether they have just been copied back, so that no row is left to undo
+    restored: bool,
 }
 
 /// `HighsDomain::Reason`.
@@ -207,6 +295,8 @@ pub struct CutpoolPropagation {
     rows: Arc<RwLock<CutRows>>,
     events: Subscription<CutEvent>,
     activity: Mutex<CutActivity>,
+    /// see [`HighsDomain::copy_apart`]
+    apart: bool,
 }
 
 #[derive(Clone, Default)]
@@ -253,6 +343,30 @@ pub struct ConflictPoolPropagation {
     rows: Arc<RwLock<ConflictRows>>,
     events: Subscription<ConflictEvent>,
     watches: Mutex<ConflictWatches>,
+    /// see [`HighsDomain::copy_apart`]
+    apart: bool,
+}
+
+/// `kMinLiteralsKeepScan`: a shorter conflict is scanned from the front, which
+/// costs less than to keep the place of its last scan.
+const kMinLiteralsKeepScan: HighsInt = 64;
+
+/// `HighsDomain::ConflictPoolPropagation::LastScan`: where the last scan of a long
+/// conflict found its first two inactive literals, as positions in the pool, and
+/// the domain's `num_relaxed_` at that time. While that count stays, bounds only
+/// got tighter: every literal that the scan passed is still active, and the next
+/// scan goes on from there.
+#[derive(Clone, Copy, Debug)]
+struct LastScan {
+    num_relaxed: i64,
+    first: HighsInt,
+    second: HighsInt,
+}
+
+impl Default for LastScan {
+    fn default() -> Self {
+        LastScan { num_relaxed: -1, first: 0, second: 0 }
+    }
 }
 
 #[derive(Clone)]
@@ -262,6 +376,7 @@ struct ConflictWatches {
     pub conflict_flag_: Vec<u8>,
     pub propagate_conflict_inds_: Vec<HighsInt>,
     pub watched_literals_: Vec<WatchedLiteral>,
+    pub last_scan_: Vec<LastScan>,
 }
 
 /// `HighsDomain::DualFixProbingPropagation::RowSide`.
@@ -296,7 +411,13 @@ pub struct FixedZeroCostColumn {
 
 /// `HighsDomain::DualFixProbingPropagation`.
 pub struct DualFixProbingPropagation {
+    /// Per row side: 1 when recorded as redundant, 2 when it removes no lock that
+    /// `collect_candidates` counts (every column of it has a coefficient or cost of
+    /// the wrong sign), 0 otherwise. A side is not checked when its flag has a bit
+    /// of `skip_mask_`: while probing that includes the sides that remove no lock,
+    /// as recording them would change nothing.
     pub redundant_row_flags_: Vec<u8>,
+    pub skip_mask_: u8,
     pub redundant_row_inds_: Vec<RowSide>,
     pub previous_redundant_row_size: HighsInt,
     pub num_global_redundant_rows_: HighsInt,
@@ -325,6 +446,7 @@ impl Default for DualFixProbingPropagation {
     fn default() -> Self {
         DualFixProbingPropagation {
             redundant_row_flags_: Vec::new(),
+            skip_mask_: 1,
             redundant_row_inds_: Vec::new(),
             previous_redundant_row_size: 0,
             num_global_redundant_rows_: 0,
@@ -349,6 +471,7 @@ impl Default for DualFixProbingPropagation {
 impl DualFixProbingPropagation {
     pub fn set_enabled(&mut self, val: bool) {
         self.enabled_ = val;
+        self.skip_mask_ = if val { 3 } else { 1 };
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -390,6 +513,7 @@ impl DualFixProbingPropagation {
 
     pub fn end_probing(&mut self) {
         self.set_enabled(false);
+        // sides recorded while probing remove a lock, so their flag was 0
         for i in self.num_global_redundant_rows_ as usize..self.redundant_row_inds_.len() {
             let k = self.redundant_row_inds_[i].index();
             self.redundant_row_flags_[k] = 0;
@@ -456,7 +580,33 @@ impl DualFixProbingPropagation {
             }
         }
 
+        // A redundant side reduces the lower lock of a column with cost >= 0 when
+        // its coefficient is positive on the left side (negative on the right),
+        // and the upper lock of a column with cost <= 0 otherwise; see
+        // collect_candidates.
+        for row in 0..nrow as HighsInt {
+            let mut reduces_lock = [false; 2];
+            let (inds, vals) = model.get_row(row);
+            for (&col, &val) in inds.iter().zip(vals) {
+                if val == 0.0 {
+                    continue;
+                }
+                let cost = model.col_cost_[col as usize];
+                for is_rhs in [false, true] {
+                    let reduces_lower_lock = (val > 0.0) != is_rhs;
+                    if if reduces_lower_lock { cost >= 0.0 } else { cost <= 0.0 } {
+                        reduces_lock[is_rhs as usize] = true;
+                    }
+                }
+            }
+            for is_rhs in [false, true] {
+                if !reduces_lock[is_rhs as usize] {
+                    self.redundant_row_flags_[RowSide { row, is_rhs }.index()] = 2;
+                }
+            }
+        }
     }
+
     fn cache_global_redundant_rows(&mut self, dom: &HighsDomain) {
         let md = &dom.model;
         // Go through rows made redundant via domain changes made while
@@ -501,7 +651,8 @@ impl DualFixProbingPropagation {
         }
         self.global_candidate_fixed_cols_.truncate(num_candidates);
     }
-    fn mark_redundant(&mut self, side: RowSide) {
+
+    fn add_redundant_row(&mut self, side: RowSide) {
         self.redundant_row_inds_.push(side);
         self.redundant_row_flags_[side.index()] = 1;
         if !self.is_enabled() {
@@ -583,19 +734,28 @@ impl HighsDomain {
         self.dual_fix_probing_propagation = probing;
     }
 
+    /// Record a side of a row if its activity makes it redundant
     fn update_rhs_redundant(&mut self, row: HighsInt) {
-        let side = RowSide { row, is_rhs: true };
-        if self.activitymaxinf_[row as usize] == 0 && self.dual_fix_probing_propagation.redundant_row_flags_[side.index()] == 0
-            && self.model.row_upper_[row as usize] != kHighsInf && self.is_row_upper_redundant(row) {
-            self.dual_fix_probing_propagation.mark_redundant(side);
+        let idx = RowSide { row, is_rhs: true };
+        let side = self.model.row_upper_[row as usize];
+        let probing = &mut self.dual_fix_probing_propagation;
+        if self.activitymaxinf_[row as usize] != 0 || probing.redundant_row_flags_[idx.index()] & probing.skip_mask_ != 0 || side == kHighsInf {
+            return;
+        }
+        if is_miss_negligible(self.activitymax_[row as usize] - side, side, self.model.feastol) {
+            probing.add_redundant_row(idx);
         }
     }
 
     fn update_lhs_redundant(&mut self, row: HighsInt) {
-        let side = RowSide { row, is_rhs: false };
-        if self.activitymininf_[row as usize] == 0 && self.dual_fix_probing_propagation.redundant_row_flags_[side.index()] == 0
-            && self.model.row_lower_[row as usize] != -kHighsInf && self.is_row_lower_redundant(row) {
-            self.dual_fix_probing_propagation.mark_redundant(side);
+        let idx = RowSide { row, is_rhs: false };
+        let side = self.model.row_lower_[row as usize];
+        let probing = &mut self.dual_fix_probing_propagation;
+        if self.activitymininf_[row as usize] != 0 || probing.redundant_row_flags_[idx.index()] & probing.skip_mask_ != 0 || side == -kHighsInf {
+            return;
+        }
+        if is_miss_negligible(side - self.activitymin_[row as usize], side, self.model.feastol) {
+            probing.add_redundant_row(idx);
         }
     }
 
@@ -1245,6 +1405,10 @@ struct DomainModel {
     col_upper_: Vec<f64>,
     row_lower_: Vec<f64>,
     row_upper_: Vec<f64>,
+    /// `HighsMipSolverData::rowSideMagnitude` and `rowCoefError`
+    row_side_magnitude: Vec<f64>,
+    row_coef_error: Vec<f64>,
+    has_rounded_integer_: bool,
     integrality_: Vec<HighsVarType>,
     submip: bool,
     feastol: f64,
@@ -1265,6 +1429,9 @@ impl DomainModel {
             col_upper_: lp.col_upper_.clone(),
             row_lower_: lp.row_lower_.clone(),
             row_upper_: lp.row_upper_.clone(),
+            row_side_magnitude: Vec::new(),
+            row_coef_error: Vec::new(),
+            has_rounded_integer_: lp.has_rounded_integer_,
             integrality_: lp.integrality_.clone(),
             submip: ms.submip,
             feastol: ms.options().mip_feasibility_tolerance,
@@ -1281,6 +1448,23 @@ impl DomainModel {
         let end = self.ar_start_[row as usize + 1] as usize;
         (&self.ar_index_[start..end], &self.ar_value_[start..end])
     }
+
+    /// The error that presolve can have left in a model row
+    fn row_error(&self, row: HighsInt) -> RowError {
+        RowError { side: kHighsTiny * self.row_side_magnitude[row as usize], coef: self.row_coef_error[row as usize] }
+    }
+
+    /// the rounding error in the difference between a side of a row and its least
+    /// or greatest activity
+    fn row_rounding_error(&self, row: HighsInt, min_activity: bool, col_lower: &[f64], col_upper: &[f64]) -> f64 {
+        let (inds, vals) = self.get_row(row);
+        let mut sum = 0.0;
+        for (&col, &val) in inds.iter().zip(vals) {
+            sum += (val * if (val > 0.0) == min_activity { col_lower[col as usize] } else { col_upper[col as usize] }).abs();
+        }
+        let error = self.row_error(row);
+        (kRowRoundingError + error.coef) * sum + error.side
+    }
 }
 
 /// `HighsDomain`.
@@ -1289,6 +1473,12 @@ pub struct HighsDomain {
     global: bool,
     pub changedcolsflags_: Vec<u8>,
     pub changedcols_: Vec<HighsInt>,
+
+    /// Bound changes that propagate has found but not yet applied. Keeps its
+    /// memory between calls, and is not copied with the domain.
+    prop_changed_bounds_: Vec<(HighsDomainChange, Reason)>,
+    /// What `scan_row` finds. Not copied either.
+    large_entries_: Vec<HighsInt>,
 
     pub domchgstack_: Vec<HighsDomainChange>,
     pub domchgreason_: Vec<Reason>,
@@ -1299,6 +1489,7 @@ pub struct HighsDomain {
     pub activitymininf_: Vec<HighsInt>,
     pub activitymaxinf_: Vec<HighsInt>,
     pub capacity_threshold_: Vec<f64>,
+    global_activities_: GlobalActivities,
     pub propagateflags_: Vec<u8>,
     pub propagateinds_: Vec<HighsInt>,
     pub obj_prop_: ObjectivePropagation,
@@ -1310,13 +1501,18 @@ pub struct HighsDomain {
     pub infeasible_: bool,
     pub infeasible_reason: Reason,
     pub infeasible_pos: HighsInt,
+    implication_depth_: HighsInt,
+    pending_implications_: Vec<HighsInt>,
 
     pub col_lower_pos_: Vec<HighsInt>,
     pub col_upper_pos_: Vec<HighsInt>,
     pub branch_pos_: Vec<HighsInt>,
+    /// How often a bound got looser, see [`LastScan`]
+    num_relaxed_: i64,
     pub redundant_rows_: HighsHashTable<HighsInt>,
     pub record_redundant_rows_: bool,
     pub dual_fix_probing_active_: bool,
+    propagate_loose_rows_: bool,
 
     pub col_lower_: Vec<f64>,
     pub col_upper_: Vec<f64>,
@@ -1331,6 +1527,8 @@ impl HighsDomain {
             global: true,
             changedcolsflags_: vec![0; ncol],
             changedcols_: Vec::with_capacity(ncol),
+            prop_changed_bounds_: Vec::new(),
+            large_entries_: Vec::new(),
             domchgstack_: Vec::new(),
             domchgreason_: Vec::new(),
             prevboundval_: Vec::new(),
@@ -1339,6 +1537,7 @@ impl HighsDomain {
             activitymininf_: Vec::new(),
             activitymaxinf_: Vec::new(),
             capacity_threshold_: Vec::new(),
+            global_activities_: GlobalActivities::default(),
             propagateflags_: Vec::new(),
             propagateinds_: Vec::new(),
             obj_prop_: ObjectivePropagation::default(),
@@ -1349,12 +1548,16 @@ impl HighsDomain {
             infeasible_reason: Reason::unspecified(),
             // uninitialised in the C++ until markInfeasible
             infeasible_pos: 0,
+            implication_depth_: 0,
+            pending_implications_: Vec::new(),
             col_lower_pos_: vec![-1; ncol],
             col_upper_pos_: vec![-1; ncol],
             branch_pos_: Vec::new(),
+            num_relaxed_: 0,
             redundant_rows_: HighsHashTable::new(),
             record_redundant_rows_: false,
             dual_fix_probing_active_: false,
+            propagate_loose_rows_: false,
             col_lower_: m.model().col_lower_.clone(),
             col_upper_: m.model().col_upper_.clone(),
         })
@@ -1364,11 +1567,23 @@ impl HighsDomain {
     /// dual-fix probing state, the redundant rows and their flags are not
     /// copied but start empty.
     pub fn clone_boxed(other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) -> Box<HighsDomain> {
+        Self::copy_boxed(other, locked, false)
+    }
+
+    /// A new domain that is a copy of `other` apart from its pools, see
+    /// [`Self::copy_apart`].
+    pub fn clone_apart(other: &HighsDomain) -> Box<HighsDomain> {
+        Self::copy_boxed(other, None, true)
+    }
+
+    fn copy_boxed(other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>, apart: bool) -> Box<HighsDomain> {
         let mut d = Box::new(HighsDomain {
             model: other.model.clone(),
             global: false,
             changedcolsflags_: other.changedcolsflags_.clone(),
             changedcols_: other.changedcols_.clone(),
+            prop_changed_bounds_: Vec::new(),
+            large_entries_: Vec::new(),
             domchgstack_: other.domchgstack_.clone(),
             domchgreason_: other.domchgreason_.clone(),
             prevboundval_: other.prevboundval_.clone(),
@@ -1377,6 +1592,7 @@ impl HighsDomain {
             activitymininf_: other.activitymininf_.clone(),
             activitymaxinf_: other.activitymaxinf_.clone(),
             capacity_threshold_: other.capacity_threshold_.clone(),
+            global_activities_: GlobalActivities::default(),
             propagateflags_: other.propagateflags_.clone(),
             propagateinds_: other.propagateinds_.clone(),
             obj_prop_: other.obj_prop_.clone(),
@@ -1386,22 +1602,42 @@ impl HighsDomain {
             infeasible_: other.infeasible_,
             infeasible_reason: other.infeasible_reason,
             infeasible_pos: other.infeasible_pos,
+            implication_depth_: 0,
+            pending_implications_: Vec::new(),
             col_lower_pos_: other.col_lower_pos_.clone(),
             col_upper_pos_: other.col_upper_pos_.clone(),
             branch_pos_: other.branch_pos_.clone(),
+            num_relaxed_: other.num_relaxed_,
             redundant_rows_: HighsHashTable::new(),
             record_redundant_rows_: false,
             dual_fix_probing_active_: false,
+            propagate_loose_rows_: false,
             col_lower_: other.col_lower_.clone(),
             col_upper_: other.col_upper_.clone(),
         });
-        d.copy_propagations_from(other, locked);
+        d.copy_propagations_from(other, locked, apart);
         d
     }
 
     /// `operator=`. As in the C++, `infeasible_pos`, the redundant rows and the
     /// dual-fix probing state stay; probing ends.
     pub fn assign_from(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) {
+        self.assign(other, locked, false);
+    }
+
+    /// `copyApart`: makes this domain a copy that no pool knows of, for another
+    /// thread. It reads the pools when it propagates, but resets no age there, and it
+    /// isn't told of what they add or delete later.
+    ///
+    /// A copy apart owns all of its state. With the pools it shares only their rows,
+    /// behind the `Arc<RwLock<..>>` that every domain reads them by, and its inbox is
+    /// on no pool's list, so it can move to another thread and be dropped there. As in
+    /// the C++, what it reads repeats only if the pools do not change meanwhile.
+    pub fn copy_apart(&mut self, other: &HighsDomain) {
+        self.assign(other, None, true);
+    }
+
+    fn assign(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>, apart: bool) {
         if std::ptr::eq(self, other) {
             return;
         }
@@ -1415,21 +1651,20 @@ impl HighsDomain {
         self.activitymininf_ = other.activitymininf_.clone();
         self.activitymaxinf_ = other.activitymaxinf_.clone();
         self.capacity_threshold_ = other.capacity_threshold_.clone();
+        self.global_activities_ = GlobalActivities::default();
         self.propagateflags_ = other.propagateflags_.clone();
         self.propagateinds_ = other.propagateinds_.clone();
         self.obj_prop_ = other.obj_prop_.clone();
         self.model = other.model.clone();
-        // the old objects unregister from their pools when dropped
-        self.cutpoolpropagation.clear();
-        self.conflict_pool_propagation.clear();
         self.infeasible_ = other.infeasible_;
         self.infeasible_reason = other.infeasible_reason;
         self.col_lower_pos_ = other.col_lower_pos_.clone();
         self.col_upper_pos_ = other.col_upper_pos_.clone();
         self.branch_pos_ = other.branch_pos_.clone();
+        self.num_relaxed_ = other.num_relaxed_;
         self.col_lower_ = other.col_lower_.clone();
         self.col_upper_ = other.col_upper_.clone();
-        self.copy_propagations_from(other, locked);
+        self.copy_propagations_from(other, locked, apart);
         self.dual_fix_probing_active_ = false;
         self.dual_fix_probing_propagation.end_probing();
     }
@@ -1525,7 +1760,10 @@ impl HighsDomain {
             bound = f64::from((boundVal + self.feastol()).floor());
             *accept = bound < self.col_upper_[c] && self.col_upper_[c] - bound > 1000.0 * self.feastol() * bound.abs();
         } else {
-            if (boundVal - self.col_lower_[c]).abs() <= self.epsilon() {
+            // take the lower bound for a value just below it. taking it for a value
+            // above it would cut off feasible points, and a row with a large
+            // coefficient can need them
+            if boundVal >= self.col_lower_[c] - self.epsilon() && boundVal <= self.col_lower_[c] {
                 bound = self.col_lower_[c];
             } else {
                 bound = f64::from(boundVal);
@@ -1554,7 +1792,8 @@ impl HighsDomain {
             bound = f64::from((boundVal - self.feastol()).ceil());
             *accept = bound > self.col_lower_[c] && bound - self.col_lower_[c] > 1000.0 * self.feastol() * bound.abs();
         } else {
-            if (self.col_upper_[c] - boundVal).abs() <= self.epsilon() {
+            // as in adjusted_ub
+            if boundVal <= self.col_upper_[c] + self.epsilon() && boundVal >= self.col_upper_[c] {
                 bound = self.col_upper_[c];
             } else {
                 bound = f64::from(boundVal);
@@ -1576,91 +1815,340 @@ impl HighsDomain {
         bound
     }
 
+    /// What a term of a row adds to its rounding error, in units of
+    /// `kRowRoundingError`. This is the size of the term, or a quarter of it if both
+    /// numbers are integers. An integer can be the double nearest to a number that
+    /// was none, and that error is at most half a machine epsilon. `exact_bound` says
+    /// that the bound has no error, as for an integer column
+    fn term_error(val: f64, bound: f64, exact_bound: bool) -> f64 {
+        let size = (val * bound).abs();
+        if exact_bound && is_integer(val) && is_integer(bound) { 0.25 * size } else { size }
+    }
+
+    /// The bound that gives the least or the greatest activity of a term
+    fn activity_bound(&self, col: HighsInt, val: f64, min_activity: bool) -> f64 {
+        if (val > 0.0) == min_activity { self.col_lower_[col as usize] } else { self.col_upper_[col as usize] }
+    }
+
+    /// For the terms that give the least or the greatest activity of a row
+    fn term_errors(&self, inds: &[HighsInt], vals: &[f64], min_activity: bool) -> TermErrors {
+        let mut terms = TermErrors::default();
+        for (i, (&col, &val)) in inds.iter().zip(vals).enumerate() {
+            terms.add(i as HighsInt, self.activity_term_error(col, val, min_activity));
+            terms.num_fractional += !self.is_integer_term(col, val, min_activity) as HighsInt;
+        }
+        terms
+    }
+
+    fn is_integer_term(&self, col: HighsInt, val: f64, min_activity: bool) -> bool {
+        is_integer(val) && is_integer(self.activity_bound(col, val, min_activity))
+    }
+
+    fn activity_term_error(&self, col: HighsInt, val: f64, min_activity: bool) -> f64 {
+        Self::term_error(val, self.activity_bound(col, val, min_activity), self.variable_type(col) != HighsVarType::kContinuous)
+    }
+
+    /// The error that presolve can have left in a model row
+    fn row_error(&self, row: HighsInt) -> RowError {
+        self.model.row_error(row)
+    }
+
+    /// How far to widen the bound of a column that a row gives, because of rounding
+    /// errors. Zero if they do not matter. `terms` is the sum of `term_error` over the
+    /// other columns. The side of the row and the bound itself count too. `row_error`
+    /// is what the row has on top of that from presolve. The side of a cut has room
+    /// for its error already. `integer_terms` says that the other terms are products
+    /// of integers, whose tiny errors do not matter
+    #[allow(clippy::too_many_arguments)]
+    fn bound_error(
+        &self,
+        col: HighsInt,
+        side: f64,
+        row_error: &RowError,
+        mut terms: f64,
+        val: f64,
+        bound: f64,
+        is_conflict_cut: bool,
+        integer_terms: bool,
+    ) -> f64 {
+        terms += Self::term_error(val, bound, true);
+        let mut error = kRowRoundingError * (terms + Self::term_error(1.0, side, true)) + row_error.coef * terms + row_error.side;
+        // the slack of a conflict cut already covers some of the error
+        if is_conflict_cut {
+            error -= self.conflict_cut_slack(col, val);
+        }
+        error /= val.abs();
+        // the bound of an integer column is rounded with feastol, which covers a
+        // smaller error. widen the bound of a continuous column by any error: other
+        // rows can derive further bounds from it, and each can multiply the error.
+        // only an error that is hardly more than that of storing the bound is left
+        // out, so that rows of small integers give exact bounds. the terms of
+        // continuous columns count in full, and that covers what was left out here
+        let mut negligible = if self.variable_type(col) != HighsVarType::kContinuous {
+            self.feastol()
+        } else {
+            1.5 * kHighsMacheps * bound.abs()
+        };
+        // if all numbers are integers, the only error is that one of them may have
+        // been rounded when the file was read. if none was, such a bound is exact.
+        // otherwise s + k >= 4 with s <= 3 gives k a bound just below 1, and
+        // k <= 1e6 u then lets the integer column u stay at feastol
+        if integer_terms
+            && !self.model.has_rounded_integer_
+            && row_error.coef == 0.0
+            && row_error.side == 0.0
+            && is_integer(val)
+            && is_integer(side)
+            && is_integer(bound)
+        {
+            negligible = dmax(negligible, 1e-12);
+        }
+        if error <= negligible { 0.0 } else { error }
+    }
+
+    /// whether no value of an integer column changes the activity of a row by more
+    /// than feastol
+    fn within_row_tolerance(&self, col: HighsInt, val: f64) -> bool {
+        // the row says nothing about a column if no value of the column changes its
+        // activity by more than the tolerance. take the range of a fixed column as 1:
+        // with a larger coefficient, its bounds can show that the row misses its side
+        // by the tolerance
+        self.variable_type(col) != HighsVarType::kContinuous
+            && val.abs() * dmax(1.0, self.col_upper_[col as usize] - self.col_lower_[col as usize]) <= self.feastol()
+    }
+
+    /// How much more than its right-hand side a conflict cut must allow for a column
+    /// with this coefficient. The cut is scaled up when it is built, by up to 1024,
+    /// and a feasible point can miss it by a scaled rounding error. The bound of an
+    /// integer column taken from it is rounded with feastol in the units of the
+    /// column, which is less than feastol in the units of the cut if the coefficient
+    /// is below 1. Other cuts get no slack: scaled down, they would admit points that
+    /// miss the rows they come from. The bound of a continuous column is not rounded
+    /// and stays as it is.
+    fn conflict_cut_slack(&self, col: HighsInt, val: f64) -> f64 {
+        if self.variable_type(col) == HighsVarType::kContinuous {
+            return 0.0;
+        }
+        self.feastol() * dmax(0.0, 1.0 - val.abs())
+    }
+
+    /// What the propagation of a row allowed beyond its side for this column, in the
+    /// units of the row. Conflict analysis must allow the same.
+    #[allow(clippy::too_many_arguments)]
+    fn explanation_slack(&self, col: HighsInt, side: f64, row_error: &RowError, terms: f64, val: f64, bound: f64, is_conflict_cut: bool) -> f64 {
+        (if is_conflict_cut { self.conflict_cut_slack(col, val) } else { 0.0 })
+            + self.bound_error(col, side, row_error, terms, val, bound, is_conflict_cut, false) * val.abs()
+    }
+
+    /// Propagate as if each side of a row was looser by feastol. Presolve removes a
+    /// row that no point violates by more than that. If a clique, an implication or a
+    /// variable bound follows from trying a value, it outlives the row, so it must not
+    /// depend on such a violation
+    pub fn set_propagate_loose_rows(&mut self, val: bool) {
+        self.propagate_loose_rows_ = val;
+    }
+
+    /// How far the bound of a column moves if the row that implies it is looser by
+    /// feastol. `val` is the coefficient of the column, and `change` is how much
+    /// tighter the bound is than the one before. The bound of an integer column is
+    /// rounded, so any shift can matter. That of a continuous column is exact, and so
+    /// is a variable bound that follows. A small shift would only spoil it, so there is
+    /// none unless it takes away a thousandth of what the row implies
+    pub fn loose_row_shift(is_integral: bool, change: f64, val: f64, feastol: f64) -> f64 {
+        if !is_integral && val.abs() * change >= 1000.0 * feastol {
+            return 0.0;
+        }
+        feastol / val.abs()
+    }
+
+    /// Gets the whole row, and looks for new bounds of the columns at the given
+    /// positions of it. The others have to fit in the room of the row, but their
+    /// terms count for the rounding error of a new bound
+    #[allow(clippy::too_many_arguments)]
     pub fn propagate_row_upper(
         &self,
         Rindex: &[HighsInt],
         Rvalue: &[f64],
+        entries: &[HighsInt],
         Rupper: f64,
         minactivity: &HighsCDouble,
         ninfmin: HighsInt,
         reason: Reason,
         boundchgs: &mut Vec<(HighsDomainChange, Reason)>,
+        is_conflict_cut: bool,
+        row_error: &RowError,
     ) {
         debug_assert!(f64::from(*minactivity).is_finite());
         if ninfmin > 1 {
             return;
         }
-        for i in 0..Rindex.len() {
-            let col = Rindex[i] as usize;
-            let minresact;
-            let actcontribution = activity_contribution_min(Rvalue[i], self.col_lower_[col], self.col_upper_[col]);
-            if ninfmin == 1 {
+        let mut terms = TermErrors::default();
+        let mut error_of_bound = |i: usize, bound_val: HighsCDouble| {
+            if terms.pos == -1 {
+                terms = self.term_errors(Rindex, Rvalue, true);
+            }
+            let others = terms.without(i as HighsInt, self.activity_term_error(Rindex[i], Rvalue[i], true));
+            let integer_terms = terms.num_fractional == !self.is_integer_term(Rindex[i], Rvalue[i], true) as HighsInt;
+            self.bound_error(Rindex[i], Rupper, row_error, others, Rvalue[i], f64::from(bound_val), is_conflict_cut, integer_terms)
+        };
+        // because of a rounding error, a row can miss its side although each column
+        // is at the bound that suits the row best. the bounds that follow from the
+        // row cross these bounds by the miss divided by the coefficient. that can be
+        // more than feastol, and the node would be infeasible. so if the miss is no
+        // more than 1e-8, fix the columns at these bounds
+        let fix_columns = ninfmin == 0 && *minactivity > Rupper && *minactivity - Rupper <= 1e-8;
+        let room = room_in_row(Rupper - *minactivity);
+        for &i in entries {
+            let i = i as usize;
+            let (index, val) = (Rindex[i], Rvalue[i]);
+            let col = index as usize;
+            if fits_in_row(val, self.col_lower_[col], self.col_upper_[col], room) {
+                continue;
+            }
+
+            let actcontribution = activity_contribution_min(val, self.col_lower_[col], self.col_upper_[col]);
+            let resact = if ninfmin == 1 {
                 if actcontribution != -kHighsInf {
                     continue;
                 }
-                minresact = *minactivity;
+                *minactivity
             } else {
-                minresact = *minactivity - actcontribution;
+                *minactivity - actcontribution
+            };
+
+            let mut bound_val = if fix_columns { actcontribution } else { Rupper - resact };
+            if is_conflict_cut {
+                bound_val += self.conflict_cut_slack(index, val);
             }
-            let bound_val = (Rupper - minresact) / Rvalue[i];
-            if bound_val.abs() * kHighsTiny > self.feastol() {
+            bound_val /= val;
+            let is_upper = val > 0.0;
+            if self.propagate_loose_rows_ {
+                let change = if is_upper { self.col_upper_[col] - f64::from(bound_val) } else { f64::from(bound_val) - self.col_lower_[col] };
+                let is_integral = self.variable_type(index) != HighsVarType::kContinuous;
+                let shift = Self::loose_row_shift(is_integral, change, val, self.feastol());
+                bound_val += if is_upper { shift } else { -shift };
+            }
+            // skips a bound that is too large, and one that is undefined because
+            // activities passed the largest double
+            if !is_usable_bound(bound_val, self.feastol()) {
                 continue;
             }
+
             let mut accept = false;
-            if Rvalue[i] > 0.0 {
-                let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
+            if is_upper {
+                let mut bound = self.adjusted_ub(index, bound_val, &mut accept);
+                accept = accept && !self.within_row_tolerance(index, val);
                 if accept {
-                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper), reason));
+                    let error = error_of_bound(i, bound_val);
+                    if error > 0.0 {
+                        bound = self.adjusted_ub(index, bound_val + error, &mut accept);
+                    }
+                }
+                if accept {
+                    boundchgs.push((HighsDomainChange::new(bound, index, HighsBoundType::kUpper), reason));
                 }
             } else {
-                let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
+                let mut bound = self.adjusted_lb(index, bound_val, &mut accept);
+                accept = accept && !self.within_row_tolerance(index, val);
                 if accept {
-                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower), reason));
+                    let error = error_of_bound(i, bound_val);
+                    if error > 0.0 {
+                        bound = self.adjusted_lb(index, bound_val - error, &mut accept);
+                    }
+                }
+                if accept {
+                    boundchgs.push((HighsDomainChange::new(bound, index, HighsBoundType::kLower), reason));
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn propagate_row_lower(
         &self,
         Rindex: &[HighsInt],
         Rvalue: &[f64],
+        entries: &[HighsInt],
         Rlower: f64,
         maxactivity: &HighsCDouble,
         ninfmax: HighsInt,
         reason: Reason,
         boundchgs: &mut Vec<(HighsDomainChange, Reason)>,
+        row_error: &RowError,
     ) {
         debug_assert!(f64::from(*maxactivity).is_finite());
         if ninfmax > 1 {
             return;
         }
-        for i in 0..Rindex.len() {
-            let col = Rindex[i] as usize;
-            let maxresact;
-            let actcontribution = activity_contribution_max(Rvalue[i], self.col_lower_[col], self.col_upper_[col]);
-            if ninfmax == 1 {
+        let mut terms = TermErrors::default();
+        let mut error_of_bound = |i: usize, bound_val: HighsCDouble| {
+            if terms.pos == -1 {
+                terms = self.term_errors(Rindex, Rvalue, false);
+            }
+            let others = terms.without(i as HighsInt, self.activity_term_error(Rindex[i], Rvalue[i], false));
+            let integer_terms = terms.num_fractional == !self.is_integer_term(Rindex[i], Rvalue[i], false) as HighsInt;
+            self.bound_error(Rindex[i], Rlower, row_error, others, Rvalue[i], f64::from(bound_val), false, integer_terms)
+        };
+        // as in propagate_row_upper
+        let fix_columns = ninfmax == 0 && *maxactivity < Rlower && Rlower - *maxactivity <= 1e-8;
+        let room = room_in_row(*maxactivity - Rlower);
+        for &i in entries {
+            let i = i as usize;
+            let (index, val) = (Rindex[i], Rvalue[i]);
+            let col = index as usize;
+            if fits_in_row(val, self.col_lower_[col], self.col_upper_[col], room) {
+                continue;
+            }
+
+            let actcontribution = activity_contribution_max(val, self.col_lower_[col], self.col_upper_[col]);
+            let resact = if ninfmax == 1 {
                 if actcontribution != kHighsInf {
                     continue;
                 }
-                maxresact = *maxactivity;
+                *maxactivity
             } else {
-                maxresact = *maxactivity - actcontribution;
+                *maxactivity - actcontribution
+            };
+
+            let mut bound_val = if fix_columns { actcontribution } else { Rlower - resact };
+            bound_val /= val;
+            let is_upper = val < 0.0;
+            if self.propagate_loose_rows_ {
+                let change = if is_upper { self.col_upper_[col] - f64::from(bound_val) } else { f64::from(bound_val) - self.col_lower_[col] };
+                let is_integral = self.variable_type(index) != HighsVarType::kContinuous;
+                let shift = Self::loose_row_shift(is_integral, change, val, self.feastol());
+                bound_val += if is_upper { shift } else { -shift };
             }
-            let bound_val = (Rlower - maxresact) / Rvalue[i];
-            if bound_val.abs() * kHighsTiny > self.feastol() {
+            // skips a bound that is too large, and one that is undefined because
+            // activities passed the largest double
+            if !is_usable_bound(bound_val, self.feastol()) {
                 continue;
             }
+
             let mut accept = false;
-            if Rvalue[i] < 0.0 {
-                let bound = self.adjusted_ub(Rindex[i], bound_val, &mut accept);
+            if is_upper {
+                let mut bound = self.adjusted_ub(index, bound_val, &mut accept);
+                accept = accept && !self.within_row_tolerance(index, val);
                 if accept {
-                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kUpper), reason));
+                    let error = error_of_bound(i, bound_val);
+                    if error > 0.0 {
+                        bound = self.adjusted_ub(index, bound_val + error, &mut accept);
+                    }
+                }
+                if accept {
+                    boundchgs.push((HighsDomainChange::new(bound, index, HighsBoundType::kUpper), reason));
                 }
             } else {
-                let bound = self.adjusted_lb(Rindex[i], bound_val, &mut accept);
+                let mut bound = self.adjusted_lb(index, bound_val, &mut accept);
+                accept = accept && !self.within_row_tolerance(index, val);
                 if accept {
-                    boundchgs.push((HighsDomainChange::new(bound, Rindex[i], HighsBoundType::kLower), reason));
+                    let error = error_of_bound(i, bound_val);
+                    if error > 0.0 {
+                        bound = self.adjusted_lb(index, bound_val - error, &mut accept);
+                    }
+                }
+                if accept {
+                    boundchgs.push((HighsDomainChange::new(bound, index, HighsBoundType::kLower), reason));
                 }
             }
         }
@@ -1675,6 +2163,7 @@ impl HighsDomain {
             rows: cutpool.rows.clone(),
             events: cutpool.propagation_domains.subscribe(true),
             activity: Mutex::default(),
+            apart: false,
         });
     }
 
@@ -1787,8 +2276,11 @@ impl HighsDomain {
         }
     }
 
-    pub fn setup_propagation(&mut self, ms: &HighsMipSolver, starts: &[HighsInt], indices: &[HighsInt], values: &[f64], objective: Option<&HighsObjectiveFunction>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_propagation(&mut self, ms: &HighsMipSolver, starts: &[HighsInt], indices: &[HighsInt], values: &[f64], side_magnitude: &[f64], coef_error: &[f64], objective: Option<&HighsObjectiveFunction>) {
         let mut model = DomainModel::new(ms);
+        model.row_side_magnitude = side_magnitude.to_vec();
+        model.row_coef_error = coef_error.to_vec();
         model.ar_start_ = starts.to_vec();
         model.ar_index_ = indices.to_vec();
         model.ar_value_ = values.to_vec();
@@ -1807,6 +2299,11 @@ impl HighsDomain {
         self.capacity_threshold_.resize(nrow, 0.0);
         self.propagateflags_.resize(nrow, 0);
         self.propagateinds_.reserve(nrow);
+
+        self.global_activities_ = GlobalActivities {
+            exact: self.model.a_matrix_.value_.iter().all(|&val| val.abs() <= (1 << 20) as f64 && val == val.floor()),
+            ..Default::default()
+        };
 
         for i in 0..nrow {
             let md = &self.model;
@@ -1922,14 +2419,34 @@ impl HighsDomain {
         self.domchgstack_.push(boundchg);
         self.domchgreason_.push(reason);
 
-        if binary && !self.infeasible_ && self.is_fixed(boundchg.column) {
-            let val = (self.col_lower_[c] > 0.5) as HighsInt;
-            ctx.cliques.add_implications(ctx.state, self, boundchg.column, val);
-            if !self.infeasible_ {
-                let val = (self.col_lower_[c] > 0.5) as HighsInt;
-                ctx.apply_implications(self, boundchg.column, val);
-            }
+        if !binary || self.infeasible_ || !self.is_fixed(boundchg.column) {
+            return;
         }
+        // Limit how deep the recursion can go
+        const K_MAX_IMPLICATION_DEPTH: HighsInt = 256;
+        if self.implication_depth_ == K_MAX_IMPLICATION_DEPTH {
+            self.pending_implications_.push(boundchg.column);
+            return;
+        }
+        self.implication_depth_ += 1;
+        let at_max_recursive_depth = self.implication_depth_ == K_MAX_IMPLICATION_DEPTH;
+        let mut implication_col = boundchg.column;
+        loop {
+            let ic = implication_col as usize;
+            ctx.cliques.add_implications(ctx.state, self, implication_col, (self.col_lower_[ic] > 0.5) as HighsInt);
+            if !self.infeasible_ {
+                ctx.apply_implications(self, implication_col, (self.col_lower_[ic] > 0.5) as HighsInt);
+            }
+            if !at_max_recursive_depth || self.infeasible_ {
+                break;
+            }
+            let Some(next) = self.pending_implications_.pop() else { break };
+            implication_col = next;
+        }
+        if at_max_recursive_depth {
+            self.pending_implications_.clear();
+        }
+        self.implication_depth_ -= 1;
     }
 
     /// `changeBound(boundtype, col, boundval, reason)`.
@@ -1938,7 +2455,7 @@ impl HighsDomain {
     }
 
     pub fn check_change_bound(&mut self, ctx: Propagation<'_>, boundtype: HighsBoundType, col: HighsInt, boundval: HighsCDouble, reason: Reason) -> bool {
-        if boundval.abs() * kHighsTiny > self.feastol() {
+        if !is_usable_bound(boundval, self.feastol()) {
             return false;
         }
         let mut accept = false;
@@ -1971,6 +2488,7 @@ impl HighsDomain {
 
     pub fn backtrack_to_global(&mut self, upper_limit: f64) {
         self.flush_pool_events();
+        self.global_activities_.valid = false;
         let mut k = self.domchgstack_.len() as HighsInt - 1;
         let old_infeasible = self.infeasible_;
         let old_reason = self.infeasible_reason;
@@ -2026,6 +2544,58 @@ impl HighsDomain {
         self.branch_pos_.clear();
     }
 
+    /// Whether the last branching is the only one, all changes since then fix binary
+    /// columns, and undoing them row by row takes longer than copying the activities
+    fn is_large_probe(&self) -> bool {
+        if !self.global_activities_.exact || self.branch_pos_.len() != 1 || self.infeasible_ || self.record_redundant_rows_ {
+            return false;
+        }
+        let a_start = &self.model.a_matrix_.start_;
+        let mut num_entries: i64 = 0;
+        for i in self.branch_pos_[0] as usize..self.domchgstack_.len() {
+            let HighsDomainChange { boundval, column, .. } = self.domchgstack_[i];
+            if !is_flip(self.prevboundval_[i].0, boundval) || !self.is_fixed(column) {
+                return false;
+            }
+            num_entries += (a_start[column as usize + 1] - a_start[column as usize]) as i64;
+        }
+        2 * num_entries > self.num_model_rows() as i64
+    }
+
+    /// All activities have to be integers that a double holds with room for the
+    /// coefficients. Then fixing binary columns and undoing it gives the same bits
+    fn store_global_activities(&mut self) {
+        let is_exact = |activity: &HighsCDouble| {
+            let val = f64::from(*activity);
+            val.abs() <= 1e15 && val == val.floor() && activity.hi.to_bits() == val.to_bits() && activity.lo.to_bits() == 0
+        };
+        let global = &mut self.global_activities_;
+        global.min.clone_from(&self.activitymin_);
+        global.max.clone_from(&self.activitymax_);
+        global.valid = global.min.iter().all(is_exact) && global.max.iter().all(is_exact);
+    }
+
+    /// Before the bounds are undone. A capacity threshold is at least what each
+    /// column that isn't fixed adds to it. Only in a row where it was worked out
+    /// during the probe do the columns that the probe fixed have to be added again
+    fn restore_global_activities(&mut self) {
+        let first = self.branch_pos_[0];
+        let tol = self.feastol();
+        for &row in &self.global_activities_.threshold_rows {
+            let threshold = &mut self.capacity_threshold_[row as usize];
+            let (inds, vals) = self.model.get_row(row);
+            for (&col, &val) in inds.iter().zip(vals) {
+                let c = col as usize;
+                if self.col_lower_pos_[c] < first && self.col_upper_pos_[c] < first {
+                    continue;
+                }
+                *threshold = dmax3(*threshold, val.abs() * bound_range(1.0, 0.0, tol, self.model.integrality_[c]), tol);
+            }
+        }
+        self.activitymin_.copy_from_slice(&self.global_activities_.min);
+        self.activitymax_.copy_from_slice(&self.global_activities_.max);
+    }
+
     pub fn backtrack(&mut self, upper_limit: f64) -> HighsDomainChange {
         self.flush_pool_events();
         let mut k = self.domchgstack_.len() as HighsInt - 1;
@@ -2036,6 +2606,13 @@ impl HighsDomain {
             self.infeasible_ = false;
             self.infeasible_reason = Reason::unspecified();
         }
+
+        let large_probe = self.is_large_probe();
+        self.global_activities_.restored = large_probe && self.global_activities_.valid;
+        if self.global_activities_.restored {
+            self.restore_global_activities();
+        }
+
         while k >= 0 {
             let ku = k as usize;
             let (prevbound, prevpos) = self.prevboundval_[ku];
@@ -2065,6 +2642,14 @@ impl HighsDomain {
             }
 
             k -= 1;
+        }
+
+        self.global_activities_.restored = false;
+        if self.branch_pos_.is_empty() {
+            self.global_activities_.threshold_rows.clear();
+        }
+        if large_probe && !self.global_activities_.valid {
+            self.store_global_activities();
         }
 
         if old_infeasible {
@@ -2391,6 +2976,9 @@ impl HighsDomain {
         conflict_set.conflict_analysis_proof(proofinds, proofvals, proofrhs, conflictPool, pseudocost);
     }
 
+    /// If several bound changes follow from the same proof, the calls can share its
+    /// activity. The one of a single call is `ProofActivity::default()`
+    #[allow(clippy::too_many_arguments)]
     pub fn conflict_analyze_reconvergence(
         &mut self,
         inputs: ConflictInputs<'_>,
@@ -2401,6 +2989,7 @@ impl HighsDomain {
         conflictPool: &mut HighsConflictPool,
         globaldom: &mut HighsDomain,
         pseudocost: &mut HighsPseudocost,
+        activitymin: &mut ProofActivity,
     ) {
         if std::ptr::eq(globaldom, self) {
             return;
@@ -2413,14 +3002,16 @@ impl HighsDomain {
             return;
         }
 
-        let mut conflict_set = ConflictSet::new(inputs, self, globaldom);
-
-        let mut ninfmin: HighsInt = 0;
-        let mut activitymin = HighsCDouble::default();
-        globaldom.compute_min_activity(0, proofinds.len() as HighsInt, proofinds, proofvals, &mut ninfmin, &mut activitymin);
-        if ninfmin != 0 {
+        let num_domchgs = globaldom.domchgstack_.len() as HighsInt;
+        if activitymin.num_domchgs != num_domchgs {
+            globaldom.compute_min_activity(0, proofinds.len() as HighsInt, proofinds, proofvals, &mut activitymin.num_inf, &mut activitymin.finite);
+            activitymin.num_domchgs = num_domchgs;
+        }
+        if activitymin.num_inf != 0 {
             return;
         }
+
+        let mut conflict_set = ConflictSet::new(inputs, self, globaldom);
 
         let frontier = std::mem::take(&mut conflict_set.reconvergence_frontier);
         let explained = conflict_set.explain_bound_change_leq(
@@ -2429,14 +3020,16 @@ impl HighsDomain {
             proofinds,
             proofvals,
             proofrhs,
-            f64::from(activitymin),
+            f64::from(activitymin.finite),
+            false,
+            RowError::default(),
         );
         conflict_set.reconvergence_frontier = frontier;
         if !explained {
             return;
         }
 
-        if 10 * conflict_set.resolved_domain_changes.len() > 1000 + 3 * inputs.num_integral {
+        if conflict_set.explanation_too_long() {
             return;
         }
 
@@ -2455,7 +3048,6 @@ impl HighsDomain {
 
         let mut frontier = std::mem::take(&mut conflict_set.reconvergence_frontier);
         conflict_set.resolve_depth(&mut frontier, depth, 0, pseudocost, 0, false);
-        // PORT-LATER: C++ HighsDomain uses whether the pool took the conflict
         conflictPool.add_reconvergence_cut(self, &frontier, domchg);
     }
 
@@ -2539,18 +3131,6 @@ impl HighsDomain {
         upper == kHighsInf || (self.activitymaxinf_[r] == 0 && f64::from(self.activitymax_[r] - upper) <= self.feastol())
     }
 
-    pub fn is_row_lower_infeasible(&self, row: HighsInt) -> bool {
-        let r = row as usize;
-        let lower = self.model.row_lower_[row as usize];
-        lower != -kHighsInf && self.activitymaxinf_[r] == 0 && f64::from(lower - self.activitymax_[r]) > self.feastol()
-    }
-
-    pub fn is_row_upper_infeasible(&self, row: HighsInt) -> bool {
-        let r = row as usize;
-        let upper = self.model.row_upper_[row as usize];
-        upper != kHighsInf && self.activitymininf_[r] == 0 && f64::from(self.activitymin_[r] - upper) > self.feastol()
-    }
-
     pub fn get_min_cut_activity(&self, cutpool: &HighsCutPool, cut: HighsInt) -> f64 {
         self.min_cut_activity(&cutpool.rows, cut)
     }
@@ -2607,20 +3187,24 @@ impl HighsDomain {
         (domchg.boundval - otherbound).abs() <= self.epsilon()
     }
 
+    /// The tolerance is lost in the rounding of a large bound. The flipped bound
+    /// must exclude the bound all the same: otherwise a conflict that has it holds
+    /// at each point where the bound does
     pub fn flip(&self, domchg: &HighsDomainChange) -> HighsDomainChange {
+        let bound = domchg.boundval;
+        let is_integral = self.variable_type(domchg.column) != HighsVarType::kContinuous;
         if domchg.boundtype == HighsBoundType::kLower {
-            let mut flipped = HighsDomainChange::new(domchg.boundval - self.feastol(), domchg.column, HighsBoundType::kUpper);
-            if self.variable_type(domchg.column) != HighsVarType::kContinuous {
-                flipped.boundval = flipped.boundval.floor();
+            let mut flipped = bound - self.feastol();
+            if is_integral {
+                flipped = flipped.ceil() - 1.0;
             }
-            flipped
-        } else {
-            let mut flipped = HighsDomainChange::new(domchg.boundval + self.feastol(), domchg.column, HighsBoundType::kLower);
-            if self.variable_type(domchg.column) != HighsVarType::kContinuous {
-                flipped.boundval = flipped.boundval.ceil();
-            }
-            flipped
+            return HighsDomainChange::new(dmin(flipped, bound.next_down()), domchg.column, HighsBoundType::kUpper);
         }
+        let mut flipped = bound + self.feastol();
+        if is_integral {
+            flipped = flipped.floor() + 1.0;
+        }
+        HighsDomainChange::new(dmax(flipped, bound.next_up()), domchg.column, HighsBoundType::kLower)
     }
 
     pub fn feastol(&self) -> f64 {
@@ -2684,50 +3268,50 @@ impl HighsDomain {
 
     // private in the C++
 
-    pub fn update_threshold_lb_change(&self, col: HighsInt, newbound: f64, val: f64, threshold: &mut f64) {
-        let c = col as usize;
-        if newbound != self.col_upper_[c] {
-            let threshold_new = val.abs() * bound_range(self.col_upper_[c], newbound, self.feastol(), self.variable_type(col));
-            // the new threshold is now the maximum of the new threshold and the
-            // current one
-            *threshold = dmax3(*threshold, threshold_new, self.feastol());
-        }
-    }
+    /// Goes over a row or a cut once before it is propagated. Returns its capacity
+    /// threshold, and puts the positions of the entries that do not fit in the
+    /// room, see `fits_in_row`, into `large_entries`
+    fn scan_row(&self, Rindex: &[HighsInt], Rvalue: &[f64], room: f64, large_entries: &mut Vec<HighsInt>) -> f64 {
+        large_entries.clear();
+        let tolerance = self.feastol();
+        let first_free = Rindex
+            .iter()
+            .position(|&col| self.col_upper_[col as usize] != self.col_lower_[col as usize])
+            .unwrap_or(Rindex.len());
 
-    pub fn update_threshold_ub_change(&self, col: HighsInt, newbound: f64, val: f64, threshold: &mut f64) {
-        let c = col as usize;
-        if newbound != self.col_lower_[c] {
-            let threshold_new = val.abs() * bound_range(newbound, self.col_lower_[c], self.feastol(), self.variable_type(col));
-            *threshold = dmax3(*threshold, threshold_new, self.feastol());
-        }
-    }
-
-    pub fn recompute_capacity_threshold(&mut self, row: HighsInt) {
-        let md = &self.model;
-        let start = md.ar_start_[row as usize];
-        let end = md.ar_start_[row as usize + 1];
-        let r = row as usize;
-        let mut capacity = -self.feastol();
-        for i in start..end {
-            let col = md.ar_index_[i as usize];
-            let c = col as usize;
-            if self.col_upper_[c] == self.col_lower_[c] {
+        // Only a column with a larger product of coefficient and range can raise
+        // the threshold, because bound_range() is never more than the range. In a
+        // long row few do, and few do not fit, so that most entries take one
+        // product and one comparison. A fixed column fits, unless the row misses
+        // its side
+        let mut threshold = tolerance;
+        let mut limit = dmin(threshold, room);
+        let start = if room < 0.0 { 0 } else { first_free };
+        for (i, (&col, &value)) in Rindex.iter().zip(Rvalue).enumerate().skip(start) {
+            let val = value.abs();
+            let lb = self.col_lower_[col as usize];
+            let ub = self.col_upper_[col as usize];
+            let range = val * (ub - lb);
+            if range <= limit {
                 continue;
             }
-            let threshold = md.ar_value_[i as usize].abs() * bound_range(self.col_upper_[c], self.col_lower_[c], self.feastol(), self.variable_type(col));
-            capacity = dmax3(capacity, threshold, self.feastol());
+            // also for an undefined range
+            if range.is_nan() || range > room {
+                large_entries.push(i as HighsInt);
+            }
+            if range > threshold {
+                threshold = dmax(threshold, val * bound_range(ub, lb, tolerance, self.variable_type(col)));
+                limit = dmin(threshold, room);
+            }
         }
-        self.capacity_threshold_[r] = capacity;
+        if first_free == Rindex.len() { -tolerance } else { threshold }
     }
 
-    pub fn update_redundant_rows(&mut self, row: HighsInt) {
-        if !self.is_redundant_row(row) {
-            // row that was found to be redundant should not be non-redundant
-            debug_assert!(self.redundant_rows_.find(&row).is_none());
-            return;
-        }
-        // row is redundant
-        self.redundant_rows_.insert_key(row);
+    fn recompute_capacity_threshold(&mut self, row: HighsInt) {
+        let (rindex, rvalue) = self.model.get_row(row);
+        let mut large_entries = std::mem::take(&mut self.large_entries_);
+        self.capacity_threshold_[row as usize] = self.scan_row(rindex, rvalue, kHighsInf, &mut large_entries);
+        self.large_entries_ = large_entries;
     }
 
     fn do_change_bound(&mut self, upper_limit: f64, boundchg: &HighsDomainChange) -> f64 {
@@ -2738,8 +3322,9 @@ impl HighsDomain {
             oldbound = self.col_lower_[c];
             self.col_lower_[c] = boundchg.boundval;
             if oldbound != boundchg.boundval {
+                self.num_relaxed_ += i64::from(boundchg.boundval < oldbound);
                 if !self.infeasible_ {
-                    self.update_activity(upper_limit, boundchg.column, oldbound, boundchg.boundval, true);
+                    self.update_activity::<true>(upper_limit, boundchg.column, oldbound, boundchg.boundval);
                 }
                 if !self.is_changed_col(boundchg.column) {
                     self.changedcolsflags_[c] = 1;
@@ -2750,8 +3335,9 @@ impl HighsDomain {
             oldbound = self.col_upper_[c];
             self.col_upper_[c] = boundchg.boundval;
             if oldbound != boundchg.boundval {
+                self.num_relaxed_ += i64::from(boundchg.boundval > oldbound);
                 if !self.infeasible_ {
-                    self.update_activity(upper_limit, boundchg.column, oldbound, boundchg.boundval, false);
+                    self.update_activity::<false>(upper_limit, boundchg.column, oldbound, boundchg.boundval);
                 }
                 if !self.is_changed_col(boundchg.column) {
                     self.changedcolsflags_[c] = 1;
@@ -2762,118 +3348,195 @@ impl HighsDomain {
         oldbound
     }
 
-    fn update_activity(&mut self, upper_limit: f64, col: HighsInt, mut oldbound: f64, mut newbound: f64, lower: bool) {
+    /// Moves the activities of the rows of a column from the old to the new value of
+    /// one of its bounds and marks the rows that may now propagate. Returns the end
+    /// of the entries that were visited: all of them, or those up to a row that has
+    /// become infeasible.
+    fn update_row_activities_with<const LOWER: bool, const FLIP: bool, const TRACK_REDUNDANCY: bool>(
+        &mut self,
+        col: HighsInt,
+        oldbound: f64,
+        newbound: f64,
+    ) -> HighsInt {
+        let tol = self.feastol();
+        let var_type = self.variable_type(col);
+        let record_rows = self.record_redundant_rows_ && !self.dual_fix_probing_propagation.is_zero_cost_fixing_active();
+        // What the loops do not change is borrowed apart from what they do
+        let HighsDomain {
+            model,
+            activitymin_: min_act,
+            activitymax_: max_act,
+            activitymininf_: min_inf,
+            activitymaxinf_: max_inf,
+            capacity_threshold_: threshold,
+            propagateinds_,
+            propagateflags_: marked,
+            dual_fix_probing_propagation: probing,
+            redundant_rows_,
+            col_lower_,
+            col_upper_,
+            ..
+        } = self;
+        let start = model.a_matrix_.start_[col as usize];
+        let end = model.a_matrix_.start_[col as usize + 1];
+        let range_of = start as usize..end as usize;
+        let entries = model.a_matrix_.index_[range_of.clone()].iter().zip(&model.a_matrix_.value_[range_of]);
+
+        // An activity changes by the coefficient times step. Fixing or releasing a
+        // binary column (FLIP) changes it by exactly the coefficient.
+        let inf = if LOWER { -kHighsInf } else { kHighsInf };
+        let added_infs = added_infs(oldbound, newbound, inf);
+        let step = bound_step(oldbound, newbound, inf);
+        let flip = f64::from(step);
+        let relaxed = if LOWER { step <= 0.0 } else { step >= 0.0 };
+
+        // The range of the column, for the rows whose capacity grows
+        let otherbound = if LOWER { col_upper_[col as usize] } else { col_lower_[col as usize] };
+        let has_range = newbound != otherbound;
+        let range = if !has_range {
+            0.0
+        } else if LOWER {
+            bound_range(otherbound, newbound, tol, var_type)
+        } else {
+            bound_range(newbound, otherbound, tol, var_type)
+        };
+
+        // A bound that is released by a finite amount can make no row infeasible or
+        // propagate, so that only the activities and the thresholds are left to do
+        if added_infs == 0 && !record_rows && relaxed {
+            for (&row, &val) in entries {
+                let r = row as usize;
+                let act = if (val > 0.0) == LOWER { &mut min_act[r] } else { &mut max_act[r] };
+                if FLIP {
+                    *act += flip * val;
+                } else {
+                    *act += step * val;
+                }
+                if has_range {
+                    threshold[r] = dmax3(threshold[r], val.abs() * range, tol);
+                }
+            }
+            return end;
+        }
+
+        for (k, (&row, &val)) in entries.enumerate() {
+            let r = row as usize;
+            let lower = model.row_lower_[r];
+            let upper = model.row_upper_[r];
+            let is_min = (val > 0.0) == LOWER;
+            let (act, ninf) = if is_min { (&mut min_act[r], &mut min_inf[r]) } else { (&mut max_act[r], &mut max_inf[r]) };
+            if FLIP {
+                *act += flip * val;
+            } else {
+                *ninf += added_infs;
+                *act += step * val;
+            }
+            let (act, ninf) = (*act, *ninf);
+
+            let lower_redundant = |min_act: &[HighsCDouble], min_inf: &[HighsInt]| lower == -kHighsInf || (min_inf[r] == 0 && lower - min_act[r] <= tol);
+            let upper_redundant = |max_act: &[HighsCDouble], max_inf: &[HighsInt]| upper == kHighsInf || (max_inf[r] == 0 && max_act[r] - upper <= tol);
+
+            if record_rows && (lower != -kHighsInf) == is_min && (upper == kHighsInf) == is_min {
+                // `updateRedundantRows`
+                if lower_redundant(min_act, min_inf) && upper_redundant(max_act, max_inf) {
+                    redundant_rows_.insert_key(row);
+                } else {
+                    // row that was found to be redundant should not be non-redundant
+                    debug_assert!(redundant_rows_.find(&row).is_none());
+                }
+            }
+
+            // The side that dual-fix probing may now record as redundant is the one
+            // that the activity has moved away from
+            if TRACK_REDUNDANCY {
+                let idx = RowSide { row, is_rhs: !is_min };
+                let side = if is_min { lower } else { upper };
+                if probing.redundant_row_flags_[idx.index()] & probing.skip_mask_ == 0 && ninf == 0 && side.abs() != kHighsInf {
+                    let miss = if is_min { side - act } else { act - side };
+                    // No miss above feastol is negligible, and most are far above it
+                    if miss <= tol && is_miss_negligible(miss, side, tol) {
+                        probing.add_redundant_row(idx);
+                    }
+                }
+            }
+
+            if relaxed {
+                if has_range {
+                    threshold[r] = dmax3(threshold[r], val.abs() * range, tol);
+                }
+                continue;
+            }
+
+            // The room that the activity leaves to the side of the row that it has
+            // come closer to. A row without this side has nothing to propagate.
+            if ninf > 1 || (if is_min { upper == kHighsInf } else { lower == -kHighsInf }) {
+                continue;
+            }
+            let room = f64::from(if is_min { upper - act } else { act - lower });
+            // A row whose terms are large can miss the side by more than the
+            // tolerance only because of rounding errors
+            if ninf == 0 && room < -tol && room < -tol - model.row_rounding_error(row, is_min, col_lower_, col_upper_) {
+                HighsDebugSol.node_pruned(self, kHighsInf);
+                self.infeasible_ = true;
+                self.infeasible_pos = self.domchgstack_.len() as HighsInt;
+                self.infeasible_reason = if is_min { Reason::model_row_upper(row) } else { Reason::model_row_lower(row) };
+                return start + k as HighsInt + 1;
+            }
+
+            // As mark_propagate, but whether a side is redundant is asked last,
+            // since most rows have too much room for it to matter
+            if marked[r] != 0 {
+                continue;
+            }
+            let near = ninf == 1 || room <= threshold[r];
+            let near_upper = if is_min { near } else { upper != kHighsInf && (min_inf[r] == 1 || upper - min_act[r] <= threshold[r]) };
+            let near_lower = if is_min { lower != -kHighsInf && (max_inf[r] == 1 || max_act[r] - lower <= threshold[r]) } else { near };
+            if (near_lower && !lower_redundant(min_act, min_inf)) || (near_upper && !upper_redundant(max_act, max_inf)) {
+                propagateinds_.push(row);
+                marked[r] = 1;
+            }
+        }
+
+        end
+    }
+
+    fn update_row_activities<const LOWER: bool>(&mut self, col: HighsInt, oldbound: f64, newbound: f64) -> HighsInt {
+        if self.global_activities_.restored {
+            return self.model.a_matrix_.start_[col as usize + 1];
+        }
+
+        let track_redundancy = (if LOWER { newbound > oldbound } else { newbound < oldbound }) && self.get_dual_fix_probing_active();
+        // The change of a binary column to one of its bounds, or back
+        let is_flip = is_flip(oldbound, newbound);
+        if !is_flip || self.branch_pos_.is_empty() {
+            self.global_activities_.valid = false;
+        }
+        match (is_flip, track_redundancy) {
+            (true, true) => self.update_row_activities_with::<LOWER, true, true>(col, oldbound, newbound),
+            (false, true) => self.update_row_activities_with::<LOWER, false, true>(col, oldbound, newbound),
+            (true, false) => self.update_row_activities_with::<LOWER, true, false>(col, oldbound, newbound),
+            (false, false) => self.update_row_activities_with::<LOWER, false, false>(col, oldbound, newbound),
+        }
+    }
+
+    /// `updateActivityLbChange` (`LOWER`) and `updateActivityUbChange`
+    fn update_activity<const LOWER: bool>(&mut self, upper_limit: f64, col: HighsInt, mut oldbound: f64, mut newbound: f64) {
         let d = self;
         let mip = &d.model;
         let start = mip.a_matrix_.start_[col as usize];
-        let mut end = mip.a_matrix_.start_[col as usize + 1];
+        let end = mip.a_matrix_.start_[col as usize + 1];
+        HighsWorkClock::add(Cost::kBoundChangeEntry, (end - start + 4) as i64);
 
         debug_assert!(!d.infeasible_);
 
         if d.obj_prop_.is_active() {
-            d.update_objective_activity(upper_limit, col, oldbound, newbound, lower);
+            d.update_objective_activity(upper_limit, col, oldbound, newbound, LOWER);
             if d.infeasible_ {
                 return;
             }
         }
 
-        let track_redundancy = (if lower { newbound > oldbound } else { newbound < oldbound }) && d.get_dual_fix_probing_active();
-        // the infinite bound of the moving side
-        let inf = if lower { -kHighsInf } else { kHighsInf };
-
-        let mut i = start;
-        while i != end {
-            let iu = i as usize;
-            let mip = &d.model;
-            let row = mip.a_matrix_.index_[iu];
-            let r = row as usize;
-            let val = mip.a_matrix_.value_[iu];
-            let lhs = mip.row_lower_[r];
-            let rhs = mip.row_upper_[r];
-            // a lower bound moves the min activity of a positive entry, an upper
-            // bound the max activity
-            let moves_min = (val > 0.0) == lower;
-            if moves_min {
-                let deltamin = compute_delta(val, oldbound, newbound, inf, &mut d.activitymininf_[r]);
-                d.activitymin_[r] += deltamin;
-
-                if d.record_redundant_rows_
-                    && !d.dual_fix_probing_propagation.is_zero_cost_fixing_active()
-                    && lhs != -kHighsInf
-                    && rhs == kHighsInf
-                {
-                    d.update_redundant_rows(row);
-                }
-                if track_redundancy {
-                    d.update_lhs_redundant(row);
-                }
-
-                if deltamin <= 0.0 {
-                    let mut t = d.capacity_threshold_[r];
-                    if lower {
-                        d.update_threshold_lb_change(col, newbound, val, &mut t);
-                    } else {
-                        d.update_threshold_ub_change(col, newbound, val, &mut t);
-                    }
-                    d.capacity_threshold_[r] = t;
-                    i += 1;
-                    continue;
-                }
-
-                if d.is_row_upper_infeasible(row) {
-                    HighsDebugSol.node_pruned(d, kHighsInf);
-                    d.infeasible_ = true;
-                    d.infeasible_pos = d.domchgstack_.len() as HighsInt;
-                    d.infeasible_reason = Reason::model_row_upper(row);
-                    end = i + 1;
-                    break;
-                }
-
-                if d.activitymininf_[r] <= 1 && d.propagateflags_[r] == 0 && rhs != kHighsInf {
-                    d.mark_propagate(row);
-                }
-            } else {
-                let deltamax = compute_delta(val, oldbound, newbound, inf, &mut d.activitymaxinf_[r]);
-                d.activitymax_[r] += deltamax;
-
-                if d.record_redundant_rows_
-                    && !d.dual_fix_probing_propagation.is_zero_cost_fixing_active()
-                    && lhs == -kHighsInf
-                    && rhs != kHighsInf
-                {
-                    d.update_redundant_rows(row);
-                }
-                if track_redundancy {
-                    d.update_rhs_redundant(row);
-                }
-
-                if deltamax >= 0.0 {
-                    let mut t = d.capacity_threshold_[r];
-                    if lower {
-                        d.update_threshold_lb_change(col, newbound, val, &mut t);
-                    } else {
-                        d.update_threshold_ub_change(col, newbound, val, &mut t);
-                    }
-                    d.capacity_threshold_[r] = t;
-                    i += 1;
-                    continue;
-                }
-
-                if d.is_row_lower_infeasible(row) {
-                    HighsDebugSol.node_pruned(d, kHighsInf);
-                    d.infeasible_ = true;
-                    d.infeasible_pos = d.domchgstack_.len() as HighsInt;
-                    d.infeasible_reason = Reason::model_row_lower(row);
-                    end = i + 1;
-                    break;
-                }
-
-                if d.activitymaxinf_[r] <= 1 && d.propagateflags_[r] == 0 && lhs != -kHighsInf {
-                    d.mark_propagate(row);
-                }
-            }
-            i += 1;
-        }
+        let end = d.update_row_activities::<LOWER>(col, oldbound, newbound);
 
         if d.infeasible_ {
             debug_assert!(d.infeasible_reason.type_ == Reason::kModelRowLower || d.infeasible_reason.type_ == Reason::kModelRowUpper);
@@ -2884,7 +3547,7 @@ impl HighsDomain {
             // reverse the activity changes made by cutpoolpropagation[j] j < i.
             let mut infeascutpool = 0;
             for k in 0..d.cutpoolpropagation.len() {
-                let row = d.cutpoolpropagation[k].update_activity(d, col, oldbound, newbound, lower, false);
+                let row = d.cutpoolpropagation[k].update_activity::<LOWER>(d, col, oldbound, newbound, false);
                 if let Some(row) = row {
                     HighsDebugSol.node_pruned(d, kHighsInf);
                     d.mark_infeasible(Reason::cut(k as HighsInt, row));
@@ -2892,31 +3555,32 @@ impl HighsDomain {
                 }
             }
             for k in 0..infeascutpool {
-                d.cutpoolpropagation[k].update_activity(d, col, oldbound, newbound, lower, true);
+                d.cutpoolpropagation[k].update_activity::<LOWER>(d, col, oldbound, newbound, true);
             }
         }
 
         if d.infeasible_ {
             std::mem::swap(&mut oldbound, &mut newbound);
+            // the infinite bound of the moving side
+            let inf = if LOWER { -kHighsInf } else { kHighsInf };
             for i in start..end {
                 let iu = i as usize;
                 let mip = &d.model;
                 let r = mip.a_matrix_.index_[iu] as usize;
                 let val = mip.a_matrix_.value_[iu];
-                if (val > 0.0) == lower {
+                if (val > 0.0) == LOWER {
                     d.activitymin_[r] += compute_delta(val, oldbound, newbound, inf, &mut d.activitymininf_[r]);
                 } else {
                     d.activitymax_[r] += compute_delta(val, oldbound, newbound, inf, &mut d.activitymaxinf_[r]);
                 }
             }
             if d.obj_prop_.is_active() {
-                d.update_objective_activity(upper_limit, col, oldbound, newbound, lower);
+                d.update_objective_activity(upper_limit, col, oldbound, newbound, LOWER);
             }
         } else {
-            debug_assert!(!d.infeasible_);
             for prop in &mut d.conflict_pool_propagation {
                 let p = prop.watches.get_mut().unwrap();
-                if lower {
+                if LOWER {
                     p.update_activity_lb_change(col, oldbound, newbound);
                 } else {
                     p.update_activity_ub_change(col, oldbound, newbound);
@@ -2975,7 +3639,9 @@ impl HighsDomain {
 
         // Each batch reads the same bounds. Collect only the changes it produces,
         // in the order the C++ reads them back from its per-row scratch space.
-        let mut changedbounds = Vec::new();
+        let mut changedbounds = std::mem::take(&mut d.prop_changed_bounds_);
+        changedbounds.clear();
+        let mut large_entries = std::mem::take(&mut d.large_entries_);
 
         while d.have_propagation_rows(ctx.state.upper_limit) {
             if d.obj_prop_.is_active() {
@@ -3006,42 +3672,66 @@ impl HighsDomain {
                 if !d.infeasible_ {
                     for &i in &propagateinds {
                         let iu = i as usize;
-                        let mut recompute_cap_threshold = false;
+                        let (row_lower, row_upper) = d.row_bounds(i);
+                        let (rindex, rvalue) = d.model.get_row(i);
+                        HighsWorkClock::add(Cost::kPropagatedEntry, rindex.len() as i64 + 4);
 
-                        if !d.is_row_upper_redundant(i) {
+                        let propagate_upper = !d.is_row_upper_redundant(i);
+                        if propagate_upper {
                             d.activitymin_[iu].renormalize();
-                            let act = d.activitymin_[iu];
-                            let (rindex, rvalue) = d.model.get_row(i);
+                        }
+                        let propagate_lower = !d.is_row_lower_redundant(i);
+                        if propagate_lower {
+                            d.activitymax_[iu].renormalize();
+                        }
+                        if !propagate_upper && !propagate_lower {
+                            continue;
+                        }
+
+                        // An entry that fits in the room of both sides tightens no bound
+                        let mut room = kHighsInf;
+                        if propagate_upper && d.activitymininf_[iu] <= 1 {
+                            room = room_in_row(row_upper - d.activitymin_[iu]);
+                        }
+                        if propagate_lower && d.activitymaxinf_[iu] <= 1 {
+                            room = dmin(room, room_in_row(d.activitymax_[iu] - row_lower));
+                        }
+                        d.capacity_threshold_[iu] = d.scan_row(rindex, rvalue, room, &mut large_entries);
+                        if d.global_activities_.valid {
+                            d.global_activities_.threshold_rows.push(i);
+                        }
+                        if large_entries.is_empty() {
+                            continue;
+                        }
+
+                        let row_error = d.row_error(i);
+                        if propagate_upper {
                             d.propagate_row_upper(
                                 rindex,
                                 rvalue,
-                                d.model.row_upper_[i as usize],
-                                &act,
+                                &large_entries,
+                                row_upper,
+                                &d.activitymin_[iu],
                                 d.activitymininf_[iu],
                                 Reason::model_row_upper(i),
                                 &mut changedbounds,
+                                false,
+                                &row_error,
                             );
-                            recompute_cap_threshold = true;
                         }
 
-                        if !d.is_row_lower_redundant(i) {
-                            d.activitymax_[iu].renormalize();
-                            let act = d.activitymax_[iu];
-                            let (rindex, rvalue) = d.model.get_row(i);
+                        if propagate_lower {
                             d.propagate_row_lower(
                                 rindex,
                                 rvalue,
-                                d.model.row_lower_[i as usize],
-                                &act,
+                                &large_entries,
+                                row_lower,
+                                &d.activitymax_[iu],
                                 d.activitymaxinf_[iu],
                                 Reason::model_row_lower(i),
                                 &mut changedbounds,
+                                &row_error,
                             );
-                            recompute_cap_threshold = true;
-                        }
-
-                        if recompute_cap_threshold {
-                            d.recompute_capacity_threshold(i);
                         }
                     }
 
@@ -3079,25 +3769,40 @@ impl HighsDomain {
                             continue;
                         }
                         let (rindex, rvalue) = pool.matrix.cut_slice(i);
+                        HighsWorkClock::add(Cost::kPropagatedEntry, rindex.len() as i64 + 4);
                         cutpoolprop.activitycuts_[iu].renormalize();
-                        let act = cutpoolprop.activitycuts_[iu];
+
+                        let rhs = pool.rhs[iu];
+                        let room = if cutpoolprop.activitycutsinf_[iu] <= 1 {
+                            room_in_row(rhs - cutpoolprop.activitycuts_[iu])
+                        } else {
+                            kHighsInf
+                        };
+                        cutpoolprop.capacity_threshold_[iu] = d.scan_row(rindex, rvalue, room, &mut large_entries);
+                        if large_entries.is_empty() {
+                            continue;
+                        }
+
                         d.propagate_row_upper(
                             rindex,
                             rvalue,
-                            pool.rhs[iu],
-                            &act,
+                            &large_entries,
+                            rhs,
+                            &cutpoolprop.activitycuts_[iu],
                             cutpoolprop.activitycutsinf_[iu],
                             Reason::cut(cutpool as HighsInt, i),
                             &mut changedbounds,
+                            pool.is_conflict[iu] != 0,
+                            &RowError::default(),
                         );
-                        cutpoolprop.recompute_capacity_threshold(d, i, rindex, rvalue);
                     }
 
                     drop(pool);
                     drop(cutpoolprop);
                     let mut last_cut = -1;
+                    let apart = prop.apart;
                     for (change, reason) in changedbounds.drain(..) {
-                        if reason.index != last_cut {
+                        if reason.index != last_cut && !apart {
                             let pool = d.cutpoolpropagation[cutpool].rows.read().unwrap();
                             pool.resets.lock().unwrap().push((reason.index, ctx.state.parallel));
                             last_cut = reason.index;
@@ -3120,53 +3825,74 @@ impl HighsDomain {
             }
         }
 
+        d.prop_changed_bounds_ = changedbounds;
+        d.large_entries_ = large_entries;
         true
     }
 
-    /// Consume pending events on the source: a global domain keeps activity
-    /// for unlinked cuts even when its copy is local. While workers run, their
-    /// copies of global pool state must not subscribe to new events.
-    fn copy_propagations_from(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>) {
+    /// Copies what the pools' rows did to the source, as the assignment of the C++
+    /// deques does. A subscription to the same pool stays as it is, so that copies
+    /// between domains with the same pools change no list and can run in parallel;
+    /// what it has not delivered yet is part of the copy already, since the source
+    /// takes its own events first (a global domain keeps activity for unlinked cuts
+    /// even when its copy is local). While workers run, new copies of global pool
+    /// state must not subscribe to events. With `apart` new copies are apart, see
+    /// [`Self::copy_apart`]; those that exist stay what they are.
+    fn copy_propagations_from(&mut self, other: &HighsDomain, locked: Option<(&HighsCutPool, &HighsConflictPool)>, apart: bool) {
         other.flush_pool_events();
-        for cp in &other.cutpoolpropagation {
+        self.cutpoolpropagation.truncate(other.cutpoolpropagation.len());
+        for (i, cp) in other.cutpoolpropagation.iter().enumerate() {
             let register = locked.is_none_or(|(pool, _)| !Arc::ptr_eq(&cp.rows, &pool.rows));
-            self.cutpoolpropagation.push(CutpoolPropagation {
-                rows: cp.rows.clone(),
-                events: cp.events.registrations.subscribe(register),
-                activity: Mutex::new(cp.activity.lock().unwrap().clone()),
-            });
+            if i == self.cutpoolpropagation.len() {
+                let apart = apart || cp.apart;
+                self.cutpoolpropagation.push(CutpoolPropagation {
+                    rows: cp.rows.clone(),
+                    events: cp.events.registrations.subscribe(register && !apart),
+                    activity: Mutex::new(cp.activity.lock().unwrap().clone()),
+                    apart,
+                });
+                continue;
+            }
+            let own = &mut self.cutpoolpropagation[i];
+            if !Arc::ptr_eq(&own.rows, &cp.rows) {
+                own.rows = cp.rows.clone();
+                own.events = cp.events.registrations.subscribe(register && !own.apart);
+            }
+            own.events.inbox.discard();
+            own.activity.get_mut().unwrap().clone_from(&cp.activity.lock().unwrap());
         }
-        for cp in &other.conflict_pool_propagation {
+        self.conflict_pool_propagation.truncate(other.conflict_pool_propagation.len());
+        for (i, cp) in other.conflict_pool_propagation.iter().enumerate() {
             let register = locked.is_none_or(|(_, pool)| !Arc::ptr_eq(&cp.rows, &pool.rows));
-            self.conflict_pool_propagation.push(ConflictPoolPropagation {
-                rows: cp.rows.clone(),
-                events: cp.events.registrations.subscribe(register),
-                watches: Mutex::new(cp.watches.lock().unwrap().clone()),
-            });
+            if i == self.conflict_pool_propagation.len() {
+                let apart = apart || cp.apart;
+                self.conflict_pool_propagation.push(ConflictPoolPropagation {
+                    rows: cp.rows.clone(),
+                    events: cp.events.registrations.subscribe(register && !apart),
+                    watches: Mutex::new(cp.watches.lock().unwrap().clone()),
+                    apart,
+                });
+                continue;
+            }
+            let own = &mut self.conflict_pool_propagation[i];
+            if !Arc::ptr_eq(&own.rows, &cp.rows) {
+                own.rows = cp.rows.clone();
+                own.events = cp.events.registrations.subscribe(register && !own.apart);
+            }
+            own.events.inbox.discard();
+            own.watches.get_mut().unwrap().clone_from(&cp.watches.lock().unwrap());
         }
     }
 }
 
 impl CutpoolPropagation {
-    fn update_activity(&self, dom: &HighsDomain, col: HighsInt, oldbound: f64, newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
+    fn update_activity<const LOWER: bool>(&self, dom: &HighsDomain, col: HighsInt, oldbound: f64, newbound: f64, undo: bool) -> Option<HighsInt> {
         let rows = self.rows.read().unwrap();
-        self.activity.lock().unwrap().update_activity(dom, &rows, col, oldbound, newbound, lower, undo)
+        self.activity.lock().unwrap().update_activity::<LOWER>(dom, &rows, col, oldbound, newbound, undo)
     }
 }
 
 impl CutActivity {
-    fn recompute_capacity_threshold(&mut self, dom: &HighsDomain, cut: HighsInt, arindex: &[HighsInt], arvalue: &[f64]) {
-        let c = cut as usize;
-        self.capacity_threshold_[c] = -dom.feastol();
-        for (&col, &val) in arindex.iter().zip(arvalue) {
-            let cu = col as usize;
-            if dom.col_upper_[cu] == dom.col_lower_[cu] {
-                continue;
-            }
-            let threshold = val.abs() * bound_range(dom.col_upper_[cu], dom.col_lower_[cu], dom.feastol(), dom.variable_type(col));
-            self.capacity_threshold_[c] = dmax3(self.capacity_threshold_[c], threshold, dom.feastol());
-        }
-    }
     fn cut_added(&mut self, dom: &HighsDomain, cut: HighsInt, propagate: bool, indices: &[HighsInt], values: &[f64], rhs: f64) {
         if !propagate && !dom.global {
             return;
@@ -3188,7 +3914,7 @@ impl CutActivity {
         self.activitycuts_[c] = act;
 
         if propagate {
-            self.recompute_capacity_threshold(dom, cut, indices, values);
+            self.capacity_threshold_[c] = dom.scan_row(indices, values, kHighsInf, &mut Vec::new());
             self.mark_propagate_cut(cut, rhs);
         }
     }
@@ -3211,37 +3937,49 @@ impl CutActivity {
         }
     }
 
-    /// `updateActivityLbChange` (`lower`) and `updateActivityUbChange`. A lower
-    /// bound moves the activity of the positive entries and the threshold of
-    /// the negative ones; an upper bound the other way round.
-    fn update_activity(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, oldbound: f64, newbound: f64, lower: bool, undo: bool) -> Option<HighsInt> {
-        if lower {
-            self.update_activity_side::<true>(dom, pool, col, oldbound, newbound, undo)
-        } else {
-            self.update_activity_side::<false>(dom, pool, col, oldbound, newbound, undo)
+    /// `updateActivity<kLower>`: the change of a lower (`LOWER`) or upper bound
+    /// moves the minimal activity of the cuts in which the column has a positive
+    /// (`LOWER`) or negative coefficient. Returns the cut that is infeasible by it,
+    /// and then the activities are as before. With `undo` only the activities
+    /// change, by a change that this pool has seen, back to the old bound; in a
+    /// domain that is infeasible already only the thresholds do.
+    fn update_activity<const LOWER: bool>(
+        &mut self,
+        dom: &HighsDomain,
+        pool: &CutRows,
+        col: HighsInt,
+        oldbound: f64,
+        newbound: f64,
+        undo: bool,
+    ) -> Option<HighsInt> {
+        let matrix = &pool.matrix;
+        if !matrix.has_column_entries(col) {
+            return None;
         }
-    }
 
-    // PORT-LATER: updateActivity of C++ 4ccd2d4f4, which computes the step once
-    fn update_activity_side<const LOWER: bool>(&mut self, dom: &HighsDomain, pool: &CutRows, col: HighsInt, mut oldbound: f64, mut newbound: f64, undo: bool) -> Option<HighsInt> {
-        let m = &pool.matrix;
-        let lower = LOWER;
-        let inf = if lower { -kHighsInf } else { kHighsInf };
+        // What the loops do not change is computed before them
+        let tol = dom.feastol();
+        let otherbound = if LOWER { dom.col_upper_[col as usize] } else { dom.col_lower_[col as usize] };
+        let has_range = newbound != otherbound;
+        let range = if !has_range {
+            0.0
+        } else if LOWER {
+            bound_range(otherbound, newbound, tol, dom.variable_type(col))
+        } else {
+            bound_range(newbound, otherbound, tol, dom.variable_type(col))
+        };
 
-        if !undo && (if lower { newbound < oldbound } else { newbound > oldbound }) {
+        if !undo && (if LOWER { newbound < oldbound } else { newbound > oldbound }) && has_range {
             let thresholds = &mut self.capacity_threshold_;
-            let threshold_change = |row: HighsInt, val: f64| {
-                if lower {
-                    dom.update_threshold_lb_change(col, newbound, val, &mut thresholds[row as usize]);
-                } else {
-                    dom.update_threshold_ub_change(col, newbound, val, &mut thresholds[row as usize]);
-                }
+            let raise_threshold = |row: HighsInt, val: f64| {
+                let threshold = &mut thresholds[row as usize];
+                *threshold = dmax3(*threshold, val.abs() * range, tol);
                 true
             };
-            if lower {
-                m.for_each_column_entry::<false, _>(col, threshold_change);
+            if LOWER {
+                matrix.for_each_column_entry::<false, _>(col, raise_threshold);
             } else {
-                m.for_each_column_entry::<true, _>(col, threshold_change);
+                matrix.for_each_column_entry::<true, _>(col, raise_threshold);
             }
         }
 
@@ -3249,24 +3987,34 @@ impl CutActivity {
             return None;
         }
 
+        // The step of a binary column that is fixed or released is 1 or -1
+        let inf = if LOWER { -kHighsInf } else { kHighsInf };
+        let added_infs = added_infs(oldbound, newbound, inf);
+        let step = bound_step(oldbound, newbound, inf);
+        let flip = f64::from(step);
+        let is_flip = is_flip(oldbound, newbound);
+        let relaxed = if LOWER { step <= 0.0 } else { step >= 0.0 };
+
         let mut failed = None;
         if !undo {
-            m.for_each_column_entry::<LOWER, _>(col, |row, val| {
+            matrix.for_each_column_entry::<LOWER, _>(col, |row, val| {
                 let r = row as usize;
-                debug_assert!((val > 0.0) == lower);
-                let deltamin = compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
-                self.activitycuts_[r] += deltamin;
+                debug_assert!((val > 0.0) == LOWER);
+                self.activitycutsinf_[r] += added_infs;
+                if is_flip {
+                    self.activitycuts_[r] += flip * val;
+                } else {
+                    self.activitycuts_[r] += step * val;
+                }
 
-                if deltamin <= 0.0 {
-                    if lower {
-                        dom.update_threshold_lb_change(col, newbound, val, &mut self.capacity_threshold_[r]);
-                    } else {
-                        dom.update_threshold_ub_change(col, newbound, val, &mut self.capacity_threshold_[r]);
+                if relaxed {
+                    if has_range {
+                        self.capacity_threshold_[r] = dmax3(self.capacity_threshold_[r], val.abs() * range, tol);
                     }
                     return true;
                 }
 
-                if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - pool.rhs[r] > dom.feastol() {
+                if self.activitycutsinf_[r] == 0 && self.activitycuts_[r] - pool.rhs[r] > tol {
                     failed = Some(row);
                     return false;
                 }
@@ -3277,10 +4025,15 @@ impl CutActivity {
         }
 
         if undo || failed.is_some() {
-            std::mem::swap(&mut oldbound, &mut newbound);
-            m.for_each_column_entry::<LOWER, _>(col, |row, val| {
+            // Undo the change up to the cut that is infeasible, if it is in this pool
+            matrix.for_each_column_entry::<LOWER, _>(col, |row, val| {
                 let r = row as usize;
-                self.activitycuts_[r] += compute_delta(val, oldbound, newbound, inf, &mut self.activitycutsinf_[r]);
+                self.activitycutsinf_[r] -= added_infs;
+                if is_flip {
+                    self.activitycuts_[r] += -flip * val;
+                } else {
+                    self.activitycuts_[r] += -step * val;
+                }
                 failed != Some(row)
             });
         }
@@ -3299,7 +4052,9 @@ impl ConflictPoolPropagation {
                 conflict_flag_: Vec::new(),
                 propagate_conflict_inds_: Vec::new(),
                 watched_literals_: Vec::new(),
+                last_scan_: Vec::new(),
             }),
+            apart: false,
         }
     }
 }
@@ -3389,7 +4144,9 @@ impl ConflictWatches {
         if self.conflict_flag_.len() as HighsInt <= conflict {
             self.watched_literals_.resize(2 * conflict as usize + 2, WatchedLiteral::default());
             self.conflict_flag_.resize(conflict as usize + 1, 0);
+            self.last_scan_.resize(conflict as usize + 1, LastScan::default());
         }
+        self.last_scan_[conflict as usize].num_relaxed = -1;
 
         let mut num_watched: HighsInt = 0;
         for i in start..end {
@@ -3539,20 +4296,35 @@ impl ConflictWatches {
 
         // Keep the first two inactive literals in pool order, even when one of
         // the old watches is still inactive.
+        let stop = end;
         let next_inactive = |mut entry: HighsInt| {
-            while entry != end && dom.is_active(&entries[entry as usize]) {
+            while entry != stop && dom.is_active(&entries[entry as usize]) {
                 entry += 1;
             }
             entry
         };
-        let first = next_inactive(start);
-        if first == end {
+        let mut first = start;
+        let mut last_second = first;
+        let keep_scan = end - start >= kMinLiteralsKeepScan;
+        if keep_scan && self.last_scan_[c].num_relaxed == dom.num_relaxed_ {
+            // All literals before the last two and between them are still active
+            first = self.last_scan_[c].first;
+            last_second = self.last_scan_[c].second;
+            if dom.is_active(&entries[first as usize]) {
+                first = last_second;
+            }
+        }
+        first = next_inactive(first);
+        if first == stop {
             self.conflict_flag_[c] = 0;
             return ConflictAction::Infeasible;
         }
 
-        let second = next_inactive(first + 1);
-        if second == end {
+        let second = next_inactive((first + 1).max(last_second));
+        if keep_scan {
+            self.last_scan_[c] = LastScan { num_relaxed: dom.num_relaxed_, first, second };
+        }
+        if second == stop {
             self.conflict_flag_[c] = 1;
             let domchg = dom.flip(&entries[first as usize]);
             return if dom.is_active(&domchg) { ConflictAction::None } else { ConflictAction::Change(domchg) };
@@ -3583,6 +4355,7 @@ impl HighsDomain {
     /// locked across a run of those, and are released, as for every single
     /// conflict before, only to apply a change or to deliver pool events.
     fn propagate_conflicts(&mut self, ctx: Propagation<'_>, index: usize, conflicts: &[HighsInt]) {
+        HighsWorkClock::add(Cost::kConflict, conflicts.len() as i64);
         let mut next = 0;
         while next < conflicts.len() {
             self.flush_pool_events();
@@ -3610,7 +4383,9 @@ impl HighsDomain {
                 }
                 ConflictAction::Change(change) => self.change_bound(ctx, change, reason),
             }
-            ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
+            if !self.conflict_pool_propagation[index].apart {
+                ConflictRows::request_age_reset(&self.conflict_pool_propagation[index].rows, conflict);
+            }
         }
     }
 
@@ -3699,7 +4474,7 @@ mod pool_tests {
             let mut data = HighsMipSolverData::new(&solver);
             data.progress.feastol = 1e-6;
             data.setup_propagation_rows(&lp);
-            data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+            data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None);
             data.nodequeue.set_num_col(n);
             data.integral_cols = (0..n).collect();
 
@@ -3773,7 +4548,7 @@ impl<'a> ConflictSet<'a> {
             return;
         }
 
-        if !self.explain_infeasibility_leq(proofinds, proofvals, proofrhs, f64::from(activitymin)) {
+        if !self.explain_infeasibility_leq(proofinds, proofvals, proofrhs, f64::from(activitymin), 0.0) {
             return;
         }
         if !self.score_resolved(pseudocost) {
@@ -3798,12 +4573,34 @@ impl<'a> ConflictSet<'a> {
         self.globaldom
     }
 
-    /// The bound of the explained change, relaxed as `explainBoundChange*` do
-    /// and multiplied by its coefficient.
-    fn relax_b0(&self, domchg: &LocalDomChg, domchg_val: f64) -> f64 {
+    /// The activity of the other columns that `explainBoundChange*` need for the
+    /// bound `domchg`, which is at most (`leq`: at least) the first number, the
+    /// rounding error that the activity takes over from it, and the room that
+    /// all reasons together may miss it by. None if the slack is undefined.
+    ///
+    /// `terms` are the rounding errors of the terms of the other columns when
+    /// the bound changed, and `global_terms` the terms of all columns at the
+    /// global bounds that the activity starts from.
+    #[allow(clippy::too_many_arguments)]
+    fn needed_activity(
+        &self,
+        domchg: &LocalDomChg,
+        domchg_val: f64,
+        rhs: f64,
+        row_error: &RowError,
+        terms: f64,
+        global_terms: f64,
+        is_conflict_cut: bool,
+        leq: bool,
+    ) -> Option<(f64, HighsCDouble, f64)> {
         let ld = self.ld();
-        let mut b0 = domchg.domchg.boundval;
-        if ld.variable_type(domchg.domchg.column) != HighsVarType::kContinuous {
+        let col = domchg.domchg.column;
+        let boundval = domchg.domchg.boundval;
+        let is_continuous = ld.variable_type(col) == HighsVarType::kContinuous;
+        let mut b0 = boundval;
+        // the bound of a continuous variable is not relaxed: other rows can
+        // multiply even a tiny difference
+        if !is_continuous {
             // in case of an integral variable the bound was rounded and can be
             // relaxed by 1-feastol. We use 1 - 10 * feastol for numerical safety.
             if domchg.domchg.boundtype == HighsBoundType::kLower {
@@ -3811,18 +4608,52 @@ impl<'a> ConflictSet<'a> {
             } else {
                 b0 += 1.0 - 10.0 * ld.feastol();
             }
-        } else {
-            // for a continuous variable we relax the bound by epsilon to
-            // accommodate for tiny rounding errors
-            if domchg.domchg.boundtype == HighsBoundType::kLower {
-                b0 -= ld.epsilon();
-            } else {
-                b0 += ld.epsilon();
-            }
         }
-        b0 * domchg_val
+
+        // now multiply the bound constraint with the coefficient value in the
+        // constraint to obtain b0
+        b0 *= domchg_val;
+
+        // compute the bound of M that is necessary
+        let mut needed = rhs - b0;
+        // as in propagate_row_upper and propagate_row_lower
+        let mut slack = ld.explanation_slack(col, rhs, row_error, terms, domchg_val, boundval, is_conflict_cut);
+        // M is a rounded activity, and all its terms count for its error, also
+        // those of integers. The errors of the coefficients count at the global
+        // bounds, since reasons are left out or relaxed. All reasons together made
+        // the bound change, so only such an error can be missing then
+        let mut all_reasons_room = 0.0;
+        if is_continuous {
+            let activity_error =
+                kRowRoundingError * (global_terms + rhs.abs() + b0.abs()) + row_error.coef * (global_terms + b0.abs());
+            slack += activity_error;
+            all_reasons_room = 2.0 * activity_error;
+        }
+        // another cut in the slot can have a column whose bound was infinite when
+        // the bound changed. An infinite slack turns M into NaN, and all reasons
+        // would be left out
+        if leq && !slack.is_finite() {
+            return None;
+        }
+        // only the difference of M and the needed activity counts, so M takes a
+        // rounding error of it that is larger than the tolerance
+        let mut exact_bound = HighsCDouble::from(boundval);
+        if !is_continuous {
+            let sign = if domchg.domchg.boundtype == HighsBoundType::kLower { -1.0 } else { 1.0 };
+            exact_bound += sign * (1.0 - 10.0 * ld.feastol());
+        }
+        let exact = rhs - exact_bound * domchg_val;
+        let rounding_error = if leq {
+            needed += slack;
+            needed - (exact + slack)
+        } else {
+            needed -= slack;
+            needed - (exact - slack)
+        };
+        Some((needed, rounding_error, all_reasons_room))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn explain_bound_change_geq(
         &mut self,
         current_frontier: &Frontier,
@@ -3831,13 +4662,18 @@ impl<'a> ConflictSet<'a> {
         vals: &[f64],
         rhs: f64,
         maxAct: f64,
+        row_error: RowError,
     ) -> bool {
         if maxAct == kHighsInf || maxAct.abs() > kHighsInvMacheps {
             return false;
         }
         let ld = self.ld();
         let gd = self.gd();
+        // get the coefficient value of the column for which we want to explain
+        // the bound change
         let mut domchg_val = 0.0;
+        let mut terms = 0.0;
+        let mut global_terms = 0.0;
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
         let nodequeue = self.inputs.nodequeue;
@@ -3845,13 +4681,16 @@ impl<'a> ConflictSet<'a> {
         for i in 0..inds.len() {
             let col = inds[i];
             let cu = col as usize;
+            global_terms += (vals[i] * if vals[i] > 0.0 { gd.col_upper_[cu] } else { gd.col_lower_[cu] }).abs();
             if col == domchg.domchg.column {
                 domchg_val = vals[i];
                 continue;
             }
+            let exact_bound = ld.variable_type(col) != HighsVarType::kContinuous;
             let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
             if vals[i] > 0.0 {
                 let ub = ld.get_col_upper_pos(col, domchg.pos, &mut cand.bound_pos);
+                terms += HighsDomain::term_error(vals[i], ub, exact_bound);
                 if gd.col_upper_[cu] <= ub || cand.bound_pos == -1 {
                     continue;
                 }
@@ -3870,6 +4709,7 @@ impl<'a> ConflictSet<'a> {
                 cand.prio = compute_prio(vals[i], ub, gd.col_upper_[cu], nodequeue.num_nodes_down(col));
             } else {
                 let lb = ld.get_col_lower_pos(col, domchg.pos, &mut cand.bound_pos);
+                terms += HighsDomain::term_error(vals[i], lb, exact_bound);
                 if gd.col_lower_[cu] >= lb || cand.bound_pos == -1 {
                     continue;
                 }
@@ -3896,9 +4736,21 @@ impl<'a> ConflictSet<'a> {
 
         pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
 
-        let b0 = self.relax_b0(domchg, domchg_val);
-        // compute the lower bound of M that is necessary
-        let m_upper = rhs - b0;
+        // to explain the bound change we start from the bound constraint, multiply
+        // it by the columns coefficient in the constraint. Then the bound
+        // constraint is a0 * x0 >= b0 and the constraint a0 * x0 + \sum ai * xi >=
+        // b. Let the max activity of \sum ai xi be M, then the constraint yields
+        // the bound a0 * x0 >= b - M. If M is sufficiently small the bound
+        // constraint is implied. Therefore we decrease M by updating it with the
+        // stronger local bounds until M <= b - b0 holds.
+        let Some((m_upper, rounding_error, all_reasons_room)) =
+            self.needed_activity(domchg, domchg_val, rhs, &row_error, terms, global_terms, false, false)
+        else {
+            return false;
+        };
+        if rounding_error.abs() > ld.feastol() {
+            m += rounding_error;
+        }
 
         // M is the current residual activity initially
         let c = domchg.domchg.column as usize;
@@ -3908,9 +4760,10 @@ impl<'a> ConflictSet<'a> {
             m -= HighsCDouble::from(domchg_val) * gd.col_upper_[c];
         }
 
-        self.resolve_linear_geq(m, m_upper, vals)
+        self.resolve_linear_geq(m, m_upper, vals, all_reasons_room)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn explain_bound_change_leq(
         &mut self,
         current_frontier: &Frontier,
@@ -3919,13 +4772,19 @@ impl<'a> ConflictSet<'a> {
         vals: &[f64],
         rhs: f64,
         minAct: f64,
+        is_conflict_cut: bool,
+        row_error: RowError,
     ) -> bool {
         if minAct == -kHighsInf || minAct.abs() > kHighsInvMacheps {
             return false;
         }
         let ld = self.ld();
         let gd = self.gd();
+        // get the coefficient value of the column for which we want to explain
+        // the bound change
         let mut domchg_val = 0.0;
+        let mut terms = 0.0;
+        let mut global_terms = 0.0;
         self.resolve_buffer.reserve(inds.len());
         self.resolve_buffer.clear();
         let nodequeue = self.inputs.nodequeue;
@@ -3933,13 +4792,16 @@ impl<'a> ConflictSet<'a> {
         for i in 0..inds.len() {
             let col = inds[i];
             let cu = col as usize;
+            global_terms += (vals[i] * if vals[i] > 0.0 { gd.col_lower_[cu] } else { gd.col_upper_[cu] }).abs();
             if col == domchg.domchg.column {
                 domchg_val = vals[i];
                 continue;
             }
+            let exact_bound = ld.variable_type(col) != HighsVarType::kContinuous;
             let mut cand = ResolveCandidate { value_pos: i as HighsInt, ..Default::default() };
             if vals[i] > 0.0 {
                 let lb = ld.get_col_lower_pos(col, domchg.pos, &mut cand.bound_pos);
+                terms += HighsDomain::term_error(vals[i], lb, exact_bound);
                 if gd.col_lower_[cu] >= lb || cand.bound_pos == -1 {
                     continue;
                 }
@@ -3958,6 +4820,7 @@ impl<'a> ConflictSet<'a> {
                 cand.prio = compute_prio(vals[i], lb, gd.col_lower_[cu], nodequeue.num_nodes_up(col));
             } else {
                 let ub = ld.get_col_upper_pos(col, domchg.pos, &mut cand.bound_pos);
+                terms += HighsDomain::term_error(vals[i], ub, exact_bound);
                 if gd.col_upper_[cu] <= ub || cand.bound_pos == -1 {
                     continue;
                 }
@@ -3982,11 +4845,31 @@ impl<'a> ConflictSet<'a> {
             return false;
         }
 
+        // The reason of a bound change names a cut by its slot in the pool. The cut
+        // can have aged out since, and the slot can hold another one. That cut is
+        // valid too, but it explains the bound only if it bounds the column on the
+        // same side
+        if (domchg_val > 0.0) != (domchg.domchg.boundtype == HighsBoundType::kUpper) {
+            return false;
+        }
+
         pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
 
-        let b0 = self.relax_b0(domchg, domchg_val);
-        // compute the lower bound of M that is necessary
-        let m_lower = rhs - b0;
+        // to explain the bound change we start from the bound constraint, multiply
+        // it by the columns coefficient in the constraint. Then the bound
+        // constraint is a0 * x0 <= b0 and the constraint a0 * x0 + \sum ai * xi <=
+        // b. Let the min activity of \sum ai xi be M, then the constraint yields
+        // the bound a0 * x0 <= b - M. If M is sufficiently large the bound
+        // constraint is implied. Therefore we increase M by updating it with the
+        // stronger local bounds until M >= b - b0 holds.
+        let Some((m_lower, rounding_error, all_reasons_room)) =
+            self.needed_activity(domchg, domchg_val, rhs, &row_error, terms, global_terms, is_conflict_cut, true)
+        else {
+            return false;
+        };
+        if rounding_error.abs() > ld.feastol() {
+            m += rounding_error;
+        }
 
         // M is the global residual activity initially
         let c = domchg.domchg.column as usize;
@@ -3996,10 +4879,10 @@ impl<'a> ConflictSet<'a> {
             m -= HighsCDouble::from(domchg_val) * gd.col_lower_[c];
         }
 
-        self.resolve_linear_leq(m, m_lower, vals)
+        self.resolve_linear_leq(m, m_lower, vals, all_reasons_room)
     }
 
-    pub fn resolve_linear_geq(&mut self, mut m: HighsCDouble, m_upper: f64, vals: &[f64]) -> bool {
+    pub fn resolve_linear_geq(&mut self, mut m: HighsCDouble, m_upper: f64, vals: &[f64], all_reasons_room: f64) -> bool {
         let ld = self.ld();
         self.resolved_domain_changes.clear();
         let mut covered = f64::from(m - m_upper);
@@ -4014,78 +4897,51 @@ impl<'a> ConflictSet<'a> {
                 }
             }
 
-            if covered > 0.0 {
+            // none of the reasons is relaxed if they miss by no more than the room
+            if covered > all_reasons_room {
                 return false;
             }
 
             if covered < -ld.feastol() {
                 // there is room for relaxing bounds / dropping unneeded bound
                 // changes from the explanation
-                let mut k = self.resolved_domain_changes.len() as HighsInt - 1;
-                while k >= 0 {
-                    let ku = k as usize;
-                    k -= 1;
-                    let reason_domchg = self.resolve_buffer[ku];
-                    let i = reason_domchg.value_pos as usize;
-                    let col = self.resolved_domain_changes[ku].domchg.column;
-                    if self.resolved_domain_changes[ku].domchg.boundtype == HighsBoundType::kLower {
-                        let lb = self.resolved_domain_changes[ku].domchg.boundval;
-                        let glb = reason_domchg.base_bound;
-                        let mut relax_lb = f64::from(((m_upper - (m - reason_domchg.delta)) / vals[i]) + glb);
-                        if ld.variable_type(col) != HighsVarType::kContinuous {
-                            relax_lb = relax_lb.ceil();
-                        }
-                        if relax_lb - lb >= -ld.feastol() {
-                            continue;
-                        }
-                        self.resolved_domain_changes[ku].domchg.boundval = relax_lb;
+                for k in (0..self.resolved_domain_changes.len()).rev() {
+                    let reason_domchg = self.resolve_buffer[k];
+                    let val = vals[reason_domchg.value_pos as usize];
+                    let ResolveCandidate { delta, base_bound, .. } = reason_domchg;
+                    let HighsDomainChange { boundval, column, boundtype } = self.resolved_domain_changes[k].domchg;
+                    let is_continuous = ld.variable_type(column) == HighsVarType::kContinuous;
+                    let relaxed = relaxed_bound(((m_upper - (m - delta)) / val) + base_bound, boundtype, is_continuous, ld.feastol());
+                    let missed = m - delta - m_upper;
+                    let is_lower = boundtype == HighsBoundType::kLower;
 
-                        // only drop if explanation stays valid without this entry
-                        if relax_lb - glb <= ld.epsilon() && m - reason_domchg.delta - m_upper <= ld.feastol() {
-                            // domain change can be fully removed from conflict
-                            self.resolved_domain_changes.swap_remove(ku);
-                            m -= reason_domchg.delta;
-                        } else {
-                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_lb, 1) {
-                                return false;
-                            }
-                            // bound can be relaxed
-                            m += vals[i] * (HighsCDouble::from(relax_lb) - lb);
-                        }
+                    if if is_lower { relaxed - boundval >= -ld.feastol() } else { relaxed - boundval <= ld.feastol() } {
+                        continue;
+                    }
+                    let distance = if is_lower { relaxed - base_bound } else { base_bound - relaxed };
+                    if is_continuous && needed_near_base(distance, missed, ld.feastol()) {
+                        continue;
+                    }
 
-                        covered = f64::from(m - m_upper);
-                        if covered >= -ld.feastol() {
-                            break;
-                        }
+                    self.resolved_domain_changes[k].domchg.boundval = relaxed;
+
+                    // only drop if explanation stays valid without this entry
+                    let at_base = if is_lower { relaxed - base_bound <= ld.epsilon() } else { relaxed - base_bound >= -ld.epsilon() };
+                    if at_base && missed <= ld.feastol() {
+                        // domain change can be fully removed from conflict
+                        self.resolved_domain_changes.swap_remove(k);
+                        m -= delta;
                     } else {
-                        let ub = self.resolved_domain_changes[ku].domchg.boundval;
-                        let gub = reason_domchg.base_bound;
-                        let mut relax_ub = f64::from(((m_upper - (m - reason_domchg.delta)) / vals[i]) + gub);
-                        if ld.variable_type(col) != HighsVarType::kContinuous {
-                            relax_ub = relax_ub.floor();
+                        // bound can be relaxed
+                        if !ld.walk_bound_chain(&mut self.resolved_domain_changes[k].pos, relaxed, if is_lower { 1 } else { -1 }) {
+                            return false;
                         }
-                        if relax_ub - ub <= ld.feastol() {
-                            continue;
-                        }
-                        self.resolved_domain_changes[ku].domchg.boundval = relax_ub;
+                        m += val * (HighsCDouble::from(relaxed) - boundval);
+                    }
 
-                        // only drop if explanation stays valid without this entry
-                        if relax_ub - gub >= -ld.epsilon() && m - reason_domchg.delta - m_upper <= ld.feastol() {
-                            // domain change can be fully removed from conflict
-                            self.resolved_domain_changes.swap_remove(ku);
-                            m -= reason_domchg.delta;
-                        } else {
-                            // bound can be relaxed
-                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_ub, -1) {
-                                return false;
-                            }
-                            m += vals[i] * (HighsCDouble::from(relax_ub) - ub);
-                        }
-
-                        covered = f64::from(m - m_upper);
-                        if covered >= -ld.feastol() {
-                            break;
-                        }
+                    covered = f64::from(m - m_upper);
+                    if covered >= -ld.feastol() {
+                        break;
                     }
                 }
                 debug_assert!(covered <= ld.feastol());
@@ -4094,7 +4950,7 @@ impl<'a> ConflictSet<'a> {
         true
     }
 
-    pub fn resolve_linear_leq(&mut self, mut m: HighsCDouble, m_lower: f64, vals: &[f64]) -> bool {
+    pub fn resolve_linear_leq(&mut self, mut m: HighsCDouble, m_lower: f64, vals: &[f64], all_reasons_room: f64) -> bool {
         let ld = self.ld();
         self.resolved_domain_changes.clear();
         let mut covered = f64::from(m - m_lower);
@@ -4109,84 +4965,77 @@ impl<'a> ConflictSet<'a> {
                 }
             }
 
-            if covered < 0.0 {
+            // as in resolve_linear_geq
+            if covered < -all_reasons_room {
                 return false;
             }
 
             if covered > ld.feastol() {
                 // there is room for relaxing bounds / dropping unneeded bound
                 // changes from the explanation
-                let mut k = self.resolved_domain_changes.len() as HighsInt - 1;
-                while k >= 0 {
-                    let ku = k as usize;
-                    k -= 1;
-                    let reason_domchg = self.resolve_buffer[ku];
-                    let i = reason_domchg.value_pos as usize;
-                    let col = self.resolved_domain_changes[ku].domchg.column;
-                    if self.resolved_domain_changes[ku].domchg.boundtype == HighsBoundType::kLower {
-                        let lb = self.resolved_domain_changes[ku].domchg.boundval;
-                        let glb = reason_domchg.base_bound;
-                        let mut relax_lb = f64::from(((m_lower - (m - reason_domchg.delta)) / vals[i]) + glb);
-                        if ld.variable_type(col) != HighsVarType::kContinuous {
-                            relax_lb = relax_lb.ceil();
-                        }
-                        if relax_lb - lb >= -ld.feastol() {
-                            continue;
-                        }
-                        self.resolved_domain_changes[ku].domchg.boundval = relax_lb;
+                for k in (0..self.resolved_domain_changes.len()).rev() {
+                    let reason_domchg = self.resolve_buffer[k];
+                    let val = vals[reason_domchg.value_pos as usize];
+                    let ResolveCandidate { delta, base_bound, .. } = reason_domchg;
+                    let HighsDomainChange { boundval, column, boundtype } = self.resolved_domain_changes[k].domchg;
+                    let is_continuous = ld.variable_type(column) == HighsVarType::kContinuous;
+                    let relaxed = relaxed_bound(((m_lower - (m - delta)) / val) + base_bound, boundtype, is_continuous, ld.feastol());
+                    let is_lower = boundtype == HighsBoundType::kLower;
 
-                        // only drop if explanation stays valid without this entry
-                        if relax_lb - glb <= ld.epsilon() && m - reason_domchg.delta - m_lower >= -ld.feastol() {
-                            // domain change can be fully removed from conflict
-                            self.resolved_domain_changes.swap_remove(ku);
-                            m -= reason_domchg.delta;
-                        } else {
-                            // bound can be relaxed
-                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_lb, 1) {
-                                return false;
-                            }
-                            m += vals[i] * (HighsCDouble::from(relax_lb) - lb);
-                        }
+                    if if is_lower { relaxed - boundval >= -ld.feastol() } else { relaxed - boundval <= ld.feastol() } {
+                        continue;
+                    }
+                    let distance = if is_lower { relaxed - base_bound } else { base_bound - relaxed };
+                    if is_continuous && needed_near_base(distance, m_lower - (m - delta), ld.feastol()) {
+                        continue;
+                    }
 
-                        covered = f64::from(m - m_lower);
-                        if covered <= ld.feastol() {
-                            break;
-                        }
+                    self.resolved_domain_changes[k].domchg.boundval = relaxed;
+
+                    // only drop if explanation stays valid without this entry
+                    let at_base = if is_lower { relaxed - base_bound <= ld.epsilon() } else { relaxed - base_bound >= -ld.epsilon() };
+                    if at_base && m - delta - m_lower >= -ld.feastol() {
+                        // domain change can be fully removed from conflict
+                        self.resolved_domain_changes.swap_remove(k);
+                        m -= delta;
                     } else {
-                        let ub = self.resolved_domain_changes[ku].domchg.boundval;
-                        let gub = reason_domchg.base_bound;
-                        let mut relax_ub = f64::from(((m_lower - (m - reason_domchg.delta)) / vals[i]) + gub);
-                        if ld.variable_type(col) != HighsVarType::kContinuous {
-                            relax_ub = relax_ub.floor();
+                        // bound can be relaxed
+                        if !ld.walk_bound_chain(&mut self.resolved_domain_changes[k].pos, relaxed, if is_lower { 1 } else { -1 }) {
+                            return false;
                         }
-                        if relax_ub - ub <= ld.feastol() {
-                            continue;
-                        }
-                        self.resolved_domain_changes[ku].domchg.boundval = relax_ub;
+                        m += val * (HighsCDouble::from(relaxed) - boundval);
+                    }
 
-                        // only drop if explanation stays valid without this entry
-                        if relax_ub - gub >= -ld.epsilon() && m - reason_domchg.delta - m_lower >= -ld.feastol() {
-                            // domain change can be fully removed from conflict
-                            self.resolved_domain_changes.swap_remove(ku);
-                            m -= reason_domchg.delta;
-                        } else {
-                            // bound can be relaxed
-                            if !ld.walk_bound_chain(&mut self.resolved_domain_changes[ku].pos, relax_ub, -1) {
-                                return false;
-                            }
-                            m += vals[i] * (HighsCDouble::from(relax_ub) - ub);
-                        }
-
-                        covered = f64::from(m - m_lower);
-                        if covered <= ld.feastol() {
-                            break;
-                        }
+                    covered = f64::from(m - m_lower);
+                    if covered <= ld.feastol() {
+                        break;
                     }
                 }
                 debug_assert!(covered >= -ld.feastol());
             }
         }
         true
+    }
+
+    /// The error that presolve can have left in a model row, for any bounds that
+    /// an explanation can end with. It starts from the local bounds and relaxes
+    /// them, at most to the global ones, and the terms can be larger there
+    fn row_error_at_any_bounds(&self, row: HighsInt, inds: &[HighsInt], vals: &[f64], min_activity: bool) -> RowError {
+        let (ld, gd) = (self.ld(), self.gd());
+        let mut error = ld.row_error(row);
+        if error.coef == 0.0 {
+            return error;
+        }
+        let mut terms = 0.0;
+        for (&col, &val) in inds.iter().zip(vals) {
+            let c = col as usize;
+            let lower = (val > 0.0) == min_activity;
+            let global_bound = if lower { gd.col_lower_[c] } else { gd.col_upper_[c] };
+            let local_bound = if lower { ld.col_lower_[c] } else { ld.col_upper_[c] };
+            terms += val.abs() * dmax(global_bound.abs(), local_bound.abs());
+        }
+        error.side += error.coef * terms;
+        error
     }
 
     pub fn explain_infeasibility(&mut self) -> bool {
@@ -4220,13 +5069,15 @@ impl<'a> ConflictSet<'a> {
                 let row = reason.index;
                 let (inds, vals) = ld.model.get_row(row);
                 let max_act = gd.get_max_activity(row);
-                self.explain_infeasibility_geq(inds, vals, ld.model.row_lower_[row as usize], max_act)
+                let side_error = self.row_error_at_any_bounds(row, inds, vals, false).side;
+                self.explain_infeasibility_geq(inds, vals, ld.model.row_lower_[row as usize], max_act, side_error)
             }
             Reason::kModelRowUpper => {
                 let row = reason.index;
                 let (inds, vals) = ld.model.get_row(row);
                 let min_act = gd.get_min_activity(row);
-                self.explain_infeasibility_leq(inds, vals, ld.model.row_upper_[row as usize], min_act)
+                let side_error = self.row_error_at_any_bounds(row, inds, vals, true).side;
+                self.explain_infeasibility_leq(inds, vals, ld.model.row_upper_[row as usize], min_act, side_error)
             }
             Reason::kObjective => {
                 let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, self.inputs.propagation.state.upper_limit, ld.infeasible_pos, -1);
@@ -4241,7 +5092,7 @@ impl<'a> ConflictSet<'a> {
                 if ninfmin > 0 {
                     return false;
                 }
-                self.explain_infeasibility_leq(inds, vals, rhs, f64::from(min_act))
+                self.explain_infeasibility_leq(inds, vals, rhs, f64::from(min_act), 0.0)
             }
             t => {
                 let ncut = ld.cutpoolpropagation.len() as HighsInt;
@@ -4251,7 +5102,7 @@ impl<'a> ConflictSet<'a> {
                     let min_act = gd.min_cut_activity(rows, cut_index);
                     let pool = rows.read().unwrap();
                     let (inds, vals) = pool.matrix.cut_slice(cut_index);
-                    self.explain_infeasibility_leq(inds, vals, pool.rhs[cut_index as usize], min_act)
+                    self.explain_infeasibility_leq(inds, vals, pool.rhs[cut_index as usize], min_act, 0.0)
                 } else {
                     ld.flush_pool_events();
                     let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
@@ -4296,7 +5147,7 @@ impl<'a> ConflictSet<'a> {
         true
     }
 
-    pub fn explain_infeasibility_geq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, maxAct: f64) -> bool {
+    pub fn explain_infeasibility_geq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, maxAct: f64, side_error: f64) -> bool {
         if maxAct == kHighsInf || maxAct.abs() > kHighsInvMacheps {
             return false;
         }
@@ -4336,13 +5187,13 @@ impl<'a> ConflictSet<'a> {
         pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
 
         // compute the lower bound of M that is necessary
-        let m_upper = rhs - dmax(10.0, rhs.abs()) * ld.feastol();
+        let m_upper = rhs - dmax(dmax(10.0, rhs.abs()) * ld.feastol(), side_error);
 
         debug_assert!(self.reason_side_frontier.is_empty());
-        self.resolve_linear_geq(HighsCDouble::from(maxAct), m_upper, vals)
+        self.resolve_linear_geq(HighsCDouble::from(maxAct), m_upper, vals, 0.0)
     }
 
-    pub fn explain_infeasibility_leq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, minAct: f64) -> bool {
+    pub fn explain_infeasibility_leq(&mut self, inds: &[HighsInt], vals: &[f64], rhs: f64, minAct: f64, side_error: f64) -> bool {
         if minAct == -kHighsInf || minAct.abs() > kHighsInvMacheps {
             return false;
         }
@@ -4382,12 +5233,13 @@ impl<'a> ConflictSet<'a> {
         pdqsort_by(&mut self.resolve_buffer, resolve_candidate_less);
 
         // compute the lower bound of M that is necessary
-        let m_lower = rhs + dmax(10.0, rhs.abs()) * ld.feastol();
+        let m_lower = rhs + dmax(dmax(10.0, rhs.abs()) * ld.feastol(), side_error);
 
-        self.resolve_linear_leq(HighsCDouble::from(minAct), m_lower, vals)
+        self.resolve_linear_leq(HighsCDouble::from(minAct), m_lower, vals, 0.0)
     }
 
     pub fn explain_bound_change(&mut self, current_frontier: &Frontier, domchg: LocalDomChg) -> bool {
+        HighsWorkClock::add(Cost::kExplanation, 1);
         let ld = self.ld();
         let gd = self.gd();
         let reason = ld.domchgreason_[domchg.pos as usize];
@@ -4412,13 +5264,23 @@ impl<'a> ConflictSet<'a> {
                 let row = reason.index;
                 let (inds, vals) = ld.model.get_row(row);
                 let max_act = gd.get_max_activity(row);
-                self.explain_bound_change_geq(current_frontier, &domchg, inds, vals, ld.model.row_lower_[row as usize], max_act)
+                let row_error = if ld.variable_type(domchg.domchg.column) == HighsVarType::kContinuous {
+                    ld.row_error(row)
+                } else {
+                    self.row_error_at_any_bounds(row, inds, vals, false)
+                };
+                self.explain_bound_change_geq(current_frontier, &domchg, inds, vals, ld.model.row_lower_[row as usize], max_act, row_error)
             }
             Reason::kModelRowUpper => {
                 let row = reason.index;
                 let (inds, vals) = ld.model.get_row(row);
                 let min_act = gd.get_min_activity(row);
-                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, ld.model.row_upper_[row as usize], min_act)
+                let row_error = if ld.variable_type(domchg.domchg.column) == HighsVarType::kContinuous {
+                    ld.row_error(row)
+                } else {
+                    self.row_error_at_any_bounds(row, inds, vals, true)
+                };
+                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, ld.model.row_upper_[row as usize], min_act, false, row_error)
             }
             Reason::kObjective => {
                 let (vals, rhs) = ld.obj_prop_.get_propagation_constraint(ld, self.inputs.propagation.state.upper_limit, domchg.pos, domchg.domchg.column);
@@ -4431,7 +5293,7 @@ impl<'a> ConflictSet<'a> {
                 if ninfmin > 0 {
                     return false;
                 }
-                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, rhs, f64::from(min_act))
+                self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, rhs, f64::from(min_act), false, RowError::default())
             }
             t => {
                 let ncut = ld.cutpoolpropagation.len() as HighsInt;
@@ -4441,7 +5303,8 @@ impl<'a> ConflictSet<'a> {
                     let min_act = gd.min_cut_activity(rows, cut_index);
                     let pool = rows.read().unwrap();
                     let (inds, vals) = pool.matrix.cut_slice(cut_index);
-                    self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, pool.rhs[cut_index as usize], min_act)
+                    let (rhs, is_conflict) = (pool.rhs[cut_index as usize], pool.is_conflict[cut_index as usize] != 0);
+                    self.explain_bound_change_leq(current_frontier, &domchg, inds, vals, rhs, min_act, is_conflict, RowError::default())
                 } else {
                     ld.flush_pool_events();
                     let cpp = &ld.conflict_pool_propagation[(t - ncut) as usize];
@@ -4608,8 +5471,7 @@ impl<'a> ConflictSet<'a> {
         if num_resolved > 0 {
             // add conflict cut
             HighsDebugSol.check_conflict_reason_frontier(&self.reason_side_frontier, &ld.domchgstack_);
-            conflict_pool.add_conflict_cut(ld, &self.reason_side_frontier);
-            num_conflicts += 1;
+            num_conflicts += HighsInt::from(conflict_pool.add_conflict_cut(ld, &self.reason_side_frontier));
         }
 
         // if the queue size is 1 then we have a resolvable UIP that is not the
@@ -4626,8 +5488,7 @@ impl<'a> ConflictSet<'a> {
             let num_resolved = self.resolve_depth(&mut frontier, depth_level, 0, pseudocost, 0, false);
 
             if num_resolved > 0 && !frontier.contains_key(&uip.pos) {
-                conflict_pool.add_reconvergence_cut(ld, &frontier, &uip.domchg);
-                num_conflicts += 1;
+                num_conflicts += HighsInt::from(conflict_pool.add_reconvergence_cut(ld, &frontier, &uip.domchg));
             }
             self.reconvergence_frontier = frontier;
         }
@@ -4698,7 +5559,14 @@ impl<'a> ConflictSet<'a> {
                 pseudocost.increase_conflict_score_down(locdomchg.domchg.column);
             }
         }
-        10 * self.resolved_domain_changes.len() <= 1000 + 3 * self.inputs.num_integral
+        !self.explanation_too_long()
+    }
+
+    /// Whether what explains a bound change or an infeasibility is too long to
+    /// learn from
+    fn explanation_too_long(&self) -> bool {
+        let len = self.resolved_domain_changes.len();
+        len > kMaxConflictLen as usize || 10 * len > 1000 + 3 * self.inputs.num_integral
     }
 }
 
@@ -4706,6 +5574,12 @@ impl<'a> ConflictSet<'a> {
 #[inline]
 fn dmax(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
+}
+
+/// `std::min(a, b)` for doubles: `a` unless `b < a`.
+#[inline]
+fn dmin(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
 }
 
 /// `std::max({a, b, c})`: the first largest.
@@ -4735,12 +5609,12 @@ fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> HighsCDouble {
         if ub == kHighsInf {
             return HighsCDouble::from(-kHighsInf);
         }
-        coef * HighsCDouble::from(ub)
+        HighsCDouble::product(ub, coef)
     } else {
         if lb == -kHighsInf {
             return HighsCDouble::from(-kHighsInf);
         }
-        coef * HighsCDouble::from(lb)
+        HighsCDouble::product(lb, coef)
     }
 }
 
@@ -4749,13 +5623,120 @@ fn activity_contribution_max(coef: f64, lb: f64, ub: f64) -> HighsCDouble {
         if lb == -kHighsInf {
             return HighsCDouble::from(kHighsInf);
         }
-        coef * HighsCDouble::from(lb)
+        HighsCDouble::product(lb, coef)
     } else {
         if ub == kHighsInf {
             return HighsCDouble::from(kHighsInf);
         }
-        coef * HighsCDouble::from(ub)
+        HighsCDouble::product(ub, coef)
     }
+}
+
+/// The change of a bound, by which an activity changes with a coefficient of 1.
+/// A bound that is infinite before or after the change counts as 0.
+#[inline]
+fn bound_step(oldbound: f64, newbound: f64, inf: f64) -> HighsCDouble {
+    if oldbound == inf {
+        return HighsCDouble::from(newbound);
+    }
+    if newbound == inf {
+        return HighsCDouble::from(-oldbound);
+    }
+    HighsCDouble::from(newbound) - HighsCDouble::from(oldbound)
+}
+
+/// By how many infinite contributions the change of a bound changes an activity
+#[inline]
+fn added_infs(oldbound: f64, newbound: f64, inf: f64) -> HighsInt {
+    if oldbound == inf {
+        -1
+    } else if newbound == inf {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether a binary column is fixed at the other bound or released from it
+#[inline]
+fn is_flip(oldbound: f64, newbound: f64) -> bool {
+    (oldbound == 0.0 && newbound == 1.0) || (oldbound == 1.0 && newbound == 0.0)
+}
+
+/// Propagation asks this for many terms, and a cast is cheaper than a call of
+/// round. From 2^53 on, a double can stand for another integer
+#[inline]
+fn is_integer(x: f64) -> bool {
+    x.abs() < 9007199254740992.0 && x == (x as i64) as f64
+}
+
+/// `isMissNegligible`: whether a row side that is missed by the given amount is
+/// redundant. Allow only rounding errors: a column fixed because the row is
+/// redundant stays in the row, and propagating the row can then cut off feasible
+/// points
+#[inline]
+fn is_miss_negligible(miss: HighsCDouble, side: f64, feastol: f64) -> bool {
+    miss <= dmin(feastol, 5e-15 * dmax(1.0, side.abs()))
+}
+
+/// The room that a row leaves its entries: the distance from its smallest
+/// activity to its upper side, or from its largest to its lower side. Taken a
+/// little too small, so that `fits_in_row` holds in exact arithmetic. If the row
+/// misses its side, the room is negative and no entry fits. None fits either if
+/// an activity passed the largest double, which leaves the distance undefined
+#[inline]
+fn room_in_row(distance: HighsCDouble) -> f64 {
+    let room = (1.0 - kHighsTiny) * f64::from(distance);
+    if room.is_nan() { -kHighsInf } else { room }
+}
+
+/// Whether the column can move over its whole range within the room of the row.
+/// Then the row tightens no bound of it, and one product has shown that before
+/// any exact arithmetic. If one entry can move without limit, the others tighten
+/// nothing either, and that one doesn't fit
+#[inline]
+fn fits_in_row(val: f64, lb: f64, ub: f64, room: f64) -> bool {
+    val.abs() * (ub - lb) <= room
+}
+
+/// Whether a new bound is neither too large nor undefined
+#[inline]
+fn is_usable_bound(boundval: HighsCDouble, feastol: f64) -> bool {
+    boundval.abs() * kHighsTiny <= feastol
+}
+
+/// Whether a reason is needed, but by less than the tolerance from its base
+/// bound. That happens to the bound of a continuous column. Without the reason
+/// the row misses by a tiny amount, but the rows that use the explained bound
+/// can multiply that. So the reason keeps the bound it has: it is not left out,
+/// and it is not relaxed to a bound that says nothing
+fn needed_near_base(distance: f64, missed: HighsCDouble, feastol: f64) -> bool {
+    missed > 0.0 && distance <= feastol
+}
+
+/// The bound that a relaxed reason needs, as a double, and as an integer if its
+/// column is integral. For a large bound the rounding to a double can lose more
+/// than the tolerance. A bound just below a large integer becomes that integer,
+/// and the explanation would hold where the row is met. Then the bound moves on
+fn relaxed_bound(needed: HighsCDouble, boundtype: HighsBoundType, is_continuous: bool, feastol: f64) -> f64 {
+    let step = if is_continuous { 0.0 } else { 1.0 };
+    let mut bound = f64::from(needed);
+    if boundtype == HighsBoundType::kLower {
+        if !is_continuous {
+            bound = bound.ceil();
+        }
+        if needed - bound > feastol {
+            bound = dmax(bound + step, bound.next_up());
+        }
+    } else {
+        if !is_continuous {
+            bound = bound.floor();
+        }
+        if bound - needed > feastol {
+            bound = dmin(bound - step, bound.next_down());
+        }
+    }
+    bound
 }
 
 fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut HighsInt) -> HighsCDouble {

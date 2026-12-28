@@ -1721,7 +1721,7 @@ mod tests {
         data.progress.epsilon = 1e-9;
         data.rowintegral = vec![0; lp.num_row_ as usize];
         data.setup_propagation_rows(lp);
-        data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+        data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None);
         data.integral_cols = integral_cols;
         data.uplocks = vec![1; lp.num_col_ as usize];
         data.downlocks = vec![1; lp.num_col_ as usize];

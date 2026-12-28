@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::mip::highs_conflict_pool::HighsConflictPool;
-use crate::mip::highs_domain::{HighsDomain, Propagation, Reason};
+use crate::mip::highs_domain::{HighsDomain, ProofActivity, Propagation, Reason};
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf, kHighsInvMacheps};
 use crate::util::highs_c_double::{std_frexp, HighsCDouble};
@@ -131,7 +131,11 @@ impl HighsRedcostFixing {
     ) {
         let mipdata = mipsolver.mipdata();
         let lpredcost: &[f64] = &lp.get_solution().col_dual;
+        // PORT-LATER: `get_objective_bound` of the ported LP relaxation
         let lpobjective = lp.get_objective();
+        if lpobjective == -kHighsInf {
+            return;
+        }
         let gap: HighsCDouble = HighsCDouble::from(upper_limit) - lpobjective;
 
         let tolerance = max_f(10.0 * mipdata.progress.feastol, mipdata.progress.epsilon * gap.to_f64());
@@ -144,6 +148,13 @@ impl HighsRedcostFixing {
                 continue;
             }
             if lpredcost[c].abs() <= tolerance {
+                continue;
+            }
+            // With large costs a reduced cost above the tolerance can be a
+            // rounding error, and then the column may lack the bound that it
+            // would need
+            let needed_bound = if lpredcost[c] > 0.0 { localdomain.col_lower_[c] } else { localdomain.col_upper_[c] };
+            if needed_bound.abs() == kHighsInf {
                 continue;
             }
 
@@ -191,11 +202,13 @@ impl HighsRedcostFixing {
 
             if bound_changes.len() <= 100 && lp.compute_dual_proof(mipsolver, globaldom, upper_limit, &mut inds, &mut vals, &mut rhs) {
                 let old_num_conflicts = conflictpool.get_num_conflicts();
+                // the activity of the proof, computed once for all bounds
+                let mut proof_activity = ProofActivity::default();
                 for domchg in &bound_changes {
                     if localdomain.is_active(domchg) {
                         continue;
                     }
-                    localdomain.conflict_analyze_reconvergence(mipdata.conflict_inputs(), domchg, &inds, &vals, rhs, conflictpool, globaldom, pseudocost);
+                    localdomain.conflict_analyze_reconvergence(mipdata.conflict_inputs(), domchg, &inds, &vals, rhs, conflictpool, globaldom, pseudocost, &mut proof_activity);
                 }
                 let added_constraints = conflictpool.get_num_conflicts() != old_num_conflicts;
 
@@ -335,36 +348,34 @@ impl HighsRedcostFixing {
                     continue;
                 }
 
+                // Every insertion below erases the earlier entries it dominates,
+                // and the other changes to the map erase a prefix or clear it.
+                // So in key order direction * value strictly increases, and the
+                // first entry at or after the key has the least direction *
+                // value of the suffix.
+
                 // check if we already have a better lurking bound stored
-                let mut useful = true;
-                'outer: for (_, vals) in lurking_bounds.range(OrdF64(required_cutoff_bound)..) {
-                    for &v in vals {
-                        useful = dir * v as i64 >= dir * (lurking_bound + step);
-                        if !useful {
-                            break 'outer;
-                        }
-                    }
-                }
-                if !useful {
+                let next = lurking_bounds.range(OrdF64(required_cutoff_bound)..).next();
+                if next.is_some_and(|(_, vals)| dir * (vals[0] as i64) < dir * (lurking_bound + step)) {
                     lurking_bound += step;
                     continue;
                 }
 
                 // we have no better lurking bound stored; store this lurking
-                // bound and check if it dominates one that is already stored.
+                // bound and erase the stored ones it dominates, which come just
+                // before it.
                 // emplace_hint at lower_bound(key) puts it before any equal
                 // keys, so the entries before it are those with smaller keys.
                 lurking_bounds.entry(OrdF64(required_cutoff_bound)).or_default().insert(0, lurking_bound as HighsInt);
 
-                let mut emptied: Vec<OrdF64> = Vec::new();
-                for (k, vals) in lurking_bounds.range_mut(..OrdF64(required_cutoff_bound)) {
-                    vals.retain(|&v| !(dir * v as i64 >= dir * lurking_bound));
-                    if vals.is_empty() {
-                        emptied.push(*k);
+                while let Some((&key, vals)) = lurking_bounds.range_mut(..OrdF64(required_cutoff_bound)).next_back() {
+                    while vals.last().is_some_and(|&v| dir * v as i64 >= dir * lurking_bound) {
+                        vals.pop();
                     }
-                }
-                for k in emptied {
-                    lurking_bounds.remove(&k);
+                    if !vals.is_empty() {
+                        break;
+                    }
+                    lurking_bounds.remove(&key);
                 }
 
                 lurking_bound += step;

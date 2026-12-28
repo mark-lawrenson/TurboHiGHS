@@ -637,7 +637,7 @@ fn separation_uses_the_live_round_without_installed_data() {
     data.downlocks.push(1);
     data.rowintegral.push(1);
     data.setup_propagation_rows(&model);
-    data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+    data.domains[0].setup_propagation(&solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None);
     let worker = HighsMipWorker::new(&solver, data.get_domain(), &data.progress, data.propagation());
     data.workers.push(worker);
     let ms = RoundSolver::Serial(&solver);

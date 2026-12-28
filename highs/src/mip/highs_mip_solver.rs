@@ -7,6 +7,7 @@ use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
 use crate::lp_data::h_struct::HighsSolution;
+use crate::mip::highs_independent_parts::HighsIndependentParts;
 use crate::mip::highs_clique_table::{CliqueUpdates, HighsCliqueTable};
 use crate::mip::highs_implications::HighsImplications;
 use crate::mip::highs_mip_solver_data::{HeuristicBudget, HighsMipSolverData};
@@ -188,6 +189,25 @@ impl OriginalSolution {
     }
 }
 
+
+/// `HighsMipSolver::Whole`: where the model as a whole is, for the solve of one
+/// of its independent parts.
+/// PORT-LATER: the MIP solver keeps it (`whole_`, with the data of the whole) and
+/// passes it to the clique table and the implications of the part
+#[derive(Clone, Copy)]
+pub struct Whole<'a> {
+    pub parts: &'a HighsIndependentParts<'a>,
+    pub part: HighsInt,
+    /// The rows of the part there
+    pub rows: &'a [HighsInt],
+}
+
+impl Whole<'_> {
+    /// The row of the part that is this row there, or -1
+    pub fn row_in_part(&self, row: HighsInt) -> HighsInt {
+        self.rows.binary_search(&row).map_or(-1, |i| i as HighsInt)
+    }
+}
 
 pub struct HighsMipSolver {
     pub(super) callback: HighsCallback,
@@ -1395,7 +1415,6 @@ impl HighsMipSolver {
         for conflictpool in mipdata.conflictpools.iter_mut() {
             conflictpool.set_age_lock(lock);
         }
-        mipdata.cliquetable.set_allow_parallel(!lock && !self.submip);
     }
 
     pub fn set_profiling(&mut self, profiling: HighsProfiling) {
@@ -1528,7 +1547,7 @@ impl PresolveMip<'_> {
         data.setup_propagation_rows(model);
         let mut domain = HighsDomain::new(self.solver);
         let data = self.mipdata();
-        domain.setup_propagation(self.solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, None);
+        domain.setup_propagation(self.solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None);
         let costs = new_pseudocost(self.solver, &data.progress.post_solve_stack);
         let data = self.mipdata_mut();
         data.pseudocosts[0] = costs;

@@ -7,7 +7,7 @@ use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
-use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_domain::{HighsDomain, ProofActivity};
 use crate::mip::highs_mip_solver::HighsMipSolver;
 use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
 use crate::mip::highs_separator::CutView;
@@ -921,6 +921,7 @@ impl HighsLpRelaxation {
                     targets.conflicts,
                     targets.global,
                     targets.pseudocost,
+                    &mut ProofActivity::default(),
                 );
 
                 continue;
