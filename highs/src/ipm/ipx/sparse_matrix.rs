@@ -268,16 +268,18 @@ pub fn remove_diagonal(A: &mut SparseMatrix, mut diag: Option<&mut [f64]>) -> In
 #[inline]
 pub fn dot_column(A: &SparseMatrix, j: Int, rhs: &[f64]) -> f64 {
     let mut d = 0.0;
-    for p in A.begin(j)..A.end(j) {
-        d += rhs[A.index(p) as usize] * A.value(p);
+    let column = A.begin(j) as usize..A.end(j) as usize;
+    for (&i, &a) in A.rowidx_[column.clone()].iter().zip(&A.values_[column]) {
+        d += rhs[i as usize] * a;
     }
     d
 }
 
 #[inline]
 pub fn scatter_column(A: &SparseMatrix, j: Int, alpha: f64, lhs: &mut [f64]) {
-    for p in A.begin(j)..A.end(j) {
-        lhs[A.index(p) as usize] += alpha * A.value(p);
+    let column = A.begin(j) as usize..A.end(j) as usize;
+    for (&i, &a) in A.rowidx_[column.clone()].iter().zip(&A.values_[column]) {
+        lhs[i as usize] += alpha * a;
     }
 }
 
@@ -329,8 +331,8 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                 let begin = Ap[i] as usize;
                 let end = (Ap[i + 1] - if ud { 0 } else { 1 }) as usize;
                 let mut d = 0.0;
-                for p in begin..end {
-                    d += x[Ai[p] as usize] * Ax[p];
+                for (&i, &a) in Ai[begin..end].iter().zip(&Ax[begin..end]) {
+                    d += x[i as usize] * a;
                 }
                 x[i] -= d;
                 if !ud {
@@ -343,8 +345,8 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
                 let begin = (Ap[i] + if ud { 0 } else { 1 }) as usize;
                 let end = Ap[i + 1] as usize;
                 let mut d = 0.0;
-                for p in begin..end {
-                    d += x[Ai[p] as usize] * Ax[p];
+                for (&i, &a) in Ai[begin..end].iter().zip(&Ax[begin..end]) {
+                    d += x[i as usize] * a;
                 }
                 x[i] -= d;
                 if !ud {
@@ -363,8 +365,8 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
             }
             let temp = x[j];
             if temp != 0.0 {
-                for p in begin..end {
-                    x[Ai[p] as usize] -= Ax[p] * temp;
+                for (&i, &a) in Ai[begin..end].iter().zip(&Ax[begin..end]) {
+                    x[i as usize] -= a * temp;
                 }
             }
         }
@@ -378,8 +380,8 @@ pub fn triangular_solve(A: &SparseMatrix, x: &mut [f64], trans: u8, uplo: &str, 
             }
             let temp = x[j];
             if temp != 0.0 {
-                for p in begin..end {
-                    x[Ai[p] as usize] -= Ax[p] * temp;
+                for (&i, &a) in Ai[begin..end].iter().zip(&Ax[begin..end]) {
+                    x[i as usize] -= a * temp;
                 }
             }
         }

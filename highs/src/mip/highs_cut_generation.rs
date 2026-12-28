@@ -6,7 +6,6 @@
 //! the public entry points move the caller's vectors in and back out, and where
 //! the C++ repoints `vals` at the copy, the vectors are swapped. The data every
 //! step reads and writes is the same as in the C++.
-#![forbid(unsafe_code)]
 
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_branchless_by, pdqsort_by};
 use crate::lp_data::h_const::{kHighsInf, kHighsInvMacheps, kHighsTiny};
@@ -50,8 +49,24 @@ fn d(x: HighsCDouble) -> f64 {
 /// `kHighsIInf` as a double, as the C++ compares `upper[i] >= kHighsIInf`.
 const kHighsIInfF64: f64 = HighsInt::MAX as f64;
 
+/// `(int64_t)x`. `as` also gives a value beyond the range a meaning of its own, which takes three more instructions
+#[inline(always)]
+#[allow(unsafe_code)]
+fn truncated(x: f64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvttsd_si64, _mm_set_sd};
+        // SAFETY: every x86-64 processor has SSE2
+        unsafe { _mm_cvttsd_si64(_mm_set_sd(x)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        x as i64
+    }
+}
+
 fn fast_floor(x: f64) -> f64 {
-    let t = x as i64;
+    let t = truncated(x);
     (t - (x < t as f64) as i64) as f64
 }
 
