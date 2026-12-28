@@ -959,8 +959,14 @@ impl HighsMipSolver {
             *self.original_solution.get_mut().unwrap() = OriginalSolution { objective: kHighsInf, ..Default::default() };
             self.saved_objective_and_solution_.get_mut().unwrap().clear();
             mipdata.progress.incumbent.clear();
-            mipdata.progress.lower_bound = -kHighsInf;
-            mipdata.progress.upper_bound = kHighsInf;
+            let progress = &mut mipdata.progress;
+            let (lb, ub) = (progress.lower_bound, progress.upper_bound);
+            progress.lower_bound = -kHighsInf;
+            progress.upper_bound = kHighsInf;
+            // the primal-dual integral has to know that a bound is given up
+            if !self.submip && (lb != -kHighsInf || ub != kHighsInf) {
+                progress.update_primal_dual_integral(self, lb, -kHighsInf, ub, kHighsInf, true, false);
+            }
         } else if self.terminator_.concurrency() > 0 {
             if self.terminator_terminated() {
                 // Indicate that this instance has been interrupted
