@@ -1321,7 +1321,8 @@ impl HighsTreeSearch {
         let num_finished_to_end = (active / 2).max(4);
         let ends_early = active > num_finished_to_end && options.mip_search_early_round_end && ms.own_threads();
         // PORT-LATER: lanes. With them each of max_num_workers threads gets a task,
-        // and mip_heuristic_run_lanes (false by default) switches them off.
+        // and mip_heuristic_run_lanes (true by default) switches them off: until
+        // they are here, the path at two threads or more is the one of C++ with it off.
         // PORT-LATER: trials ahead. Here C++ creates HighsTrialHelpers and begins its
         // round, also if mip_search_trials_ahead is off: then they are never asked.
         let round_end =
