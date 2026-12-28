@@ -25,6 +25,11 @@
 //! and the treatment of zero and NaN of the vector loops where these differ from
 //! the scalar one (`step`).
 //!
+//! Rows, columns, variables and positions have a type of their own each
+//! (`highs_node_index`). Some short loops take plain slices, and these places
+//! keep plain numbers, since they mix what they number: the scratch lists of
+//! `make_pass`, `number` and `sort_active`, and the undo list `moved`.
+//!
 //! What differs in form from the C++ class:
 //! - `lp` has what no solve changes. Kernels share it, so that another thread
 //!   can start from it while this one solves (`copy_lp`).
@@ -34,7 +39,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use crate::mip::highs_node_lu::{self, NodeLu, Pivots};
+use crate::mip::highs_node_index::{entries, Col, Cut, CutMut, Place, Pos, Row, Table, Var};
+use crate::mip::highs_node_lu::{NodeLu, Pivots};
 use crate::mip::highs_work_clock::{Cost, HighsWorkClock};
 
 pub const INF: f64 = f64::INFINITY;
@@ -81,6 +87,12 @@ pub fn setb(b: &mut [u64], s: usize) {
     b[s >> 6] |= 1 << (s & 63);
 }
 
+/// `std::vector::assign`
+#[inline]
+fn assign_table<K, T: Clone>(v: &mut Table<K, T>, num: usize, value: T) {
+    assign(v.vec(), num, value);
+}
+
 #[inline(always)]
 fn range(start: &[i32], k: usize) -> std::ops::Range<usize> {
     start[k] as usize..start[k + 1] as usize
@@ -115,8 +127,8 @@ pub fn nearest_power(v: f64) -> f64 {
 /// `nodelp::Vec`
 #[derive(Clone, Default)]
 pub struct NodeVec {
-    pub a: Vec<f64>,
-    pub ix: Vec<i32>,
+    pub a: Table<Pos, f64>,
+    pub ix: Vec<Pos>,
     /// aq and bf: the values on the slack rows, which are listed in ix[nk..nz)
     /// and zero in a
     pub sl: Vec<f64>,
@@ -129,15 +141,15 @@ pub struct NodeVec {
 
 impl NodeVec {
     fn init(&mut self, size: usize) {
-        assign(&mut self.a, size, 0.0);
-        assign(&mut self.ix, size + 1, 0);
+        assign_table(&mut self.a, size, 0.0);
+        assign(&mut self.ix, size + 1, Pos::default());
         self.nz = 0;
         self.nk = 0;
     }
     pub fn clear(&mut self) {
         let num = if self.sl.is_empty() { self.nz } else { self.nk };
         for &p in &self.ix[..num] {
-            self.a[p as usize] = 0.0;
+            self.a[p] = 0.0;
         }
         self.nz = 0;
         self.nk = 0;
@@ -148,10 +160,10 @@ impl NodeVec {
         if 4 * self.nk <= num {
             return self.clear();
         }
-        self.a[..num].fill(0.0);
+        self.a.raw_mut()[..num].fill(0.0);
         if self.sl.is_empty() {
             for &p in &self.ix[self.nk..self.nz] {
-                self.a[p as usize] = 0.0;
+                self.a[p] = 0.0;
             }
         }
         self.nz = 0;
@@ -159,7 +171,7 @@ impl NodeVec {
     }
     #[inline(always)]
     pub fn at(&self, k: usize) -> f64 {
-        if k < self.nk { self.a[self.ix[k] as usize] } else { self.sl[k - self.nk] }
+        if k < self.nk { self.a[self.ix[k]] } else { self.sl[k - self.nk] }
     }
 }
 
@@ -181,8 +193,8 @@ fn add_lines(y: &mut [Line], v: &[Line], x: f64) {
 /// An entry of the factor as a stream: a[i] or a[t] loses v times the other one
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ent {
-    pub i: i32,
-    pub t: i32,
+    pub i: Pos,
+    pub t: Pos,
     pub v: f64,
 }
 
@@ -194,11 +206,11 @@ pub struct Ent {
 #[derive(Clone, Copy, Debug, Default)]
 struct Two {
     v: [f64; 2],
-    t: [i32; 2],
+    t: [Pos; 2],
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct Pair {
-    p: [i32; 2], // positions, the second Z if there is none
+    p: [Pos; 2], // the second Z if there is none
     num: i32,    // terms
 }
 #[derive(Clone, Debug, Default)]
@@ -217,17 +229,17 @@ const kPairUses: i32 = 10; // before the pairs are worth making
 /// the active columns on the slack rows and the product-form updates since
 #[derive(Clone, Default)]
 pub struct Factor {
-    pub us: Vec<i32>,
-    pub ui: Vec<i32>,
-    pub urs: Vec<i32>,
-    pub uri: Vec<i32>,
-    pub ls: Vec<i32>,
-    pub li: Vec<i32>,
-    pub lrs: Vec<i32>,
-    pub lri: Vec<i32>,
-    pub lrows: Vec<i32>,
+    pub us: Table<Pos, i32>,
+    pub ui: Vec<Pos>,
+    pub urs: Table<Pos, i32>,
+    pub uri: Vec<Pos>,
+    pub ls: Table<Pos, i32>,
+    pub li: Vec<Pos>,
+    pub lrs: Table<Pos, i32>,
+    pub lri: Vec<Pos>,
+    pub lrows: Vec<Pos>,
     pub uv: Vec<f64>,
-    pub uinv: Vec<f64>,
+    pub uinv: Table<Pos, f64>,
     pub urv: Vec<f64>,
     pub lv: Vec<f64>,
     pub lrv: Vec<f64>,
@@ -239,18 +251,18 @@ pub struct Factor {
     pub SU: Vec<Ent>,
     passes: [Pass; kPasses],
     // slack-row entries of each active column
-    pub ss: Vec<i32>,
-    pub se: Vec<i32>,
-    pub si: Vec<i32>,
+    pub ss: Table<Pos, i32>,
+    pub se: Table<Pos, i32>,
+    pub si: Vec<Pos>,
     pub sv: Vec<f64>,
-    pub sc: Vec<i32>, // position of an entry's column, as factored
+    pub sc: Vec<Pos>, // position of an entry's column, as factored
     pub stop_: usize,
     // product-form updates
-    pub er: Vec<i32>,
+    pub er: Vec<Pos>,
     pub es: Vec<i32>,
-    pub ei: Vec<i32>,
+    pub ei: Vec<Pos>,
     pub ers: Vec<i32>,
-    pub eri: Vec<i32>,
+    pub eri: Vec<Pos>,
     /// where the entry that belongs to one in eri stood in the slack-row list of
     /// its column
     pub erx: Vec<i32>,
@@ -263,7 +275,7 @@ pub struct Factor {
     pub ose: Vec<i32>,
     pub ostop: Vec<i32>,
     /// row by position, for all positions
-    pub rowOf: Vec<i32>,
+    pub rowOf: Table<Pos, Row>,
     pub k0: usize,
     pub na: usize,
     pub nup: usize,
@@ -275,19 +287,12 @@ const kEntryBytes: usize = 4 + 8;
 impl Factor {
     fn bytes(&self) -> usize {
         let mut sum = 0;
-        for v in [
-            &self.us, &self.ui, &self.urs, &self.uri, &self.ls, &self.li, &self.lrs, &self.lri,
-            &self.lrows, &self.ss, &self.se, &self.si, &self.sc, &self.er, &self.es, &self.ei,
-            &self.ers, &self.eri, &self.erx, &self.oss, &self.ose, &self.ostop, &self.rowOf,
-        ] {
-            sum += v.capacity() * kIntBytes;
+        macro_rules! add {
+            ($size:expr, $($part:ident)*) => { $(sum += self.$part.capacity() * $size;)* };
         }
-        for v in [
-            &self.uv, &self.uinv, &self.urv, &self.lv, &self.lrv, &self.sv, &self.ev, &self.einv,
-            &self.erv,
-        ] {
-            sum += v.capacity() * 8;
-        }
+        add!(kIntBytes, us ui urs uri ls li lrs lri lrows ss se si sc er es ei ers eri erx oss
+             ose ostop rowOf);
+        add!(8, uv uinv urv lv lrv sv ev einv erv);
         for pass in &self.passes {
             sum += pass.pair.capacity() * size_of::<Pair>()
                 + pass.two.capacity() * size_of::<Two>();
@@ -360,7 +365,7 @@ impl Factor {
 #[derive(Clone, Copy, Debug, Default)]
 struct Column {
     inv: f64,   // 1 / pivot
-    pos: i32,   // of the pivot
+    pos: Pos,   // of the pivot
     slot: i32,  // of the pivot
     from: i32,  // entries in eri of the row that joined, if one did
     to: i32,
@@ -383,12 +388,12 @@ pub struct Solves {
     pub stride: usize,
     g: Vec<Line>,
     cols: Vec<Column>,
-    slotOf: Vec<i32>, // slot by position and position by slot
-    posOf: Vec<i32>,
+    slotOf: Table<Pos, i32>, // slot by position and position by slot
+    posOf: Vec<Pos>,
     nslot: usize,
     col_val: Vec<Line>,
     sums: Vec<Line>, // zero between solves
-    pub sbuf: Vec<i32>,
+    pub sbuf: Vec<Pos>,
     pub tmpi: Vec<i32>,
     /// slack-row entries that the last FTRAN had loaded, listed in sbuf
     pub nsl: usize,
@@ -407,7 +412,7 @@ impl Default for Solves {
             stride: 8,
             g: Vec::new(),
             cols: Vec::new(),
-            slotOf: Vec::new(),
+            slotOf: Table::default(),
             posOf: Vec::new(),
             nslot: 1,
             col_val: Vec::new(),
@@ -442,11 +447,11 @@ fn sort_by(key: impl Fn(i32) -> usize, keys: usize, from: &[i32], to: &mut [i32]
 fn make_pass<const DOWN: bool>(
     pass: &mut Pass,
     k0: usize,
-    none: i32,
+    none: Pos,
     tmpi: &mut [i32],
     start: &[i32],
-    index: &[i32],
-    value: impl Fn(usize, usize) -> f64,
+    index: &[Pos],
+    value: impl Fn(usize, Pos) -> f64,
 ) {
     let (level, rest) = tmpi.split_at_mut(k0);
     let (found, rest) = rest.split_at_mut(k0);
@@ -457,7 +462,7 @@ fn make_pass<const DOWN: bool>(
         let p = if DOWN { s } else { k0 - 1 - s };
         let mut l = 0;
         for &i in &index[range(start, p)] {
-            l = l.max(level[i as usize] + 1);
+            l = l.max(level[i.at()] + 1);
         }
         level[p] = l;
         found[num] = p as i32;
@@ -477,35 +482,35 @@ fn make_pass<const DOWN: bool>(
         k += 1;
         let mut q = none;
         if k < num && level[found[k] as usize] == level[p] {
-            q = found[k];
+            q = Pos::new(found[k] as usize);
             k += 1;
         }
         let np = terms(p);
-        pass.pair.push(Pair { p: [p as i32, q], num: np as i32 });
+        pass.pair.push(Pair { p: [Pos::new(p), q], num: np as i32 });
         let first = pass.two.len();
         pass.two.resize(first + np, Two { v: [0.0; 2], t: [none; 2] });
         let two = &mut pass.two[first..];
-        let mut lane = |h: usize, r: usize| {
-            let entries = range(start, r);
+        let mut lane = |h: usize, r: Pos| {
+            let entries = range(start, r.at());
             for (s, two) in two[..entries.len()].iter_mut().enumerate() {
                 let e = if DOWN { entries.start + s } else { entries.end - 1 - s };
                 two.v[h] = value(e, r);
                 two.t[h] = index[e];
             }
         };
-        lane(0, p);
+        lane(0, Pos::new(p));
         if q != none {
-            lane(1, q as usize);
+            lane(1, q);
         }
     }
 }
 
 /// zeroes the values of a with |value| <= TINY and lists the other positions in
 /// ascending order; returns how many. ix has room for all
-pub fn list_nonzeros(a: &mut [f64], ix: &mut [i32]) -> usize {
+pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
     let ix = &mut ix[..a.len()];
     let mut nz = 0;
-    let mut p = 0i32;
+    let mut p = 0;
     let (eights, rest) = a.as_chunks_mut::<8>();
     for v in eights {
         let mut keep = [0u64; 8];
@@ -516,10 +521,10 @@ pub fn list_nonzeros(a: &mut [f64], ix: &mut [i32]) -> usize {
             v[l] = f64::from_bits(v[l].to_bits() & keep[l]);
         }
         // nz <= p, so all eight stay inside ix, also those that don't count
-        let out: &mut [i32; 8] = (&mut ix[nz..nz + 8]).try_into().unwrap();
+        let out: &mut [Pos; 8] = (&mut ix[nz..nz + 8]).try_into().unwrap();
         let mut c = 0usize;
         for l in 0..8 {
-            out[c & 7] = p + l as i32;
+            out[c & 7] = Pos::new(p + l);
             c += (keep[l] & 1) as usize;
         }
         nz += c;
@@ -527,7 +532,7 @@ pub fn list_nonzeros(a: &mut [f64], ix: &mut [i32]) -> usize {
     }
     for v in rest {
         let keep = v.abs() > TINY;
-        ix[nz] = p;
+        ix[nz] = Pos::new(p);
         nz += keep as usize;
         if !keep {
             *v = 0.0;
@@ -548,28 +553,33 @@ impl Solves {
     #[inline]
     fn by_pairs(&mut self, which: usize, f: &mut Factor, a: &mut [f64]) -> bool {
         let Factor { passes, k0, us, ui, uv, uinv, ls, li, lv, lrs, lri, lrv, .. } = f;
+        let mut a = CutMut::<Pos, f64>::of(a);
         let pass = &mut passes[which];
         if pass.uses < kPairUses {
             pass.uses += 1;
             if pass.uses < kPairUses {
                 return false;
             }
-            let none = self.cap as i32 - 1; // Z
+            let none = Pos::new(self.cap - 1); // Z
             let tmpi = &mut self.tmpi[..];
             match which {
-                kFtranL => make_pass::<true>(pass, *k0, none, tmpi, lrs, lri, |e, _| lrv[e]),
-                kBtranU => make_pass::<true>(pass, *k0, none, tmpi, us, ui, |e, p| uv[e] * uinv[p]),
-                _ => make_pass::<false>(pass, *k0, none, tmpi, ls, li, |e, _| lv[e]),
+                kFtranL => {
+                    make_pass::<true>(pass, *k0, none, tmpi, lrs.raw(), lri, |e, _| lrv[e])
+                }
+                kBtranU => make_pass::<true>(pass, *k0, none, tmpi, us.raw(), ui, |e, p| {
+                    uv[e] * uinv[p]
+                }),
+                _ => make_pass::<false>(pass, *k0, none, tmpi, ls.raw(), li, |e, _| lv[e]),
             }
         }
         let mut two = &pass.two[..];
         for q in &pass.pair {
             let (terms, rest) = two.split_at(q.num as usize);
             two = rest;
-            let p = [q.p[0] as usize, q.p[1] as usize];
+            let p = q.p;
             let mut x = [a[p[0]], a[p[1]]];
             for t in terms {
-                let y = [a[t.t[0] as usize], a[t.t[1] as usize]];
+                let y = [a[t.t[0]], a[t.t[1]]];
                 x[0] -= t.v[0] * y[0];
                 x[1] -= t.v[1] * y[1];
             }
@@ -587,8 +597,13 @@ impl Solves {
     }
 
     #[inline(always)]
-    fn e_row(&self, p: usize) -> &[Line] {
-        &self.E[p * self.stride..(p + 1) * self.stride]
+    pub(crate) fn e_row(&self, p: Pos) -> &[Line] {
+        &self.E[p.at() * self.stride..(p.at() + 1) * self.stride]
+    }
+    /// the value of update e at p
+    #[inline(always)]
+    fn e_value(&mut self, p: Pos, e: usize) -> &mut f64 {
+        &mut self.E[p.at() * self.stride + (e >> 3)].0[e & 7]
     }
 
     fn pack_updates(&mut self, f: &Factor) {
@@ -596,11 +611,11 @@ impl Solves {
         let mut end = self.cols.last().map_or(0, |c| c.end as usize);
         for e in self.cols.len()..f.er.len() {
             let first = end;
-            let slot = self.slotOf[f.er[e] as usize];
+            let slot = self.slotOf[f.er[e]];
             let entries = range(&f.es, e);
             // the slots before the values: that tells how long the column is
             for &p in &f.ei[entries.clone()] {
-                let s = &mut self.slotOf[p as usize];
+                let s = &mut self.slotOf[p];
                 if *s == 0 {
                     *s = num as i32;
                     self.posOf[num] = p;
@@ -615,7 +630,7 @@ impl Solves {
                 let lines = &mut self.col_val[first..end];
                 lines.fill(Line::default());
                 for (&p, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
-                    let s = self.slotOf[p as usize] as usize;
+                    let s = self.slotOf[p] as usize;
                     lines[s >> 3].0[s & 7] = v;
                 }
             }
@@ -640,7 +655,7 @@ impl Solves {
         self.cols.truncate(keep);
         let slots = self.cols.last().map_or(1, |c| c.slots as usize);
         for &p in &self.posOf[slots..self.nslot] {
-            self.slotOf[p as usize] = 0;
+            self.slotOf[p] = 0;
         }
         self.nslot = slots;
     }
@@ -649,19 +664,19 @@ impl Solves {
     /// update to the last, from zero again after its own pivot, and subtracted at
     /// once. Terms that are zero can be left out: a sum starts at 0.0, so it is
     /// never -0.0, and adding a zero of either sign keeps its bits.
-    pub fn apply_updates(&mut self, f: &Factor, a: &mut [f64]) {
+    pub fn apply_updates(&mut self, f: &Factor, mut a: CutMut<Pos, f64>) {
         if self.cols.len() < f.er.len() {
             self.pack_updates(f);
         }
         let s = &mut self.sums[..];
-        let so = &self.slotOf[..];
+        let so = self.slotOf.cut();
         for (e, c) in self.cols.iter().enumerate() {
-            let (pos, slot) = (c.pos as usize, c.slot as usize);
+            let (pos, slot) = (c.pos, c.slot as usize);
             let mut x = a[pos] - s[slot >> 3].0[slot & 7];
             let joined = c.from as usize..c.to as usize;
             for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
-                let t = so[i as usize] as usize;
-                x -= v * (a[i as usize] - s[t >> 3].0[t & 7]);
+                let t = so[i] as usize;
+                x -= v * (a[i] - s[t >> 3].0[t & 7]);
             }
             x *= c.inv;
             a[pos] = x;
@@ -674,7 +689,7 @@ impl Solves {
             } else {
                 let entries = range(&f.es, e);
                 for (&i, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
-                    let t = so[i as usize] as usize;
+                    let t = so[i] as usize;
                     s[t >> 3].0[t & 7] += v * x;
                 }
             }
@@ -686,7 +701,7 @@ impl Solves {
             let line = lines.next().unwrap();
             for (k, (&p, &v)) in p.iter().zip(&line.0).enumerate() {
                 if l + k > 0 {
-                    a[p as usize] -= v;
+                    a[p] -= v;
                 }
             }
             *line = Line::default();
@@ -705,16 +720,16 @@ impl Solves {
         // stream's bits
         let sparseL = !dense || 16 * v.nz < f.SL.len();
         let NodeVec { a, ix, .. } = v;
-        let a = &mut a[..];
+        let mut a = a.cut_mut();
         let mut ns = 0;
         {
             let (b, sb) = (&mut self.B[..], &mut self.sbuf[..]);
             for &p in &ix[..v.nz] {
-                if p as usize >= cap {
+                if p.is_home(cap) {
                     sb[ns] = p;
                     ns += 1;
-                } else if sparseL && (p as usize) < k0 {
-                    setb(b, p as usize);
+                } else if sparseL && p.at() < k0 {
+                    setb(b, p.at());
                 }
             }
         }
@@ -732,15 +747,15 @@ impl Solves {
                     }
                     let s = q.trailing_zeros();
                     done |= (2u64 << s).wrapping_sub(1);
-                    let t = wd * 64 + s as usize;
+                    let t = Pos::new(wd * 64 + s as usize);
                     let xv = a[t];
                     if xv.abs() <= drop {
                         continue;
                     }
-                    let entries = range(&f.ls, t);
+                    let entries = entries(&f.ls, t);
                     for (&i, &l) in f.li[entries.clone()].iter().zip(&f.lv[entries]) {
-                        a[i as usize] -= l * xv;
-                        setb(b, i as usize);
+                        a[i] -= l * xv;
+                        setb(b, i.at());
                     }
                 }
             }
@@ -752,7 +767,7 @@ impl Solves {
                 while b[wd] != 0 {
                     let s = 63 - b[wd].leading_zeros();
                     b[wd] &= !(1u64 << s);
-                    let t = wd * 64 + s as usize;
+                    let t = Pos::new(wd * 64 + s as usize);
                     let mut xv = a[t];
                     if xv.abs() <= TINY {
                         a[t] = 0.0;
@@ -760,12 +775,12 @@ impl Solves {
                     }
                     xv *= f.uinv[t];
                     a[t] = xv;
-                    ix[nk] = t as i32;
+                    ix[nk] = t;
                     nk += 1;
-                    let entries = range(&f.us, t);
+                    let entries = entries(&f.us, t);
                     for (&i, &u) in f.ui[entries.clone()].iter().zip(&f.uv[entries]) {
-                        a[i as usize] -= u * xv;
-                        setb(b, i as usize);
+                        a[i] -= u * xv;
+                        setb(b, i.at());
                     }
                 }
             }
@@ -779,15 +794,15 @@ impl Solves {
                 }
                 end = if wd > 0 { 64 * wd - b[wd - 1].leading_zeros() as usize } else { 0 };
                 b[..wd].fill(0);
-            } else if !self.by_pairs(kFtranL, f, a) {
+            } else if !self.by_pairs(kFtranL, f, a.raw_mut()) {
                 for e in &f.SL {
-                    a[e.i as usize] -= e.v * a[e.t as usize];
+                    a[e.i] -= e.v * a[e.t];
                 }
             }
-            for u in f.SU[..f.us[end] as usize].iter().rev() {
-                a[u.i as usize] -= u.v * a[u.t as usize];
+            for u in f.SU[..f.us[Pos::new(end)] as usize].iter().rev() {
+                a[u.i] -= u.v * a[u.t];
             }
-            for (x, un) in a[..end].iter_mut().zip(&f.uinv[..end]) {
+            for (x, un) in a.raw_mut()[..end].iter_mut().zip(&f.uinv.raw()[..end]) {
                 *x *= un;
             }
         }
@@ -802,24 +817,24 @@ impl Solves {
             if denseUpdates { na as i64 * ne as i64 } else { f.ei.len() as i64 },
         );
         if denseUpdates {
-            self.apply_updates(f, a);
+            self.apply_updates(f, a.cut_mut());
         } else {
             let etype = &f.etype[..ne];
             let einv = &f.einv[..ne];
             for e in 0..ne {
-                let r = f.er[e] as usize;
+                let r = f.er[e];
                 let mut xr = a[r];
                 if etype[e] != 0 {
                     let joined = range(&f.ers, e);
                     for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
-                        xr -= v * a[i as usize];
+                        xr -= v * a[i];
                     }
                     if xr.abs() <= TINY {
                         a[r] = 0.0;
                         continue;
                     }
                     if !dense {
-                        ix[nk] = r as i32;
+                        ix[nk] = r;
                         nk += 1;
                     }
                 } else if xr.abs() <= TINY {
@@ -831,11 +846,11 @@ impl Solves {
                 let entries = f.ei[entries.clone()].iter().zip(&f.ev[entries]);
                 if dense {
                     for (&i, &v) in entries {
-                        a[i as usize] -= v * xr;
+                        a[i] -= v * xr;
                     }
                 } else {
                     for (&i, &v) in entries {
-                        let y = &mut a[i as usize];
+                        let y = &mut a[i];
                         let mut t = *y;
                         ix[nk] = i;
                         nk += (t == 0.0) as usize;
@@ -847,11 +862,11 @@ impl Solves {
         }
         let mut k2 = 0;
         if dense {
-            k2 = list_nonzeros(&mut a[..na], ix);
+            k2 = list_nonzeros(&mut a.raw_mut()[..na], ix);
         } else {
             for k in 0..nk {
                 let p = ix[k];
-                let y = &mut a[p as usize];
+                let y = &mut a[p];
                 if y.abs() > TINY {
                     ix[k2] = p;
                     k2 += 1;
@@ -878,15 +893,14 @@ impl Solves {
         if plain { self.slack_rows_as::<true>(f, v) } else { self.slack_rows_as::<false>(f, v) }
     }
     fn slack_rows_as<const PLAIN: bool>(&mut self, f: &Factor, v: &mut NodeVec) -> usize {
-        let a = &mut v.a[..];
+        let mut a = v.a.cut_mut();
         let sb = &mut self.sbuf[..];
         let mut ns = self.nsl;
         for &p in &v.ix[..v.nk] {
-            let p = p as usize;
             let x = -a[p]; // t + s * -x has the bits of t - s * x
             let entries = f.ss[p] as usize..f.se[p] as usize;
             for (&i, &s) in f.si[entries.clone()].iter().zip(&f.sv[entries]) {
-                let y = &mut a[i as usize];
+                let y = &mut a[i];
                 let t = *y + s * x;
                 sb[ns] = i;
                 ns += (y.to_bits() == 0) as usize; // no zero is negative here
@@ -903,7 +917,7 @@ impl Solves {
         let ix = &mut ix[*nk..];
         let mut end = 0;
         for &i in &self.sbuf[..num] {
-            let t = std::mem::replace(&mut a[i as usize], 0.0);
+            let t = std::mem::replace(&mut a[i], 0.0);
             ix[end] = i;
             sl[end] = t;
             end += not_tiny(t.to_bits()) as usize;
@@ -928,35 +942,35 @@ impl Solves {
     /// positions in ascending order and leave exact zeros on the others. Rows that
     /// left the slack rows get sums too, which nobody reads.
     fn slack_sums(&mut self, f: &Factor, v: &mut NodeVec, stream: bool) {
-        fn column(f: &Factor, a: &mut [f64], p: usize) {
+        fn column(f: &Factor, a: &mut CutMut<Pos, f64>, p: Pos) {
             let x = -a[p]; // t + s * -x has the bits of t - s * x
             let entries = f.ss[p] as usize..f.se[p] as usize;
             for (&i, &s) in f.si[entries.clone()].iter().zip(&f.sv[entries]) {
-                a[i as usize] += s * x;
+                a[i] += s * x;
             }
         }
         // the columns at p..q-1
-        fn run(f: &Factor, a: &mut [f64], p: usize, q: usize) {
+        fn run(f: &Factor, a: &mut CutMut<Pos, f64>, p: usize, q: usize) {
             if p == q {
                 return;
             }
-            let e = f.ss[p] as usize..f.se[q - 1] as usize;
+            let e = f.ss[Pos::new(p)] as usize..f.se[Pos::new(q - 1)] as usize;
             for ((&i, &s), &c) in f.si[e.clone()].iter().zip(&f.sv[e.clone()]).zip(&f.sc[e]) {
-                a[i as usize] -= s * a[c as usize];
+                a[i] -= s * a[c];
             }
         }
-        let a = &mut v.a[..];
+        let a = &mut v.a.cut_mut();
         if !stream {
             for &p in &v.ix[..v.nk] {
-                column(f, a, p as usize);
+                column(f, a, p);
             }
             return;
         }
         // the positions with another column since the factorisation, in order
         let b = &mut self.B[..];
         for &r in &f.er {
-            if (r as usize) < f.k0 {
-                setb(b, r as usize);
+            if r.at() < f.k0 {
+                setb(b, r.at());
             }
         }
         let mut p = 0;
@@ -965,53 +979,53 @@ impl Solves {
                 let r = wd * 64 + b[wd].trailing_zeros() as usize;
                 b[wd] &= b[wd] - 1;
                 run(f, a, p, r);
-                column(f, a, r);
+                column(f, a, Pos::new(r));
                 p = r + 1;
             }
         }
         run(f, a, p, f.k0);
-        for p in f.k0..f.na {
+        for p in Pos::range(f.k0..f.na) {
             column(f, a, p);
         }
     }
 }
 
 /// B' y = c for a cost of each active position, which y holds at first
-fn solve_duals(f: &Factor, y: &mut [f64]) {
+fn solve_duals(f: &Factor, mut y: CutMut<Pos, f64>) {
     for e in (0..f.er.len()).rev() {
-        let r = f.er[e] as usize;
+        let r = f.er[e];
         let mut s = y[r];
         let entries = range(&f.es, e);
         for (&i, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
-            s -= v * y[i as usize];
+            s -= v * y[i];
         }
         s *= f.einv[e];
         y[r] = s;
         if f.etype[e] != 0 {
             let joined = range(&f.ers, e);
             for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
-                y[i as usize] -= v * s;
+                y[i] -= v * s;
             }
         }
     }
-    for t in 0..f.k0 {
+    for t in Pos::first(f.k0) {
         let mut v = y[t];
         if v == 0.0 {
             continue;
         }
         v *= f.uinv[t];
         y[t] = v;
-        let entries = range(&f.urs, t);
+        let entries = entries(&f.urs, t);
         for (&i, &u) in f.uri[entries.clone()].iter().zip(&f.urv[entries]) {
-            y[i as usize] -= u * v;
+            y[i] -= u * v;
         }
     }
     for &t in f.lrows.iter().rev() {
-        let v = y[t as usize];
+        let v = y[t];
         if v != 0.0 {
-            let entries = range(&f.lrs, t as usize);
+            let entries = entries(&f.lrs, t);
             for (&i, &l) in f.lri[entries.clone()].iter().zip(&f.lrv[entries]) {
-                y[i as usize] -= l * v;
+                y[i] -= l * v;
             }
         }
     }
@@ -1029,20 +1043,27 @@ pub struct LoadedLp {
     pub offset: f64,
     pub plainSums: bool,
     // A x + s = 0
-    pub cs: Vec<i32>,
-    pub ci: Vec<i32>,
+    pub cs: Table<Col, i32>,
+    pub ci: Vec<Row>,
     pub cv: Vec<f64>,
-    pub rs: Vec<i32>,
-    pub scol: Vec<f64>,
-    pub srow: Vec<f64>,
-    pub wfl: Vec<f64>,
-    pub pt: Vec<f64>,
-    pub c0: Vec<f64>,
+    pub rs: Table<Row, i32>,
+    pub scol: Table<Var, f64>,
+    pub srow: Table<Row, f64>,
+    pub wfl: Table<Var, f64>,
+    pub pt: Table<Var, f64>,
+    pub c0: Table<Var, f64>,
     // the bounds of the slacks
-    pub slack_lo: Vec<f64>,
-    pub slack_up: Vec<f64>,
+    pub slack_lo: Table<Row, f64>,
+    pub slack_up: Table<Row, f64>,
     /// Names the LP and its scaling, over all kernels of the process
     pub loaded: i64,
+}
+
+impl LoadedLp {
+    /// The factor from a basic variable of the scaled LP to that of the LP
+    pub fn unscale(&self, v: Var) -> f64 {
+        if v.is_slack(self.n) { 1.0 / self.srow[v.row(self.n)] } else { self.scol[v] }
+    }
 }
 
 fn next_load() -> i64 {
@@ -1053,7 +1074,7 @@ fn next_load() -> i64 {
 /// a column before its bounds change
 #[derive(Clone, Copy, Debug)]
 pub struct Change {
-    j: i32,
+    j: Col,
     mv: i8,
     x: f64,
     d: f64,
@@ -1078,12 +1099,12 @@ pub struct Snap {
     rng: u64,
     /// 1 if basic
     pub stat: Vec<u8>,
-    pos: Vec<i32>,
-    bv: Vec<i32>,
-    mv: Vec<i8>,
-    x: Vec<f64>,
-    d: Vec<f64>,
-    w: Vec<f64>,
+    pos: Table<Var, Pos>,
+    bv: Table<Pos, Var>, // of the active positions
+    mv: Table<Var, i8>,
+    x: Table<Var, f64>,
+    d: Table<Var, f64>,
+    w: Vec<f64>, // of the active positions, then of the homes of all rows
     log: Vec<Change>, // until the next snapshot
 }
 
@@ -1126,8 +1147,8 @@ const kChangeBytes: usize = 40;
 pub struct Start {
     pub factor: Factor,
     pub snap: Snap,
-    pub lower: Vec<f64>, // of the columns
-    pub upper: Vec<f64>,
+    pub lower: Table<Col, f64>,
+    pub upper: Table<Col, f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1135,7 +1156,7 @@ pub struct Cand {
     pub a: f64,
     pub dj: f64,
     pub range: f64,
-    pub j: i32,
+    pub j: Var,
 }
 
 // ------------------------------------------------- weights from scratch
@@ -1147,6 +1168,12 @@ const kGroup: usize = 64;
 #[derive(Clone, Copy)]
 struct Run([f64; kRun]);
 
+/// an entry of a right-hand side
+#[derive(Clone, Copy, Debug, Default)]
+struct Rhs {
+    v: f64,
+    at: Pos,
+}
 /// v times the values from at on
 #[derive(Clone, Copy, Debug, Default)]
 struct Term {
@@ -1156,14 +1183,14 @@ struct Term {
 /// a pivot in the pass through U or L
 #[derive(Clone, Copy, Debug, Default)]
 struct Stop {
-    t: u32,
+    t: Pos,
     from: u32, // where its values are before the pass
     term: u32, // what is subtracted from them
     end: u32,
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct WeightRow {
-    p: i32, // position, and its right-hand side in rhs
+    p: Pos, // and its right-hand side in rhs
     begin: u32,
     end: u32,
     place: [i32; 2], // of the first pivot in U and of the last one in L
@@ -1174,15 +1201,15 @@ struct Weights {
     todo: Vec<WeightRow>,
     todo2: Vec<WeightRow>,
     ones: Vec<WeightRow>,
-    rhs: Vec<Term>,
+    rhs: Vec<Rhs>,
     terms: Vec<Term>,
     stops: Vec<Stop>,
-    last: Vec<i32>, // pivot that a pivot reaches in U
-    placeU: Vec<i32>,
-    placeL: Vec<i32>,
-    slot: Vec<u32>,
-    fillU: Vec<i32>,
-    fillL: Vec<i32>,
+    last: Table<Pos, Pos>, // pivot that a pivot reaches in U
+    placeU: Table<Pos, i32>,
+    placeL: Table<Pos, i32>,
+    slot: Table<Pos, u32>,
+    fillU: Table<Pos, i32>,
+    fillL: Table<Pos, i32>,
     batch: Vec<Run>,
 }
 
@@ -1195,14 +1222,14 @@ fn reach<const UP: bool>(
     b: &mut [u64],
     nw: usize,
     mut num: usize,
-    start: &[i32],
-    index: &[i32],
+    start: Cut<Pos, i32>,
+    index: &[Pos],
     value: &[f64],
-    begin: &[i32],
-    fill: &mut [i32],
+    begin: Cut<Pos, i32>,
+    mut fill: CutMut<Pos, i32>,
     base: usize,
     term: &mut [Term],
-    slot: &mut [u32],
+    mut slot: CutMut<Pos, u32>,
     stops: &mut [Stop],
 ) -> usize {
     for k in 0..nw {
@@ -1211,25 +1238,24 @@ fn reach<const UP: bool>(
         while left != 0 {
             let s = if UP { left.trailing_zeros() } else { 63 - left.leading_zeros() };
             left ^= 1u64 << s;
-            let t = wd * 64 + s as usize;
+            let t = Pos::new(wd * 64 + s as usize);
             let at = num as u32;
             if UP {
                 slot[t] = at;
             }
             stops[num] = Stop {
-                t: t as u32,
+                t,
                 from: slot[t],
                 term: (base + begin[t] as usize) as u32,
                 end: (base + fill[t] as usize) as u32,
             };
             num += 1;
             fill[t] = begin[t];
-            let entries = range(start, t);
+            let entries = entries(&start, t);
             for (&i, &v) in index[entries.clone()].iter().zip(&value[entries]) {
-                let i = i as usize;
-                let bit = 1u64 << (i & 63);
-                left |= if i >> 6 == wd { bit } else { 0 };
-                b[i >> 6] |= bit;
+                let bit = 1u64 << (i.at() & 63);
+                left |= if i.at() >> 6 == wd { bit } else { 0 };
+                b[i.at() >> 6] |= bit;
                 let next = &mut fill[i];
                 term[base + *next as usize] = Term { v, at };
                 *next += 1;
@@ -1243,22 +1269,30 @@ fn reach<const UP: bool>(
 }
 
 impl Weights {
-    fn group(&mut self, first: usize, num: usize, f: &Factor, b: &mut [u64], cap: usize, w: &mut [f64]) {
+    fn group(
+        &mut self,
+        first: usize,
+        num: usize,
+        f: &Factor,
+        b: &mut [u64],
+        cap: usize,
+        w: &mut Table<Pos, f64>,
+    ) {
         let r = &self.todo[first..first + num];
         for r in r {
             for e in &self.rhs[r.begin as usize..r.end as usize] {
-                setb(b, e.at as usize);
+                setb(b, e.at.at());
             }
         }
         let nw = (f.k0 >> 6) + 1;
         // slot 0 stays zero
         let nu = reach::<true>(
-            b, nw, 1, &f.urs, &f.uri, &f.urv, &f.us, &mut self.fillU, 0, &mut self.terms,
-            &mut self.slot, &mut self.stops,
+            b, nw, 1, f.urs.cut(), &f.uri, &f.urv, f.us.cut(), self.fillU.cut_mut(), 0,
+            &mut self.terms, self.slot.cut_mut(), &mut self.stops,
         );
         let end = reach::<false>(
-            b, nw, nu, &f.lrs, &f.lri, &f.lrv, &f.ls, &mut self.fillL, f.urs[f.k0] as usize,
-            &mut self.terms, &mut self.slot, &mut self.stops,
+            b, nw, nu, f.lrs.cut(), &f.lri, &f.lrv, f.ls.cut(), self.fillL.cut_mut(),
+            f.urs[Pos::new(f.k0)] as usize, &mut self.terms, self.slot.cut_mut(), &mut self.stops,
         );
         if self.batch.len() < end {
             self.batch.resize(end + end / 2, Run([0.0; kRun]));
@@ -1271,7 +1305,7 @@ impl Weights {
             }
             for (l, r) in r.iter().enumerate() {
                 for e in &self.rhs[r.begin as usize..r.end as usize] {
-                    A[self.slot[e.at as usize] as usize].0[l] = e.v;
+                    A[self.slot[e.at] as usize].0[l] = e.v;
                 }
             }
             let mut sum = [0.0; kRun];
@@ -1284,7 +1318,7 @@ impl Weights {
                     }
                 }
                 if s < nu {
-                    let inv = f.uinv[p.t as usize];
+                    let inv = f.uinv[p.t];
                     for h in 0..kRun {
                         x[h] *= inv;
                     }
@@ -1296,12 +1330,11 @@ impl Weights {
                 A[s].0 = x;
             }
             for (l, r) in r.iter().enumerate() {
-                let p = r.p as usize;
-                w[p] = sum[l] + if p >= cap { 1.0 } else { 0.0 };
+                w[r.p] = sum[l] + if r.p.is_home(cap) { 1.0 } else { 0.0 };
             }
         }
         for s in &self.stops[1..nu] {
-            self.slot[s.t as usize] = 0;
+            self.slot[s.t] = 0;
         }
     }
 
@@ -1351,15 +1384,20 @@ pub(crate) fn number(parent: &[i32], later: bool, size: &mut [i32], place: &mut 
 /// The matrix by row, with the active columns in front of each row
 #[derive(Clone, Default)]
 pub struct Rows {
-    pub ri: Vec<i32>,
+    pub ri: Vec<Col>,
     pub rv: Vec<f64>,
     /// where the active entries of a row end
-    pub ract: Vec<i32>,
+    pub ract: Table<Row, i32>,
     c2r: Vec<i32>,
     r2c: Vec<i32>,
 }
 
 impl Rows {
+    /// the entries of row i that are not active: its basic and fixed columns
+    #[inline(always)]
+    pub fn passive(&self, lp: &LoadedLp, i: Row) -> std::ops::Range<usize> {
+        self.ract[i] as usize..entries(&lp.rs, i).end
+    }
     #[inline(always)]
     fn swap(&mut self, a: i32, b: i32) {
         if a == b {
@@ -1374,24 +1412,25 @@ impl Rows {
     }
     /// moves the entry at `at` of row i to the active ones, or from them
     #[inline(always)]
-    fn enter(&mut self, at: i32, i: i32) {
-        let to = self.ract[i as usize];
-        self.ract[i as usize] = to + 1;
+    fn enter(&mut self, at: i32, i: Row) {
+        let to = self.ract[i];
+        self.ract[i] = to + 1;
         self.swap(at, to);
     }
     #[inline(always)]
-    fn leave(&mut self, at: i32, i: i32) {
-        let to = self.ract[i as usize] - 1;
-        self.ract[i as usize] = to;
+    fn leave(&mut self, at: i32, i: Row) {
+        let to = self.ract[i] - 1;
+        self.ract[i] = to;
         self.swap(at, to);
     }
 }
 
 /// Where `step` finds its numbers: at the places 0, 1, ..., or at those in a
-/// list. `gate` gives zero where the column is zero, so that nothing changes
+/// list. The values are plain slices, since they lie by position or by place in
+/// the list of the slack rows. `gate` gives zero where the column is zero, so that nothing changes
 /// there, not even the sign of a zero
 trait Places: Copy {
-    fn index(self, k: usize) -> usize;
+    fn index(self, k: usize) -> Pos;
     fn four(self, a: &[f64], k: usize) -> [f64; 4];
     fn set(self, a: &mut [f64], k: usize, v: [f64; 4]);
     fn gate(v: f64, col: f64) -> f64;
@@ -1399,15 +1438,15 @@ trait Places: Copy {
 #[derive(Clone, Copy)]
 pub struct All;
 #[derive(Clone, Copy)]
-pub struct Listed<'a>(pub &'a [i32]);
+pub struct Listed<'a>(pub &'a [Pos]);
 /// the same without tiny values
 #[derive(Clone, Copy)]
-pub struct NotTiny<'a>(pub &'a [i32]);
+pub struct NotTiny<'a>(pub &'a [Pos]);
 
 impl Places for All {
     #[inline(always)]
-    fn index(self, k: usize) -> usize {
-        k
+    fn index(self, k: usize) -> Pos {
+        Pos::new(k)
     }
     #[inline(always)]
     fn four(self, a: &[f64], k: usize) -> [f64; 4] {
@@ -1424,19 +1463,19 @@ impl Places for All {
 }
 impl Places for Listed<'_> {
     #[inline(always)]
-    fn index(self, k: usize) -> usize {
-        self.0[k] as usize
+    fn index(self, k: usize) -> Pos {
+        self.0[k]
     }
     #[inline(always)]
     fn four(self, a: &[f64], k: usize) -> [f64; 4] {
-        let ix: &[i32; 4] = self.0[k..k + 4].try_into().unwrap();
-        [a[ix[0] as usize], a[ix[1] as usize], a[ix[2] as usize], a[ix[3] as usize]]
+        let ix: &[Pos; 4] = self.0[k..k + 4].try_into().unwrap();
+        [a[ix[0].at()], a[ix[1].at()], a[ix[2].at()], a[ix[3].at()]]
     }
     #[inline(always)]
     fn set(self, a: &mut [f64], k: usize, v: [f64; 4]) {
-        let ix: &[i32; 4] = self.0[k..k + 4].try_into().unwrap();
+        let ix: &[Pos; 4] = self.0[k..k + 4].try_into().unwrap();
         for l in 0..4 {
-            a[ix[l] as usize] = v[l];
+            a[ix[l].at()] = v[l];
         }
     }
     #[inline(always)]
@@ -1463,7 +1502,7 @@ impl Reads for All {
 impl Reads for Listed<'_> {
     #[inline(always)]
     fn one(self, a: &[f64], k: usize) -> f64 {
-        a[self.0[k] as usize]
+        a[self.0[k].at()]
     }
     #[inline(always)]
     fn four(self, a: &[f64], k: usize) -> [f64; 4] {
@@ -1473,7 +1512,7 @@ impl Reads for Listed<'_> {
 impl Reads for NotTiny<'_> {
     #[inline(always)]
     fn one(self, a: &[f64], k: usize) -> f64 {
-        let v = a[self.0[k] as usize];
+        let v = a[self.0[k].at()];
         if v.abs() > TINY { v } else { 0.0 }
     }
     #[inline(always)]
@@ -1486,47 +1525,47 @@ impl Reads for NotTiny<'_> {
 /// Values, bounds and weights of the basic variables, by position
 #[derive(Clone, Default)]
 pub struct Basics {
-    pub xb: Vec<f64>,
-    pub lb: Vec<f64>,
-    pub ub: Vec<f64>,
-    pub w: Vec<f64>,
-    pub inf: Vec<f64>,
-    pub ptb: Vec<f64>,
-    pub least: Vec<f64>, // of w
+    pub xb: Table<Pos, f64>,
+    pub lb: Table<Pos, f64>,
+    pub ub: Table<Pos, f64>,
+    pub w: Table<Pos, f64>,
+    pub inf: Table<Pos, f64>,
+    pub ptb: Table<Pos, f64>,
+    pub least: Table<Pos, f64>, // of w
     /// the infeasible positions, and whether a position is listed
-    pub il: Vec<i32>,
-    pub inl: Vec<u8>,
+    pub il: Vec<Pos>,
+    pub inl: Table<Pos, u8>,
     pub nil: usize,
 }
 
 impl Basics {
     /// Without a branch on what is infeasible, which can't be foreseen
     #[inline(always)]
-    fn set_inf(&mut self, p: usize) {
+    fn set_inf(&mut self, p: Pos) {
         let v = self.xb[p];
         let q = smax(self.lb[p] - v, v - self.ub[p]);
         let f = if q > self.ptb[p] { q * q } else { 0.0 };
         let out = (f > 0.0) as u8;
         self.inf[p] = f;
-        self.il[self.nil] = p as i32;
+        self.il[self.nil] = p;
         self.nil += (out & (1 - self.inl[p])) as usize;
         self.inl[p] |= out;
     }
     fn clear_list(&mut self) {
         for &p in &self.il[..self.nil] {
-            self.inl[p as usize] = 0;
+            self.inl[p] = 0;
         }
         self.nil = 0;
     }
 
-    pub fn choose_row(&mut self) -> Option<usize> {
+    pub fn choose_row(&mut self) -> Option<Pos> {
         let (mut bn, mut bd) = (0.0, 1.0);
         let mut br = None;
         let mut k = 0;
         for t in 0..self.nil {
-            let p = self.il[t] as usize;
+            let p = self.il[t];
             let v = self.inf[p];
-            self.il[k] = p as i32; // no branch on v: which rows leave looks random
+            self.il[k] = p; // no branch on v: which rows leave looks random
             k += (v > 0.0) as usize;
             self.inl[p] = (v > 0.0) as u8;
             let w = self.w[p];
@@ -1560,9 +1599,11 @@ impl Basics {
         kai: f64,
     ) {
         let Basics { xb, lb, ub, w, inf, ptb, least, il, inl, nil } = self;
+        let (xb, w, inf) = (xb.raw_mut(), w.raw_mut(), inf.raw_mut());
+        let (lb, ub, ptb, least) = (lb.raw(), ub.raw(), ptb.raw(), least.raw());
         let mut end = *nil;
-        let mut add = |p: usize| {
-            il[end] = p as i32;
+        let mut add = |p: Pos| {
+            il[end] = p;
             end += (inl[p] == 0) as usize;
             inl[p] = 1;
         };
@@ -1603,7 +1644,8 @@ impl Basics {
             k += 4;
         }
         while k < num {
-            let p = at.index(k);
+            let place = at.index(k);
+            let p = place.at();
             let v = of_col.one(col, k);
             if v == 0.0 && k + 1 == num && num % 2 == 1 {
                 break;
@@ -1616,7 +1658,7 @@ impl Basics {
             let is = q > ptb[p];
             inf[p] = if is { q * q } else { 0.0 };
             if is {
-                add(p);
+                add(place);
             }
             k += 1;
         }
@@ -1631,19 +1673,21 @@ pub struct HighsNodeLp {
     pub N: usize,
     pub CAP: usize,
     /// a position that always holds zero
-    pub Z: usize,
+    pub Z: Pos,
     pub r: Rows,
-    pub c: Vec<f64>,
-    pub lo: Vec<f64>,
-    pub up: Vec<f64>,
-    pub x: Vec<f64>,
-    pub d: Vec<f64>,
-    pub ul: Vec<f64>,
-    pub uu: Vec<f64>,
-    pub mv: Vec<i8>,
-    pub pos: Vec<i32>,
-    pub nbl: Vec<i32>,
-    pub nbp: Vec<i32>,
+    pub c: Table<Var, f64>,
+    pub lo: Table<Var, f64>,
+    pub up: Table<Var, f64>,
+    pub x: Table<Var, f64>,
+    pub d: Table<Var, f64>,
+    /// the bounds without scaling
+    pub ul: Table<Col, f64>,
+    pub uu: Table<Col, f64>,
+    pub mv: Table<Var, i8>,
+    pub pos: Table<Var, Pos>,
+    /// the active columns, and the place of each there or -1
+    pub nbl: Vec<Col>,
+    pub nbp: Table<Col, i32>,
     pub nnb: usize,
     pub offset: f64,
     pub cutoff: f64,
@@ -1656,8 +1700,12 @@ pub struct HighsNodeLp {
     /// read at every pivot: a solve ends with kStopped, and restore() can follow
     pub stop: Option<Arc<AtomicBool>>,
     // basis by position
-    pub bv: Vec<i32>,
-    pub rowpos: Vec<i32>,
+    pub bv: Table<Pos, Var>,
+    /// HighsNodeLu fills this in. At all other times each row has a position
+    pub rowpos: Table<Row, Place>,
+    /// the basic columns and the rows without a basic slack, for HighsNodeLu
+    basic: Vec<Col>,
+    open: Vec<Row>,
     pub b: Basics,
     pub maxup: usize,
     lu: NodeLu,
@@ -1667,22 +1715,22 @@ pub struct HighsNodeLp {
     pub aq: NodeVec,
     pub tau: NodeVec,
     pub bf: NodeVec,
-    acc: Vec<f64>,
-    tl: Vec<i32>,
+    acc: Table<Col, f64>,
+    tl: Vec<Col>,
     tv: Vec<f64>,
-    pub tj: Vec<i32>,
+    pub tj: Vec<Var>,
     pub ta: Vec<f64>,
     pub nt: usize,
     pub cand: Vec<Cand>, // those that the step may pass, by group
     ca: Vec<f64>,        // all candidates, field by field
     cd: Vec<f64>,
-    cj: Vec<i32>,
+    cj: Vec<Var>,
     at: Vec<i32>,
     pub grpv: Vec<i32>,
     pub fewTaken: bool,
-    pub ox: Vec<f64>,
-    pub od: Vec<f64>,
-    tmpw: Vec<f64>,
+    pub ox: Table<Var, f64>,
+    pub od: Table<Var, f64>,
+    tmpw: Table<Var, f64>,
     pub its: i64, // pivots, over all solves
     pub densA: f64,
     pub densT: f64,
@@ -1710,19 +1758,19 @@ pub struct HighsNodeLp {
     /// matrix
     pub sorted: i64,
     moved: Vec<i32>,
-    chg: Vec<i32>,
+    chg: Vec<Col>,
     nl_: Vec<f64>,
     nu_: Vec<f64>,
     weights: Weights,
-    /// of a cutoff or a ray: the basic variable whose reduced cost isn't zero, or
-    /// -1
-    pub cutRow: i32,
+    /// of a cutoff or a ray: the position of the basic variable whose reduced cost
+    /// isn't zero, if there is one
+    pub cutRow: Option<Pos>,
     /// times ray: the multiplier of the infeasible basic variable is one, without
     /// scaling
     pub rayUnit: f64,
     /// weights w of the rows with w'Ax <= max w'r violated by every point in the
     /// bounds
-    pub ray: Vec<f64>,
+    pub ray: Table<Row, f64>,
 }
 
 impl Default for HighsNodeLp {
@@ -1733,19 +1781,19 @@ impl Default for HighsNodeLp {
             n: 0,
             N: 0,
             CAP: 0,
-            Z: 0,
+            Z: Pos::default(),
             r: Rows::default(),
-            c: Vec::new(),
-            lo: Vec::new(),
-            up: Vec::new(),
-            x: Vec::new(),
-            d: Vec::new(),
-            ul: Vec::new(),
-            uu: Vec::new(),
-            mv: Vec::new(),
-            pos: Vec::new(),
+            c: Table::default(),
+            lo: Table::default(),
+            up: Table::default(),
+            x: Table::default(),
+            d: Table::default(),
+            ul: Table::default(),
+            uu: Table::default(),
+            mv: Table::default(),
+            pos: Table::default(),
             nbl: Vec::new(),
-            nbp: Vec::new(),
+            nbp: Table::default(),
             nnb: 0,
             offset: 0.0,
             cutoff: INF,
@@ -1756,8 +1804,10 @@ impl Default for HighsNodeLp {
             shiftTol: 1e-9,
             outOfTime: None,
             stop: None,
-            bv: Vec::new(),
-            rowpos: Vec::new(),
+            bv: Table::default(),
+            rowpos: Table::default(),
+            basic: Vec::new(),
+            open: Vec::new(),
             b: Basics::default(),
             maxup: 64,
             lu: NodeLu::default(),
@@ -1767,7 +1817,7 @@ impl Default for HighsNodeLp {
             aq: NodeVec::default(),
             tau: NodeVec::default(),
             bf: NodeVec::default(),
-            acc: Vec::new(),
+            acc: Table::default(),
             tl: Vec::new(),
             tv: Vec::new(),
             tj: Vec::new(),
@@ -1780,9 +1830,9 @@ impl Default for HighsNodeLp {
             at: Vec::new(),
             grpv: Vec::new(),
             fewTaken: true,
-            ox: Vec::new(),
-            od: Vec::new(),
-            tmpw: Vec::new(),
+            ox: Table::default(),
+            od: Table::default(),
+            tmpw: Table::default(),
             its: 0,
             densA: 0.1,
             densT: 0.1,
@@ -1805,9 +1855,9 @@ impl Default for HighsNodeLp {
             nl_: Vec::new(),
             nu_: Vec::new(),
             weights: Weights::default(),
-            cutRow: 0,
+            cutRow: Some(Pos::new(0)),
             rayUnit: 1.0,
-            ray: Vec::new(),
+            ray: Table::default(),
         }
     }
 }
@@ -1817,8 +1867,8 @@ impl Default for HighsNodeLp {
 fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
     let LoadedLp { m, n, cs, ci, scol, srow, .. } = lp;
     let (m, n) = (*m, *n);
-    assign(scol, n, 1.0);
-    assign(srow, m, 1.0);
+    assign_table(scol, n, 1.0);
+    assign_table(srow, m, 1.0);
     let (mut mn, mut mx) = (INF, 0.0);
     for v in val {
         let v = v.abs();
@@ -1830,41 +1880,41 @@ fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
     if mn >= 0.2 && mx <= 5.0 {
         return;
     }
-    let mut lo1 = vec![0.0; m];
-    let mut hi1 = vec![0.0; m];
+    let mut lo1 = Table::<Row, f64>::of(vec![0.0; m]);
+    let mut hi1 = Table::<Row, f64>::of(vec![0.0; m]);
     for _ in 0..4 {
-        lo1.fill(INF);
-        hi1.fill(0.0);
-        for j in 0..n {
-            for k in range(cs, j) {
-                let v = val[k].abs() * scol[j];
-                let i = ci[k] as usize;
+        lo1.raw_mut().fill(INF);
+        hi1.raw_mut().fill(0.0);
+        for j in Col::first(n) {
+            for k in entries(cs, j) {
+                let v = val[k].abs() * scol[j.var()];
+                let i = ci[k];
                 lo1[i] = smin(lo1[i], v);
                 hi1[i] = smax(hi1[i], v);
             }
         }
-        for i in 0..m {
+        for i in Row::first(m) {
             srow[i] = if hi1[i] > 0.0 { 1.0 / (lo1[i] * hi1[i]).sqrt() } else { 1.0 };
         }
-        for j in 0..n {
+        for j in Col::first(n) {
             let (mut a, mut b) = (INF, 0.0);
-            for k in range(cs, j) {
-                let v = val[k].abs() * srow[ci[k] as usize];
+            for k in entries(cs, j) {
+                let v = val[k].abs() * srow[ci[k]];
                 a = smin(a, v);
                 b = smax(b, v);
             }
-            scol[j] = if b > 0.0 { 1.0 / (a * b).sqrt() } else { 1.0 };
+            scol[j.var()] = if b > 0.0 { 1.0 / (a * b).sqrt() } else { 1.0 };
         }
     }
-    for s in srow.iter_mut() {
+    for s in srow.raw_mut() {
         *s = nearest_power(*s);
     }
-    for j in 0..n {
+    for j in Col::first(n) {
         let mut b = 0.0;
-        for k in range(cs, j) {
-            b = smax(b, val[k].abs() * srow[ci[k] as usize]);
+        for k in entries(cs, j) {
+            b = smax(b, val[k].abs() * srow[ci[k]]);
         }
-        scol[j] = if b > 0.0 { nearest_power(1.0 / b) } else { 1.0 };
+        scol[j.var()] = if b > 0.0 { nearest_power(1.0 / b) } else { 1.0 };
     }
 }
 
@@ -1914,90 +1964,91 @@ impl HighsNodeLp {
         lp.maxup = self.maxup;
         lp.CAP = m + self.maxup + 8;
         lp.offset = off;
-        lp.cs.clear();
-        lp.cs.extend(st[..n + 1].iter().map(|&k| k.into() as i32));
-        let nz = lp.cs[n] as usize;
+        lp.cs.vec().clear();
+        lp.cs.vec().extend(st[..n + 1].iter().map(|&k| k.into() as i32));
+        let nz = lp.cs.raw()[n] as usize;
         let val = &val[..nz];
         lp.ci.clear();
-        lp.ci.extend(idx[..nz].iter().map(|&i| i.into() as i32));
+        lp.ci.extend(idx[..nz].iter().map(|&i| Row::new(i.into() as usize)));
         new_scales(lp, val);
         // One pass counts the entries of the rows, the next one scales them and
         // puts them in place
-        assign(&mut lp.rs, m + 1, 0);
+        assign_table(&mut lp.rs, m + 1, 0);
+        let rs = lp.rs.raw_mut();
         let mut least = INF;
         for (&i, v) in lp.ci.iter().zip(val) {
-            lp.rs[i as usize + 1] += 1;
+            rs[i.at() + 1] += 1;
             let v = v.abs();
             least = if v > 0.0 && v < least { v } else { least };
         }
         for i in 0..m {
-            lp.rs[i + 1] += lp.rs[i];
+            rs[i + 1] += rs[i];
         }
         lp.cv.resize(nz, 0.0);
         let r = &mut self.r;
-        r.ri.resize(nz + 4, 0); // price() reads up to three entries too many
+        r.ri.resize(nz + 4, Col::default()); // price() reads up to three entries too many
         r.rv.resize(nz + 4, 0.0);
         r.c2r.resize(nz, 0);
         r.r2c.resize(nz, 0);
-        r.ract.clear(); // for now the next place in a row
-        r.ract.extend_from_slice(&lp.rs[..m]);
-        assign(&mut lp.wfl, n + m, 1.0);
-        for j in 0..n {
+        r.ract.vec().clear(); // for now the next place in a row
+        r.ract.vec().extend_from_slice(&lp.rs.raw()[..m]);
+        assign_table(&mut lp.wfl, n + m, 1.0);
+        for j in Col::first(n) {
             let mut q = 0.0;
-            for k in range(&lp.cs, j) {
-                let i = lp.ci[k] as usize;
+            for k in entries(&lp.cs, j) {
+                let i = lp.ci[k];
                 let p = r.ract[i] as usize;
                 r.ract[i] += 1;
-                let v = val[k] * (lp.scol[j] * lp.srow[i]);
+                let v = val[k] * (lp.scol[j.var()] * lp.srow[i]);
                 lp.cv[k] = v;
-                r.ri[p] = j as i32;
+                r.ri[p] = j;
                 r.rv[p] = v;
                 r.c2r[k] = p as i32;
                 r.r2c[p] = k as i32;
                 q += v * v;
             }
             if q > 0.0 {
-                lp.wfl[j] = 1.0 / q;
+                lp.wfl[j.var()] = 1.0 / q;
             }
         }
-        r.ract.copy_from_slice(&lp.rs[..m]);
+        r.ract.raw_mut().copy_from_slice(&lp.rs.raw()[..m]);
         // at most the smallest nonzero entry
-        for scale in [&lp.scol, &lp.srow] {
+        for scale in [lp.scol.raw(), lp.srow.raw()] {
             if let Some(&first) = scale.first() {
                 least *= scale.iter().fold(first, |a, &b| smin(a, b));
             }
         }
         lp.plainSums = least > 1e-19;
-        self.ul.clear();
-        self.ul.extend_from_slice(&cl[..n]);
-        self.uu.clear();
-        self.uu.extend_from_slice(&cu[..n]);
-        lp.c0.clear();
-        lp.c0.extend(cost[..n].iter().zip(&lp.scol).map(|(c, s)| c * s));
-        lp.c0.resize(n + m, 0.0);
+        self.ul.vec().clear();
+        self.ul.vec().extend_from_slice(&cl[..n]);
+        self.uu.vec().clear();
+        self.uu.vec().extend_from_slice(&cu[..n]);
+        lp.c0.vec().clear();
+        lp.c0.vec().extend(cost[..n].iter().zip(lp.scol.raw()).map(|(c, s)| c * s));
+        lp.c0.vec().resize(n + m, 0.0);
         // Within the tolerance in the units of the LP and, as in HEkk, after
         // scaling. With the first alone, a basic variable of a column with large
         // entries could end further outside its bounds than HEkk leaves it
-        lp.pt.clear();
-        self.lo.clear();
-        self.up.clear();
-        for j in 0..n {
-            self.lo.push(cl[j] / lp.scol[j]);
-            self.up.push(cu[j] / lp.scol[j]);
-            lp.pt.push(1e-6 * smin(1.0, 1.0 / lp.scol[j]));
+        lp.pt.vec().clear();
+        self.lo.vec().clear();
+        self.up.vec().clear();
+        for (j, &scale) in lp.scol.raw().iter().enumerate() {
+            self.lo.vec().push(cl[j] / scale);
+            self.up.vec().push(cu[j] / scale);
+            lp.pt.vec().push(1e-6 * smin(1.0, 1.0 / scale));
         }
-        lp.slack_lo.clear();
-        lp.slack_up.clear();
-        for i in 0..m {
-            lp.slack_lo.push(-ru[i] * lp.srow[i]);
-            lp.slack_up.push(-rl[i] * lp.srow[i]);
-            lp.pt.push(1e-6 * smin(1.0, lp.srow[i]));
+        lp.slack_lo.vec().clear();
+        lp.slack_up.vec().clear();
+        for (i, &scale) in lp.srow.raw().iter().enumerate() {
+            lp.slack_lo.vec().push(-ru[i] * scale);
+            lp.slack_up.vec().push(-rl[i] * scale);
+            lp.pt.vec().push(1e-6 * smin(1.0, scale));
             // from the slack to the activity: exact, since srow is a power of two
-            lp.scol.push(-1.0 / lp.srow[i]);
+            lp.scol.vec().push(-1.0 / scale);
         }
         lp.loaded = next_load();
-        self.lo.extend_from_slice(&lp.slack_lo);
-        self.up.extend_from_slice(&lp.slack_up);
+        self.lo.vec().extend_from_slice(lp.slack_lo.raw());
+        self.up.vec().extend_from_slice(lp.slack_up.raw());
         self.make_room();
     }
 
@@ -2009,26 +2060,24 @@ impl HighsNodeLp {
         self.lp = lp.clone();
         self.maxup = lp.maxup;
         let nz = lp.ci.len();
-        self.lo.clear();
-        self.lo.resize(lp.n, 0.0);
-        self.lo.extend_from_slice(&lp.slack_lo);
-        self.up.clear();
-        self.up.resize(lp.n, 0.0);
-        self.up.extend_from_slice(&lp.slack_up);
+        for (bound, of_slacks) in [(&mut self.lo, &lp.slack_lo), (&mut self.up, &lp.slack_up)] {
+            assign_table(bound, lp.n, 0.0);
+            bound.vec().extend_from_slice(of_slacks.raw());
+        }
         // sort_active() fills these
-        self.r.ri.resize(nz + 4, 0);
+        self.r.ri.resize(nz + 4, Col::default());
         self.r.rv.resize(nz + 4, 0.0);
         self.r.c2r.resize(nz, 0);
         self.r.r2c.resize(nz, 0);
-        self.r.ract.resize(lp.m, 0);
+        self.r.ract.vec().resize(lp.m, 0);
         self.make_room();
-        let (n, cap) = (self.n, self.CAP);
-        for i in 0..self.m {
-            self.bv[cap + i] = (n + i) as i32;
-            self.b.lb[cap + i] = self.lo[n + i];
-            self.b.ub[cap + i] = self.up[n + i];
-            self.b.ptb[cap + i] = lp.pt[n + i];
-            self.b.least[cap + i] = lp.wfl[n + i];
+        for i in Row::first(self.m) {
+            let (p, v) = (i.home(self.CAP), i.slack(self.n));
+            self.bv[p] = v;
+            self.b.lb[p] = self.lo[v];
+            self.b.ub[p] = self.up[v];
+            self.b.ptb[p] = lp.pt[v];
+            self.b.least[p] = lp.wfl[v];
         }
     }
     /// The name of the LP that is loaded, over all kernels of the process
@@ -2044,38 +2093,38 @@ impl HighsNodeLp {
         self.n = n;
         self.N = N;
         self.CAP = cap;
-        self.Z = cap - 1;
+        self.Z = Pos::new(cap - 1);
         self.offset = lp.offset;
         self.c.clone_from(&lp.c0);
         let nz = lp.ci.len();
         self.sorted = 0;
-        assign(&mut self.x, N, 0.0);
-        assign(&mut self.d, N, 0.0);
-        assign(&mut self.mv, N, 0);
-        assign(&mut self.pos, N, self.Z as i32);
-        assign(&mut self.nbl, n, 0);
-        assign(&mut self.nbp, n, -1);
+        assign_table(&mut self.x, N, 0.0);
+        assign_table(&mut self.d, N, 0.0);
+        assign_table(&mut self.mv, N, 0);
+        assign_table(&mut self.pos, N, self.Z);
+        assign(&mut self.nbl, n, Col::default());
+        assign_table(&mut self.nbp, n, -1);
         self.nnb = 0;
         let sz = cap + m;
-        assign(&mut self.bv, sz, -1);
-        assign(&mut self.rowpos, m, 0);
+        assign_table(&mut self.bv, sz, Var::default());
+        assign_table(&mut self.rowpos, m, Place::default());
         let b = &mut self.b;
-        assign(&mut b.xb, sz, 0.0);
-        assign(&mut b.lb, sz, 0.0);
-        assign(&mut b.ub, sz, 0.0);
-        assign(&mut b.w, sz, 1.0);
-        assign(&mut b.inf, sz, 0.0);
-        assign(&mut b.ptb, sz, 1e-6);
-        assign(&mut b.least, sz, 1.0);
-        assign(&mut b.inl, sz, 0);
-        assign(&mut b.il, sz + 1, 0);
+        assign_table(&mut b.xb, sz, 0.0);
+        assign_table(&mut b.lb, sz, 0.0);
+        assign_table(&mut b.ub, sz, 0.0);
+        assign_table(&mut b.w, sz, 1.0);
+        assign_table(&mut b.inf, sz, 0.0);
+        assign_table(&mut b.ptb, sz, 1e-6);
+        assign_table(&mut b.least, sz, 1.0);
+        assign_table(&mut b.inl, sz, 0);
+        assign(&mut b.il, sz + 1, Pos::default());
         b.nil = 0;
         self.f.k0 = 0;
         self.f.na = 0;
         assign(&mut self.f.Lm, cap / 64 + 2, 0);
         assign(&mut self.f.Rm, cap / 64 + 2, 0);
-        assign(&mut self.f.ss, cap, 0);
-        assign(&mut self.f.se, cap, 0);
+        assign_table(&mut self.f.ss, cap, 0);
+        assign_table(&mut self.f.se, cap, 0);
         self.f.er.clear();
         assign(&mut self.f.es, 1, 0);
         self.f.ei.clear();
@@ -2090,12 +2139,12 @@ impl HighsNodeLp {
         assign(&mut s.B, cap / 64 + 2, 0);
         assign(&mut s.B2, cap / 64 + 2, 0);
         // slack_rows lists at most each row that was loaded and each entry
-        s.sbuf.resize((2 * sz + 2).max(m + nz + 1), 0);
+        s.sbuf.resize((2 * sz + 2).max(m + nz + 1), Pos::default());
         assign(&mut s.tmpi, 4 * sz + 8, 0);
         s.cols.clear();
         s.nslot = 1;
-        assign(&mut s.slotOf, cap, 0);
-        assign(&mut s.posOf, cap, 0);
+        assign_table(&mut s.slotOf, cap, 0);
+        assign(&mut s.posOf, cap, Pos::default());
         assign(&mut s.sums, cap / 8 + 2, Line::default());
         let stride = self.maxup.div_ceil(8);
         if stride != s.stride {
@@ -2103,20 +2152,20 @@ impl HighsNodeLp {
         }
         s.stride = stride;
         assign(&mut s.g, stride, Line::default());
-        assign(&mut self.acc, n + 1, 0.0);
-        self.tl.resize(nz + 4, 0);
+        assign_table(&mut self.acc, n + 1, 0.0);
+        self.tl.resize(nz + 4, Col::default());
         self.tv.resize(nz + 4, 0.0);
-        assign(&mut self.tj, N + 1, 0);
+        assign(&mut self.tj, N + 1, Var::default());
         assign(&mut self.ta, N + 1, 0.0);
         self.cand.resize(N + 1, Cand::default());
         self.ca.resize(N + 1, 0.0);
         self.cd.resize(N + 1, 0.0);
-        self.cj.resize(N + 1, 0);
+        self.cj.resize(N + 1, Var::default());
         self.at.resize(N + 1, 0);
         self.grpv.resize(N + 2, 0);
-        assign(&mut self.ox, N, 0.0);
-        assign(&mut self.od, N, 0.0);
-        assign(&mut self.tmpw, N, 1.0);
+        assign_table(&mut self.ox, N, 0.0);
+        assign_table(&mut self.od, N, 0.0);
+        assign_table(&mut self.tmpw, N, 1.0);
         self.lu.setup(m);
         self.perturbed = false;
         self.drop_snaps(0);
@@ -2127,16 +2176,15 @@ impl HighsNodeLp {
     /// The rows of the slacks that are basic in place. A factor from the pool can
     /// be of another LP
     fn name_slack_rows(&mut self) {
-        let cap = self.CAP;
-        self.f.rowOf.resize(cap + self.m, 0);
-        for (i, row) in self.f.rowOf[cap..].iter_mut().enumerate() {
-            *row = i as i32;
+        self.f.rowOf.vec().resize(self.CAP + self.m, Row::default());
+        for i in Row::first(self.m) {
+            self.f.rowOf[i.home(self.CAP)] = i;
         }
     }
 
     // ------------------------------------------------ active columns in front of
     // each row
-    fn activate(&mut self, j: usize) {
+    fn activate(&mut self, j: Col) {
         if self.nbp[j] >= 0 {
             return;
         }
@@ -2144,13 +2192,13 @@ impl HighsNodeLp {
             self.note(j, -1);
         }
         self.nbp[j] = self.nnb as i32;
-        self.nbl[self.nnb] = j as i32;
+        self.nbl[self.nnb] = j;
         self.nnb += 1;
-        for k in range(&self.lp.cs, j) {
+        for k in entries(&self.lp.cs, j) {
             self.r.enter(self.r.c2r[k], self.lp.ci[k]);
         }
     }
-    fn deactivate(&mut self, j: usize) {
+    fn deactivate(&mut self, j: Col) {
         let q = self.nbp[j];
         if q < 0 {
             return;
@@ -2161,36 +2209,36 @@ impl HighsNodeLp {
         self.nnb -= 1;
         let last = self.nbl[self.nnb];
         self.nbl[q as usize] = last;
-        self.nbp[last as usize] = q;
+        self.nbp[last] = q;
         self.nbp[j] = -1;
-        for k in range(&self.lp.cs, j) {
+        for k in entries(&self.lp.cs, j) {
             self.r.leave(self.r.c2r[k], self.lp.ci[k]);
         }
     }
     #[inline]
-    fn set_active(&mut self, j: usize) {
-        if j < self.n {
-            if self.pos[j] == self.Z as i32 && self.mv[j] != 0 {
+    fn set_active(&mut self, v: Var) {
+        if let Some(j) = v.col(self.n) {
+            if self.pos[v] == self.Z && self.mv[v] != 0 {
                 self.activate(j);
             } else {
                 self.deactivate(j);
             }
         }
     }
-    fn note(&mut self, j: usize, q: i32) {
+    fn note(&mut self, j: Col, q: i32) {
         if self.moved.len() > self.r.c2r.len() {
             self.sorted = 0; // sorting again is no dearer
             return;
         }
-        self.moved.extend_from_slice(&self.r.c2r[range(&self.lp.cs, j)]);
+        self.moved.extend_from_slice(&self.r.c2r[entries(&self.lp.cs, j)]);
         self.moved.push(q);
-        self.moved.push(j as i32);
+        self.moved.push(j.at() as i32);
     }
     fn move_back(&mut self) {
         let mut end = self.moved.len();
         while end > 0 {
-            let (j, q) = (self.moved[end - 1] as usize, self.moved[end - 2]);
-            let rows = &self.lp.ci[range(&self.lp.cs, j)];
+            let (j, q) = (Col::new(self.moved[end - 1] as usize), self.moved[end - 2]);
+            let rows = &self.lp.ci[entries(&self.lp.cs, j)];
             end -= 2 + rows.len();
             let from = &self.moved[end..end + rows.len()];
             if q < 0 {
@@ -2209,9 +2257,9 @@ impl HighsNodeLp {
                 if q as usize != last {
                     let other = self.nbl[q as usize];
                     self.nbl[last] = other;
-                    self.nbp[other as usize] = last as i32;
+                    self.nbp[other] = last as i32;
                 }
-                self.nbl[q as usize] = j as i32;
+                self.nbl[q as usize] = j;
                 self.nbp[j] = q;
             }
         }
@@ -2220,33 +2268,36 @@ impl HighsNodeLp {
     /// Leaves the active columns, and both parts of each row, in the order of the
     /// columns, wherever set_active() has moved them
     fn sort_active(&mut self) {
-        let (m, n, none) = (self.m, self.n, self.Z as i32);
+        let (m, n, none) = (self.m, self.n, self.Z);
         let lp = &*self.lp;
-        let (front, back) = self.s.tmpi.split_at_mut(m); // next place of each row
-        front.fill(0);
+        // next place of each row
+        let (front, back) = self.s.tmpi.split_at_mut(m);
+        let mut front = CutMut::<Row, i32>::of(front);
+        let mut back = CutMut::<Row, i32>::of(back);
+        front.raw_mut().fill(0);
         self.nnb = 0;
-        for j in 0..n {
-            let active = self.pos[j] == none && self.mv[j] != 0;
+        for j in Col::first(n) {
+            let active = self.pos[j.var()] == none && self.mv[j.var()] != 0;
             self.nbp[j] = if active { self.nnb as i32 } else { -1 };
             if !active {
                 continue;
             }
-            self.nbl[self.nnb] = j as i32;
+            self.nbl[self.nnb] = j;
             self.nnb += 1;
-            for &i in &lp.ci[range(&lp.cs, j)] {
-                front[i as usize] += 1;
+            for &i in &lp.ci[entries(&lp.cs, j)] {
+                front[i] += 1;
             }
         }
-        for i in 0..m {
+        for i in Row::first(m) {
             back[i] = lp.rs[i] + front[i];
             self.r.ract[i] = back[i];
             front[i] = lp.rs[i];
         }
-        for j in 0..n {
-            let next = if self.nbp[j] >= 0 { &mut *front } else { &mut *back };
-            for k in range(&lp.cs, j) {
-                let q = &mut next[lp.ci[k] as usize];
-                self.r.ri[*q as usize] = j as i32;
+        for j in Col::first(n) {
+            let next = if self.nbp[j] >= 0 { &mut front } else { &mut back };
+            for k in entries(&lp.cs, j) {
+                let q = &mut next[lp.ci[k]];
+                self.r.ri[*q as usize] = j;
                 self.r.rv[*q as usize] = lp.cv[k];
                 self.r.c2r[k] = *q;
                 self.r.r2c[*q as usize] = k as i32;
@@ -2256,10 +2307,11 @@ impl HighsNodeLp {
     }
 
     // ---------------------------------------------------------------- factor
-    /// The first k variables in sbuf are basic, in this order, on the k rows in
-    /// sbuf from CAP on, which have kOpen in rowpos. The slacks of all other rows
-    /// are basic and in place
-    fn refactor(&mut self, k: usize) -> bool {
+    /// The columns in `basic` are basic, in this order, on the rows in `open`, which
+    /// are as many and have OPEN in rowpos. The slacks of all other rows are basic
+    /// and in place
+    fn refactor(&mut self) -> bool {
+        let k = self.basic.len();
         self.clear_e(0);
         if self.snaps.last().is_some_and(|s| s.ver == self.ver) {
             let mut other = self.pool.pop().unwrap_or_default();
@@ -2274,31 +2326,31 @@ impl HighsNodeLp {
         let cap = self.CAP;
         let lp = &*self.lp;
         let f = &mut self.f;
-        f.us.resize(k + 1, 0);
-        f.ls.resize(k + 1, 0);
-        f.uinv.resize(k, 0.0);
-        f.ss.resize(cap, 0);
-        f.se.resize(cap, 0);
+        f.us.vec().resize(k + 1, 0);
+        f.ls.vec().resize(k + 1, 0);
+        f.uinv.vec().resize(k, 0.0);
+        f.ss.vec().resize(cap, 0);
+        f.se.vec().resize(cap, 0);
         let room = lp.ci.len() + 1024;
         if f.si.len() < room {
-            f.si.resize(room, 0);
+            f.si.resize(room, Pos::default());
             f.sv.resize(room, 0.0);
         }
-        let (cols, rows) = self.s.sbuf.split_at_mut(cap);
-        let rc = &mut self.s.tmpi[..];
+        let mut rc = CutMut::<Pos, i32>::of(&mut self.s.tmpi);
         if !self.lu.build(
-            &lp.cs, &lp.ci, &lp.cv, k, cols, rows, &mut self.rowpos, cap as i32, &mut f.si,
-            &mut f.sv,
+            lp.cs.cut(), &lp.ci, &lp.cv, k, &mut self.basic, &self.open, self.rowpos.cut_mut(),
+            cap, &mut f.si, &mut f.sv,
             &mut Pivots {
-                row: &mut f.rowOf,
-                col: &mut self.bv,
-                inverse: &mut f.uinv,
-                l_start: &mut f.ls,
-                u_start: &mut f.us,
-                s_start: &mut f.ss,
-                s_end: &mut f.se,
+                row: f.rowOf.cut_mut(),
+                col: self.bv.cut_mut(),
+                inverse: f.uinv.cut_mut(),
+                l_start: f.ls.cut_mut(),
+                u_start: f.us.cut_mut(),
+                s_start: f.ss.cut_mut(),
+                s_end: f.se.cut_mut(),
             },
-            rc,
+            &mut f.li,
+            rc.cut_mut(),
         ) {
             return false;
         }
@@ -2311,42 +2363,40 @@ impl HighsNodeLp {
         }
         // L by row and as a stream; rc has the entries in each row
         let nl = self.lu.num_l;
-        f.li.clear();
-        f.li.extend_from_slice(&self.lu.li[..nl]);
         f.lv.clear();
         f.lv.extend_from_slice(&self.lu.lv[..nl]);
-        f.lrs.resize(k + 1, 0);
-        f.lri.resize(nl, 0);
+        f.lrs.vec().resize(k + 1, 0);
+        f.lri.resize(nl, Pos::default());
         f.lrv.resize(nl, 0.0);
         f.SL.resize(nl, Ent::default());
         f.lrows.clear();
         assign(&mut f.Lm, cap / 64 + 2, 0);
         assign(&mut f.Rm, cap / 64 + 2, 0);
         let mut sum = 0;
-        for p in 0..k {
+        for p in Pos::first(k) {
             let num = rc[p];
             f.lrs[p] = sum;
             rc[p] = sum;
             sum += num;
             if num > 0 {
-                setb(&mut f.Rm, p);
-                f.lrows.push(p as i32);
+                setb(&mut f.Rm, p.at());
+                f.lrows.push(p);
             }
         }
-        f.lrs[k] = sum;
-        for t in 0..k {
-            let entries = range(&f.ls, t);
+        f.lrs[Pos::new(k)] = sum;
+        for t in Pos::first(k) {
+            let entries = entries(&f.ls, t);
             if entries.is_empty() {
                 continue;
             }
-            setb(&mut f.Lm, t);
+            setb(&mut f.Lm, t.at());
             for e in entries {
                 let (p, v) = (f.li[e], f.lv[e]);
-                let q = rc[p as usize] as usize;
-                rc[p as usize] += 1;
-                f.lri[q] = t as i32;
+                let q = rc[p] as usize;
+                rc[p] += 1;
+                f.lri[q] = t;
                 f.lrv[q] = v;
-                f.SL[e] = Ent { i: p, t: t as i32, v };
+                f.SL[e] = Ent { i: p, t, v };
             }
         }
         // the same for U
@@ -2355,49 +2405,49 @@ impl HighsNodeLp {
         f.ui.extend_from_slice(&self.lu.ui[..nu]);
         f.uv.clear();
         f.uv.extend_from_slice(&self.lu.uv[..nu]);
-        f.urs.resize(k + 1, 0);
-        f.uri.resize(nu, 0);
+        f.urs.vec().resize(k + 1, 0);
+        f.uri.resize(nu, Pos::default());
         f.urv.resize(nu, 0.0);
         f.SU.resize(nu, Ent::default());
-        rc[..k].fill(0);
+        rc.raw_mut()[..k].fill(0);
         for &p in &f.ui {
-            rc[p as usize] += 1;
+            rc[p] += 1;
         }
         sum = 0;
-        for p in 0..k {
+        for p in Pos::first(k) {
             let num = rc[p];
             f.urs[p] = sum;
             rc[p] = sum;
             sum += num;
         }
-        f.urs[k] = sum;
-        for t in 0..k {
+        f.urs[Pos::new(k)] = sum;
+        for t in Pos::first(k) {
             let inv = f.uinv[t];
-            for e in range(&f.us, t) {
+            for e in entries(&f.us, t) {
                 let (p, v) = (f.ui[e], f.uv[e]);
-                let q = rc[p as usize] as usize;
-                rc[p as usize] += 1;
-                f.uri[q] = t as i32;
+                let q = rc[p] as usize;
+                rc[p] += 1;
+                f.uri[q] = t;
                 f.urv[q] = v;
-                f.SU[e] = Ent { i: p, t: t as i32, v: v * inv };
+                f.SU[e] = Ent { i: p, t, v: v * inv };
             }
         }
         self.s.grow_e(k + self.maxup + 2);
         f.clear_updates();
         // three more than are used: that is the size that Factor::held counts
-        f.sc.resize(f.stop_ + 3, 0);
-        for p in 0..k {
-            f.sc[f.ss[p] as usize..f.se[p] as usize].fill(p as i32);
+        f.sc.resize(f.stop_ + 3, Pos::default());
+        for p in Pos::first(k) {
+            f.sc[f.ss[p] as usize..f.se[p] as usize].fill(p);
         }
-        for p in 0..k {
-            self.place(p, self.bv[p] as usize);
+        for p in Pos::first(k) {
+            self.place(p, self.bv[p]);
         }
         true
     }
     #[inline]
-    fn place(&mut self, p: usize, v: usize) {
-        self.bv[p] = v as i32;
-        self.pos[v] = p as i32;
+    fn place(&mut self, p: Pos, v: Var) {
+        self.bv[p] = v;
+        self.pos[v] = p;
         self.b.lb[p] = self.lo[v];
         self.b.ub[p] = self.up[v];
         self.b.ptb[p] = self.lp.pt[v];
@@ -2411,35 +2461,35 @@ impl HighsNodeLp {
         }
         self.keep();
         let (cap, n, na) = (self.CAP, self.n, self.f.na);
-        let (mut k, mut num) = (0, 0);
-        for p in 0..na {
-            let v = self.bv[p] as usize;
+        self.basic.clear();
+        self.open.clear();
+        for p in Pos::first(na) {
+            let v = self.bv[p];
             let w = self.b.w[p];
             self.tmpw[v] = w;
-            if v < n {
-                self.s.sbuf[k] = v as i32;
-                k += 1;
+            if let Some(j) = v.col(n) {
+                self.basic.push(j);
                 continue;
             }
-            let i = v - n;
-            self.rowpos[i] = (cap + i) as i32;
-            self.place(cap + i, v);
-            self.b.w[cap + i] = w;
+            let i = v.row(n);
+            let home = i.home(cap);
+            self.rowpos[i] = home.place();
+            self.place(home, v);
+            self.b.w[home] = w;
         }
-        for p in 0..na {
+        for p in Pos::first(na) {
             let i = self.f.rowOf[p];
-            if self.rowpos[i as usize] >= cap as i32 {
+            if self.rowpos[i].is_home(cap) {
                 continue;
             }
-            self.rowpos[i as usize] = highs_node_lu::kOpen;
-            self.s.sbuf[cap + num] = i;
-            num += 1;
+            self.rowpos[i] = Place::OPEN;
+            self.open.push(i);
         }
-        if k != num || !self.refactor(k) {
+        if self.basic.len() != self.open.len() || !self.refactor() {
             return false;
         }
-        for p in 0..self.f.na {
-            self.b.w[p] = self.tmpw[self.bv[p] as usize];
+        for p in Pos::first(self.f.na) {
+            self.b.w[p] = self.tmpw[self.bv[p]];
         }
         true
     }
@@ -2451,7 +2501,6 @@ impl HighsNodeLp {
         let mut list = std::mem::take(&mut self.tj);
         let num = self.list_misplaced(&mut list);
         for &j in &list[..num] {
-            let j = j as usize;
             self.x[j] = self.side(j);
             self.set_active(j);
         }
@@ -2473,18 +2522,18 @@ impl HighsNodeLp {
     /// one, so a variable stays unless its dual value got the wrong sign, or
     /// primal() has moved it to a bound at infinity. That is rare but can't be
     /// foreseen for the others, hence no branch
-    pub fn list_misplaced(&self, list: &mut [i32]) -> usize {
+    pub fn list_misplaced(&self, list: &mut [Var]) -> usize {
         const DIR: [f64; 4] = [-1.0, 0.0, 1.0, 0.0];
-        let (end, none, dtol) = (self.N, self.Z as i32, self.dtol);
-        let (dual, value) = (&self.d[..end], &self.x[..end]);
-        let (l, u) = (&self.lo[..end], &self.up[..end]);
-        let (mv, at) = (&self.mv[..end], &self.pos[..end]);
+        let (end, none, dtol) = (self.N, self.Z, self.dtol);
+        let (dual, value) = (&self.d.raw()[..end], &self.x.raw()[..end]);
+        let (l, u) = (&self.lo.raw()[..end], &self.up.raw()[..end]);
+        let (mv, at) = (&self.mv.raw()[..end], &self.pos.raw()[..end]);
         let mut num = 0;
         for j in 0..end {
             let mj = mv[j];
             // the bits, since a zero can have another sign
             let bound = if mj < 0 { u[j] } else { l[j] };
-            list[num] = j as i32;
+            list[num] = Var::new(j);
             num += ((at[j] == none)
                 & ((value[j].to_bits() != bound.to_bits())
                     | (value[j].abs() == INF)
@@ -2497,19 +2546,18 @@ impl HighsNodeLp {
     /// After the factor in force has been replaced: its rows, and the first num of
     /// its updates by row
     fn place_factor(&mut self, num: usize) {
-        for (i, p) in self.rowpos.iter_mut().enumerate() {
-            *p = (self.CAP + i) as i32;
+        for i in Row::first(self.m) {
+            self.rowpos[i] = i.home(self.CAP).place();
         }
         let f = &self.f;
-        for (p, &i) in f.rowOf[..f.na].iter().enumerate() {
-            self.rowpos[i as usize] = p as i32;
+        for p in Pos::first(f.na) {
+            self.rowpos[f.rowOf[p]] = p.place();
         }
         self.s.grow_e(f.k0 + self.maxup + 2);
-        let stride = self.s.stride;
         for e in 0..num {
             let entries = range(&f.es, e);
             for (&p, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
-                self.s.E[p as usize * stride + (e >> 3)].0[e & 7] = v;
+                *self.s.e_value(p, e) = v;
             }
         }
     }
@@ -2538,7 +2586,7 @@ impl HighsNodeLp {
         f.copy_parts(&start.factor);
         let num = start.factor.si.len();
         let room = (self.lp.ci.len() + 1024).max(num).max(f.si.len());
-        f.si.resize(room, 0);
+        f.si.resize(room, Pos::default());
         f.sv.resize(room, 0.0);
         f.si[..num].copy_from_slice(&start.factor.si);
         f.sv[..num].copy_from_slice(&start.factor.sv);
@@ -2549,9 +2597,10 @@ impl HighsNodeLp {
         self.place_factor(self.f.nup);
         self.ul.clone_from(&start.lower);
         self.uu.clone_from(&start.upper);
-        for j in 0..self.n {
-            self.lo[j] = self.ul[j] / self.lp.scol[j];
-            self.up[j] = self.uu[j] / self.lp.scol[j];
+        for j in Col::first(self.n) {
+            let v = j.var();
+            self.lo[v] = self.ul[j] / self.lp.scol[v];
+            self.up[v] = self.uu[j] / self.lp.scol[v];
         }
         self.sorted = 0;
     }
@@ -2560,19 +2609,18 @@ impl HighsNodeLp {
         if self.s.E.is_empty() {
             return;
         }
-        let stride = self.s.stride;
         for e in from..self.f.er.len() {
             for &p in &self.f.ei[range(&self.f.es, e)] {
-                self.s.E[p as usize * stride + (e >> 3)].0[e & 7] = 0.0;
+                *self.s.e_value(p, e) = 0.0;
             }
         }
     }
     /// Statuses as HighsBasisStatus. A nonbasic variable that is fixed has mv = 0,
     /// and the slack of a row is minus its activity
     pub fn status(&self, st: &mut [u8]) {
-        let none = self.Z as i32;
-        let up = |j: usize| if j < self.n { -1 } else { 1 };
-        for (j, st) in st[..self.N].iter_mut().enumerate() {
+        let none = self.Z;
+        let up = |j: Var| if j.is_slack(self.n) { 1 } else { -1 };
+        for (j, st) in Var::first(self.N).zip(&mut st[..self.N]) {
             let move_ = self.mv[j];
             *st = if self.pos[j] != none {
                 1
@@ -2662,12 +2710,12 @@ impl HighsNodeLp {
         s.stat.clear();
         s.stat.extend_from_slice(&stat[..self.N]);
         s.log.clear();
-        for p in 0..self.f.na {
-            self.x[self.bv[p] as usize] = self.b.xb[p];
+        for p in Pos::first(self.f.na) {
+            self.x[self.bv[p]] = self.b.xb[p];
         }
-        for i in 0..self.m {
-            if self.rowpos[i] >= self.CAP as i32 {
-                self.x[self.n + i] = self.b.xb[self.CAP + i];
+        for i in Row::first(self.m) {
+            if self.rowpos[i].is_home(self.CAP) {
+                self.x[i.slack(self.n)] = self.b.xb[i.home(self.CAP)];
             }
         }
         self.snaps.push(s);
@@ -2689,25 +2737,26 @@ impl HighsNodeLp {
         s.x.clone_from(&self.x);
         s.d.clone_from(&self.d);
         let na = self.f.na;
-        s.bv.clear();
-        s.bv.extend_from_slice(&self.bv[..na]);
+        s.bv.vec().clear();
+        s.bv.vec().extend_from_slice(&self.bv.raw()[..na]);
         s.w.clear();
-        s.w.extend_from_slice(&self.b.w[..na]);
-        s.w.extend_from_slice(&self.b.w[self.CAP..]);
+        s.w.extend_from_slice(&self.b.w.raw()[..na]);
+        s.w.extend_from_slice(&self.b.w.raw()[self.CAP..]);
         for q in s.log.iter().rev() {
-            let j = q.j as usize;
+            let j = q.j.var();
             s.mv[j] = q.mv;
             s.x[j] = q.x;
             s.d[j] = q.d;
         }
     }
-    fn log_bounds(&mut self, j: usize) {
+    fn log_bounds(&mut self, j: Col) {
         if let Some(s) = self.snaps.last_mut() {
+            let v = j.var();
             s.log.push(Change {
-                j: j as i32,
-                mv: self.mv[j],
-                x: self.x[j],
-                d: self.d[j],
+                j,
+                mv: self.mv[v],
+                x: self.x[v],
+                d: self.d[v],
                 l: self.ul[j],
                 u: self.uu[j],
             });
@@ -2734,11 +2783,11 @@ impl HighsNodeLp {
         }
         for q in (k..self.snaps.len()).rev() {
             while let Some(c) = self.snaps[q].log.pop() {
-                let j = c.j as usize;
-                self.ul[j] = c.l;
-                self.uu[j] = c.u;
-                self.lo[j] = c.l / self.lp.scol[j];
-                self.up[j] = c.u / self.lp.scol[j];
+                let v = c.j.var();
+                self.ul[c.j] = c.l;
+                self.uu[c.j] = c.u;
+                self.lo[v] = c.l / self.lp.scol[v];
+                self.up[v] = c.u / self.lp.scol[v];
             }
         }
         self.drop_snaps(k + 1);
@@ -2758,16 +2807,16 @@ impl HighsNodeLp {
         }
         let f = &mut self.f;
         for e in (nup..f.er.len()).rev() {
-            let np = f.er[e] as usize;
+            let np = f.er[e];
             f.ss[np] = f.oss[e];
             f.se[np] = f.ose[e];
             f.stop_ = f.ostop[e] as usize;
             if f.etype[e] != 0 {
                 let row = f.rowOf[np];
-                self.rowpos[row as usize] = self.CAP as i32 + row;
+                self.rowpos[row] = row.home(self.CAP).place();
                 f.na -= 1;
                 for q in range(&f.ers, e).rev() {
-                    let end = &mut f.se[f.eri[q] as usize];
+                    let end = &mut f.se[f.eri[q]];
                     let t = *end as usize;
                     *end += 1;
                     if fixed {
@@ -2791,19 +2840,19 @@ impl HighsNodeLp {
         self.mv.clone_from(&s.mv);
         self.x.clone_from(&s.x);
         self.d.clone_from(&s.d);
-        let (cap, n, m) = (self.CAP, self.n, self.m);
-        self.b.w[..na].copy_from_slice(&s.w[..na]);
-        self.b.w[cap..].copy_from_slice(&s.w[na..]);
+        let (cap, n) = (self.CAP, self.n);
+        self.b.w.raw_mut()[..na].copy_from_slice(&s.w[..na]);
+        self.b.w.raw_mut()[cap..].copy_from_slice(&s.w[na..]);
         self.z = s.z;
         self.b.clear_list();
-        for p in 0..na {
-            let v = s.bv[p] as usize;
+        for p in Pos::first(na) {
+            let v = s.bv[p];
             self.place(p, v);
             self.b.xb[p] = self.x[v];
             self.b.inf[p] = 0.0;
         }
-        self.b.xb[cap..].copy_from_slice(&self.x[n..]);
-        self.b.inf[cap..].fill(0.0);
+        self.b.xb.raw_mut()[cap..].copy_from_slice(&self.x.raw()[n..]);
+        self.b.inf.raw_mut()[cap..].fill(0.0);
         if !s.feasible {
             self.set_all_inf();
         }
@@ -2820,19 +2869,19 @@ impl HighsNodeLp {
             self.densB = s.densB;
             self.rng = s.rng;
         } else {
-            let none = self.Z as i32;
+            let none = self.Z;
             for first in (0..n).step_by(64) {
                 let last = (first + 64).min(n);
                 let mut any = false; // in most stretches nothing has moved
-                for ((&at, &mv), &listed) in self.pos[first..last]
+                for ((&at, &mv), &listed) in self.pos.raw()[first..last]
                     .iter()
-                    .zip(&self.mv[first..last])
-                    .zip(&self.nbp[first..last])
+                    .zip(&self.mv.raw()[first..last])
+                    .zip(&self.nbp.raw()[first..last])
                 {
                     any |= ((at == none) & (mv != 0)) != (listed >= 0);
                 }
                 if any {
-                    for j in first..last {
+                    for j in Var::range(first..last) {
                         self.set_active(j); // nothing happens unless it is misplaced
                     }
                 }
@@ -2849,12 +2898,12 @@ impl HighsNodeLp {
         }
     }
     fn set_all_inf(&mut self) {
-        for p in 0..self.f.na {
+        for p in Pos::first(self.f.na) {
             self.b.set_inf(p);
         }
-        for i in 0..self.m {
-            if self.rowpos[i] >= self.CAP as i32 {
-                self.b.set_inf(self.CAP + i);
+        for i in Row::first(self.m) {
+            if self.rowpos[i].is_home(self.CAP) {
+                self.b.set_inf(i.home(self.CAP));
             }
         }
     }
@@ -2871,23 +2920,24 @@ impl HighsNodeLp {
         for first in (0..n).step_by(64) {
             let s = first..(first + 64).min(n);
             let mut any = 0;
-            for (a, b) in self.ul[s.clone()].iter().zip(&l[s.clone()]) {
+            for (a, b) in self.ul.raw()[s.clone()].iter().zip(&l[s.clone()]) {
                 any |= a.to_bits() ^ b.to_bits();
             }
-            for (a, b) in self.uu[s.clone()].iter().zip(&u[s.clone()]) {
+            for (a, b) in self.uu.raw()[s.clone()].iter().zip(&u[s.clone()]) {
                 any |= a.to_bits() ^ b.to_bits();
             }
             if any == 0 {
                 continue;
             }
-            for j in s {
-                if self.ul[j] != l[j] || self.uu[j] != u[j] {
+            for j in Col::range(s) {
+                let (l, u) = (l[j.at()], u[j.at()]);
+                if self.ul[j] != l || self.uu[j] != u {
                     self.log_bounds(j);
-                    chg.push(j as i32);
-                    nl.push(l[j]);
-                    nu.push(u[j]);
-                    self.ul[j] = l[j];
-                    self.uu[j] = u[j];
+                    chg.push(j);
+                    nl.push(l);
+                    nu.push(u);
+                    self.ul[j] = l;
+                    self.uu[j] = u;
                 }
             }
         }
@@ -2901,21 +2951,21 @@ impl HighsNodeLp {
 // -------------------------------------------------------------------- values
 impl HighsNodeLp {
     /// slack-row entries of the column that enters at position p
-    fn new_column(&mut self, p: usize, q: usize) {
+    fn new_column(&mut self, p: Pos, q: Var) {
         let f = &mut self.f;
         f.ss[p] = f.stop_ as i32;
-        if q < self.n {
+        if let Some(j) = q.col(self.n) {
             let lp = &*self.lp;
-            let entries = range(&lp.cs, q);
+            let entries = entries(&lp.cs, j);
             if f.stop_ + entries.len() > f.si.len() {
                 let size = 2 * f.si.len();
-                f.si.resize(size, 0);
+                f.si.resize(size, Pos::default());
                 f.sv.resize(size, 0.0);
             }
             for (&i, &v) in lp.ci[entries.clone()].iter().zip(&lp.cv[entries]) {
-                let l = self.rowpos[i as usize];
-                if l >= self.CAP as i32 {
-                    f.si[f.stop_] = l;
+                let l = self.rowpos[i];
+                if l.is_home(self.CAP) {
+                    f.si[f.stop_] = l.pos();
                     f.sv[f.stop_] = v;
                     f.stop_ += 1;
                 }
@@ -2923,31 +2973,31 @@ impl HighsNodeLp {
         }
         f.se[p] = f.stop_ as i32;
     }
-    /// v += x * column j
-    pub fn add_to(lp: &LoadedLp, rowpos: &[i32], v: &mut NodeVec, j: usize, x: f64) {
+    /// v += x * the column of variable j
+    pub fn add_to(lp: &LoadedLp, rowpos: &Table<Row, Place>, v: &mut NodeVec, j: Var, x: f64) {
         let NodeVec { a, ix, nz, .. } = v;
         let mut end = *nz;
-        let mut add = |i: i32, term: f64| {
-            let y = &mut a[i as usize];
+        let mut add = |i: Pos, term: f64| {
+            let y = &mut a[i];
             let mut t = *y;
             ix[end] = i;
             end += (t == 0.0) as usize;
             t += term;
             *y = if t == 0.0 { MARK } else { t };
         };
-        if j < lp.n {
-            let entries = range(&lp.cs, j);
+        if let Some(j) = j.col(lp.n) {
+            let entries = entries(&lp.cs, j);
             for (&i, &c) in lp.ci[entries.clone()].iter().zip(&lp.cv[entries]) {
-                add(rowpos[i as usize], c * x);
+                add(rowpos[i].pos(), c * x);
             }
         } else {
-            add(rowpos[j - lp.n], x);
+            add(rowpos[j.row(lp.n)].pos(), x);
         }
         *nz = end;
     }
 
     // from scratch
-    pub fn side(&mut self, j: usize) -> f64 {
+    pub fn side(&mut self, j: Var) -> f64 {
         let (l, u, d, dtol) = (self.lo[j], self.up[j], self.d[j], self.dtol);
         if l == u {
             self.mv[j] = 0;
@@ -2984,42 +3034,43 @@ impl HighsNodeLp {
         }
         0.0
     }
-    fn shift(&mut self, j: usize) {
+    fn shift(&mut self, j: Var) {
         self.c[j] -= self.d[j];
         self.d[j] = 0.0;
         self.perturbed = true;
     }
     fn compute_primal(&mut self) {
-        let (n, m, N, cap, none) = (self.n, self.m, self.N, self.CAP, self.Z as i32);
+        let (n, m, N, cap, none) = (self.n, self.m, self.N, self.CAP, self.Z);
         let na = self.f.na;
         let lp = &*self.lp;
         let list = &mut self.tj[..];
-        let row = &self.rowpos[..m];
+        let row = self.rowpos.cut();
         // First lists, without a branch on what is basic or zero, then the loops
         let mut num = 0;
-        for (j, (&at, &v)) in self.pos[..n].iter().zip(&self.x[..n]).enumerate() {
-            list[num] = j as i32;
+        for (j, (&at, &v)) in self.pos.raw()[..n].iter().zip(&self.x.raw()[..n]).enumerate() {
+            list[num] = Var::new(j);
             num += ((at == none) & (v != 0.0)) as usize;
         }
-        let a = &mut self.aq.a[..];
+        let mut a = self.aq.a.cut_mut();
         for &j in &list[..num] {
-            let j = j as usize;
             let v = self.x[j];
-            let entries = range(&lp.cs, j);
+            let Some(j) = j.col(n) else { break }; // the list has columns only
+            let entries = entries(&lp.cs, j);
             for (&i, &c) in lp.ci[entries.clone()].iter().zip(&lp.cv[entries]) {
-                a[row[i as usize] as usize] -= c * v;
+                a[row[i].pos()] -= c * v;
             }
         }
-        for p in 0..na {
-            let j = n + self.f.rowOf[p] as usize;
+        for p in Pos::first(na) {
+            let j = self.f.rowOf[p].slack(n);
             if self.pos[j] == none {
                 a[p] -= self.x[j];
             }
         }
         num = 0;
-        for &p in row {
+        for p in row.raw() {
+            let p = p.pos();
             self.aq.ix[num] = p;
-            num += (a[p as usize] != 0.0) as usize;
+            num += (a[p] != 0.0) as usize;
         }
         self.aq.nz = num;
         let mut dn = 1.0;
@@ -3030,24 +3081,26 @@ impl HighsNodeLp {
             self.s.slack_rows(&self.f, &mut self.aq, false);
         }
         self.b.clear_list();
-        let a = &mut self.aq.a[..];
-        self.b.xb[..na].copy_from_slice(&a[..na]);
-        for p in 0..na {
+        let a = &mut self.aq.a;
+        self.b.xb.raw_mut()[..na].copy_from_slice(&a.raw()[..na]);
+        for p in Pos::first(na) {
             self.b.set_inf(p);
         }
-        for (i, &p) in row.iter().enumerate() {
-            if p >= cap as i32 {
-                let v = a[cap + i];
-                self.b.xb[cap + i] = if v.abs() > TINY { v } else { 0.0 };
-                self.b.set_inf(cap + i);
+        for p in row.raw() {
+            if p.is_home(cap) {
+                let p = p.pos();
+                let v = a[p];
+                self.b.xb[p] = if v.abs() > TINY { v } else { 0.0 };
+                self.b.set_inf(p);
             }
         }
-        a[cap..cap + m].fill(0.0);
+        a.raw_mut()[cap..cap + m].fill(0.0);
         self.aq.clear();
         // Terms that are zero don't change the sum, and most are
         let term = &mut self.ta[..];
         num = 0;
-        for ((&d, &x), &at) in self.d[..N].iter().zip(&self.x[..N]).zip(&self.pos[..N]) {
+        let (d, x, pos) = (&self.d.raw()[..N], &self.x.raw()[..N], &self.pos.raw()[..N]);
+        for ((&d, &x), &at) in d.iter().zip(x).zip(pos) {
             let t = d * x;
             term[num] = t;
             num += ((at == none) & (t != 0.0)) as usize;
@@ -3061,43 +3114,43 @@ impl HighsNodeLp {
     /// Solves once more for what the rows are off by, which is the rounding error
     /// of compute_primal
     fn refine_primal(&mut self) {
-        let (n, m, cap, none) = (self.n, self.m, self.CAP, self.Z as i32);
-        let value = |j: usize| {
+        let (n, m, cap, none) = (self.n, self.m, self.CAP, self.Z);
+        let value = |j: Var| {
             let p = self.pos[j];
-            if p == none { self.x[j] } else { self.b.xb[p as usize] }
+            if p == none { self.x[j] } else { self.b.xb[p] }
         };
         let lp = &*self.lp;
-        let a = &mut self.aq.a[..];
-        for j in 0..n {
-            let v = value(j);
+        let a = &mut self.aq.a;
+        for j in Col::first(n) {
+            let v = value(j.var());
             if v == 0.0 {
                 continue;
             }
-            for k in range(&lp.cs, j) {
-                a[self.rowpos[lp.ci[k] as usize] as usize] -= lp.cv[k] * v;
+            for k in entries(&lp.cs, j) {
+                a[self.rowpos[lp.ci[k]].pos()] -= lp.cv[k] * v;
             }
         }
         let mut nz = 0;
-        for i in 0..m {
-            let at = self.rowpos[i];
-            a[at as usize] -= value(n + i);
+        for i in Row::first(m) {
+            let at = self.rowpos[i].pos();
+            a[at] -= value(i.slack(n));
             self.aq.ix[nz] = at;
-            nz += (a[at as usize] != 0.0) as usize;
+            nz += (a[at] != 0.0) as usize;
         }
         self.aq.nz = nz;
         let mut dn = 1.0;
         self.s.ftran(&mut self.f, &mut self.aq, &mut dn);
         self.s.slack_rows(&self.f, &mut self.aq, lp.plainSums);
-        let a = &mut self.aq.a[..];
-        for p in 0..self.f.na {
+        let a = &mut self.aq.a;
+        for p in Pos::first(self.f.na) {
             self.b.xb[p] += a[p];
         }
-        for i in 0..m {
-            if self.rowpos[i] >= cap as i32 {
-                self.b.xb[cap + i] += a[cap + i];
+        for p in self.rowpos.raw() {
+            if p.is_home(cap) {
+                self.b.xb[p.pos()] += a[p.pos()];
             }
         }
-        a[cap..cap + m].fill(0.0);
+        a.raw_mut()[cap..cap + m].fill(0.0);
         self.aq.clear();
         self.set_all_inf();
     }
@@ -3107,44 +3160,45 @@ impl HighsNodeLp {
         // The dual value of a row whose slack is basic in place is the cost of
         // that slack. That is zero until a shift or a perturbation changes it
         let n = self.n;
-        self.d[..n].copy_from_slice(&self.c[..n]);
-        for i in 0..self.m {
-            let cost = self.c[n + i];
-            let in_place = self.rowpos[i] >= self.CAP as i32;
-            self.d[n + i] = if in_place { 0.0 } else { cost };
+        self.d.raw_mut()[..n].copy_from_slice(&self.c.raw()[..n]);
+        for i in Row::first(self.m) {
+            let cost = self.c[i.slack(n)];
+            let in_place = self.rowpos[i].is_home(self.CAP);
+            self.d[i.slack(n)] = if in_place { 0.0 } else { cost };
             if !in_place || cost == 0.0 {
                 continue;
             }
-            let entries = range(&self.lp.rs, i);
+            let entries = entries(&self.lp.rs, i);
             for (&j, &v) in self.r.ri[entries.clone()].iter().zip(&self.r.rv[entries]) {
-                self.d[j as usize] -= v * cost;
+                self.d[j.var()] -= v * cost;
             }
         }
         for _ in 0..=refine as i32 {
             self.add_duals();
         }
-        for &v in &self.bv[..self.f.na] {
-            self.d[v as usize] = 0.0;
+        for &v in &self.bv.raw()[..self.f.na] {
+            self.d[v] = 0.0;
         }
     }
     /// Solves for the row multipliers that take d to zero on the basis, and takes
     /// their rows from d
     fn add_duals(&mut self) {
         let na = self.f.na;
-        let y = &mut self.tau.a[..];
-        for (y, &v) in y.iter_mut().zip(&self.bv[..na]) {
-            *y = self.d[v as usize];
+        let y = &mut self.tau.a;
+        for p in Pos::first(na) {
+            y[p] = self.d[self.bv[p]];
         }
-        solve_duals(&self.f, y);
-        for (y, &i) in y[..na].iter_mut().zip(&self.f.rowOf) {
-            let v = std::mem::replace(y, 0.0);
+        solve_duals(&self.f, y.cut_mut());
+        for p in Pos::first(na) {
+            let v = std::mem::replace(&mut y[p], 0.0);
             if v == 0.0 {
                 continue;
             }
-            self.d[self.n + i as usize] -= v;
-            let entries = range(&self.lp.rs, i as usize);
+            let i = self.f.rowOf[p];
+            self.d[i.slack(self.n)] -= v;
+            let entries = entries(&self.lp.rs, i);
             for (&j, &a) in self.r.ri[entries.clone()].iter().zip(&self.r.rv[entries]) {
-                self.d[j as usize] -= a * v;
+                self.d[j.var()] -= a * v;
             }
         }
     }
@@ -3162,86 +3216,88 @@ impl HighsNodeLp {
     fn fresh_weights(&mut self) -> bool {
         // Rows that end in the same pivot of U have the way through L in common.
         // Among them, those from the same part of U are next to each other
-        let (cap, none) = (self.CAP, self.Z as i32);
+        let (cap, none) = (self.CAP, self.Z);
         let f = &self.f;
         let k0 = f.k0;
         let g = &mut self.weights;
-        g.last.resize(cap, 0);
-        g.placeU.resize(k0, 0);
-        g.placeL.resize(k0, 0);
+        g.last.vec().resize(cap, Pos::default());
+        g.placeU.vec().resize(k0, 0);
+        g.placeL.vec().resize(k0, 0);
         let (parent, size) = self.s.tmpi.split_at_mut(k0);
-        for t in 0..k0 {
-            let row = range(&f.lrs, t);
-            parent[t] = if row.is_empty() { -1 } else { f.lri[row.end - 1] };
+        for t in Pos::first(k0) {
+            let row = entries(&f.lrs, t);
+            parent[t.at()] = if row.is_empty() { -1 } else { f.lri[row.end - 1].at() as i32 };
         }
-        number(parent, false, &mut size[..k0], &mut g.placeL);
-        for t in (0..k0).rev() {
-            let row = &f.uri[range(&f.urs, t)];
-            parent[t] = row.first().copied().unwrap_or(-1);
-            let mut end = t as i32;
+        number(parent, false, &mut size[..k0], g.placeL.raw_mut());
+        for t in Pos::first(k0).rev() {
+            let row = &f.uri[entries(&f.urs, t)];
+            parent[t.at()] = row.first().map_or(-1, |i| i.at() as i32);
+            let mut end = t;
             for &i in row {
-                end = end.max(g.last[i as usize]);
+                end = end.max(g.last[i]);
             }
             g.last[t] = end;
         }
-        number(parent, true, &mut size[..k0], &mut g.placeU);
+        number(parent, true, &mut size[..k0], g.placeU.raw_mut());
 
         g.todo.clear();
         g.ones.clear();
         g.rhs.clear();
-        for p in 0..k0 {
-            if f.urs[p] == f.urs[p + 1] && f.lrs[p] == f.lrs[p + 1] {
+        for p in Pos::first(k0) {
+            if entries(&f.urs, p).is_empty() && entries(&f.lrs, p).is_empty() {
                 self.b.w[p] = f.uinv[p] * f.uinv[p];
                 continue;
             }
             let num = g.rhs.len() as u32;
             g.todo.push(WeightRow {
-                p: p as i32,
+                p,
                 begin: num,
                 end: num + 1,
-                place: [g.placeU[p], g.placeL[g.last[p] as usize]],
+                place: [g.placeU[p], g.placeL[g.last[p]]],
             });
-            g.rhs.push(Term { v: 1.0, at: p as u32 });
+            g.rhs.push(Rhs { v: 1.0, at: p });
         }
-        for i in 0..self.m {
-            if self.rowpos[i] < cap as i32 {
+        for i in Row::first(self.m) {
+            if !self.rowpos[i].is_home(cap) {
                 continue;
             }
+            let home = i.home(cap);
             let begin = g.rhs.len();
-            let (mut first, mut end) = (none, 0);
-            let row = self.r.ract[i] as usize..self.lp.rs[i + 1] as usize;
+            let (mut first, mut end) = (none, Pos::new(0));
+            let row = self.r.passive(&self.lp, i);
             for (&j, &v) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                let t = self.pos[j as usize];
+                let t = self.pos[j.var()];
                 if t == none {
                     continue; // a nonbasic column
                 }
-                g.rhs.push(Term { v: -v, at: t as u32 });
+                g.rhs.push(Rhs { v: -v, at: t });
                 first = first.min(t);
-                end = end.max(g.last[t as usize]);
+                end = end.max(g.last[t]);
             }
             let num = g.rhs.len();
             let mut r = WeightRow {
-                p: (cap + i) as i32,
+                p: home,
                 begin: begin as u32,
                 end: num as u32,
                 place: [0; 2],
             };
             if num == begin {
-                self.b.w[cap + i] = 1.0;
+                self.b.w[home] = 1.0;
             } else if num == begin + 1 {
                 g.ones.push(r);
             } else {
-                r.place = [g.placeU[first as usize], g.placeL[end as usize]];
+                r.place = [g.placeU[first], g.placeL[end]];
                 g.todo.push(r);
             }
         }
         g.sort_todo(0, k0, &mut self.s.tmpi);
         g.sort_todo(1, k0, &mut self.s.tmpi);
 
-        assign(&mut g.slot, k0, 0);
+        assign_table(&mut g.slot, k0, 0);
         g.fillU.clone_from(&f.us);
         g.fillL.clone_from(&f.ls);
-        g.terms.resize((f.urs[k0] + f.lrs[k0]) as usize + 1, Term::default());
+        let end = Pos::new(k0);
+        g.terms.resize((f.urs[end] + f.lrs[end]) as usize + 1, Term::default());
         g.stops.resize(2 * k0 + 1, Stop::default());
         let num = g.todo.len();
         for k in (0..num).step_by(kGroup) {
@@ -3253,7 +3309,7 @@ impl HighsNodeLp {
         // slack rows with one basic column need no solve
         for r in &g.ones {
             let e = g.rhs[r.begin as usize];
-            self.b.w[r.p as usize] = 1.0 + e.v * e.v * self.b.w[e.at as usize];
+            self.b.w[r.p] = 1.0 + e.v * e.v * self.b.w[e.at];
         }
         true
     }
@@ -3263,8 +3319,8 @@ impl HighsNodeLp {
     /// change of side cures it
     fn worst_dual(&self) -> f64 {
         let mut most = 0.0;
-        for j in 0..self.N {
-            if self.pos[j] != self.Z as i32 {
+        for j in Var::first(self.N) {
+            if self.pos[j] != self.Z {
                 continue;
             }
             if self.lo[j] == -INF {
@@ -3279,21 +3335,21 @@ impl HighsNodeLp {
     /// The bounds of all positions again, after a change of lo and up. Those of a
     /// row have the bounds of its slack even while that is not basic
     fn set_position_bounds(&mut self) {
-        for (p, &v) in self.bv[..self.f.na].iter().enumerate() {
-            self.b.lb[p] = self.lo[v as usize];
-            self.b.ub[p] = self.up[v as usize];
+        for p in Pos::first(self.f.na) {
+            self.b.lb[p] = self.lo[self.bv[p]];
+            self.b.ub[p] = self.up[self.bv[p]];
         }
-        self.b.lb[self.CAP..].copy_from_slice(&self.lo[self.n..]);
-        self.b.ub[self.CAP..].copy_from_slice(&self.up[self.n..]);
+        self.b.lb.raw_mut()[self.CAP..].copy_from_slice(&self.lo.raw()[self.n..]);
+        self.b.ub.raw_mut()[self.CAP..].copy_from_slice(&self.up.raw()[self.n..]);
     }
     fn set_sides(&mut self) {
-        for j in 0..self.N {
-            if self.pos[j] == self.Z as i32 {
+        for j in Var::first(self.N) {
+            if self.pos[j] == self.Z {
                 self.x[j] = self.side(j);
             }
         }
-        for j in 0..self.n {
-            self.set_active(j);
+        for j in Col::first(self.n) {
+            self.set_active(j.var());
         }
     }
     /// Leads from a basis with large wrong signs to one without any. A sub-MIP or
@@ -3305,7 +3361,7 @@ impl HighsNodeLp {
     fn phase1(&mut self, itlim: i32) -> bool {
         let (lower, upper, sides) = (self.lo.clone(), self.up.clone(), self.mv.clone());
         let (offset0, cutoff0) = (self.offset, self.cutoff);
-        for j in 0..self.N {
+        for j in Var::first(self.N) {
             let (below, above) = (lower[j] == -INF, upper[j] == INF);
             self.lo[j] = if !below { 0.0 } else if above { -1000.0 } else { -1.0 };
             self.up[j] = if !above { 0.0 } else if below { 1000.0 } else { 1.0 };
@@ -3321,8 +3377,8 @@ impl HighsNodeLp {
         self.up = upper;
         self.offset = offset0;
         self.cutoff = cutoff0;
-        for j in 0..self.N {
-            if self.pos[j] == self.Z as i32 && sides[j] != 0 {
+        for j in Var::first(self.N) {
+            if self.pos[j] == self.Z && sides[j] != 0 {
                 self.mv[j] = sides[j];
             }
         }
@@ -3340,48 +3396,50 @@ impl HighsNodeLp {
             return false;
         }
         self.keep();
-        let (n, m, cap, none) = (self.n, self.m, self.CAP, self.Z as i32);
-        for j in 0..n {
+        let (n, m, cap, none) = (self.n, self.m, self.CAP, self.Z);
+        for j in Col::first(n) {
+            let (v, l, u) = (j.var(), cl[j.at()], cu[j.at()]);
             // bits, since a zero can change its sign
-            if self.ul[j].to_bits() != cl[j].to_bits() || self.uu[j].to_bits() != cu[j].to_bits() {
+            if self.ul[j].to_bits() != l.to_bits() || self.uu[j].to_bits() != u.to_bits() {
                 self.log_bounds(j);
             }
-            self.ul[j] = cl[j];
-            self.uu[j] = cu[j];
-            self.lo[j] = cl[j] / self.lp.scol[j];
-            self.up[j] = cu[j] / self.lp.scol[j];
+            self.ul[j] = l;
+            self.uu[j] = u;
+            self.lo[v] = l / self.lp.scol[v];
+            self.up[v] = u / self.lp.scol[v];
         }
         self.true_costs();
-        let (mut k, mut num) = (0, 0);
-        for j in 0..n {
-            self.pos[j] = none;
-            if stat[j] == 1 {
-                if k == m {
+        self.basic.clear();
+        self.open.clear();
+        for j in Col::first(n) {
+            let (v, stat) = (j.var(), stat[j.at()]);
+            self.pos[v] = none;
+            if stat == 1 {
+                if self.basic.len() == m {
                     return false;
                 }
-                self.s.sbuf[k] = j as i32;
-                k += 1;
-                self.mv[j] = 0;
+                self.basic.push(j);
+                self.mv[v] = 0;
             } else {
-                self.mv[j] = if stat[j] == 2 { -1 } else { 1 };
+                self.mv[v] = if stat == 2 { -1 } else { 1 };
             }
         }
-        for i in 0..m {
-            let j = n + i;
-            if stat[j] == 1 {
-                self.rowpos[i] = (cap + i) as i32;
-                self.place(cap + i, j);
-                self.mv[j] = 0;
+        for i in Row::first(m) {
+            let (v, home) = (i.slack(n), i.home(cap));
+            let stat = stat[v.at()];
+            if stat == 1 {
+                self.rowpos[i] = home.place();
+                self.place(home, v);
+                self.mv[v] = 0;
             } else {
-                self.rowpos[i] = highs_node_lu::kOpen;
-                self.s.sbuf[cap + num] = i as i32;
-                num += 1;
-                self.pos[j] = none;
-                self.mv[j] = if stat[j] == 2 { 1 } else { -1 };
-                self.b.inf[cap + i] = 0.0;
+                self.rowpos[i] = Place::OPEN;
+                self.open.push(i);
+                self.pos[v] = none;
+                self.mv[v] = if stat == 2 { 1 } else { -1 };
+                self.b.inf[home] = 0.0;
             }
         }
-        if k != num || !self.refactor(k) {
+        if self.basic.len() != self.open.len() || !self.refactor() {
             return false;
         }
         self.compute_duals(false);
@@ -3394,24 +3452,23 @@ impl HighsNodeLp {
         self.compute_primal();
         wrong_signs || self.fresh_weights()
     }
-    fn hot(&mut self, idx: &[i32], nl: &[f64], nu: &[f64]) {
-        let none = self.Z as i32;
+    fn hot(&mut self, idx: &[Col], nl: &[f64], nu: &[f64]) {
+        let none = self.Z;
         self.bf.nz = 0;
-        for ((&j, &l), &u) in idx.iter().zip(nl).zip(nu) {
-            let j = j as usize;
+        for ((&col, &l), &u) in idx.iter().zip(nl).zip(nu) {
+            let j = col.var();
             let p = self.pos[j];
-            let was_fixed = p == none && self.nbp[j] < 0;
+            let was_fixed = p == none && self.nbp[col] < 0;
             self.lo[j] = l / self.lp.scol[j];
             self.up[j] = u / self.lp.scol[j];
             if p != none {
-                let p = p as usize;
                 self.b.lb[p] = self.lo[j];
                 self.b.ub[p] = self.up[j];
                 self.b.set_inf(p);
                 continue;
             }
             if was_fixed {
-                self.d[j] = self.fresh_dual(j, self.c[j]); // PRICE skips fixed columns
+                self.d[j] = self.fresh_dual(col, self.c[j]); // PRICE skips fixed columns
             }
             let nx = self.side(j);
             let dx = nx - self.x[j];
@@ -3434,12 +3491,12 @@ impl HighsNodeLp {
         self.s.pack_slacks(&mut self.bf, num);
         let NodeVec { a, ix, sl, nk, nz, .. } = &self.bf;
         for &p in &ix[..*nk] {
-            self.b.xb[p as usize] += a[p as usize];
-            self.b.set_inf(p as usize);
+            self.b.xb[p] += a[p];
+            self.b.set_inf(p);
         }
         for (&p, &v) in ix[*nk..*nz].iter().zip(sl) {
-            self.b.xb[p as usize] += v;
-            self.b.set_inf(p as usize);
+            self.b.xb[p] += v;
+            self.b.set_inf(p);
         }
         self.bf.clear();
     }
@@ -3448,25 +3505,24 @@ impl HighsNodeLp {
     /// What btran does before the factor: the right-hand side for row p of B^{-1}
     /// and the first num updates, from the last one back. The result is in rho.a,
     /// at the positions rho.ix[0..returned value)
-    pub fn btran_updates(&mut self, p: usize, num: usize) -> usize {
+    pub fn btran_updates(&mut self, p: Pos, num: usize) -> usize {
         let NodeVec { a, ix, .. } = &mut self.rho;
         let f = &self.f;
         let mut nk = 0;
-        if p >= self.CAP {
-            let i = p - self.CAP;
-            let none = self.Z as i32;
-            let row = self.r.ract[i] as usize..self.lp.rs[i + 1] as usize;
+        if p.is_home(self.CAP) {
+            let none = self.Z;
+            let row = self.r.passive(&self.lp, p.home_row(self.CAP));
             for (&j, &v) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                let l = self.pos[j as usize];
+                let l = self.pos[j.var()];
                 if l != none {
-                    a[l as usize] = -v;
+                    a[l] = -v;
                     ix[nk] = l;
                     nk += 1;
                 }
             }
         } else {
             a[p] = 1.0;
-            ix[nk] = p as i32;
+            ix[nk] = p;
             nk += 1;
         }
         if num == 0 {
@@ -3476,13 +3532,13 @@ impl HighsNodeLp {
         // miss. What the blocks add to the sums from e on is never read
         let blocks = num.div_ceil(8);
         let (E, stride) = (&self.s.E[..], self.s.stride);
-        let row = |p: usize, blocks: usize| &E[p * stride..p * stride + blocks];
+        let row = |p: Pos, blocks: usize| &E[p.at() * stride..p.at() * stride + blocks];
         let G = &mut self.s.g[..blocks];
         for &l in &ix[..nk] {
-            add_lines(G, row(l as usize, blocks), a[l as usize]);
+            add_lines(G, row(l, blocks), a[l]);
         }
         for e in (0..num).rev() {
-            let r = f.er[e] as usize;
+            let r = f.er[e];
             let before = e.div_ceil(8);
             let old = a[r];
             let s = G[e >> 3].0[e & 7];
@@ -3493,7 +3549,7 @@ impl HighsNodeLp {
             if nw.abs() <= TINY {
                 nw = 0.0;
             }
-            ix[nk] = r as i32;
+            ix[nk] = r;
             nk += (old == 0.0) as usize;
             a[r] = if nw == 0.0 { MARK } else { nw };
             add_lines(&mut G[..before], row(r, before), nw - old);
@@ -3501,13 +3557,13 @@ impl HighsNodeLp {
                 let joined = range(&f.ers, e);
                 for (&l, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
                     let dv = -v * nw;
-                    let y = &mut a[l as usize];
+                    let y = &mut a[l];
                     let mut t = *y;
                     ix[nk] = l;
                     nk += (t == 0.0) as usize;
                     t += dv;
                     *y = if t == 0.0 { MARK } else { t };
-                    add_lines(&mut G[..before], row(l as usize, before), dv);
+                    add_lines(&mut G[..before], row(l, before), dv);
                 }
             }
         }
@@ -3515,33 +3571,32 @@ impl HighsNodeLp {
         nk
     }
     /// row p of B^{-1} by position (= by row); returns its squared norm
-    pub fn btran(&mut self, p: usize) -> f64 {
+    pub fn btran(&mut self, p: Pos) -> f64 {
         let nk = self.btran_updates(p, self.f.er.len());
         let dense = self.s.use_stream(&self.f, self.densB);
         self.s.count_btran(&self.f, nk, dense);
         let NodeVec { a, ix, nz, nk: num_active, .. } = &mut self.rho;
-        let a = &mut a[..];
+        let mut a = a.cut_mut();
         let f = &mut self.f;
         let k0 = f.k0;
         // joined rows are final; the others go through the factor
         let mut out = 0;
         let mut nrm = 0.0;
         let mut start = k0;
-        for &l in &ix[..nk] {
-            let t = l as usize;
-            if t >= k0 {
+        for &t in &ix[..nk] {
+            if t.at() >= k0 {
                 let v = a[t];
                 if v.abs() > TINY {
-                    self.s.sbuf[out] = l;
+                    self.s.sbuf[out] = t;
                     out += 1;
                     nrm += v * v;
                 } else {
                     a[t] = 0.0;
                 }
             } else if dense {
-                start = start.min(t);
+                start = start.min(t.at());
             } else {
-                setb(&mut self.s.B, t);
+                setb(&mut self.s.B, t.at());
             }
         }
         let mut kk = 0;
@@ -3550,7 +3605,7 @@ impl HighsNodeLp {
             let (b, b2) = (&mut self.s.B[..], &mut self.s.B2[..]);
             for wd in 0..nw {
                 while b[wd] != 0 {
-                    let t = wd * 64 + b[wd].trailing_zeros() as usize;
+                    let t = Pos::new(wd * 64 + b[wd].trailing_zeros() as usize);
                     b[wd] &= b[wd] - 1;
                     let mut yv = a[t];
                     if yv.abs() <= TINY {
@@ -3559,11 +3614,11 @@ impl HighsNodeLp {
                     }
                     yv *= f.uinv[t];
                     a[t] = yv;
-                    setb(b2, t);
-                    let row = range(&f.urs, t);
+                    setb(b2, t.at());
+                    let row = entries(&f.urs, t);
                     for (&i, &u) in f.uri[row.clone()].iter().zip(&f.urv[row]) {
-                        a[i as usize] -= u * yv;
-                        setb(b, i as usize);
+                        a[i] -= u * yv;
+                        setb(b, i.at());
                     }
                 }
             }
@@ -3577,23 +3632,23 @@ impl HighsNodeLp {
                     }
                     let s = 63 - q.leading_zeros();
                     done |= !((1u64 << s) - 1);
-                    let t = wd * 64 + s as usize;
+                    let t = Pos::new(wd * 64 + s as usize);
                     let yv = a[t];
-                    let row = range(&f.lrs, t);
+                    let row = entries(&f.lrs, t);
                     for (&i, &l) in f.lri[row.clone()].iter().zip(&f.lrv[row]) {
-                        a[i as usize] -= l * yv;
-                        setb(b2, i as usize);
+                        a[i] -= l * yv;
+                        setb(b2, i.at());
                     }
                 }
             }
             for wd in 0..nw {
                 let mut q = std::mem::replace(&mut b2[wd], 0);
                 while q != 0 {
-                    let t = wd * 64 + q.trailing_zeros() as usize;
+                    let t = Pos::new(wd * 64 + q.trailing_zeros() as usize);
                     q &= q - 1;
                     let v = a[t];
                     if v.abs() > TINY {
-                        ix[kk] = t as i32;
+                        ix[kk] = t;
                         kk += 1;
                         nrm += v * v;
                     } else {
@@ -3602,22 +3657,22 @@ impl HighsNodeLp {
                 }
             }
         } else {
-            for (x, un) in a[start..k0].iter_mut().zip(&f.uinv[start..k0]) {
+            for (x, un) in a.raw_mut()[start..k0].iter_mut().zip(&f.uinv.raw()[start..k0]) {
                 *x *= un;
             }
-            if !self.s.by_pairs(kBtranU, f, a) {
-                for e in &f.SU[f.us[start] as usize..] {
-                    a[e.t as usize] -= e.v * a[e.i as usize];
+            if !self.s.by_pairs(kBtranU, f, a.raw_mut()) {
+                for e in &f.SU[f.us[Pos::new(start)] as usize..] {
+                    a[e.t] -= e.v * a[e.i];
                 }
             }
-            if !self.s.by_pairs(kBtranL, f, a) {
+            if !self.s.by_pairs(kBtranL, f, a.raw_mut()) {
                 for e in f.SL.iter().rev() {
-                    a[e.t as usize] -= e.v * a[e.i as usize];
+                    a[e.t] -= e.v * a[e.i];
                 }
             }
-            kk = list_nonzeros(&mut a[..k0], ix);
+            kk = list_nonzeros(&mut a.raw_mut()[..k0], ix);
             for &t in &ix[..kk] {
-                let v = a[t as usize];
+                let v = a[t];
                 nrm += v * v;
             }
         }
@@ -3625,9 +3680,9 @@ impl HighsNodeLp {
         kk += out;
         *num_active = kk;
         self.densB += 0.1 * (kk as f64 / (f.na as f64 + 1.0) - self.densB);
-        if p >= self.CAP {
+        if p.is_home(self.CAP) {
             a[p] = 1.0;
-            ix[kk] = p as i32;
+            ix[kk] = p;
             kk += 1;
             nrm += 1.0;
         }
@@ -3638,31 +3693,30 @@ impl HighsNodeLp {
     // ---------------------------------------------------------------- an iteration
     /// the variable at position r gives way to the one whose column is in aq;
     /// returns the position of the new variable
-    fn update_factor(&mut self, r: usize, alpha: f64) -> usize {
+    fn update_factor(&mut self, r: Pos, alpha: f64) -> Pos {
         let cap = self.CAP;
-        let none = self.Z as i32;
+        let none = self.Z;
         let f = &mut self.f;
         let e = f.er.len();
         let mut np = r;
-        if r >= cap {
-            let i = r - cap;
-            np = f.na;
+        if r.is_home(cap) {
+            let i = r.home_row(cap);
+            np = Pos::new(f.na);
             f.na += 1;
-            let row = self.r.ract[i] as usize..self.lp.rs[i + 1] as usize;
+            let row = self.r.passive(&self.lp, i);
             for (&j, &v) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                let l = self.pos[j as usize];
+                let l = self.pos[j.var()];
                 if l == none {
                     continue;
                 }
                 f.eri.push(l);
                 f.erv.push(v);
-                let l = l as usize;
                 f.se[l] -= 1;
                 let (s, t) = (f.ss[l] as usize, f.se[l] as usize);
                 let mut at = t;
                 // the last one is at t anyway
                 for q in s..t {
-                    if f.si[q] == r as i32 {
+                    if f.si[q] == r {
                         f.si.swap(q, t);
                         f.sv.swap(q, t);
                         at = q;
@@ -3671,8 +3725,8 @@ impl HighsNodeLp {
                 }
                 f.erx.push(at as i32);
             }
-            self.rowpos[i] = np as i32;
-            f.rowOf[np] = i as i32;
+            self.rowpos[i] = np.place();
+            f.rowOf[np] = i;
             f.etype.push(1);
             self.b.inf[r] = 0.0;
             f.oss.push(0);
@@ -3684,23 +3738,22 @@ impl HighsNodeLp {
         }
         f.ostop.push(f.stop_ as i32);
         f.ers.push(f.eri.len() as i32);
-        f.er.push(np as i32);
+        f.er.push(np);
         self.births += 1;
         self.born[e] = self.births;
         f.einv.push(1.0 / alpha);
         // All entries but the pivot
-        let stride = self.s.stride;
         let nk = self.aq.nk;
         f.ei.reserve(nk);
         f.ev.reserve(nk);
         for &p in &self.aq.ix[..nk] {
-            if p as usize == r {
+            if p == r {
                 continue;
             }
-            let v = self.aq.a[p as usize];
+            let v = self.aq.a[p];
             f.ei.push(p);
             f.ev.push(v);
-            self.s.E[p as usize * stride + (e >> 3)].0[e & 7] = v;
+            *self.s.e_value(p, e) = v;
         }
         f.es.push(f.ei.len() as i32);
         f.nup += 1;
@@ -3709,13 +3762,12 @@ impl HighsNodeLp {
     /// pivotal row on the active columns and the nonbasic slacks
     fn price(&mut self) {
         let NodeVec { a, ix, nz, nk, .. } = &self.rho;
-        let row = &self.f.rowOf[..];
+        let row = self.f.rowOf.cut();
         // The terms of all rows, in the order of rho. The next row overwrites
         // what is copied beyond a row's active entries
         let mut work = 0;
         for &p in &ix[..*nz] {
-            let p = p as usize;
-            let i = row[p] as usize;
+            let i = row[p];
             let x = a[p];
             let begin = self.lp.rs[i] as usize;
             let len = self.r.ract[i] as usize - begin;
@@ -3736,16 +3788,16 @@ impl HighsNodeLp {
         let list = work < self.nnb / 2;
         let to = &self.tl[..work];
         let term = &self.tv[..work];
-        let y = &mut self.acc[..];
+        let mut y = self.acc.cut_mut();
         if list && !self.lp.plainSums {
             for (&j, &t) in to.iter().zip(term) {
-                let y = &mut y[j as usize];
+                let y = &mut y[j];
                 let t = *y + t;
                 *y = if t == 0.0 { MARK } else { t };
             }
         } else {
             for (&j, &t) in to.iter().zip(term) {
-                y[j as usize] += t;
+                y[j] += t;
             }
         }
         // Few terms: their columns in the order of the first term of each. The
@@ -3754,20 +3806,18 @@ impl HighsNodeLp {
         let (jx, va) = (&mut self.tj[..], &mut self.ta[..]);
         let mut end = 0;
         for &j in from {
-            let v = std::mem::replace(&mut y[j as usize], 0.0);
-            jx[end] = j;
+            let v = std::mem::replace(&mut y[j], 0.0);
+            jx[end] = j.var();
             va[end] = v;
             end += not_tiny(v.to_bits()) as usize;
         }
         // The slack of an active row is nonbasic, at Z, or at an active position,
         // below Z. The row of a leaving slack comes after rho.nk: that is basic
-        let zero = self.Z as i32;
-        let at = &self.pos[self.n..];
         for &p in &ix[..*nk] {
-            let i = row[p as usize];
-            jx[end] = self.n as i32 + i;
-            va[end] = a[p as usize];
-            end += (at[i as usize] >= zero) as usize;
+            let j = row[p].slack(self.n);
+            jx[end] = j;
+            va[end] = a[p];
+            end += (self.pos[j] >= self.Z) as usize;
         }
         self.nt = end;
     }
@@ -3797,10 +3847,10 @@ impl HighsNodeLp {
         let dirsg = [-sg, 0.0, sg, sg];
         let mut nc = 0;
         for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-            let mj = self.mv[j as usize];
+            let mj = self.mv[j];
             let h = (mj + 1) as usize & 3;
             let mut al = t * dirsg[h];
-            let mut dual = self.d[j as usize] * DIR[h];
+            let mut dual = self.d[j] * DIR[h];
             if mj == 2 {
                 al = al.abs();
                 dual = 0.0;
@@ -3835,7 +3885,7 @@ impl HighsNodeLp {
                 ($k:expr) => {{
                     let k = $k;
                     let j = var[k];
-                    let range = self.up[j as usize] - self.lo[j as usize];
+                    let range = self.up[j] - self.lo[j];
                     C[cn] = Cand { a: a[k], dj: dj[k], range, j };
                     slope -= range * a[k];
                     hit[cn] = k as i32;
@@ -3894,10 +3944,10 @@ impl HighsNodeLp {
         // Not infinite, so that a product with zero is zero
         let mut step = f64::MAX;
         for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-            let mj = self.mv[j as usize];
+            let mj = self.mv[j];
             let dir = DIR[(mj + 1) as usize & 3];
             let al = if mj == 2 { t.abs() } else { t * dir * sg };
-            let dual = self.d[j as usize] * dir;
+            let dual = self.d[j] * dir;
             if !((al > Ta) & (dual <= step * al)) {
                 continue;
             }
@@ -3914,7 +3964,7 @@ impl HighsNodeLp {
         let mut cn = 0;
         for ((&a, &dj), &j) in a[..nc].iter().zip(&*dj).zip(&*var) {
             if dj <= step * a {
-                let range = self.up[j as usize] - self.lo[j as usize];
+                let range = self.up[j] - self.lo[j];
                 self.cand[cn] = Cand { a, dj, range, j };
                 rest -= range * a;
                 cn += 1;
@@ -3931,15 +3981,15 @@ impl HighsNodeLp {
     /// counted until there are enough
     fn slack_entries(&self, v: &NodeVec, enough: i64) -> i64 {
         let f = &self.f;
-        let len = |p: usize| (f.se[p] - f.ss[p]) as i64;
+        let len = |p: Pos| (f.se[p] - f.ss[p]) as i64;
         let mut sum = 0;
         if 2 * v.nk > f.na {
-            for (a, first) in v.a[..f.na].chunks(64).zip((0..).step_by(64)) {
+            for (a, first) in v.a.raw()[..f.na].chunks(64).zip((0..).step_by(64)) {
                 if sum >= enough {
                     break;
                 }
                 for (k, &a) in a.iter().enumerate() {
-                    sum += if a != 0.0 { len(first + k) } else { 0 };
+                    sum += if a != 0.0 { len(Pos::new(first + k)) } else { 0 };
                 }
             }
         } else {
@@ -3947,7 +3997,7 @@ impl HighsNodeLp {
                 if sum >= enough {
                     break;
                 }
-                sum += ix.iter().map(|&p| len(p as usize)).sum::<i64>();
+                sum += ix.iter().map(|&p| len(p)).sum::<i64>();
             }
         }
         sum
@@ -3963,8 +4013,7 @@ impl HighsNodeLp {
         let num = self.aq.nz - aq_nk;
         let mut by_row = 0i64;
         for &p in &self.aq.ix[aq_nk..self.aq.nz] {
-            let i = p as usize - cap;
-            by_row += (self.lp.rs[i + 1] - self.r.ract[i]) as i64;
+            by_row += self.r.passive(&self.lp, p.home_row(cap)).len() as i64;
         }
         let by_col = self.slack_entries(&self.tau, by_row);
 
@@ -3974,27 +4023,26 @@ impl HighsNodeLp {
         let active = Listed(&aq.ix[..aq_nk]);
         let rows = &aq.ix[aq_nk..aq.nz];
         let slack = Listed(rows);
-        let t = &self.tau.a[..];
+        let t = self.tau.a.cut();
         // The order of the infeasible rows decides ties
         if aq.ascending && 2 * aq_nk > na {
-            self.b.step(na, All, All, &aq.a, All, t, thp, nw, kai);
+            self.b.step(na, All, All, aq.a.raw(), All, t.raw(), thp, nw, kai);
         } else {
-            self.b.step(aq_nk, active, active, &aq.a, active, t, thp, nw, kai);
+            self.b.step(aq_nk, active, active, aq.a.raw(), active, t.raw(), thp, nw, kai);
         }
         if by_row <= by_col {
             let sum = &mut self.ta[..num];
             for (sum, &p) in sum.iter_mut().zip(rows) {
-                let i = p as usize - cap;
-                let mut v = t[p as usize];
-                let row = self.r.ract[i] as usize..self.lp.rs[i + 1] as usize;
+                let mut v = t[p];
+                let row = self.r.passive(&self.lp, p.home_row(cap));
                 for (&j, &a) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                    v -= a * t[self.pos[j as usize] as usize];
+                    v -= a * t[self.pos[j.var()]];
                 }
                 *sum = v;
             }
             self.b.step(num, slack, All, &aq.sl, All, sum, thp, nw, kai);
             for &p in &self.s.sbuf[..self.s.nsl] {
-                self.tau.a[p as usize] = 0.0;
+                self.tau.a[p] = 0.0;
             }
         } else {
             // zeroing all slack rows costs less than a list of the rows, unless
@@ -4009,13 +4057,13 @@ impl HighsNodeLp {
                         < by_col + 10 * self.tau.nk as i64;
                 self.s.slack_sums(&self.f, &mut self.tau, stream);
             }
-            let t = &mut self.tau.a[..];
-            self.b.step(num, slack, All, &aq.sl, NotTiny(rows), t, thp, nw, kai);
+            let t = &mut self.tau.a;
+            self.b.step(num, slack, All, &aq.sl, NotTiny(rows), t.raw(), thp, nw, kai);
             if !list {
-                t[cap..cap + m].fill(0.0);
+                t.raw_mut()[cap..cap + m].fill(0.0);
             }
             for &p in &self.s.sbuf[..num_listed] {
-                t[p as usize] = 0.0;
+                t[p] = 0.0;
             }
         }
         self.tau.clear_active(na);
@@ -4023,18 +4071,18 @@ impl HighsNodeLp {
     #[allow(clippy::too_many_arguments)]
     pub fn basis_change(
         &mut self,
-        r: usize,
-        q: usize,
+        r: Pos,
+        q: Var,
         bound: f64,
         thp: f64,
         alpha: f64,
         wr: f64,
         at_lower: bool,
     ) {
-        let p = self.bv[r] as usize;
+        let p = self.bv[r];
         let np = self.update_factor(r, alpha);
         self.x[p] = bound;
-        self.pos[p] = self.Z as i32;
+        self.pos[p] = self.Z;
         self.mv[p] = if self.lo[p] == self.up[p] { 0 } else if at_lower { 1 } else { -1 };
         self.place(np, q);
         self.mv[q] = 0;
@@ -4047,11 +4095,11 @@ impl HighsNodeLp {
         self.aq.clear_active(self.f.na);
     }
 
-    fn fresh_dual(&self, j: usize, cj: f64) -> f64 {
+    fn fresh_dual(&self, j: Col, cj: f64) -> f64 {
         let mut v = cj;
-        let entries = range(&self.lp.cs, j);
+        let entries = entries(&self.lp.cs, j);
         for (&i, &a) in self.lp.ci[entries.clone()].iter().zip(&self.lp.cv[entries]) {
-            let s = self.n + i as usize;
+            let s = i.slack(self.n);
             v += a * (self.d[s] - self.c[s]);
         }
         v
@@ -4062,27 +4110,28 @@ impl HighsNodeLp {
     }
     /// valid bound for the true costs from the current duals
     fn true_bound(&self) -> f64 {
-        let (n, N, none) = (self.n, self.N, self.Z as i32);
+        let (n, N, none) = (self.n, self.N, self.Z);
         let c0 = &self.lp.c0;
         let mut s = self.offset;
-        let is_fixed = |j: usize| self.pos[j] == none && self.nbp[j] < 0;
+        let is_fixed = |j: Col| self.pos[j.var()] == none && self.nbp[j] < 0;
         if !self.off_cost() {
             for &j in &self.nbl[..self.nnb] {
-                s += self.d[j as usize] * self.x[j as usize];
+                s += self.d[j.var()] * self.x[j.var()];
             }
-            for j in n..N {
+            for j in Var::range(n..N) {
                 s += if self.pos[j] == none { self.d[j] * self.x[j] } else { 0.0 };
             }
-            for j in 0..n {
-                if is_fixed(j) && self.x[j] != 0.0 {
-                    s += self.fresh_dual(j, self.c[j]) * self.x[j];
+            for j in Col::first(n) {
+                let x = self.x[j.var()];
+                if is_fixed(j) && x != 0.0 {
+                    s += self.fresh_dual(j, self.c[j.var()]) * x;
                 }
             }
             return s;
         }
-        for j in 0..N {
+        for j in Var::first(N) {
             let mut dj = self.d[j];
-            if j < n && is_fixed(j) {
+            if j.col(n).is_some_and(is_fixed) {
                 continue;
             }
             dj -= self.c[j] - c0[j];
@@ -4091,9 +4140,10 @@ impl HighsNodeLp {
             }
             s += dj * if dj > 0.0 { self.lo[j] } else { self.up[j] };
         }
-        for j in 0..n {
-            if is_fixed(j) && self.x[j] != 0.0 {
-                s += self.fresh_dual(j, c0[j]) * self.x[j];
+        for j in Col::first(n) {
+            let x = self.x[j.var()];
+            if is_fixed(j) && x != 0.0 {
+                s += self.fresh_dual(j, c0[j.var()]) * x;
             }
         }
         s
@@ -4101,18 +4151,18 @@ impl HighsNodeLp {
     pub fn perturb(&mut self) {
         self.perturbed = true;
         let mut big = 0.0;
-        for c in &self.lp.c0[..self.n] {
+        for c in &self.lp.c0.raw()[..self.n] {
             big = smax(big, c.abs());
         }
         let base = 5e-7 * if big > 100.0 { big.sqrt().sqrt() } else { 1.0 };
-        for j in 0..self.N {
-            if self.pos[j] != self.Z as i32 || self.mv[j] == 0 || self.mv[j] == 2 {
+        for j in Var::first(self.N) {
+            if self.pos[j] != self.Z || self.mv[j] == 0 || self.mv[j] == 2 {
                 continue;
             }
             let e = (1.0 + self.lp.c0[j].abs())
                 * base
                 * (1.0 + self.rnd())
-                * if j < self.n { 1.0 } else { 1e-1 };
+                * if j.is_slack(self.n) { 1e-1 } else { 1.0 };
             let e = self.mv[j] as f64 * e;
             self.c[j] += e;
             self.d[j] += e;
@@ -4182,7 +4232,6 @@ impl HighsNodeLp {
             if cn == 0 || slope > tol {
                 let mut room = 0.0;
                 for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                    let j = j as usize;
                     let al = t * sg;
                     let a = if self.mv[j] == 2 { al.abs() } else { al * self.mv[j] as f64 };
                     if a > 1e-11 && a <= Ta {
@@ -4191,7 +4240,7 @@ impl HighsNodeLp {
                 }
                 if slope > tol + room {
                     self.its += 1;
-                    self.cutRow = r as i32;
+                    self.cutRow = Some(r);
                     self.set_ray(r, below);
                     self.rho.clear();
                     return kInfeas;
@@ -4235,11 +4284,11 @@ impl HighsNodeLp {
                 g0 = 0;
             }
             let entering = C[bi];
-            let q = entering.j as usize;
+            let q = entering.j;
             let mut alphaR = entering.a * sg * self.mv[q] as f64;
             if self.mv[q] == 2 {
                 for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                    if j as usize == q {
+                    if j == q {
                         alphaR = t;
                     }
                 }
@@ -4265,10 +4314,10 @@ impl HighsNodeLp {
                 let off = self.off_cost();
                 if z1 + (if off { 0.0 } else { dz }) > self.cutoff {
                     self.its += 1;
-                    self.cutRow = r as i32;
+                    self.cutRow = Some(r);
                     self.output(true, if off { 0.0 } else { thd });
                     if off || thd == 0.0 {
-                        self.cutRow = -1;
+                        self.cutRow = None;
                     }
                     self.rho.clear();
                     return kCut;
@@ -4308,7 +4357,6 @@ impl HighsNodeLp {
                 self.bf.nz = 0;
                 for k in 0..g0 {
                     let Cand { j, range, .. } = self.cand[k];
-                    let j = j as usize;
                     let dx = self.mv[j] as f64 * range;
                     self.x[j] = if self.mv[j] == 1 { self.up[j] } else { self.lo[j] };
                     self.mv[j] = -self.mv[j];
@@ -4318,10 +4366,10 @@ impl HighsNodeLp {
             }
             let by = -thd; // d + x * -t has the bits of d - t * x
             for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                self.d[j as usize] += t * by;
+                self.d[j] += t * by;
             }
             self.d[q] = 0.0;
-            self.d[self.bv[r] as usize] = -thd;
+            self.d[self.bv[r]] = -thd;
 
             let thp = (self.b.xb[r] - bound) / alpha;
             self.dse_and_update(alpha, thp, wr);
@@ -4330,21 +4378,19 @@ impl HighsNodeLp {
             self.its += 1;
         }
     }
-    fn set_ray(&mut self, r: usize, below: bool) {
+    fn set_ray(&mut self, r: Pos, below: bool) {
         let lp = &*self.lp;
-        assign(&mut self.ray, self.m, 0.0);
-        let leaving = self.bv[r] as usize;
-        self.rayUnit =
-            if leaving < self.n { lp.scol[leaving] } else { 1.0 / lp.srow[leaving - self.n] };
+        assign_table(&mut self.ray, self.m, 0.0);
+        self.rayUnit = lp.unscale(self.bv[r]);
         let sign = if below { 1.0 } else { -1.0 };
         for &p in &self.rho.ix[..self.rho.nz] {
-            let i = self.f.rowOf[p as usize] as usize;
-            self.ray[i] = sign * self.rho.a[p as usize] * lp.srow[i];
+            let i = self.f.rowOf[p];
+            self.ray[i] = sign * self.rho.a[p] * lp.srow[i];
         }
     }
 
     /// What the reduced cost of j costs, for `primal`
-    fn dual_cost(&self, j: usize, room: f64, tol: f64, endless: f64) -> f64 {
+    fn dual_cost(&self, j: Var, room: f64, tol: f64, endless: f64) -> f64 {
         let v = if self.mv[j] == 2 { self.d[j].abs() } else { -self.d[j] * self.mv[j] as f64 };
         if room == 0.0 {
             return if v > self.dtol { v } else { 0.0 };
@@ -4361,11 +4407,12 @@ impl HighsNodeLp {
         }
         // No bound to pay with. The certificate takes the multiplier of such a
         // row for zero, and that moves the dual values of all columns in it
-        let mut over = v / ((if j < n { endless } else { 0.5 * tol }) * scol[j].abs());
+        let slack = j.is_slack(n);
+        let mut over = v / ((if slack { 0.5 * tol } else { endless }) * scol[j].abs());
         let mut size = smax(1.0, self.x[j].abs());
-        if j >= n {
-            for e in range(&self.lp.rs, j - n) {
-                let col = self.r.ri[e] as usize;
+        if slack {
+            for e in entries(&self.lp.rs, j.row(n)) {
+                let col = self.r.ri[e].var();
                 let width = self.up[col] - self.lo[col];
                 let a = self.r.rv[e].abs();
                 let most = if width < INF { 5.0 * tol } else { endless };
@@ -4389,33 +4436,33 @@ impl HighsNodeLp {
         self.perturbed = false;
         self.shifted = 0.0;
         self.compute_duals(room > 0.0);
-        let none = self.Z as i32;
+        let none = self.Z;
         for _ in 0..itlim {
             if self.stopped() {
                 return 1; // solve() ends then
             }
-            let mut q = usize::MAX;
+            let mut q = None;
             let (mut best, mut all) = (0.0, 0.0);
-            let mut look = |j: usize| {
+            let mut look = |j: Var| {
                 let v = self.dual_cost(j, room, tol, endless);
                 all += v;
                 if v > best {
                     best = v;
-                    q = j;
+                    q = Some(j);
                 }
             };
             for &j in &self.nbl[..self.nnb] {
-                look(j as usize);
+                look(j.var());
             }
-            for j in self.n..self.N {
+            for j in Var::range(self.n..self.N) {
                 if self.pos[j] == none && self.mv[j] != 0 {
                     look(j);
                 }
             }
-            if q == usize::MAX || (room > 0.0 && all <= room) {
+            let Some(q) = q.filter(|_| !(room > 0.0 && all <= room)) else {
                 self.z = self.true_bound();
                 return 0;
-            }
+            };
             if self.f.nup >= self.maxup {
                 if !self.refactor_now2() {
                     return -1;
@@ -4431,7 +4478,7 @@ impl HighsNodeLp {
             let (aq, b) = (&self.aq, &mut self.b);
             let mut tm = INF; // two passes with the feasibility tolerance
             for k in 0..aq.nz {
-                let p = aq.ix[k] as usize;
+                let p = aq.ix[k];
                 let rt = -dir * aq.at(k);
                 if rt > 1e-9 {
                     tm = smin(tm, (b.ub[p] - b.xb[p] + b.ptb[p]) / rt);
@@ -4439,11 +4486,11 @@ impl HighsNodeLp {
                     tm = smin(tm, (b.lb[p] - b.xb[p] - b.ptb[p]) / rt);
                 }
             }
-            let mut r = usize::MAX;
+            let mut r = None;
             let (mut ba, mut step, mut alpha) = (0.0, INF, 0.0);
             let mut low = false;
             for k in 0..aq.nz {
-                let p = aq.ix[k] as usize;
+                let p = aq.ix[k];
                 let v = aq.at(k);
                 let rt = -dir * v;
                 let s = if rt > 1e-9 {
@@ -4455,7 +4502,7 @@ impl HighsNodeLp {
                 };
                 if s <= tm && rt.abs() > ba {
                     ba = rt.abs();
-                    r = p;
+                    r = Some(p);
                     alpha = v;
                     step = smax(0.0, s);
                     low = rt < 0.0;
@@ -4469,7 +4516,7 @@ impl HighsNodeLp {
             if step >= range {
                 // bound to bound
                 for k in 0..aq.nz {
-                    let p = aq.ix[k] as usize;
+                    let p = aq.ix[k];
                     b.xb[p] -= dir * range * aq.at(k);
                     b.set_inf(p);
                 }
@@ -4478,20 +4525,21 @@ impl HighsNodeLp {
                 self.aq.clear();
                 continue;
             }
+            let r = r.unwrap(); // the step is finite, so a position set it
             let wr = self.btran(r);
             self.price();
             let thd = self.d[q] / alpha;
             for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                self.d[j as usize] -= thd * t;
+                self.d[j] -= thd * t;
             }
             self.d[q] = 0.0;
-            self.d[self.bv[r] as usize] = -thd;
+            self.d[self.bv[r]] = -thd;
             self.dse_and_update(alpha, dir * step, wr);
             let bound = if low { self.b.lb[r] } else { self.b.ub[r] };
             self.basis_change(r, q, bound, dir * step, alpha, wr, low);
             self.its += 1;
             if self.infeasible() {
-                for j in 0..self.N {
+                for j in Var::first(self.N) {
                     if self.pos[j] == none {
                         let nx = self.side(j);
                         if nx != self.x[j] {
@@ -4566,13 +4614,13 @@ impl HighsNodeLp {
 
     /// row of the inverse of the unscaled basis for a basic structural variable:
     /// out(row, value)
-    pub fn inverse_row(&mut self, v: usize, mut out: impl FnMut(usize, f64)) {
-        self.btran(self.pos[v] as usize);
+    pub fn inverse_row(&mut self, v: Var, mut out: impl FnMut(Row, f64)) {
+        self.btran(self.pos[v]);
         let lp = &*self.lp;
-        let unscale = if v < self.n { lp.scol[v] } else { 1.0 / lp.srow[v - self.n] };
+        let unscale = lp.unscale(v);
         for &p in &self.rho.ix[..self.rho.nz] {
-            let i = self.f.rowOf[p as usize] as usize;
-            out(i, self.rho.a[p as usize] * lp.srow[i] * unscale);
+            let i = self.f.rowOf[p];
+            out(i, self.rho.a[p] * lp.srow[i] * unscale);
         }
         self.rho.clear();
     }
@@ -4582,18 +4630,20 @@ impl HighsNodeLp {
     /// multiplier of its row. out(row, value) gets the change
     pub fn correct_duals(
         &mut self,
-        mut reduction: impl FnMut(usize, usize) -> f64,
-        mut out: impl FnMut(usize, f64),
+        mut reduction: impl FnMut(Var, Pos) -> f64,
+        mut out: impl FnMut(Row, f64),
     ) {
         let na = self.f.na;
-        let y = &mut self.tau.a[..];
-        for (p, &v) in self.bv[..na].iter().enumerate() {
-            y[p] = reduction(v as usize, p) * self.lp.scol[v as usize];
+        let y = &mut self.tau.a;
+        for p in Pos::first(na) {
+            let v = self.bv[p];
+            y[p] = reduction(v, p) * self.lp.scol[v];
         }
-        solve_duals(&self.f, y);
-        for (y, &i) in y[..na].iter_mut().zip(&self.f.rowOf) {
-            out(i as usize, *y * self.lp.srow[i as usize]);
-            *y = 0.0;
+        solve_duals(&self.f, y.cut_mut());
+        for p in Pos::first(na) {
+            let i = self.f.rowOf[p];
+            out(i, y[p] * self.lp.srow[i]);
+            y[p] = 0.0;
         }
     }
     /// Whether a double holds all values and reduced costs. If each of some free
@@ -4601,7 +4651,7 @@ impl HighsNodeLp {
     /// and no comparison with a bound shows it
     fn finite(&self) -> bool {
         let mut beyond = false;
-        for (x, d) in self.ox[..self.N].iter().zip(&self.d[..self.N]) {
+        for (x, d) in self.ox.raw()[..self.N].iter().zip(&self.d.raw()[..self.N]) {
             beyond |= !(x.abs() < INF) | !(d.abs() < INF);
         }
         !beyond
@@ -4611,32 +4661,33 @@ impl HighsNodeLp {
     fn output(&mut self, cut: bool, thd: f64) {
         let (n, m, N, cap) = (self.n, self.m, self.N, self.CAP);
         let lp = &*self.lp;
-        for ((o, x), s) in self.ox[..n].iter_mut().zip(&self.x[..n]).zip(&lp.scol[..n]) {
+        let (x, scol) = (&self.x.raw()[..n], &lp.scol.raw()[..n]);
+        for ((o, x), s) in self.ox.raw_mut()[..n].iter_mut().zip(x).zip(scol) {
             *o = x * s;
         }
-        for i in 0..m {
-            let v = if self.rowpos[i] >= cap as i32 { self.b.xb[cap + i] } else { self.x[n + i] };
-            self.ox[n + i] = v * lp.scol[n + i];
-            self.od[n + i] = -self.d[n + i] * lp.srow[i];
+        for i in Row::first(m) {
+            let j = i.slack(n);
+            let v = if self.rowpos[i].is_home(cap) { self.b.xb[i.home(cap)] } else { self.x[j] };
+            self.ox[j] = v * lp.scol[j];
+            self.od[j] = -self.d[j] * lp.srow[i];
         }
-        for (&v, xb) in self.bv[..self.f.na].iter().zip(&self.b.xb) {
-            self.ox[v as usize] = xb * lp.scol[v as usize];
+        for p in Pos::first(self.f.na) {
+            let v = self.bv[p];
+            self.ox[v] = self.b.xb[p] * lp.scol[v];
         }
         if cut {
             for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                let j = j as usize;
-                if j >= n {
-                    self.od[j] = -(self.d[j] - thd * t) * lp.srow[j - n];
+                if j.is_slack(n) {
+                    self.od[j] = -(self.d[j] - thd * t) * lp.srow[j.row(n)];
                 }
             }
-            let j = self.bv[self.cutRow as usize] as usize;
-            if j >= n {
-                self.od[j] = thd * lp.srow[j - n];
+            if let Some(j) = self.cutRow.map(|r| self.bv[r]).filter(|j| j.is_slack(n)) {
+                self.od[j] = thd * lp.srow[j.row(n)];
             }
         }
         if self.off_cost() {
-            for j in n..N {
-                self.od[j] += (self.c[j] - lp.c0[j]) * lp.srow[j - n];
+            for j in Var::range(n..N) {
+                self.od[j] += (self.c[j] - lp.c0[j]) * lp.srow[j.row(n)];
             }
         }
     }

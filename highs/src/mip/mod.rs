@@ -24,6 +24,7 @@ pub mod highs_mip_solver;
 pub mod highs_mip_solver_data;
 pub mod highs_mip_worker;
 pub mod highs_modk_separator;
+pub mod highs_node_index;
 pub mod highs_node_lp;
 pub mod highs_node_lp_rows;
 pub mod highs_node_lu;

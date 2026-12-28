@@ -22,6 +22,7 @@
 //! taken back from the end, and those after the last one that touches a row
 //! leave it alone. So a row is as it was if that update is still the same.
 
+use crate::mip::highs_node_index::{entries, Cut, Pos, Row, Table, Var};
 use crate::mip::highs_node_lp::{number, setb, Ent, HighsNodeLp, Line, TINY};
 
 /// rows that are solved side by side, each in its own lane
@@ -51,17 +52,17 @@ struct Solved {
 const NONE: Solved =
     Solved { pivot: 0, num_pivot: 0, lane: 0, extra: 0, num_extra: 0, count: -1 };
 
-pub struct Row<'a> {
-    srow: &'a [f64],
+pub struct InverseRow<'a> {
+    srow: Cut<'a, Row, f64>,
     rows: &'a InverseRows,
     at: Solved,
     scale: f64,
 }
 
-impl Row<'_> {
+impl InverseRow<'_> {
     /// calls use_(i, v) for each entry v in row i of the LP, until it returns
     /// false
-    pub fn read(&self, mut use_: impl FnMut(usize, f64) -> bool) {
+    pub fn read(&self, mut use_: impl FnMut(Row, f64) -> bool) {
         let at = &self.at;
         let pivots = at.pivot..at.pivot + at.num_pivot;
         let row = &self.rows.pivot_row_[pivots.clone()];
@@ -79,7 +80,7 @@ impl Row<'_> {
                 let s = 63 - q.leading_zeros() as usize;
                 q ^= 1u64 << s;
                 let k = from + s / 8;
-                let i = row[k] as usize;
+                let i = row[k];
                 if !use_(i, value[k].0[at.lane] * self.srow[i] * self.scale) {
                     return;
                 }
@@ -90,7 +91,6 @@ impl Row<'_> {
         for (&i, &v) in
             self.rows.extra_row_[extra.clone()].iter().zip(&self.rows.extra_value_[extra])
         {
-            let i = i as usize;
             if !use_(i, v * self.srow[i] * self.scale) {
                 return;
             }
@@ -100,7 +100,7 @@ impl Row<'_> {
 
 #[derive(Clone, Copy, Debug)]
 struct Job {
-    p: usize,          // position of the variable
+    p: Pos,            // of the variable
     num_update: usize, // later updates leave the row alone
     touched: usize,    // positions that the updates leave
     /// right-hand side of the factor, from the first solve
@@ -113,7 +113,7 @@ struct Job {
 impl Default for Job {
     fn default() -> Self {
         Job {
-            p: 0,
+            p: Pos::default(),
             num_update: 0,
             touched: 0,
             rhs: None,
@@ -138,35 +138,35 @@ struct Held {
 
 #[derive(Default)]
 pub struct InverseRows {
-    var_: Vec<usize>,
+    var_: Vec<Var>,
     next_: usize,
     end_: usize,
     job_: Vec<Job>,
     todo_: Vec<u64>,
-    rhs_pivot_: Vec<i32>,
+    rhs_pivot_: Vec<Pos>,
     rhs_value_: Vec<f64>,
     held_ver_: Option<i32>,
     held_round_: i32,
-    held_: Vec<Held>,
+    held_: Table<Pos, Held>,
     // results: the pivots of each solve with their lanes, and single entries
     num_pivot_: usize,
-    pivot_row_: Vec<i32>,
+    pivot_row_: Vec<Row>,
     pivot_lanes_: Vec<u8>,
     pivot_value_: Vec<Line>,
-    extra_row_: Vec<i32>,
+    extra_row_: Vec<Row>,
     extra_value_: Vec<f64>,
     /// count of the last row of each variable, negative if there was none
-    last_count_: Vec<i32>,
+    last_count_: Table<Var, i32>,
     /// number of updates up to the last one that pivoted in each position
-    pivoted_: Vec<usize>,
-    work_: Vec<Line>,
-    clear_: Vec<usize>,
+    pivoted_: Table<Pos, usize>,
+    work_: Table<Pos, Line>,
+    clear_: Vec<Pos>,
     // of the factor sorted_ver_: the last pivot that a row reaches in U, and the
     // place of each pivot in the forests of the rows of L and U
     sorted_ver_: Option<i32>,
-    last_pivot_: Vec<i32>,
-    place_l_: Vec<i32>,
-    place_u_: Vec<i32>,
+    last_pivot_: Table<Pos, Pos>,
+    place_l_: Table<Pos, i32>,
+    place_u_: Table<Pos, i32>,
     tmp_: Vec<i32>,
 }
 
@@ -191,9 +191,13 @@ fn any_nonzero(x: &[f64]) -> bool {
 
 /// x -= sum of e.v times the row e.i for the entries e, one after the other
 #[inline(always)]
-fn pull<'a, const R: usize>(A: &[Line], x: &mut Lanes<R>, entries: impl Iterator<Item = &'a Ent>) {
+fn pull<'a, const R: usize>(
+    A: &Table<Pos, Line>,
+    x: &mut Lanes<R>,
+    entries: impl Iterator<Item = &'a Ent>,
+) {
     for e in entries {
-        let q = lanes::<R>(&A[e.i as usize]);
+        let q = lanes::<R>(&A[e.i]);
         for h in 0..R {
             x[h] -= e.v * q[h];
         }
@@ -204,21 +208,27 @@ fn pull<'a, const R: usize>(A: &[Line], x: &mut Lanes<R>, entries: impl Iterator
 /// zero. The dense path only marks the pivots that will read them
 #[inline(always)]
 fn pass_on<const R: usize>(
-    A: &mut [Line],
+    A: &mut Table<Pos, Line>,
     x: &Lanes<R>,
     dense: bool,
-    index: &[i32],
+    index: &[Pos],
     value: &[f64],
     b: &mut [u64],
 ) -> bool {
     #[inline(always)]
-    fn push(A: &mut [Line], x: &[f64], at: usize, index: &[i32], value: &[f64], b: &mut [u64]) {
+    fn push(
+        A: &mut Table<Pos, Line>,
+        x: &[f64],
+        at: usize,
+        index: &[Pos],
+        value: &[f64],
+        b: &mut [u64],
+    ) {
         for (&i, &v) in index.iter().zip(value) {
-            let i = i as usize;
             for (q, x) in A[i].0[at..at + x.len()].iter_mut().zip(x) {
                 *q -= v * x;
             }
-            setb(b, i);
+            setb(b, i.at());
         }
     }
     let low = any_nonzero(&x[..HALF]);
@@ -228,7 +238,7 @@ fn pass_on<const R: usize>(
     }
     if dense {
         for &i in index {
-            setb(b, i as usize);
+            setb(b, i.at());
         }
     } else if !high {
         push(A, &x[..HALF], 0, index, value, b);
@@ -243,22 +253,21 @@ fn pass_on<const R: usize>(
 impl InverseRows {
     /// next() gives the rows of the basic variables var, one after the other. All
     /// of them have to be read before the kernel does anything else
-    pub fn start(&mut self, var: impl IntoIterator<Item = usize>) {
+    pub fn start(&mut self, var: impl IntoIterator<Item = Var>) {
         self.var_.clear();
         self.var_.extend(var);
         self.next_ = 0;
         self.end_ = 0;
     }
     /// valid until the next call
-    pub fn next<'a>(&'a mut self, K: &'a mut HighsNodeLp) -> Row<'a> {
+    pub fn next<'a>(&'a mut self, K: &'a mut HighsNodeLp) -> InverseRow<'a> {
         if self.next_ == self.end_ {
             self.solve_window(K);
         }
         let v = self.var_[self.next_];
         let at = self.job_[self.next_ % kWindow].result;
         self.next_ += 1;
-        let scale = if v < K.n { K.lp.scol[v] } else { 1.0 / K.lp.srow[v - K.n] };
-        Row { srow: &K.lp.srow, rows: self, at, scale }
+        InverseRow { srow: K.lp.srow.cut(), rows: self, at, scale: K.lp.unscale(v) }
     }
 
     fn solve_window(&mut self, K: &mut HighsNodeLp) {
@@ -276,27 +285,27 @@ impl InverseRows {
             self.held_ver_ = Some(K.ver);
             self.held_round_ += 1;
             if self.held_.len() < K.CAP {
-                self.held_.resize(K.CAP, Held::default());
+                self.held_.vec().resize(K.CAP, Held::default());
             }
             self.extra_row_.clear();
             self.extra_value_.clear();
             self.num_pivot_ = 0;
         }
         if self.last_count_.len() != K.N {
-            self.last_count_.clear();
-            self.last_count_.resize(K.N, -1);
+            self.last_count_.vec().clear();
+            self.last_count_.vec().resize(K.N, -1);
         }
         if self.pivoted_.len() < K.CAP {
-            self.pivoted_.resize(K.CAP, 0);
+            self.pivoted_.vec().resize(K.CAP, 0);
         }
         for (e, &r) in K.f.er.iter().enumerate() {
-            self.pivoted_[r as usize] = e + 1;
+            self.pivoted_[r] = e + 1;
         }
         for k in 0..num {
-            self.set_up(K, k, K.pos[self.var_[first + k]] as usize);
+            self.set_up(K, k, K.pos[self.var_[first + k]]);
         }
         for &r in &K.f.er {
-            self.pivoted_[r as usize] = 0;
+            self.pivoted_[r] = 0;
         }
 
         let num_active = K.f.na as f64 + 1.0;
@@ -330,7 +339,7 @@ impl InverseRows {
             }
         }
         for r in &self.job_[..num] {
-            if r.rhs.is_some() && r.p < K.CAP {
+            if r.rhs.is_some() && !r.p.is_home(K.CAP) {
                 self.held_[r.p] = Held {
                     round: self.held_round_,
                     num_update: r.num_update,
@@ -342,11 +351,11 @@ impl InverseRows {
         }
     }
 
-    fn set_up(&mut self, K: &HighsNodeLp, k: usize, p: usize) {
+    fn set_up(&mut self, K: &HighsNodeLp, k: usize, p: Pos) {
         let mut r = Job { p, num_update: K.f.er.len(), touched: 1, ..Job::default() };
-        if p < K.CAP {
+        if !p.is_home(K.CAP) {
             // updates after the last one that touches the row leave it alone
-            let q = &K.s.E[p * K.s.stride..][..r.num_update.div_ceil(W)];
+            let q = &K.s.e_row(p)[..r.num_update.div_ceil(W)];
             let mut e = 0;
             if let Some(line) = q.iter().rposition(|x| any_nonzero(&x.0)) {
                 e = W * line + 1 + q[line].0.iter().rposition(|&x| x != 0.0).unwrap();
@@ -355,7 +364,7 @@ impl InverseRows {
             r.num_update = e;
             let f = &K.f;
             let h = &self.held_[p];
-            if e == 0 && f.urs[p] == f.urs[p + 1] && f.lrs[p] == f.lrs[p + 1] {
+            if e == 0 && entries(&f.urs, p).is_empty() && entries(&f.lrs, p).is_empty() {
                 let extra = self.extra_row_.len();
                 self.add_extra(K, p, f.uinv[p]);
                 let num = self.extra_row_.len() - extra;
@@ -371,7 +380,7 @@ impl InverseRows {
         self.job_[k] = r;
     }
 
-    fn add_extra(&mut self, K: &HighsNodeLp, l: usize, v: f64) {
+    fn add_extra(&mut self, K: &HighsNodeLp, l: Pos, v: f64) {
         if !(v.abs() > TINY) {
             return;
         }
@@ -387,15 +396,15 @@ impl InverseRows {
         r.touched = K.btran_updates(r.p, r.num_update);
         for k in 0..r.touched {
             let l = K.rho.ix[k];
-            let v = std::mem::replace(&mut K.rho.a[l as usize], 0.0);
-            if (l as usize) < K.f.k0 {
+            let v = std::mem::replace(&mut K.rho.a[l], 0.0);
+            if l.at() < K.f.k0 {
                 self.rhs_pivot_.push(l);
                 self.rhs_value_.push(v);
             } else {
-                self.add_extra(K, l as usize, v);
+                self.add_extra(K, l, v);
             }
         }
-        if r.p >= K.CAP {
+        if r.p.is_home(K.CAP) {
             self.add_extra(K, r.p, 1.0);
         }
         r.rhs = Some((rhs, self.rhs_pivot_.len()));
@@ -422,13 +431,13 @@ impl InverseRows {
                 if begin == end {
                     continue;
                 }
-                let mut last = 0;
+                let mut last = Pos::new(0);
                 for &p in &self.rhs_pivot_[begin..end] {
-                    last = last.max(self.last_pivot_[p as usize]);
+                    last = last.max(self.last_pivot_[p]);
                 }
                 *key |= ((r.num_update > 0) as u64) << 62
-                    | (self.place_l_[last as usize] as u64) << 35
-                    | (self.place_u_[self.rhs_pivot_[begin] as usize] as u64) << 8;
+                    | (self.place_l_[last] as u64) << 35
+                    | (self.place_u_[self.rhs_pivot_[begin]] as u64) << 8;
             }
             todo.sort_unstable();
         }
@@ -456,21 +465,21 @@ impl InverseRows {
     fn solve_lanes(&mut self, K: &mut HighsNodeLp, row: &[usize], dense: bool) {
         let k0 = K.f.k0;
         if self.work_.len() < k0 {
-            self.work_.clear();
-            self.work_.resize(k0, Line::default());
+            self.work_.vec().clear();
+            self.work_.vec().resize(k0, Line::default());
         }
         for (l, &k) in row.iter().enumerate() {
             let (begin, end) = self.job_[k].rhs.unwrap();
             for (&p, &v) in self.rhs_pivot_[begin..end].iter().zip(&self.rhs_value_[begin..end]) {
-                self.work_[p as usize].0[l] = v;
-                setb(&mut K.s.B, p as usize);
+                self.work_[p].0[l] = v;
+                setb(&mut K.s.B, p.at());
             }
         }
         let begin = self.num_pivot_;
         // one more, since a pivot is written before it is known to count
         if self.pivot_row_.len() < begin + k0 + 1 {
             let size = 2 * (begin + k0 + 8);
-            self.pivot_row_.resize(size, 0);
+            self.pivot_row_.resize(size, Row::default());
             self.pivot_lanes_.resize(size, 0);
             self.pivot_value_.resize(size, Line::default());
         }
@@ -483,7 +492,7 @@ impl InverseRows {
         };
         for (l, &k) in row.iter().enumerate() {
             let r = &mut self.job_[k];
-            let count = num[l] as i32 + r.num_extra as i32 - (r.p >= K.CAP) as i32;
+            let count = num[l] as i32 + r.num_extra as i32 - r.p.is_home(K.CAP) as i32;
             r.path[dense as usize] = Solved {
                 pivot: begin,
                 num_pivot: self.num_pivot_ - begin,
@@ -496,12 +505,12 @@ impl InverseRows {
     }
 
     fn pass_u<const R: usize>(&mut self, K: &mut HighsNodeLp, dense: bool) {
-        let A = &mut self.work_[..];
+        let A = &mut self.work_;
         let f = &K.f;
         let (b, b2) = (&mut K.s.B[..], &mut K.s.B2[..]);
         for wd in 0..=f.k0 >> 6 {
             while b[wd] != 0 {
-                let t = wd * 64 + b[wd].trailing_zeros() as usize;
+                let t = Pos::new(wd * 64 + b[wd].trailing_zeros() as usize);
                 b[wd] &= b[wd] - 1;
                 let inv = f.uinv[t];
                 let mut x = *lanes::<R>(&A[t]);
@@ -514,12 +523,12 @@ impl InverseRows {
                     *x *= inv;
                 }
                 if dense {
-                    pull(A, &mut x, f.SU[f.us[t] as usize..f.us[t + 1] as usize].iter());
+                    pull(A, &mut x, f.SU[entries(&f.us, t)].iter());
                 }
                 *lanes_mut::<R>(&mut A[t]) = x;
-                let e = f.urs[t] as usize..f.urs[t + 1] as usize;
+                let e = entries(&f.urs, t);
                 if pass_on::<R>(A, &x, dense, &f.uri[e.clone()], &f.urv[e], b) {
-                    setb(b2, t);
+                    setb(b2, t.at());
                 }
             }
         }
@@ -527,7 +536,7 @@ impl InverseRows {
 
     /// A pivot is final when its turn comes: its values move to the results
     fn pass_l<const R: usize>(&mut self, K: &mut HighsNodeLp, dense: bool) -> [u32; W] {
-        let A = &mut self.work_[..];
+        let A = &mut self.work_;
         let f = &K.f;
         let b2 = &mut K.s.B2[..];
         let mut num = [0u32; W];
@@ -536,10 +545,10 @@ impl InverseRows {
             while b2[wd] != 0 {
                 let s = 63 - b2[wd].leading_zeros();
                 b2[wd] ^= 1u64 << s;
-                let t = wd * 64 + s as usize;
+                let t = Pos::new(wd * 64 + s as usize);
                 let mut x = *lanes::<R>(&A[t]);
                 if dense {
-                    pull(A, &mut x, f.SL[f.ls[t] as usize..f.ls[t + 1] as usize].iter().rev());
+                    pull(A, &mut x, f.SL[entries(&f.ls, t)].iter().rev());
                 }
                 let mut lanes_ = 0u32;
                 for h in 0..R {
@@ -556,7 +565,7 @@ impl InverseRows {
                 if dense {
                     self.clear_.push(t);
                 }
-                let e = f.lrs[t] as usize..f.lrs[t + 1] as usize;
+                let e = entries(&f.lrs, t);
                 if !e.is_empty() {
                     pass_on::<R>(A, &x, dense, &f.lri[e.clone()], &f.lrv[e], b2);
                 }
@@ -575,25 +584,25 @@ impl InverseRows {
         let f = &K.f;
         let k0 = f.k0;
         self.sorted_ver_ = Some(K.ver);
-        self.last_pivot_.resize(k0, 0);
-        self.place_l_.resize(k0, 0);
-        self.place_u_.resize(k0, 0);
+        self.last_pivot_.vec().resize(k0, Pos::default());
+        self.place_l_.vec().resize(k0, 0);
+        self.place_u_.vec().resize(k0, 0);
         self.tmp_.resize(2 * k0, 0);
         let (parent, size) = self.tmp_.split_at_mut(k0);
-        for t in (0..k0).rev() {
-            let (mut last, mut first) = (t as i32, k0 as i32);
-            for &i in &f.uri[f.urs[t] as usize..f.urs[t + 1] as usize] {
-                last = last.max(self.last_pivot_[i as usize]);
-                first = first.min(i);
+        for t in Pos::first(k0).rev() {
+            let row = &f.uri[entries(&f.urs, t)];
+            let mut last = t;
+            for &i in row {
+                last = last.max(self.last_pivot_[i]);
             }
             self.last_pivot_[t] = last;
-            parent[t] = if first < k0 as i32 { first } else { -1 };
+            parent[t.at()] = row.iter().min().map_or(-1, |i| i.at() as i32);
         }
-        number(parent, true, size, &mut self.place_u_);
-        for t in 0..k0 {
-            let row = &f.lri[f.lrs[t] as usize..f.lrs[t + 1] as usize];
-            parent[t] = row.iter().copied().max().unwrap_or(-1);
+        number(parent, true, size, self.place_u_.raw_mut());
+        for t in Pos::first(k0) {
+            let row = &f.lri[entries(&f.lrs, t)];
+            parent[t.at()] = row.iter().max().map_or(-1, |i| i.at() as i32);
         }
-        number(parent, false, size, &mut self.place_l_);
+        number(parent, false, size, self.place_l_.raw_mut());
     }
 }

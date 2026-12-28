@@ -10,6 +10,7 @@ use highs::lp_data::highs_lp::HighsLp;
 use highs::mip::highs_box::{HighsBox, HighsBoxModel};
 use highs::mip::highs_box_search::{HighsBoxSearch, HighsBranchingCosts, Status};
 use highs::mip::highs_lp_proof::*;
+use highs::mip::highs_node_index::{CutMut, Pos, Row, Table, Var};
 use highs::mip::highs_node_lp::*;
 use highs::mip::highs_node_lp_rows::InverseRows;
 use highs::mip::highs_search_control::*;
@@ -99,11 +100,11 @@ fn ldexp(x: f64, e: i32) -> f64 {
 fn bits(v: &[f64]) -> Vec<u64> {
     v.iter().map(|v| v.to_bits()).collect()
 }
-fn is_basic(kernel: &HighsNodeLp, j: usize) -> bool {
-    kernel.pos[j] != kernel.Z as i32
+fn is_basic(kernel: &HighsNodeLp, j: Var) -> bool {
+    kernel.pos[j] != kernel.Z
 }
 fn basics(kernel: &HighsNodeLp) -> Vec<u8> {
-    (0..kernel.N).map(|j| is_basic(kernel, j) as u8).collect()
+    Var::first(kernel.N).map(|j| is_basic(kernel, j) as u8).collect()
 }
 /// An LP without columns, whose rows are zero
 fn load_rows(kernel: &mut HighsNodeLp, num_row: usize) {
@@ -547,11 +548,12 @@ fn node_lp_kernel_badly_scaled_bases() {
             continue;
         }
         num_solved += 1;
-        let mut residual: Vec<f64> = (0..m).map(|i| -side[i] * lp.srow[i]).collect();
+        let mut residual: Vec<f64> =
+            Row::first(m).map(|i| -side[i.at()] * lp.srow[i]).collect();
         let mut largest = residual.iter().fold(0.0, |a: f64, v| a.max(v.abs()));
-        for j in 0..n {
-            for e in start[j] as usize..start[j + 1] as usize {
-                let term = lp.cv[e] * kernel.b.xb[kernel.pos[j] as usize];
+        for j in Var::first(n) {
+            for e in start[j.at()] as usize..start[j.at() + 1] as usize {
+                let term = lp.cv[e] * kernel.b.xb[kernel.pos[j]];
                 residual[index[e] as usize] += term;
                 largest = largest.max(term.abs());
             }
@@ -587,39 +589,37 @@ fn node_lp_snapshots_same_state() {
         let mut integers =
             vec![kernel.ver as i64, kernel.f.nup as i64, kernel.f.na as i64, kernel.b.nil as i64];
         let mut values = vec![kernel.z];
-        for j in 0..kernel.N {
-            integers.push(kernel.pos[j] as i64);
+        for j in Var::first(kernel.N) {
+            integers.push(kernel.pos[j].at() as i64);
             integers.push(kernel.mv[j] as i64);
             values.extend([kernel.d[j], kernel.lo[j], kernel.up[j]]);
             if !is_basic(kernel, j) {
                 values.push(kernel.x[j]);
             }
-            if j >= kernel.n {
-                continue;
-            }
+            let Some(j) = j.col(kernel.n) else { continue };
             integers.push((kernel.nbp[j] >= 0) as i64);
             values.extend([kernel.ul[j], kernel.uu[j]]);
         }
         let b = &kernel.b;
-        for p in 0..kernel.CAP + kernel.m {
-            let used = if p < kernel.CAP {
-                p < kernel.f.na
+        for p in Pos::first(kernel.CAP + kernel.m) {
+            let used = if p.is_home(kernel.CAP) {
+                kernel.rowpos[p.home_row(kernel.CAP)] == p.place()
             } else {
-                kernel.rowpos[p - kernel.CAP] == p as i32
+                p.at() < kernel.f.na
             };
             if !used {
                 continue;
             }
-            integers.push(kernel.bv[p] as i64);
+            integers.push(kernel.bv[p].at() as i64);
             values.extend([b.xb[p], b.lb[p], b.ub[p], b.ptb[p], b.inf[p], b.w[p]]);
         }
         let mut status = vec![0; kernel.N];
         kernel.status(&mut status);
-        for j in 0..kernel.N {
+        for j in Var::first(kernel.N) {
             let (lower, upper) = (kernel.lo[j], kernel.up[j]);
             let free = lower == -kHighsInf && upper == kHighsInf;
             // The slack of a row is minus its activity
-            let at_upper = kernel.x[j] == if j < kernel.n { upper } else { lower };
+            let at_upper = kernel.x[j] == if j.is_slack(kernel.n) { lower } else { upper };
             let expected = if is_basic(kernel, j) {
                 1
             } else if lower == upper {
@@ -632,7 +632,7 @@ fn node_lp_snapshots_same_state() {
                 0
             };
             count.free += (expected == 3) as i32;
-            count.wrong_status += (status[j] != expected) as i32;
+            count.wrong_status += (status[j.at()] != expected) as i32;
         }
         State { basic: basics(kernel), status, integers, values: bits(&values) }
     };
@@ -806,12 +806,12 @@ fn node_lp_kernel_shifted_costs() {
         if kernel.solve(lp.num_row as i32 / 4) != kIter {
             continue;
         }
-        for j in lp.num_col..lp.num_col + lp.num_row {
+        for j in Var::range(lp.num_col..lp.num_col + lp.num_row) {
             num_basic_slack += (is_basic(&kernel, j) && kernel.c[j] != 0.0) as i32;
         }
         let updated = kernel.d.clone();
         assert!(kernel.refactor_now());
-        for (d, updated) in kernel.d.iter().zip(&updated) {
+        for (d, updated) in kernel.d.raw().iter().zip(updated.raw()) {
             assert!((d - updated).abs() < 1e-11);
         }
     }
@@ -834,10 +834,11 @@ fn node_lp_kernel_ray_without_limit() {
         );
         assert!(kernel.cold(&[0, 0, 1], &col_lower, &col_upper, kLimit));
         assert_eq!(kernel.solve(kLimit), kOpt);
-        let side = kernel.mv[0];
+        let x = Var::new(0);
+        let side = kernel.mv[x];
         assert_eq!(kernel.sharpen(1e-9, 1e-7, 1e-12, 100), kIter);
-        assert_eq!(kernel.mv[0], side);
-        assert!(kernel.x[0].abs() < kHighsInf);
+        assert_eq!(kernel.mv[x], side);
+        assert!(kernel.x[x].abs() < kHighsInf);
     }
 }
 
@@ -882,11 +883,11 @@ fn node_lp_kernel_infinite_infeasibility() {
         let mut status = vec![0; g + 1 + num_row];
         status[..num_row].fill(1);
         assert!(kernel.cold(&status, &col_lower, &col_upper, kLimit));
-        assert!(!(kernel.b.xb[kernel.pos[num_row - 1] as usize] < kHighsInf));
+        assert!(!(kernel.b.xb[kernel.pos[Var::new(num_row - 1)]] < kHighsInf));
         // The LP has a solution, and the kernel can't find it
         assert_eq!(kernel.solve(kLimit), kFail);
-        assert!(kernel.mv[f] != -2);
-        assert!(kernel.x[g].abs() <= 50.0);
+        assert!(kernel.mv[Var::new(f)] != -2);
+        assert!(kernel.x[Var::new(g)].abs() <= 50.0);
     }
 }
 
@@ -903,7 +904,7 @@ fn node_lp_kernel_wrong_signs() {
         let upper = vec![kHighsInf; lp.num_col];
         let mut kernel = HighsNodeLp::new();
         let objective = |kernel: &HighsNodeLp| -> f64 {
-            lp.cost.iter().zip(&kernel.ox).fold(0.0, |sum, (c, x)| sum + c * x)
+            lp.cost.iter().zip(kernel.ox.raw()).fold(0.0, |sum, (c, x)| sum + c * x)
         };
         assert!(lp.load(&mut kernel, &lp.cost, &upper, &lp.slack_basis));
         assert_eq!(kernel.solve(kLimit), kOpt);
@@ -1092,11 +1093,11 @@ fn node_lp_fixed_start_same_bits() {
         let mut values;
         if status == kInfeas {
             // The point and the duals are still those of an LP before this one
-            values = bits(&kernel.ray);
+            values = bits(kernel.ray.raw());
             values.push(kernel.rayUnit.to_bits());
         } else {
-            values = bits(&kernel.ox);
-            values.extend(bits(&kernel.od));
+            values = bits(kernel.ox.raw());
+            values.extend(bits(kernel.od.raw()));
         }
         // An LP that stalls has its costs perturbed at random. None of these does
         values.push(kernel.rnd().to_bits());
@@ -1119,8 +1120,8 @@ fn node_lp_fixed_start_same_bits() {
             // The kernel has just solved the LP of a node, whose trials start here
             kernel.snapshot(&basics(&kernel));
             let snapshot = kernel.snaps.len() - 1;
-            let value = kernel.ox.clone();
-            let start = Trial { lower: kernel.ul.clone(), upper: kernel.uu.clone() };
+            let value = kernel.ox.raw().to_vec();
+            let start = Trial { lower: kernel.ul.raw().to_vec(), upper: kernel.uu.raw().to_vec() };
             kernel.cutoff = kernel.z + 1.0 + r.num(20);
             let mut trials = vec![];
             for j in 0..lp.num_col {
@@ -1252,13 +1253,13 @@ fn node_lp_updates_same_bits() {
                 let mut pivot = r.below(num_row);
                 if joins {
                     for _ in 0..r.below(5) {
-                        f.eri.push(r.below(f.na) as i32);
+                        f.eri.push(Pos::new(r.below(f.na)));
                         f.erv.push(value(r));
                     }
                     pivot = f.na;
                     f.na += 1;
                 }
-                f.er.push(pivot as i32);
+                f.er.push(Pos::new(pivot));
                 f.einv.push(value(r));
                 f.etype.push(joins as u8);
                 f.ers.push(f.eri.len() as i32);
@@ -1271,7 +1272,7 @@ fn node_lp_updates_same_bits() {
                         continue;
                     }
                     column[i] = value(r);
-                    f.ei.push(i as i32);
+                    f.ei.push(Pos::new(i));
                     f.ev.push(column[i]);
                 }
                 entry.push(column);
@@ -1280,7 +1281,7 @@ fn node_lp_updates_same_bits() {
             if r.below(4) == 0 {
                 // A solve that overflows leaves nothing behind for the next one
                 let mut broken = vec![kHighsInf; f.na + 8];
-                kernel.s.apply_updates(f, &mut broken);
+                kernel.s.apply_updates(f, CutMut::of(&mut broken));
             }
             for _ in 0..2 {
                 let one_in = 1 + r.below(6);
@@ -1306,11 +1307,11 @@ fn node_lp_updates_same_bits() {
                     expected[i] - sum
                 };
                 for e in 0..entry.len() {
-                    let pivot = f.er[e] as usize;
+                    let pivot = f.er[e].at();
                     let mut v =
                         if f.etype[e] != 0 { expected[pivot] } else { current(pivot, &expected, &x, &first) };
                     for k in f.ers[e] as usize..f.ers[e + 1] as usize {
-                        v -= f.erv[k] * current(f.eri[k] as usize, &expected, &x, &first);
+                        v -= f.erv[k] * current(f.eri[k].at(), &expected, &x, &first);
                     }
                     x.push(v * f.einv[e]);
                     expected[pivot] = x[e];
@@ -1319,7 +1320,7 @@ fn node_lp_updates_same_bits() {
                 for i in 0..f.na {
                     expected[i] = current(i, &expected, &x, &first);
                 }
-                kernel.s.apply_updates(f, &mut result);
+                kernel.s.apply_updates(f, CutMut::of(&mut result));
                 // The values after the last row have to be untouched too
                 assert_eq!(bits(&result), bits(&expected));
             }
@@ -1371,7 +1372,7 @@ fn node_lp_inverse_rows_same_bits() {
 
         // A nonbasic variable enters at a pivot that is not small
         let pivot = |kernel: &mut HighsNodeLp, r: &mut Random| {
-            let var = r.below(num_var);
+            let var = Var::new(r.below(num_var));
             if is_basic(kernel, var) {
                 return;
             }
@@ -1386,7 +1387,7 @@ fn node_lp_inverse_rows_same_bits() {
                 return aq.clear();
             }
             let k = choice[r.below(choice.len())];
-            let (at, alpha) = (aq.ix[k] as usize, aq.at(k));
+            let (at, alpha) = (aq.ix[k], aq.at(k));
             kernel.keep(); // solve() does that before it changes a basis
             kernel.basis_change(at, var, 0.0, 0.0, alpha, 1.0, true);
         };
@@ -1422,8 +1423,8 @@ fn node_lp_inverse_rows_same_bits() {
                 continue;
             }
 
-            let mut list: Vec<usize> =
-                (0..num_var).filter(|&var| is_basic(&kernel, var) && r.yes(4)).collect();
+            let mut list: Vec<Var> =
+                Var::first(num_var).filter(|&var| is_basic(&kernel, var) && r.yes(4)).collect();
             shuffle(&mut list, r);
             // Costs that send some rows of the list down each path
             let k0 = kernel.f.k0 as f64;
@@ -1432,7 +1433,7 @@ fn node_lp_inverse_rows_same_bits() {
 
             let dens = kernel.densB;
             let clock = HighsWorkClock::read();
-            let mut expected: Vec<Vec<(usize, u64)>> = vec![];
+            let mut expected: Vec<Vec<(Row, u64)>> = vec![];
             for &var in &list {
                 num_path[kernel.s.use_stream(&kernel.f, kernel.densB) as usize] += 1;
                 let mut entries = vec![];
@@ -1486,28 +1487,28 @@ fn node_lp_sparse_right_hand_side_same_bits() {
         f.k0 = num_row;
         f.na = num_row + num_joined;
         let one_in = 1 + r.below(num_row);
-        f.ls = vec![0];
-        f.us = vec![0];
+        f.ls = Table::of(vec![0]);
+        f.us = Table::of(vec![0]);
         for t in 0..num_row {
             for i in t + 1..num_row {
                 if r.below(one_in) > 1 {
                     continue;
                 }
                 let x = value(r);
-                f.li.push(i as i32);
+                f.li.push(Pos::new(i));
                 f.lv.push(x);
-                f.SL.push(Ent { i: i as i32, t: t as i32, v: x });
+                f.SL.push(Ent { i: Pos::new(i), t: Pos::new(t), v: x });
                 setb(&mut f.Lm, t);
             }
             for i in 0..t {
                 if r.below(one_in) <= 1 {
-                    f.SU.push(Ent { i: i as i32, t: t as i32, v: value(r) });
+                    f.SU.push(Ent { i: Pos::new(i), t: Pos::new(t), v: value(r) });
                 }
             }
-            f.ls.push(f.SL.len() as i32);
-            f.us.push(f.SU.len() as i32);
+            f.ls.vec().push(f.SL.len() as i32);
+            f.us.vec().push(f.SU.len() as i32);
             let x = value(r);
-            f.uinv.push(ldexp(x, r.below(30) as i32));
+            f.uinv.vec().push(ldexp(x, r.below(30) as i32));
         }
         for _ in 0..8 {
             let num_entry = if r.yes(3) { r.below(4) } else { r.below(num_row + 1) };
@@ -1519,8 +1520,9 @@ fn node_lp_sparse_right_hand_side_same_bits() {
                 } else {
                     r.below(f.na)
                 };
+                let p = Pos::new(p);
                 if v.a[p] == 0.0 {
-                    v.ix[v.nz] = p as i32;
+                    v.ix[v.nz] = p;
                     v.nz += 1;
                 }
                 v.a[p] = value(r);
@@ -1528,29 +1530,29 @@ fn node_lp_sparse_right_hand_side_same_bits() {
             num_sparse += (16 * v.nz < f.SL.len()) as i32;
             let mut expected = v.a.clone();
             for e in &f.SL {
-                expected[e.i as usize] -= e.v * expected[e.t as usize];
+                expected[e.i] -= e.v * expected[e.t];
             }
             for e in f.SU.iter().rev() {
-                expected[e.i as usize] -= e.v * expected[e.t as usize];
+                expected[e.i] -= e.v * expected[e.t];
             }
-            for (x, inverse) in expected.iter_mut().zip(&f.uinv) {
+            for (x, inverse) in expected.raw_mut().iter_mut().zip(f.uinv.raw()) {
                 *x *= inverse;
             }
             let mut index = vec![];
-            for p in 0..f.na {
+            for p in Pos::first(f.na) {
                 if expected[p].abs() > TINY {
-                    index.push(p as i32);
+                    index.push(p);
                 } else {
                     expected[p] = 0.0;
                 }
             }
             let mut density = 1e9; // the solve is dense
             s.ftran(f, v, &mut density);
-            assert_eq!(bits(&v.a), bits(&expected));
+            assert_eq!(bits(v.a.raw()), bits(expected.raw()));
             assert_eq!(v.ix[..v.nz], index[..]);
             // Nothing is left behind for the next solve
             assert!(s.B.iter().all(|&word| word == 0));
-            v.a.fill(0.0);
+            v.a.raw_mut().fill(0.0);
             v.nz = 0;
             v.nk = 0;
         }
@@ -1592,10 +1594,9 @@ fn node_lp_step_same_bits() {
         load_rows(&mut kernel, num_row);
         let b = &mut kernel.b;
         let size = b.xb.len();
-        let mut order: Vec<i32> = (0..size as i32).collect();
+        let mut order: Vec<Pos> = Pos::first(size).collect();
         shuffle(&mut order, r);
         for &p in &order {
-            let p = p as usize;
             b.xb[p] = if r.yes(6) { value(r) } else { -0.0 };
             b.lb[p] = if r.yes(4) { value(r) } else { -kHighsInf };
             b.ub[p] = if r.yes(4) { value(r).max(b.lb[p]) } else { kHighsInf };
@@ -1607,7 +1608,7 @@ fn node_lp_step_same_bits() {
             b.inf[p] = if is { q * q } else { 0.0 };
             // A position can stay in the list after it became feasible
             if is || r.below(4) == 0 {
-                b.il[b.nil] = p as i32;
+                b.il[b.nil] = p;
                 b.nil += 1;
                 b.inl[p] = 1;
             }
@@ -1637,7 +1638,7 @@ fn node_lp_step_same_bits() {
                 tau[k] = if r.yes(2) { f64::NAN } else { kHighsInf };
             }
             if r.below(8) == 0 {
-                b.xb[k] = f64::NAN;
+                b.xb[Pos::new(k)] = f64::NAN;
             }
         }
         let (thp, nw, kai) = (value(r), value(r).abs(), value(r));
@@ -1651,9 +1652,9 @@ fn node_lp_step_same_bits() {
         let mut listed = b.inl.clone();
         let mut list = b.il[..b.nil].to_vec();
         for k in 0..num {
-            let p = if kind == 0 { k } else { order[k] as usize };
-            let v = col[if kind == 1 { p } else { k }];
-            let mut t: f64 = tau[if kind == 1 || kind == 3 { p } else { k }];
+            let p = if kind == 0 { Pos::new(k) } else { order[k] };
+            let v = col[if kind == 1 { p.at() } else { k }];
+            let mut t: f64 = tau[if kind == 1 || kind == 3 { p.at() } else { k }];
             if kind == 3 && !(t.abs() > TINY) {
                 t = 0.0;
             }
@@ -1671,7 +1672,7 @@ fn node_lp_step_same_bits() {
                 continue;
             }
             if listed[p] == 0 {
-                list.push(p as i32);
+                list.push(p);
             }
             listed[p] = 1;
         }
@@ -1685,10 +1686,10 @@ fn node_lp_step_same_bits() {
             2 => b.step(num, at, All, &col, All, &tau, thp, nw, kai),
             _ => b.step(num, at, All, &col, NotTiny(&order), &tau, thp, nw, kai),
         }
-        assert!(same(&b.xb, &x));
-        assert!(same(&b.w, &w));
-        assert!(same(&b.inf, &inf));
-        assert_eq!(b.inl, listed);
+        assert!(same(b.xb.raw(), x.raw()));
+        assert!(same(b.w.raw(), w.raw()));
+        assert!(same(b.inf.raw(), inf.raw()));
+        assert_eq!(b.inl.raw(), listed.raw());
         assert_eq!(b.il[..b.nil], list);
     }
     assert!(num_listed > 1000);
@@ -1769,7 +1770,7 @@ fn node_lp_ratio_test_groups() {
         let few = r.below(2) > 0;
         let size =
             |r: &mut Random| if few { 0.1 * (1.0 + r.num(7)) } else { ldexp(1.0 + r.num(1000), -9) };
-        let mut order: Vec<usize> = (0..num_var).collect();
+        let mut order: Vec<Var> = Var::first(num_var).collect();
         shuffle(&mut order, r);
         let degenerate = r.below(4) == 0;
         let boxed = r.below(3) > 0;
@@ -1778,7 +1779,7 @@ fn node_lp_ratio_test_groups() {
         let large = if r.yes(2) { 1.0 } else { 1e12 };
         kernel.nt = r.below(num_var + 1);
         for (k, &j) in order.iter().enumerate() {
-            kernel.tj[k] = j as i32;
+            kernel.tj[k] = j;
             kernel.ta[k] = if r.yes(2) { 1.0 } else { -1.0 } * size(r);
             if r.below(8) == 0 {
                 kernel.ta[k] *= 1e-9;
@@ -1817,9 +1818,9 @@ fn node_lp_ratio_test_groups() {
         let delta = r.num(12) * size(r);
 
         // alpha, dual, variable
-        let mut all: Vec<(f64, f64, usize)> = vec![];
+        let mut all: Vec<(f64, f64, Var)> = vec![];
         for k in 0..kernel.nt {
-            let j = kernel.tj[k] as usize;
+            let j = kernel.tj[k];
             let move_ = kernel.mv[j];
             let c = if move_ == 2 {
                 (kernel.ta[k].abs(), 0.0, j)
@@ -1867,7 +1868,7 @@ fn node_lp_ratio_test_groups() {
             assert_eq!(kernel.grpv[..num_group + 1], begin);
             assert_eq!(slope, left);
             for (c, &(alpha, dual, j)) in kernel.cand.iter().zip(&all[..num]) {
-                assert_eq!(c.j as usize, j);
+                assert_eq!(c.j, j);
                 assert_eq!(c.a, alpha);
                 assert_eq!(c.dj, dual);
                 assert_eq!(c.range, kernel.up[j] - kernel.lo[j]);
@@ -1893,7 +1894,7 @@ fn node_lp_misplaced_variables() {
     load_rows(&mut kernel, num_var);
     let duals = [0.0, 1e-7, 1.0000001e-7, 0.9999999e-7, 2.5e-15, 0.3125, 1e30, kHighsInf];
     let bounds = [0.0, -0.0, 1.0, -3.0, 1e-300];
-    for j in 0..num_var {
+    for j in Var::first(num_var) {
         let mut lower = if r.yes(3) { bounds[r.below(5)] } else { -kHighsInf };
         let mut upper = if r.yes(3) { bounds[r.below(5)] } else { kHighsInf };
         if lower > upper {
@@ -1930,19 +1931,19 @@ fn node_lp_misplaced_variables() {
             kernel.x[j] = if lower == -kHighsInf { lower } else { upper };
         }
         if r.below(10) == 0 {
-            kernel.pos[j] = 0; // basic
+            kernel.pos[j] = Pos::new(0); // basic
         }
     }
-    let mut list = vec![0; num_var + 1];
+    let mut list = vec![Var::default(); num_var + 1];
     let num = kernel.list_misplaced(&mut list);
     list.truncate(num);
     assert!(list.is_sorted());
-    let mut listed = vec![false; num_var];
+    let mut listed = Table::<Var, bool>::of(vec![false; num_var]);
     for &j in &list {
-        listed[j as usize] = true;
+        listed[j] = true;
     }
     let mut num_moved = 0;
-    for j in 0..num_var {
+    for j in Var::first(num_var) {
         if is_basic(&kernel, j) {
             assert!(!listed[j]);
             continue;

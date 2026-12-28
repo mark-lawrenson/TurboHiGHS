@@ -2,6 +2,7 @@
 
 use crate::lp_data::h_const::{HighsBasisStatus, kHighsInf};
 use crate::mip::highs_box::{HighsBox, HighsBoxModel};
+use crate::mip::highs_node_index::Col;
 use crate::mip::highs_node_lp::{HighsNodeLp, OutOfTime, kFail, kIter, kOpt, smax, smin};
 use crate::mip::highs_work_clock::{Cost as Work, HighsWorkClock};
 use crate::util::highs_int::HighsInt;
@@ -202,7 +203,7 @@ impl HighsBoxSearch {
                 }
                 Step::kPoint => {
                     let lp = &self.model_.lp;
-                    let point = &self.kernel_.ox[..lp.num_col_ as usize];
+                    let point = &self.kernel_.ox.raw()[..lp.num_col_ as usize];
                     self.limit_ = found(point, self.objective_ + lp.offset_) - lp.offset_;
                     self.box_.set_obj_limit(self.limit_);
                     self.open_ = self.backtrack();
@@ -311,7 +312,7 @@ impl HighsBoxSearch {
             return Step::kPruned;
         }
         self.objective_ = 0.0;
-        for (c, x) in self.model_.lp.col_cost_.iter().zip(&self.kernel_.ox) {
+        for (c, x) in self.model_.lp.col_cost_.iter().zip(self.kernel_.ox.raw()) {
             self.objective_ += c * x;
         }
         // Finite values can have products with the costs that are not
@@ -334,7 +335,7 @@ impl HighsBoxSearch {
     fn point_in_bounds(&self) -> bool {
         let feastol = self.model_.feastol;
         let bounds = self.box_.lower().iter().zip(self.box_.upper());
-        !self.kernel_.ox.iter().zip(bounds).any(|(x, (l, u))| *x < l - feastol || *x > u + feastol)
+        !self.kernel_.ox.raw().iter().zip(bounds).any(|(x, (l, u))| *x < l - feastol || *x > u + feastol)
     }
 
     /// A nonbasic integer column can't move further than the gap allows
@@ -344,12 +345,13 @@ impl HighsBoxSearch {
         let off_cost = kernel.off_cost();
         for j in 0..model.lp.num_col_ as usize {
             let c = j as HighsInt;
-            if !box_.is_integer(model, c) || box_.is_fixed(c) || kernel.pos[j] != kernel.Z as i32 {
+            let v = Col::new(j).var();
+            if !box_.is_integer(model, c) || box_.is_fixed(c) || kernel.pos[v] != kernel.Z {
                 continue;
             }
             // The kernel's output has no reduced costs of columns
-            let shift = if off_cost { kernel.c[j] - kernel.lp.c0[j] } else { 0.0 };
-            let d = (kernel.d[j] - shift) / kernel.lp.scol[j];
+            let shift = if off_cost { kernel.c[v] - kernel.lp.c0[v] } else { 0.0 };
+            let d = (kernel.d[v] - shift) / kernel.lp.scol[v];
             if d.abs() < 1e-7 {
                 continue;
             }
@@ -359,7 +361,7 @@ impl HighsBoxSearch {
                 continue;
             }
             let at_lower = d > 0.0;
-            if (kernel.ox[j] - if at_lower { lower } else { upper }).abs() > model.feastol {
+            if (kernel.ox[v] - if at_lower { lower } else { upper }).abs() > model.feastol {
                 continue;
             }
             let open = if at_lower {
@@ -384,7 +386,7 @@ impl HighsBoxSearch {
             if !self.box_.is_integer(&self.model_, c) || self.box_.is_fixed(c) {
                 continue;
             }
-            let x = self.kernel_.ox[j];
+            let x = self.kernel_.ox[Col::new(j).var()];
             let part = x - x.floor();
             if part <= feastol || part >= 1.0 - feastol {
                 continue;
