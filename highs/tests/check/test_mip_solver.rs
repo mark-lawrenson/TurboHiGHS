@@ -1927,6 +1927,8 @@ fn parallel_mip_determinism() {
         assert_eq!(highs.set_option_value("mip_rel_gap", 0.0), HighsStatus::kOk);
         assert_eq!(highs.set_option_value("threads", 2), HighsStatus::kOk);
         assert_eq!(highs.set_option_value("parallel", kHighsOnString), HighsStatus::kOk);
+        // The simulation runs no lanes, and their solutions change the path
+        assert_eq!(highs.set_option_value("mip_heuristic_run_lanes", false), HighsStatus::kOk);
         let simulate = i % 2 == 0;
         assert_eq!(highs.set_option_value("mip_search_simulate_concurrency", simulate), HighsStatus::kOk);
         assert_eq!(highs.get_options().mip_search_simulate_concurrency, simulate);
