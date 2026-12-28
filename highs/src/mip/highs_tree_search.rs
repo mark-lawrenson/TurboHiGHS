@@ -1385,7 +1385,7 @@ impl HighsTreeSearch {
             let mut first = jobs.next().expect("the first worker has a node");
             TaskGroup::scope(|tasks| {
                 for job in jobs {
-                    tasks.spawn(job);
+                    tasks.spawn_on_worker(job);
                 }
                 first();
             });
@@ -1474,7 +1474,7 @@ fn run_rounds_after(tasks_before: fn(usize)) {
             let take_part = &take_part;
             TaskGroup::scope(|tasks| {
                 for i in 1..kNumWorkers {
-                    tasks.spawn(move || take_part(i));
+                    tasks.spawn_on_worker(move || take_part(i));
                 }
                 take_part(0);
             });
@@ -1495,10 +1495,9 @@ fn every_worker_of_a_round_gets_a_thread_after_a_sync() {
     run_rounds_after(|num| run_jobs(&HighsOptions::default(), num, (0..num).map(|_| || {})));
 }
 
-// The workers of an owned group can still hold their permits after `task_wait`, and
-// `ScopedTaskGroup::spawn` then leaves the task to its owner, who waits for it to start
+// The workers of an owned group can still hold their permits after `task_wait`, so
+// a plain `spawn` could leave a task to its owner, who waits for it to start
 #[test]
-#[ignore = "hangs: needs a spawn in parallel/ that waits for a free worker"]
 fn every_worker_of_a_round_gets_a_thread_after_an_owned_group() {
     run_rounds_after(|num| {
         let group = TaskGroup::new();

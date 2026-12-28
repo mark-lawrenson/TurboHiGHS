@@ -76,6 +76,28 @@ impl<'a> ScopedTaskGroup<'_, 'a> {
     }
 }
 
+impl<'a> ScopedTaskGroup<'_, 'a> {
+    /// As `spawn`, for a task that must not wait for its owner to run it: other
+    /// tasks wait for it to start. After an owned group its last workers may still
+    /// hold their permits, so this waits until one is free. The caller must have no
+    /// other unfinished tasks, and no more than one for each of the other workers
+    pub fn spawn_on_worker<F: FnOnce() + Send + 'a>(&self, f: F) {
+        if self.group.push(f)
+            && let Some(scope) = self.scope
+            && let Some(executor) = self.worker_deque.executor.upgrade()
+        {
+            let permit = loop {
+                if let Some(permit) = executor.workers().reserve() {
+                    break permit;
+                }
+                std::thread::yield_now();
+            };
+            let pending = self.group.pending.clone();
+            scope.spawn_fifo(move |_| run_pending(&pending, permit));
+        }
+    }
+}
+
 impl Default for TaskGroup<'static> {
     fn default() -> Self {
         Self::new()
