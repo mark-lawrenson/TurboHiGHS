@@ -255,6 +255,7 @@ pub(super) struct SearchPlan<'a> {
     pub rowintegral: &'a [u8],
     pub max_abs_row_coef: &'a [f64],
     pub row_magnitude: &'a [f64],
+    pub cost_error: &'a [f64],
     pub uplocks: &'a [HighsInt],
     pub downlocks: &'a [HighsInt],
     pub continuous_cols: &'a [HighsInt],
@@ -294,7 +295,7 @@ macro_rules! search_plan {
             firstlpsol: &$md.firstlpsol, analytic_center: &$md.analytic_center, avgrootlpiters: &$md.avgrootlpiters,
             worker_lp_iterations_stop: &$md.worker_lp_iterations_stop, unbounded_node_found: &$md.unbounded_node_found,
             ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
-            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude,
+            rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude, cost_error: &$md.cost_error,
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
             firstrootbasis: &$md.firstrootbasis, firstrootlpiters: $md.firstrootlpiters,
@@ -2375,7 +2376,7 @@ impl HighsMipSolverData {
     }
 
     fn remove_obsolete_root_rows(&mut self, ms: &HighsMipSolver) -> bool {
-        self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
+        self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
         if self.get_lp().get_status() == LpStatus::kError {
             let failure = self.get_lp().failure_status();
             if failure != HighsModelStatus::kSolveError {
@@ -2455,13 +2456,13 @@ impl HighsMipSolverData {
                 debug_assert_ne!(self.num_restarts, 0);
                 let mut cuts = HighsCutSet::default();
                 self.get_cut_pool_mut().separate_lp_cuts_after_restart(&mut cuts);
-                self.get_lp_mut().add_cuts(&mut cuts);
+                self.lps[0].add_cuts(MipView::Serial(ms, &search_inputs!(self, false)).into(), &self.cutpools[0], &mut cuts);
                 status = self.evaluate_root_lp(ms);
                 if Self::root_stopped(ms, status) { return; }
                 if HighsLpRelaxation::scaled_optimal(status) {
                     if !self.remove_obsolete_root_rows(ms) { return; }
                 } else {
-                    self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
+                    self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
                 }
             }
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));

@@ -347,7 +347,7 @@ impl HighsMipWorker {
         true
     }
 
-    fn transform_new_integer_feasible_solution(mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64]) -> (bool, f64) {
+    pub(super) fn transform_new_integer_feasible_solution(mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64]) -> (bool, f64) {
         let mut solution = HighsSolution::default();
         solution.col_value = sol.to_vec();
         solution.value_valid = true;

@@ -518,13 +518,16 @@ impl<'a> SeparationRound<'a> {
 
         if state.cutset.num_cuts() > 0 {
             ncuts += state.cutset.num_cuts();
-            lp.add_cuts(&mut state.cutset);
+            {
+                round_view!(ms, self, mipsolver);
+                lp.add_cuts(ms.into(), self.cutpool, &mut state.cutset);
+            }
             *status = self.resolve(mipsolver, local.as_deref_mut(), worker);
             // As in C++, the cuts age even when the resolve failed
             let lp = &mut *self.lp;
-            let propdomain = local.unwrap_or(self.global);
             round_view!(mipsolver, self, mipsolver);
-            lp.perform_aging(mipsolver, Some(LpCutPools { local: self.cutpool, global: self.global_pool }));
+            lp.perform_aging(mipsolver, Some(LpCutPools { local: self.cutpool, global: self.global_pool }), self.global);
+            let propdomain = local.unwrap_or(self.global);
             if lp.get_status() == Status::kError {
                 *status = Status::kError;
                 return ncuts;
@@ -593,7 +596,7 @@ impl<'a> SeparationRound<'a> {
             }
         } else {
             round_view!(ms, self, mipsolver);
-            self.lp.perform_aging(ms, Some(LpCutPools { local: self.cutpool, global: self.global_pool }));
+            self.lp.perform_aging(ms, Some(LpCutPools { local: self.cutpool, global: self.global_pool }), self.global);
             self.cutpool.perform_aging();
         }
         if self.serial.is_some() {

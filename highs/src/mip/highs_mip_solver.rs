@@ -33,6 +33,8 @@ use crate::lp_data::highs_callback::{kExternalMipSolutionQueryOriginAfterSetup, 
 use crate::lp_data::highs_solution::is_basis_consistent;
 use crate::mip::highs_conflict_pool::HighsConflictPool;
 use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::mip::highs_mip_solver_data::search_inputs;
+use crate::mip::highs_mip_worker::MipView;
 use crate::mip::highs_domain::{HighsDomain, Reason};
 use crate::mip::highs_domain_change::HighsBoundType;
 use crate::mip::highs_lp_relaxation::{HighsLpRelaxation, Status as LpStatus};
@@ -1734,7 +1736,7 @@ impl RunState {
         let options = ms.options();
         // Remove all cuts from non-global pool for copied LP
         let mut copy = Box::new(HighsLpRelaxation::clone_from_other(md.get_lp())?);
-        copy.remove_worker_rows(ms, || md.search_inputs());
+        copy.remove_worker_specific_rows(ms.num_row(), &md.firstrootbasis);
         if copy.get_status() == LpStatus::kError && copy.failure_status() != HighsModelStatus::kSolveError { return Err(copy.failure_status()); }
         md.lps.push(copy);
         for i in 0..num_new_workers {
@@ -1860,7 +1862,7 @@ impl RunState {
         }
     }
 
-    fn do_reset_worker_domain(md: &mut HighsMipSolverData, i: HighsInt) {
+    fn do_reset_worker_domain(ms: &HighsMipSolver, md: &mut HighsMipSolverData, i: HighsInt) {
         let ctx = md.implications.state(md.progress.upper_limit, md.parallel_lock_active()).with_cliques(&md.cliquetable);
         let (global, workers) = md.domains.split_first_mut().unwrap();
         let domain = &mut workers[i as usize];
@@ -1875,7 +1877,8 @@ impl RunState {
         domain.set_domain_change_stack(ctx, &[]);
         // Warning: Resetting local domain cannot be done in parallel
         // (changes propagationDomains of main pool)
-        md.workers[i as usize].search_mut().reset_local_domain(domain, &mut md.lps[i as usize]);
+        // An LP that is still to be solved has rows of the global pool alone
+        md.workers[i as usize].search_mut().reset_local_domain(MipView::Serial(ms, &search_inputs!(md, false)), &md.cutpools[0], domain, &mut md.lps[i as usize]);
         domain.clear_changed_cols();
     }
 
@@ -1894,7 +1897,7 @@ impl RunState {
                 // Sync worker domains here. cleanupFixed might have found
                 // extra changes
                 for i in 0..self.num_workers {
-                    Self::do_reset_worker_domain(md, i);
+                    Self::do_reset_worker_domain(ms, md, i);
                 }
             }
             let changed: Vec<HighsInt> = md.get_domain().get_changed_cols().clone();
@@ -1905,7 +1908,7 @@ impl RunState {
             let (domain, ctx) = md.domain_for_propagation();
             domain.set_domain_change_stack(ctx, &[]);
             if !md.has_multiple_workers() {
-                md.workers[0].search_mut().reset_local_domain(&md.domains[0], &mut md.lps[0]);
+                md.workers[0].search_mut().reset_local_domain(MipView::Serial(ms, &search_inputs!(md, false)), &md.cutpools[0], &md.domains[0], &mut md.lps[0]);
             }
             md.get_domain_mut().clear_changed_cols();
             md.remove_fixed_indices();
@@ -2164,7 +2167,7 @@ impl NodeBatch<'_> {
         if !consistent {
             let mut b = self.basis.clone();
             b.row_status.resize(lp.num_rows() as usize, HighsBasisStatus::kBasic);
-            lp.set_stored_basis(Some(Arc::new(b)));
+            lp.set_stored_basis(Some(Arc::new(b.into())));
         }
     }
 
