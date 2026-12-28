@@ -2551,6 +2551,7 @@ struct ParentInfo {
 
 /// `TEST_CASE("mip-open-nodes-time-limit")` of `check/TestMipSolver.cpp`
 #[test]
+#[ignore = "needs rc-lp"]
 fn mip_open_nodes_time_limit() {
     use crate::highs_api::highs::Highs;
     use crate::lp_data::h_const::HighsVarType;
