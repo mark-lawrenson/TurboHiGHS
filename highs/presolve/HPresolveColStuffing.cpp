@@ -190,8 +190,13 @@ HPresolve::Result HPresolve::singletonColStuffing(
                          sumLowerFinite, sumUpperFinite))
       return Result::kOk;
 
+    if (candidates.empty()) return Result::kOk;
+
     // sort candidates
     sortCols(candidates);
+
+    // how far the side and the activities can be off by rounding
+    const double error = std::max(sideError(row), termError(row));
 
     // check candidates. the tests have no tolerance: a slack below the
     // feasibility tolerance still lets a column with a small coefficient move
@@ -208,11 +213,21 @@ HPresolve::Result HPresolve::singletonColStuffing(
           t.multiplier * t.val *
           (static_cast<HighsCDouble>(model->col_upper_[t.col]) -
            static_cast<HighsCDouble>(model->col_lower_[t.col]));
+      // the rounding error of the side can hide that a column with a small
+      // coefficient has room to move, as for a forcing row
+      const double move =
+          model->integrality_[t.col] == HighsVarType::kContinuous
+              ? primal_feastol
+              : 1.0;
+      auto hasRoomWithinError = [&]() {
+        return sumLower - direction * rhs + move * std::abs(t.val) <= error;
+      };
       // check if variable can be fixed
       if (sumUpperFinite && sumUpper + delta - direction * rhs <= 0) {
         numFixedCols++;
         HPRESOLVE_CHECKED_CALL(fixCol(t.col, t.multiplier));
-      } else if (sumLowerFinite && sumLower - delta - direction * rhs >= 0) {
+      } else if (sumLowerFinite && sumLower - delta - direction * rhs >= 0 &&
+                 !hasRoomWithinError()) {
         // Previously
         //
         // direction * rhs <= sumLower + primal_feastol

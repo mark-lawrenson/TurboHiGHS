@@ -4179,3 +4179,33 @@ TEST_CASE("optimal-objective-undefined", "[highs_test_presolve]") {
   if (h.getModelStatus() == HighsModelStatus::kOptimal)
     REQUIRE(std::isfinite(h.getInfo().objective_function_value));
 }
+
+TEST_CASE("column-stuffing-side-error", "[highs_test_presolve]") {
+  // min -x + 9 w, 2.5e-9 x + w - 3.01 k <= -171569999.9999999975,
+  // x and w binary, k integer in [0, 57000000]
+  // At k = 57000000 the row leaves room for x = 1, w = 0 exactly. But the side
+  // is rounded by more than the coefficient of x, so stuffing fixed x at 0
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-1, 9, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {1, 1, 57000000};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {-171569999.9999999975};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {2.5e-9, 1, -3.01};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 1) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}
