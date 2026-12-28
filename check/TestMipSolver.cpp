@@ -15761,6 +15761,43 @@ TEST_CASE("node-lp-kernel-shifted-costs", "[highs_test_mip_solver]") {
   REQUIRE(num_basic_slack > 100);
 }
 
+TEST_CASE("node-lp-kernel-store-size", "[highs_test_mip_solver]") {
+  // The factors of the snapshots take the memory that the node LP kernel counts
+  // for them. Each used to keep room for the slack-row entries of the whole
+  // matrix, which the limit on the snapshots left out
+  std::mt19937_64 random(1);
+  auto below = [&](int n) { return static_cast<int>(random() % n); };
+  const int num_row = 60, num_col = 3000, num_entry = 40;
+  std::vector<int> start = {0}, index;
+  std::vector<double> value, cost;
+  for (int j = 0; j < num_col; j++) {
+    const int first = below(num_row);
+    for (int k = 0; k < num_entry; k++) {
+      index.push_back((first + 7 * k) % num_row);
+      value.push_back(1 + below(9));
+    }
+    start.push_back(static_cast<int>(index.size()));
+    cost.push_back(1 + below(20));
+  }
+  const std::vector<double> lower(num_col, 0.0), upper(num_col, 1.0);
+  nodelp::HighsNodeLp kernel;
+  kernel.load(num_col, num_row, start, index, value, cost, lower, upper,
+              std::vector<double>(num_row, 50.0),
+              std::vector<double>(num_row, kHighsInf), 0.0);
+  std::vector<uint8_t> status(num_col + num_row, 0);
+  std::fill(status.begin() + num_col, status.end(), 1);
+  REQUIRE(kernel.cold(status.data(), lower.data(), upper.data()));
+  REQUIRE(kernel.solve() == nodelp::kOpt);
+  kernel.status(status.data());
+  for (uint8_t& basic : status) basic = basic == 1;
+  for (int k = 0; k < 10; k++) {
+    kernel.snapshot(status.data());
+    REQUIRE(kernel.refactorNow());
+  }
+  REQUIRE(kernel.store.size() == 10);
+  REQUIRE(kernel.storeBytes() < 2 * kernel.heldBytes());
+}
+
 TEST_CASE("node-lp-kernel-ray-without-limit", "[highs_test_mip_solver]") {
   // min -1e-8 x + y, x + y >= 0, 0 <= y <= 1. The dual value of x is within the
   // tolerance. A second try lets x grow, and the only row it changes has no

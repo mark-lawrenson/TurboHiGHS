@@ -809,12 +809,15 @@ class HighsNodeLp {
   bool refactor(int k, int* cols, const int* rows) {
     clearE(0);
     if (!snaps.empty() && snaps.back()->ver == ver) {
-      store.emplace_back(ver, std::unique_ptr<Factor>(new Factor()));
-      swapFactor(*store.back().second);
+      std::unique_ptr<Factor> f(new Factor());
       if (!pool.empty()) {
-        swapFactor(*pool.back());
+        f = std::move(pool.back());
         pool.pop_back();
       }
+      f->si.assign(si.begin(), si.begin() + stop_);
+      f->sv.assign(sv.begin(), sv.begin() + stop_);
+      swapFactor(*f);
+      store.emplace_back(ver, std::move(f));
     }
     er.clear();  // E is empty, which load() has to see if this fails
     ver = ++vers;
@@ -1702,10 +1705,10 @@ class HighsNodeLp {
       ours = theirs;
     }
   };
+  // Without the entries of si and sv. The kernel keeps those two, since they
+  // have room for the whole matrix, and a stored factor has a copy of its part
   void swapFactor(Factor& f) {
     eachPart(f, Swap());
-    si.swap(f.si);
-    sv.swap(f.sv);
     std::swap(passes, f.passes);
     if (f.rowOf.size() != (size_t)CAP) f.rowOf.resize(CAP);
     std::swap_ranges(f.rowOf.begin(), f.rowOf.end(), rowOf.begin());
@@ -1954,6 +1957,8 @@ class HighsNodeLp {
       Factor& f =
           *store.back().second;  // the newest stored factor is this snapshot's
       swapFactor(f);
+      std::copy(f.si.begin(), f.si.end(), si.begin());
+      std::copy(f.sv.begin(), f.sv.end(), sv.begin());
       if (pool.size() < 4) pool.push_back(std::move(store.back().second));
       store.pop_back();
       ver = s.ver;
