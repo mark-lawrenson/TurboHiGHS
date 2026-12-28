@@ -355,7 +355,11 @@ impl HPresolve<'_> {
         if row < 0 {
             return;
         }
-        for p in self.get_row_positions(row as usize) {
+        // In the order of the tree, as in C++: it decides the order of the new
+        // row's entries
+        let mut it = self.get_row_vector(row as usize);
+        while it.next().is_some() {
+            let p = it.position() as usize;
             let j = self.a_col[p];
             if j == col {
                 continue;
