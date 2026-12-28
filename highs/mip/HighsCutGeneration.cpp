@@ -1168,7 +1168,17 @@ bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
   initialScale = scale(maxAbsVal);
 
   isintegral.resize(rowlen);
-  for (HighsInt i = 0; i != rowlen; ++i) {
+  // The compiler must assume that a write to isintegral changes the members,
+  // and would read them again for every term. flipComplementation() changes
+  // values only, and only of the term that is looked at
+  HighsBool* const isIntegral = isintegral.data();
+  double* const coefs = vals;
+  const HighsInt* const cols = inds;
+  const double* const uppers = upper.data();
+  const double* const solvals = solval.data();
+  const HighsInt len = rowlen;
+  const double tol = feastol;
+  for (HighsInt i = 0; i != len; ++i) {
     // we do not want to have integral variables with small coefficients as this
     // may lead to numerical instabilities during cut generation
     // Therefore we relax integral variables with small coefficients to
@@ -1178,44 +1188,45 @@ bool HighsCutGeneration::preprocessBaseInequality(bool& hasUnboundedInts,
     // complemented so that their solution value is closest to zero and then
     // will be relaxed if their value is positive or their maximal contribution
     // is below feasibility tolerance.
-    isintegral[i] =
-        lpRelaxation.isColIntegral(inds[i]) && std::abs(vals[i]) > 10 * feastol;
+    const bool integral =
+        std::abs(coefs[i]) > 10 * tol && lpRelaxation.isColIntegral(cols[i]);
+    isIntegral[i] = integral;
 
-    if (!isintegral[i]) {
+    if (!integral) {
       // complement non-integer variable (cmir separation heuristic complements
       // integral variables in the same way)
-      if (upper[i] < 2 * solval[i]) {
+      if (uppers[i] < 2 * solvals[i]) {
         if (complementation.empty()) complementation.resize(rowlen);
 
         flipComplementation(i);
       }
 
       // relax positive continuous variables and those with small contributions
-      if (vals[i] > 0 || std::abs(vals[i]) * upper[i] <= 10 * feastol) {
+      if (coefs[i] > 0 || std::abs(coefs[i]) * uppers[i] <= 10 * tol) {
         // printf("remove: vals[i] = %g  upper[i] = %g\n", vals[i], upper[i]);
-        if (vals[i] < 0) {
-          if (upper[i] == kHighsInf) return false;
-          rhs -= vals[i] * upper[i];
+        if (coefs[i] < 0) {
+          if (uppers[i] == kHighsInf) return false;
+          rhs -= coefs[i] * uppers[i];
         }
 
         ++numZeros;
-        vals[i] = 0.0;
+        coefs[i] = 0.0;
         continue;
       }
 
       hasContinuous = true;
     } else {
-      if (upper[i] != kHighsInf &&
-          std::abs(vals[i] * upper[i]) > kHighsInvMacheps)
+      if (uppers[i] != kHighsInf &&
+          std::abs(coefs[i] * uppers[i]) > kHighsInvMacheps)
         return false;
-      if (upper[i] >= kHighsIInf) {
+      if (uppers[i] >= kHighsIInf) {
         hasUnboundedInts = true;
         hasGeneralInts = true;
-      } else if (upper[i] != 1.0) {
+      } else if (uppers[i] != 1.0) {
         hasGeneralInts = true;
       }
 
-      if (vals[i] > 0) maxact += vals[i] * upper[i];
+      if (coefs[i] > 0) maxact += coefs[i] * uppers[i];
     }
   }
 

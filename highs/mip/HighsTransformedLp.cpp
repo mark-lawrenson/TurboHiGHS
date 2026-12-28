@@ -198,43 +198,49 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
                 : lprelaxation.slackUpper(col - slackOffset, globaldom_));
   };
 
+  // The compiler must assume that a write to a bound type changes where the
+  // vectors have their values, and would read that again for every term
+  HighsInt* const cols = inds.data();
+  double* coefs = vals.data();
+  BoundType* const types = boundTypes.data();
   auto remove = [&](HighsInt position) {
     numNz--;
-    inds[position] = inds[numNz];
-    vals[position] = vals[numNz];
-    inds[numNz] = 0;
-    vals[numNz] = 0;
+    cols[position] = cols[numNz];
+    coefs[position] = coefs[numNz];
+    cols[numNz] = 0;
+    coefs[numNz] = 0;
   };
 
   // With these settings, screen() stores what becomes of most columns
   const bool useStored = integersPositive && !preferVbds && !enforceSameBds;
   if (useStored) refreshScreenTerms();
+  const ScreenKind* const kinds = screenKinds.data();
+  const ScreenTerm* const terms = screenTerms.get();
 
   HighsInt i = 0;
   while (i < numNz) {
-    HighsInt col = inds[i];
+    HighsInt col = cols[i];
 
     if (useStored) {
-      const double val = vals[i];
+      const double val = coefs[i];
       const HighsInt k = 2 * col + (val < 0);
-      if (screenKinds[k] == ScreenKind::kUnknown) setScreenTerms(col);
-      const ScreenKind kind = screenKinds[k];
+      if (kinds[k] == ScreenKind::kUnknown) setScreenTerms(col);
+      const ScreenKind kind = kinds[k];
       if (kind == ScreenKind::kInteger) {
         // shifted or complemented below
-        boundTypes[col] = BoundType::kUnused;
+        types[col] = BoundType::kUnused;
         i++;
         continue;
       }
       // a value that is not a number is left to the code below
       if (kind == ScreenKind::kContinuous && std::abs(val) > 0.0) {
-        const ScreenTerm& term = screenTerms[k];
+        const ScreenTerm& term = terms[k];
         if (term.weight == 0.0) {
           // fixed, or relaxed away
           tmpRhs -= term.constant * val;
           remove(i);
         } else {
-          boundTypes[col] =
-              val > 0 ? BoundType::kSimpleUb : BoundType::kSimpleLb;
+          types[col] = val > 0 ? BoundType::kSimpleUb : BoundType::kSimpleLb;
           i++;
         }
         continue;
@@ -475,22 +481,26 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
   // Use the caller's original preference for every term, even if an earlier
   // integer coefficient could not be made positive.
   const bool preferPositive = integersPositive;
+  const HighsInt* const finalCols = inds.data();
+  coefs = vals.data();
+  double* const uppers = upper.data();
+  double* const solvals = solval.data();
   for (HighsInt j = 0; j != numNz; ++j) {
-    HighsInt col = inds[j];
+    HighsInt col = finalCols[j];
 
     if (useStored) {
-      const double val = vals[j];
+      const double val = coefs[j];
       const HighsInt k = 2 * col + (val < 0);
-      const ScreenKind kind = screenKinds[k];
-      const ScreenTerm& term = screenTerms[k];
-      BoundType& type = boundTypes[col];
+      const ScreenKind kind = kinds[k];
+      const ScreenTerm& term = terms[k];
+      BoundType& type = types[col];
       if (kind == ScreenKind::kInteger && std::abs(val) > 0.0 &&
           type != BoundType::kVariableLb && type != BoundType::kVariableUb) {
         type = val > 0 ? BoundType::kSimpleLb : BoundType::kSimpleUb;
         tmpRhs -= term.constant * val;
-        vals[j] = std::abs(val);
-        upper[j] = term.range;
-        solval[j] = term.value;
+        coefs[j] = std::abs(val);
+        uppers[j] = term.range;
+        solvals[j] = term.value;
         continue;
       }
       if (kind == ScreenKind::kContinuous && std::abs(val) > 0.0 &&
@@ -498,9 +508,9 @@ bool HighsTransformedLp::transform(std::vector<double>& vals,
           type == (val > 0 ? BoundType::kSimpleUb : BoundType::kSimpleLb)) {
         // the slack to the bound that it was not relaxed to
         tmpRhs -= term.constant * val;
-        vals[j] = -std::abs(val);
-        upper[j] = term.range;
-        solval[j] = term.value;
+        coefs[j] = -std::abs(val);
+        uppers[j] = term.range;
+        solvals[j] = term.value;
         continue;
       }
     }
