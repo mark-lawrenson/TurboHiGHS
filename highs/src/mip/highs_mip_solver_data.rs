@@ -152,8 +152,6 @@ pub struct HighsMipSolverData {
     pub cutpools: Vec<Box<HighsCutPool>>,
     pub lps: Vec<Box<HighsLpRelaxation>>,
     pub parallel_lock: bool,
-    // PORT-LATER: goes once the search stops at worker_clock_stop (rc-search)
-    pub worker_lp_iterations_stop: AtomicI64,
     /// The least work clock at which a worker of the round has ended the search
     pub worker_clock_stop: AtomicI64,
     // Set when the search finds a node whose integer columns are all fixed
@@ -277,7 +275,6 @@ pub(super) struct SearchPlan<'a> {
     pub analytic_center: &'a [f64],
     pub avgrootlpiters: &'a f64,
     pub num_restarts: HighsInt,
-    pub worker_lp_iterations_stop: &'a AtomicI64,
     pub worker_clock_stop: &'a AtomicI64,
     pub unbounded_node_found: &'a AtomicBool,
     pub ar_start_: &'a [HighsInt],
@@ -290,7 +287,7 @@ pub(super) struct SearchPlan<'a> {
     pub row_coef_error: &'a [f64],
     pub cost_error: &'a [f64],
     pub telemetry: &'a HighsSearchTelemetry,
-    pub search_policy: Option<&'a dyn HighsSearchPolicy>,
+    pub search_policy: Option<&'a Arc<dyn HighsSearchPolicy>>,
     pub uplocks: &'a [HighsInt],
     pub downlocks: &'a [HighsInt],
     pub continuous_cols: &'a [HighsInt],
@@ -328,11 +325,11 @@ macro_rules! search_plan {
             debug_solution: &$md.debug_solution, integral_cols: &$md.integral_cols,
             rootlpsol: &$md.rootlpsol, num_restarts: $md.num_restarts,
             firstlpsol: &$md.firstlpsol, analytic_center: &$md.analytic_center, avgrootlpiters: &$md.avgrootlpiters,
-            worker_lp_iterations_stop: &$md.worker_lp_iterations_stop, worker_clock_stop: &$md.worker_clock_stop, unbounded_node_found: &$md.unbounded_node_found,
+            worker_clock_stop: &$md.worker_clock_stop, unbounded_node_found: &$md.unbounded_node_found,
             ar_start_: &$md.ar_start_, ar_index_: &$md.ar_index_, ar_value_: &$md.ar_value_,
             rowintegral: &$md.rowintegral, max_abs_row_coef: &$md.max_abs_row_coef, row_magnitude: &$md.row_magnitude,
             row_side_magnitude: &$md.row_side_magnitude, row_coef_error: &$md.row_coef_error, cost_error: &$md.cost_error,
-            telemetry: &$md.telemetry, search_policy: $md.search_policy.as_deref(),
+            telemetry: &$md.telemetry, search_policy: $md.search_policy.as_ref(),
             uplocks: &$md.uplocks, downlocks: &$md.downlocks, continuous_cols: &$md.continuous_cols,
             integer_cols: &$md.integer_cols, num_clique_entries_after_presolve: $md.num_clique_entries_after_presolve,
             firstrootbasis: &$md.firstrootbasis, firstrootlpiters: $md.firstrootlpiters,
@@ -578,7 +575,6 @@ impl HighsMipSolverData {
             cutpools: Vec::new(),
             lps: Vec::new(),
             parallel_lock: false,
-            worker_lp_iterations_stop: AtomicI64::new(0),
             worker_clock_stop: AtomicI64::new(i64::MAX),
             unbounded_node_found: AtomicBool::new(false),
             heuristics: HighsPrimalHeuristics::new(ms),
@@ -666,7 +662,6 @@ impl HighsMipSolverData {
             let conflictpool: &mut HighsConflictPool = &mut dd.conflictpools[0];
             dd.domains[0].add_conflict_pool(conflictpool);
         }
-        d.worker_lp_iterations_stop.store(i64::MAX, Ordering::Relaxed);
         d.unbounded_node_found.store(false, Ordering::Relaxed);
         d
     }
@@ -1396,7 +1391,6 @@ impl HighsMipSolverData {
         self.progress.upper_bound = kHighsInf;
         self.progress.upper_limit = opts.objective_bound;
         self.progress.optimality_limit = opts.objective_bound;
-        self.worker_lp_iterations_stop.store(i64::MAX, Ordering::Relaxed);
         self.worker_clock_stop.store(i64::MAX, Ordering::Relaxed);
         self.unbounded_node_found.store(false, Ordering::Relaxed);
         self.progress.primal_dual_integral.initialise();
