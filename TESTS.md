@@ -6,8 +6,8 @@ in `test_node_lp` and `test_mip_search`, or beside the private code that they te
 `highs/src`. This compares names. It doesn't prove that every assertion is equivalent.
 
 On Linux x86-64 with default features, 1,041 `check` tests and 86 library tests pass and none
-fail. Three `check` tests are registered and were not run, because they solve
-`sp150x300d`, which this project keeps for benchmarks:
+fail. That leaves out three registered `check` tests, which solve `sp150x300d`, a
+model that this project keeps for benchmarks. Skip them by name:
 `highs_callback_mip_user_solution`, `highs_callback_mip_user_set_solution` and
 `highs_callback_mip_user_set_partial_solution`.
 
