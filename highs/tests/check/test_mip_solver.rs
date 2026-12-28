@@ -3817,6 +3817,33 @@ fn strengthen_coefs_fractional_bound() {
 }
 
 #[test]
+fn implied_bound_cut_infinite_bound() {
+    // Probing finds that a free integer column, which propagation at the root
+    // has narrowed to [0, 1], implies an upper bound on a continuous column that
+    // has no upper bound. The implied bound cut built from this takes the
+    // infinite bound as its big-M and has an infinite coefficient; it used to
+    // make the root LP infeasible, so that HiGHS declared this feasible model
+    // infeasible, or optimal at 817.5. It is a reduced version of a model of
+    // mip-torture (wrong-false-infeasible-db242d40)
+    let mut h = Highs::new();
+    assert_eq!(h.read_model(&crate::instance("implied-bound-cut-infinite-bound.mps")), HighsStatus::kOk);
+    for seed in [0, 1, 3, 4, 7, 8] {
+        h.set_option_value("output_flag", DEV_RUN);
+        h.set_option_value("presolve", kHighsOffString);
+        h.set_option_value("mip_heuristic_run_feasibility_jump", false);
+        h.set_option_value("mip_rel_gap", 0);
+        h.set_option_value("mip_abs_gap", 0);
+        h.set_option_value("threads", 1);
+        h.set_option_value("random_seed", seed);
+        h.clear_solver();
+        assert_eq!(h.run(), HighsStatus::kOk, "seed {seed}");
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal, "seed {seed}");
+        assert!((h.get_info().objective_function_value - 6305. / 6.).abs() < 1e-6, "seed {seed}");
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn pseudocost_flush_conflict_weight() {
     // the conflict scores of a worker decay with each conflict it analyses, and
     // flushing the worker has to decay the global scores alike: with one worker
