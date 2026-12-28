@@ -4432,4 +4432,16 @@ TEST_CASE("mip-coefficient-that-lost-digits", "[highs_test_presolve]") {
                         " UP BND x 8191999.969482421875\n UP BND y 2000\n"
                         "ENDATA\n") -
                 1000) < 1e-6);
+  // Here y keeps nothing: its coefficient of about -2^-32 is stored as zero.
+  // The error bound shows that it can be one, but the row didn't get it. y =
+  // 1000000
+  REQUIRE(
+      optimum(
+          "NAME a\nROWS\n N obj\n E r1\n E r2\nCOLUMNS\n x r1 1\n"
+          " x r2 4096.000015266239643096923828125\n M 'MARKER' 'INTORG'\n"
+          " y obj 1\n y r1 -4095.999984733760356903076171875\n y r2 -16777216\n"
+          " M 'MARKER' 'INTEND'\nRHS\n RHS r2 "
+          "-0.000233058072840464092223555780947208404541015625\nBOUNDS\n"
+          " UP BND x 8191999969.46752071380615234375\n UP BND y 2000000\n"
+          "ENDATA\n") <= 1000000);
 }

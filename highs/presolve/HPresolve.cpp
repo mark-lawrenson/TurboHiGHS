@@ -1890,7 +1890,7 @@ bool HPresolve::isCancelled(double val, HighsInt col, double error,
 void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
                                 double error, bool relax_equation) {
   // Without integer columns a miss of small_matrix_value stays that small
-  if (mipsolver == nullptr || val == 0.0) return;
+  if (mipsolver == nullptr || (val == 0.0 && error == 0.0)) return;
   const double atLower = val * model->col_lower_[col];
   const double atUpper = val * model->col_upper_[col];
   // an infinite bound is left only for a value that is zero up to underflow
@@ -1899,10 +1899,12 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
   // by up to the term. The sides of an equation stay equal as well, since the
   // term would make it a ranged row. Such terms count as an error of the sides,
   // and add up. error is a multiple of the rounding error that val can have. A
-  // small part of it covers that
+  // small part of it covers that. So a val of zero has a term as well, unless
+  // it is exact
   if (std::abs(val) <= error || (isEquation(row) && !relax_equation)) {
-    const double term = std::max(std::abs(atLower), std::abs(atUpper)) *
-                        (1.0 + 0.05 * error / std::abs(val));
+    const double term = std::max(std::abs(model->col_lower_[col]),
+                                 std::abs(model->col_upper_[col])) *
+                        (std::abs(val) + 0.05 * error);
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
     rowRounded[row] = true;
     return;
