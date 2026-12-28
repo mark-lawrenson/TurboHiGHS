@@ -2274,11 +2274,11 @@ impl HighsMipSolverData {
             let solved = bounds_changed || *self.get_lp().get_lp_solver().get_model_status() == HighsModelStatus::kNotset;
             let status = if solved {
                 let before = self.get_lp().get_num_lp_iterations();
-                let result = self.lps[0].resolve_lp(
+                let mut result = self.lps[0].resolve_lp(
                     MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0],
                     LpDomain::Root(&mut self.domains[0]), self.progress.upper_limit,
                 );
-                if let Some((inds, vals, rhs)) = result.proof {
+                for (inds, vals, rhs) in result.proofs() {
                     let mut updates = CliqueUpdates {
                         parallel: false,
                         upper_limit: self.progress.upper_limit,
@@ -2292,9 +2292,12 @@ impl HighsMipSolverData {
                     );
                 }
                 let status = result.status;
-                if let Some((sol, obj, source)) = result.candidate {
+                if let Some((sol, obj, source)) = result.candidate.take() {
                     self.add_incumbent(ms, &sol, obj, source, true, false);
                 }
+                self.lps[0].finish_objective_bound(
+                    MipView::Serial(ms, &search_inputs!(self, false)), &self.cutpools[0], &self.domains[0],
+                );
                 self.progress.total_lp_iterations += self.get_lp().get_num_lp_iterations() - before;
                 self.avgrootlpiters = self.get_lp().get_avg_solve_iters();
                 if status == LpStatus::kUnbounded {

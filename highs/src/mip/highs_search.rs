@@ -368,7 +368,7 @@ impl HighsSearch {
         if worker.get_upper_limit() != kHighsInf {
             let mut rhs = 0.0;
             let ul = worker.get_upper_limit();
-            if lp.compute_dual_proof(worker.context.view(&worker.context.inputs()), worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
+            if lp.compute_dual_proof(worker.context.view(&worker.context.inputs()), worker.cutpool, worker.global, ul, &mut self.inds, &mut self.vals, &mut rhs) {
                 if let Some(serial) = &mut worker.context.cliques {
                     serial.extract(worker.global, &self.inds, &self.vals, rhs);
                 }
@@ -764,12 +764,12 @@ impl HighsSearch {
                                 let globaldom = &mut *worker.global;
                                 let pool = &mut *worker.conflicts;
                                 let pc = &mut *worker.pc;
-                                lp.compute_basic_degenerate_duals(solver, worker.cutpool, threshold, Some(DualProofTargets {
+                                lp.compute_basic_degenerate_duals(solver, worker.cutpool, threshold, DualProofTargets {
                                     local: &mut self.localdom, global: globaldom, conflicts: pool, pseudocost: pc,
-                                }));
+                                });
                             }
                             let ul = worker.get_upper_limit();
-                            HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.conflicts, worker.pc, ul);
+                            HighsRedcostFixing::propagate_red_cost(solver, &mut self.localdom, worker.global, lp, worker.cutpool, worker.conflicts, worker.pc, ul);
                             self.localdom.propagate(worker.mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;
@@ -781,9 +781,9 @@ impl HighsSearch {
                             let globaldom = &mut *worker.global;
                             let pool = &mut *worker.conflicts;
                             let pc = &mut *worker.pc;
-                            lp.compute_basic_degenerate_duals(solver, worker.cutpool, kHighsInf, Some(DualProofTargets {
+                            lp.compute_basic_degenerate_duals(solver, worker.cutpool, kHighsInf, DualProofTargets {
                                 local: &mut self.localdom, global: globaldom, conflicts: pool, pseudocost: pc,
-                            }));
+                            });
                             self.localdom.propagate(worker.mipdata().propagation());
                             if self.localdom.infeasible() {
                                 result = NodeResult::kDomainInfeasible;

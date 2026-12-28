@@ -125,14 +125,14 @@ impl HighsRedcostFixing {
         localdomain: &mut HighsDomain,
         globaldom: &mut HighsDomain,
         lp: &HighsLpRelaxation,
+        cuts: &HighsCutPool,
         conflictpool: &mut HighsConflictPool,
         pseudocost: &mut HighsPseudocost,
         upper_limit: f64,
     ) {
         let mipdata = mipsolver.mipdata();
         let lpredcost: &[f64] = &lp.get_solution().col_dual;
-        // PORT-LATER: `get_objective_bound` of the ported LP relaxation
-        let lpobjective = lp.get_objective();
+        let lpobjective = lp.get_objective_bound();
         if lpobjective == -kHighsInf {
             return;
         }
@@ -200,7 +200,7 @@ impl HighsRedcostFixing {
             let mut vals: Vec<f64> = Vec::new();
             let mut rhs: f64 = 0.0;
 
-            if bound_changes.len() <= 100 && lp.compute_dual_proof(mipsolver, globaldom, upper_limit, &mut inds, &mut vals, &mut rhs) {
+            if bound_changes.len() <= 100 && lp.compute_dual_proof(mipsolver, cuts, globaldom, upper_limit, &mut inds, &mut vals, &mut rhs) {
                 let old_num_conflicts = conflictpool.get_num_conflicts();
                 // the activity of the proof, computed once for all bounds
                 let mut proof_activity = ProofActivity::default();
@@ -251,17 +251,14 @@ impl HighsRedcostFixing {
     pub fn add_root_redcost(
         &mut self, mipsolver: &HighsMipSolver, cuts: &HighsCutPool, lp: &mut HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
     ) {
-        if lp.get_lp_solver().has_invert() {
-            let inputs = mipsolver.mipdata().search_inputs();
-            lp.compute_basic_degenerate_duals(MipView::Serial(mipsolver, &inputs), cuts, feastol, None);
-        }
-        self.record_root_redcost(lp, domain, integral_cols, lower_bound, feastol);
+        let inputs = mipsolver.mipdata().search_inputs();
+        self.add_root_redcost_with_view(MipView::Serial(mipsolver, &inputs), cuts, lp, domain, integral_cols, lower_bound, feastol);
     }
 
     pub(super) fn add_root_redcost_with_view(
         &mut self, mipsolver: MipView<'_>, cuts: &HighsCutPool, lp: &mut HighsLpRelaxation, domain: &HighsDomain, integral_cols: &[HighsInt], lower_bound: f64, feastol: f64,
     ) {
-        lp.compute_basic_degenerate_duals(mipsolver, cuts, feastol, None);
+        lp.compute_basic_degenerate_duals_only(mipsolver, cuts, feastol, domain);
         self.record_root_redcost(lp, domain, integral_cols, lower_bound, feastol);
     }
 
@@ -273,7 +270,7 @@ impl HighsRedcostFixing {
         self.lurking_col_upper.resize(ncol, DoubleMultimap::new());
 
         let lpredcost = &lp.get_solution().col_dual;
-        let lpobjective = lp.get_objective();
+        let lpobjective = lp.get_objective_bound();
 
         // Compute maximum number of steps per column with large domain
         // max_steps = 2 ** k, k = max(5, min(10 ,round(log(|D| / 10)))),

@@ -1,42 +1,36 @@
 //! Port of `mip/HighsLpRelaxation.h` and `mip/HighsLpRelaxation.cpp`.
 #![forbid(unsafe_code)]
 use crate::highs_api::highs::Highs;
-use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
-use crate::lp_data::h_struct::{HighsBasis, HighsProfiling, HighsSolution};
+use crate::lp_data::h_const::{
+    kBasisValidityInvalid, kDefaultSmallMatrixValue, kHighsIInf, kHighsInf, kHighsTiny, HighsBasisStatus,
+    HighsModelStatus, MatrixFormat,
+};
+use crate::lp_data::h_struct::{HighsBasis, HighsSolution};
 use crate::lp_data::highs_info::HighsInfo;
 use crate::lp_data::highs_lp::HighsLp;
-use crate::mip::highs_conflict_pool::HighsConflictPool;
-use crate::mip::highs_cut_pool::{HighsCutCopy, HighsCutPool, HighsCutSet};
-use crate::mip::highs_domain::{HighsDomain, ProofActivity};
+use crate::lp_data::highs_lp_utils::small_matrix_value;
+use crate::lp_data::highs_options::HighsOptions;
+use crate::lp_data::highs_status::HighsStatus;
+use crate::mip::highs_cut_pool::{HighsCutPool, HighsCutSet};
+use crate::mip::highs_domain::HighsDomain;
+use crate::mip::highs_lp_dual_proof::ProofCache;
 use crate::mip::highs_mip_solver::HighsMipSolver;
-use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
-use crate::mip::highs_separator::CutView;
+use crate::mip::highs_mip_solver_data::MipProgress;
+use crate::mip::highs_mip_worker::MipView;
+use crate::mip::highs_node_lp_hook::NodeLpHook;
 use crate::mip::highs_pseudocost::HighsPseudocost;
+use crate::mip::highs_separator::CutView;
 use crate::util::h_vector::HVector;
+use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_sparse_matrix::HighsSparseMatrix;
 use crate::util::highs_sparse_vector_sum::HighsSparseVectorSum;
-use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user};
-use crate::lp_data::h_const::{
-    kBasisValidityInvalid, kChooseRecord, kDefaultSmallMatrixValue, kHighsChooseString, kHighsOffString, kHighsOnString, kHighsTiny,
-    kSolutionStatusFeasible, kSubSolverSubMip, HighsBasisStatus, HighsLogType, HighsModelStatus, MatrixFormat,
-};
-use crate::lp_data::highs_options::{HighsOptions, kHipoString, kIpxString, kSimplexString, use_ipm};
-use crate::mip::highs_domain::Reason;
-use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, kSolutionSourceSolveLp, kSolutionSourceUnbounded};
-use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
-use crate::util::highs_c_double::HighsCDouble;
-use crate::util::highs_hash::HighsHashTable;
-use crate::util::highs_solver_select::use_solver_selection;
-use crate::lp_data::highs_lp_utils::small_matrix_value;
-use crate::lp_data::highs_status::HighsStatus;
-use crate::util::highs_utils::{fractionality, term_is_zero};
 use std::sync::Arc;
 
-/// Cap on IPM iterations in MIP LP solves. Of 1309 IPM solves on the
-/// benchmark sets, 3 needed more than this
-const kMipIpmIterationLimit: HighsInt = 200;
+// The class is in four files: this one has the LP and its rows
+pub(crate) use crate::mip::highs_lp_dual_proof::DualProofTargets;
+pub use crate::mip::highs_lp_solve::Playground;
+pub use crate::mip::highs_lp_warm_install::{StoredBasis, WarmStart};
 
 /// `std::min` on doubles: `(b < a) ? b : a`.
 #[inline]
@@ -135,75 +129,6 @@ pub(super) fn integral_objective_tolerance(progress: &MipProgress) -> f64 {
     progress.feastol * max_f(1.0, 1.0 / progress.objective_function.integral_scale())
 }
 
-/// Only the solve that produced a proof may publish it. The LP keeps its
-/// buffers for subsequent conflict analysis, even across unrelated solves.
-#[must_use]
-pub(super) struct LpResult<'a> {
-    pub status: Status,
-    pub proof: Option<(&'a [HighsInt], &'a [f64], f64)>,
-    pub candidate: Option<(Vec<f64>, f64, i32)>,
-}
-
-impl LpResult<'_> {
-    pub(super) fn finish_worker(self, worker: &mut ActiveWorker<'_>) -> Status {
-        if let Some((sol, obj, source)) = &self.candidate {
-            worker.publish(sol, *obj, *source, true);
-        }
-        self.finish(worker.global, worker.context.cliques.as_mut())
-    }
-
-    pub(super) fn finish(self, global: &mut HighsDomain, cliques: Option<&mut CutCliques<'_>>) -> Status {
-        if let (Some((inds, vals, rhs)), Some(serial)) = (self.proof, cliques) {
-            serial.extract(global, inds, vals, rhs);
-        }
-        self.status
-    }
-}
-
-/// `HighsLpRelaxation::Playground`: solves the LP from a stored iterate and
-/// restores that iterate (and resolves) when dropped.
-pub struct Playground<'a, 'w> {
-    pub(super) lp: &'a mut HighsLpRelaxation,
-    pub(super) worker: &'a mut ActiveWorker<'w>,
-    iterate_stored: bool,
-}
-
-impl Playground<'_, '_> {
-    pub fn solve_lp(&mut self, localdom: &mut HighsDomain) -> Status {
-        let lp = &mut *self.lp;
-        if self.iterate_stored {
-            lp.flush_domain(localdom, false);
-            lp.get_lp_solver_mut().get_iterate();
-        } else {
-            debug_assert!(lp.get_lp_solver().get_info().valid);
-            lp.get_lp_solver_mut().put_iterate();
-            lp.flush_domain(localdom, false);
-            self.iterate_stored = true;
-        }
-
-        self.run(false)
-    }
-
-    fn run(&mut self, resolve_on_error: bool) -> Status {
-        let inputs = self.worker.context.inputs();
-        let ms = self.worker.context.view(&inputs);
-        let status = self.lp.run(ms, self.worker.cutpool, resolve_on_error, self.worker.global, self.worker.get_upper_limit());
-        self.lp.result(ms, status).finish_worker(self.worker)
-    }
-}
-
-impl Drop for Playground<'_, '_> {
-    fn drop(&mut self) {
-        if self.iterate_stored {
-            self.lp.get_lp_solver_mut().get_iterate();
-            // Probing a branch is optional, restoring the node LP is not.
-            if self.run(true) == Status::kError {
-                self.lp.status = Status::kError;
-            }
-        }
-    }
-}
-
 /// `HighsLpRelaxation::Status`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
@@ -229,6 +154,10 @@ pub struct LpRow {
     pub index: HighsInt,
     pub age: HighsInt,
     pub cutpoolindex: HighsInt,
+    /// Unique to the row's content in this process, kept by copies of the LP. With
+    /// mip_warm_install a cut row takes the id of its pool slot, so every LP that adds
+    /// the cut gives it the same id; a reused slot gets a new one
+    pub id: u64,
 }
 
 /// At the root, substitutions change the same bounds used for dual proofs.
@@ -239,65 +168,22 @@ pub(super) enum LpDomain<'a> {
 }
 
 impl LpDomain<'_> {
-    fn global(&self) -> &HighsDomain {
+    pub(super) fn global(&self) -> &HighsDomain {
         match self { Self::Root(root) => root, Self::Local { global, .. } => global }
     }
 
-    fn changes(&mut self) -> Option<&mut HighsDomain> {
+    pub(super) fn changes(&mut self) -> Option<&mut HighsDomain> {
         match self { Self::Root(root) => Some(root), Self::Local { changes, .. } => changes.as_deref_mut() }
     }
 }
 
-/// A basis of an LP relaxation. `rows` is there if `store_basis` has taken it (the
-/// `Checkpoint` of the C++, which knows its own by their deleter), and None for a
-/// basis from anywhere else
-#[derive(Clone, Debug, Default)]
-pub struct StoredBasis {
-    pub basis: HighsBasis,
-    rows: Option<StoredRows>,
-}
-
-/// The rows that a stored basis was taken on
-#[derive(Clone, Debug, Default)]
-struct StoredRows {
-    /// The model rows come first, with consecutive ids
-    first_model_row_id: u64,
-    cut_ids: Vec<u64>,
-    /// With mip_warm_install: the pool and slot of each cut row
-    cut_slots: Vec<(HighsInt, HighsInt)>,
-    /// Set by `carry_rows`: a copy of each nonbasic cut row, so that a worker
-    /// whose pools no longer hold it can add it back, or None
-    carried: Vec<Option<Arc<HighsCutCopy>>>,
-}
-
-impl From<HighsBasis> for StoredBasis {
-    fn from(basis: HighsBasis) -> Self {
-        StoredBasis { basis, rows: None }
-    }
-}
-
-impl std::ops::Deref for StoredBasis {
-    type Target = HighsBasis;
-    fn deref(&self) -> &HighsBasis {
-        &self.basis
-    }
-}
-
-/// `HighsLpRelaxation::WarmStart`: how `warm_install` started the LP
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarmStart {
-    kCold,
-    kPartial,
-    kFull,
-}
-
-/// `HighsLpRelaxation::PendingSolve`: whether `remove_worker_rows` has left this LP,
+/// `HighsLpRelaxation::PendingSolve`: whether `remove_worker_specific_rows` has left this LP,
 /// or the LP that this is a copy of, unsolved. The worker of the LP itself solves it
 /// when it installs its first node, beside the other workers. The worker of a copy
 /// would only take over the basis, and solves it if the node brings no basis of its
 /// own
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PendingSolve {
+pub(super) enum PendingSolve {
     #[default]
     kNone,
     kOriginal,
@@ -307,10 +193,10 @@ enum PendingSolve {
 /// What the C++ reads through `mipsolver` and `worker_`: the pool of the worker,
 /// and the global domain that its proofs are for
 #[derive(Clone, Copy)]
-struct LpContext<'a> {
-    ms: MipView<'a>,
-    local: &'a HighsCutPool,
-    global: &'a HighsDomain,
+pub(super) struct LpContext<'a> {
+    pub ms: MipView<'a>,
+    pub local: &'a HighsCutPool,
+    pub global: &'a HighsDomain,
 }
 
 /// Parallel LPs can contain both private cuts and rows copied from the master.
@@ -376,9 +262,10 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
     };
     let profile = Default::default();
     let view = MipView::Parallel(&search, &profile);
-    assert_eq!(LpRow::cut(0, 0).get(view.into(), &local).0, [0]);
-    assert_eq!(LpRow::cut(0, 2).get(view.into(), &local).0, [1]);
-    assert_eq!(LpRow::cut(0, 0).get(MipView::Serial(&solver, &data.search_inputs()).into(), &global).0, [0]);
+    let cut = |index, pool| LpRow::cut(index, pool, 0);
+    assert_eq!(cut(0, 0).get(view.into(), &local).0, [0]);
+    assert_eq!(cut(0, 2).get(view.into(), &local).0, [1]);
+    assert_eq!(cut(0, 0).get(MipView::Serial(&solver, &data.search_inputs()).into(), &global).0, [0]);
 
     // A term of half the drop tolerance matters at the master upper bound
     // of four. At the tightened serial bound of one only the slack remains.
@@ -398,10 +285,10 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
     assert_eq!(aggregate(MipView::Serial(&solver, &data.search_inputs()).into(), &global), [3]);
     global.perform_aging();
     let mut pools = LpCutPools { local: &mut local, global: Some(&global) };
-    pools.removed(LpRow::cut(0, 0));
+    pools.removed(cut(0, 0));
     assert_eq!(global.num_lps_[0].load(Ordering::Relaxed), 0);
     assert_eq!(pools.local.num_lps_[0].load(Ordering::Relaxed), 1);
-    pools.removed(LpRow::cut(0, 2));
+    pools.removed(cut(0, 2));
     assert_eq!(local.ages_, [-1]);
     assert_eq!(global.ages_, [-1]);
     local.perform_aging();
@@ -411,11 +298,14 @@ fn worker_releases_same_numbered_cuts_to_their_own_pools() {
 }
 
 impl LpRow {
-    pub fn cut(index: HighsInt, cutpoolindex: HighsInt) -> LpRow {
-        LpRow { origin: kCutPool, index, age: 0, cutpoolindex }
+    pub fn cut(index: HighsInt, cutpoolindex: HighsInt, id: u64) -> LpRow {
+        LpRow { origin: kCutPool, index, age: 0, cutpoolindex, id }
     }
-    pub fn model(index: HighsInt) -> LpRow {
-        LpRow { origin: kModel, index, age: 0, cutpoolindex: -1 }
+    pub fn model(index: HighsInt, id: u64) -> LpRow {
+        LpRow { origin: kModel, index, age: 0, cutpoolindex: -1, id }
+    }
+    pub fn is_model(&self) -> bool {
+        self.origin == kModel
     }
     // Copied rows retain their original pool even when the worker has a cut
     // with the same index. In serial work the local pool is already slot zero.
@@ -428,7 +318,7 @@ impl LpRow {
         }
     }
 
-    fn get<'a>(&self, ms: CutView<'a>, local: &'a HighsCutPool) -> (&'a [HighsInt], &'a [f64]) {
+    pub(super) fn get<'a>(&self, ms: CutView<'a>, local: &'a HighsCutPool) -> (&'a [HighsInt], &'a [f64]) {
         match self.origin {
             kCutPool => self.pool(ms, local).get_cut(self.index),
             _ => ms.plan().get_row(self.index),
@@ -448,13 +338,6 @@ impl LpRow {
     }
 }
 
-pub(crate) struct DualProofTargets<'a> {
-    pub local: &'a mut HighsDomain,
-    pub global: &'a mut HighsDomain,
-    pub conflicts: &'a mut HighsConflictPool,
-    pub pseudocost: &'a mut HighsPseudocost,
-}
-
 pub struct HighsLpRelaxation {
     pub lpsolver: Highs,
     pub lprows: Vec<LpRow>,
@@ -468,15 +351,22 @@ pub struct HighsLpRelaxation {
     pub row_ap: HighsSparseVectorSum,
     pub dualproofrhs: f64,
     pub hasdualproof: bool,
+    pub(super) hasdualray: bool,
+    /// Proofs of this solve that did not show its LP to be infeasible. They are still
+    /// valid rows, and the C++ has taken cliques from them
+    pub(super) refuted_proofs: Vec<(Vec<HighsInt>, Vec<f64>, f64)>,
+    pub(super) proofs: ProofCache,
     pub objective: f64,
     pub objective_bound: f64,
+    /// Whether objective_bound waits for `finish_objective_bound`
+    pub(super) bound_is_due: bool,
     /// The limit without the room that the LP solver gets
-    objective_limit: f64,
+    pub(super) objective_limit: f64,
     /// If the last LP is infeasible and its ray does not prove that: the integral
     /// columns that the ray needs and that are not fixed
-    unproven_ray_cols: Vec<HighsInt>,
-    has_unproven_ray: bool,
-    pending_solve: PendingSolve,
+    pub(super) unproven_ray_cols: Vec<HighsInt>,
+    pub(super) has_unproven_ray: bool,
+    pub(super) pending_solve: PendingSolve,
     pub basischeckpoint: Option<Arc<StoredBasis>>,
     pub currentbasisstored: bool,
     pub numlpiters: i64,
@@ -488,7 +378,25 @@ pub struct HighsLpRelaxation {
     pub status: Status,
     pub adjust_sym_branching_col: bool,
     pub solved_first_lp: bool,
+    /// Whether `run` is retrying after an error, when selection mustn't choose IPM again
     pub retrying_after_error: bool,
+    /// Iterations of a root LP hand-off, added to the count of the solve that follows it
+    pub(super) handoff_iters: HighsInt,
+    /// mip_warm_install: whether cut rows take the id of their pool slot
+    pub(super) slot_ids: bool,
+    /// mip_node_lp_kernel
+    pub(super) use_node_lp_kernel: bool,
+    // The kernel for warm re-solves, the version of the rows that it must hold, and
+    // whether it solved the last LP
+    pub(super) node_lp: Option<Box<NodeLpHook>>,
+    pub(super) node_lp_version: i64,
+    pub(super) node_lp_solved: bool,
+    /// How far an integer column may be from an integer, if less than feastol
+    pub(super) integrality_tolerance: f64,
+    pub(super) in_strong_branching: bool,
+    /// Whether the kernel starts from its snapshot of the basis alone, so that the LP
+    /// does not depend on those that were solved since
+    pub(super) fixed_node_lp_start: bool,
 }
 
 impl HighsLpRelaxation {
@@ -496,11 +404,16 @@ impl HighsLpRelaxation {
         let mut lpsolver = Highs::new();
         lpsolver.set_option_value("output_flag", false);
         lpsolver.set_option_value("random_seed", options.random_seed);
+        lpsolver.set_option_value("simplex_update_limit", options.simplex_update_limit);
         // Set primal feasibility tolerance for LP solves according to
         // mip_feasibility_tolerance, and smaller tolerance for dual
         // feasibility
         lpsolver.set_option_value("primal_feasibility_tolerance", options.get_mip_primal_feasibility_tolerance());
         lpsolver.set_option_value("dual_feasibility_tolerance", options.get_mip_dual_feasibility_tolerance());
+        Self::empty(lpsolver, options.mip_warm_install, options.mip_node_lp_kernel)
+    }
+
+    fn empty(lpsolver: Highs, slot_ids: bool, use_node_lp_kernel: bool) -> Self {
         let mut row_ep = HVector::default();
         row_ep.size = 0;
         HighsLpRelaxation {
@@ -517,8 +430,12 @@ impl HighsLpRelaxation {
             // left uninitialised by the C++ constructor
             dualproofrhs: 0.0,
             hasdualproof: false,
+            hasdualray: false,
+            refuted_proofs: Vec::new(),
+            proofs: ProofCache::default(),
             objective: -kHighsInf,
             objective_bound: -kHighsInf,
+            bound_is_due: false,
             objective_limit: kHighsInf,
             unproven_ray_cols: Vec::new(),
             has_unproven_ray: false,
@@ -535,14 +452,17 @@ impl HighsLpRelaxation {
             adjust_sym_branching_col: true,
             solved_first_lp: true,
             retrying_after_error: false,
+            handoff_iters: 0,
+            slot_ids,
+            use_node_lp_kernel,
+            node_lp: None,
+            node_lp_version: 0,
+            node_lp_solved: false,
+            integrality_tolerance: kHighsInf,
+            in_strong_branching: false,
+            fixed_node_lp_start: false,
         }
     }
-
-    /// `playground()`.
-    pub(super) fn playground<'a, 'w>(&'a mut self, worker: &'a mut ActiveWorker<'w>) -> Playground<'a, 'w> {
-        Playground { lp: self, worker, iterate_stored: false }
-    }
-
 
     /// The C++ copy constructor.
     pub fn clone_from_other(other: &HighsLpRelaxation) -> Result<Self, HighsModelStatus> {
@@ -552,209 +472,23 @@ impl HighsLpRelaxation {
         Self::pass_relaxation(&mut lpsolver, other.lpsolver.get_lp().clone())?;
         lpsolver.set_basis(other.lpsolver.get_basis(), "");
         let num_col = other.num_cols() as usize;
-        let mut row_ep = HVector::default();
-        row_ep.size = 0;
         Ok(HighsLpRelaxation {
-            lpsolver,
             lprows: other.lprows.clone(),
             fractionalints: other.fractionalints.clone(),
-            dualproofvals: Vec::new(),
-            dualproofinds: Vec::new(),
-            dualproofbuffer: Vec::new(),
             col_lb_buffer: vec![0.0; num_col],
             col_ub_buffer: vec![0.0; num_col],
-            row_ep,
-            row_ap: HighsSparseVectorSum::default(),
-            // left uninitialised by the C++ copy constructor
-            dualproofrhs: 0.0,
-            hasdualproof: false,
-            objective: -kHighsInf,
-            objective_bound: -kHighsInf,
-            objective_limit: kHighsInf,
-            unproven_ray_cols: Vec::new(),
-            has_unproven_ray: false,
-            pending_solve: PendingSolve::kNone,
+            objective_limit: other.objective_limit,
+            pending_solve: match other.pending_solve {
+                PendingSolve::kNone => PendingSolve::kNone,
+                PendingSolve::kOriginal | PendingSolve::kCopy => PendingSolve::kCopy,
+            },
             basischeckpoint: other.basischeckpoint.clone(),
             currentbasisstored: other.currentbasisstored,
-            numlpiters: 0,
-            last_age_call: 0,
-            avg_solve_iters: 0.0,
-            num_solved: 0,
-            epochs: 0,
-            max_num_fractional: 0,
-            status: Status::kNotSet,
             adjust_sym_branching_col: other.adjust_sym_branching_col,
-            solved_first_lp: true,
-            retrying_after_error: false,
+            ..Self::empty(lpsolver, other.slot_ids, other.use_node_lp_kernel)
         })
     }
 
-
-    fn store_dual_inf_proof(&mut self, ms: MipView<'_>, local: &HighsCutPool, globaldomain: &HighsDomain) {
-        debug_assert!(*self.lpsolver.get_model_status() == HighsModelStatus::kInfeasible);
-        self.hasdualproof = false;
-        if self.lpsolver.get_info().basis_validity == kBasisValidityInvalid {
-            return;
-        }
-        let num_row = self.lpsolver.get_num_row();
-        let num_col = self.lpsolver.get_num_col();
-
-        if self.row_ep.size < num_row {
-            self.row_ep.setup(num_row);
-
-            if (self.row_ap.values.len() as HighsInt) < num_col {
-                self.row_ap.set_dimension(num_col);
-                self.dualproofvals.reserve(num_col as usize);
-                self.dualproofinds.reserve(num_col as usize);
-            }
-        }
-
-        self.lpsolver.get_dual_ray_sparse(&mut self.hasdualproof, &mut self.row_ep);
-
-        if !self.hasdualproof {
-            highs_log_dev(&ms.options().log_options, HighsLogType::kVerbose, "no dual ray stored\n");
-            return;
-        }
-
-        self.dualproofinds.clear();
-        self.dualproofvals.clear();
-        self.dualproofrhs = kHighsInf;
-        let mipdata = ms.mipdata();
-
-        let mut upper = HighsCDouble::from(0.0);
-        self.row_ap.clear();
-
-        for i in 0..self.row_ep.count as usize {
-            let i_row = self.row_ep.index[i];
-            let r = i_row as usize;
-            let weight = -self.row_ep.array[r];
-            let lp = self.lpsolver.get_lp();
-            if weight.abs() * self.lprows[r].get_max_abs_val(ms.into(), local) <= mipdata.progress.epsilon {
-                continue;
-            } else if weight > 0.0 {
-                if lp.row_upper_[r] == kHighsInf {
-                    continue;
-                }
-                upper += HighsCDouble::from(weight) * lp.row_upper_[r];
-            } else {
-                if lp.row_lower_[r] == -kHighsInf {
-                    continue;
-                }
-                upper += HighsCDouble::from(weight) * lp.row_lower_[r];
-            }
-
-            let (inds, vals) = self.lprows[r].get(ms.into(), local);
-            for j in 0..inds.len() {
-                self.row_ap.add(inds[j], HighsCDouble::from(weight) * vals[j]);
-            }
-        }
-
-
-        let nonzeros: Vec<HighsInt> = self.row_ap.get_nonzeros().to_vec();
-        for i in nonzeros {
-            let iu = i as usize;
-            let exact_val = self.row_ap.get_value_cdouble(i);
-            let val = exact_val.to_f64();
-
-            if term_is_zero(val, globaldomain.col_lower_[iu], globaldomain.col_upper_[iu], mipdata.progress.epsilon) {
-                continue;
-            }
-
-            let mut remove_value = val.abs() <= mipdata.progress.feastol;
-
-            let lp = self.lpsolver.get_lp();
-            if !remove_value
-                && (globaldomain.col_lower_[iu] == globaldomain.col_upper_[iu] || ms.is_col_continuous(i))
-            {
-                // remove continuous entries and globally fixed entries
-                // whenever the local LP's bound is not tighter than the
-                // global bound
-                if val > 0.0 {
-                    remove_value = lp.col_lower_[iu] - globaldomain.col_lower_[iu] <= mipdata.progress.feastol;
-                } else {
-                    remove_value = globaldomain.col_upper_[iu] - lp.col_upper_[iu] <= mipdata.progress.feastol;
-                }
-            }
-
-            if remove_value {
-                if val < 0.0 {
-                    if globaldomain.col_upper_[iu] == kHighsInf {
-                        self.hasdualproof = false;
-                        return;
-                    }
-                    upper -= exact_val * globaldomain.col_upper_[iu];
-                } else {
-                    if globaldomain.col_lower_[iu] == -kHighsInf {
-                        self.hasdualproof = false;
-                        return;
-                    }
-                    upper -= exact_val * globaldomain.col_lower_[iu];
-                }
-
-                continue;
-            }
-
-            self.dualproofvals.push(val);
-            self.dualproofinds.push(i);
-        }
-
-        self.dualproofrhs = upper.to_f64();
-        globaldomain.tighten_coefficients(&mut self.dualproofinds, &mut self.dualproofvals, &mut self.dualproofrhs);
-
-        mipdata.debug_solution.check_cut(&self.dualproofinds, &self.dualproofvals, self.dualproofrhs);
-    }
-    fn store_dual_ub_proof(&mut self, ms: MipView<'_>, globaldom: &HighsDomain, upper_limit: f64) {
-        debug_assert!(*self.lpsolver.get_model_status() == HighsModelStatus::kObjectiveBound);
-
-        self.dualproofinds.clear();
-        self.dualproofvals.clear();
-
-        if self.lpsolver.get_solution().dual_valid {
-            let mut inds = std::mem::take(&mut self.dualproofinds);
-            let mut vals = std::mem::take(&mut self.dualproofvals);
-            let mut rhs = self.dualproofrhs;
-            self.hasdualproof = self.compute_dual_proof(ms, globaldom, upper_limit, &mut inds, &mut vals, &mut rhs);
-            self.dualproofinds = inds;
-            self.dualproofvals = vals;
-            self.dualproofrhs = rhs;
-        } else {
-            self.hasdualproof = false;
-        }
-
-        if !self.hasdualproof {
-            self.dualproofrhs = kHighsInf;
-        }
-    }
-    fn check_dual_proof(&self, ms: MipView<'_>) -> bool {
-        if !self.hasdualproof {
-            return true;
-        }
-        if self.dualproofrhs == kHighsInf {
-            return false;
-        }
-
-        let mut viol = HighsCDouble::from(-self.dualproofrhs);
-
-        let lp = self.lpsolver.get_lp();
-
-        for i in 0..self.dualproofinds.len() {
-            let col = self.dualproofinds[i] as usize;
-            if self.dualproofvals[i] > 0.0 {
-                if lp.col_lower_[col] == -kHighsInf {
-                    return false;
-                }
-                viol += self.dualproofvals[i] * lp.col_lower_[col];
-            } else {
-                debug_assert!(self.dualproofvals[i] < 0.0);
-                if lp.col_upper_[col] == kHighsInf {
-                    return false;
-                }
-                viol += self.dualproofvals[i] * lp.col_upper_[col];
-            }
-        }
-
-        viol > ms.mipdata().progress.feastol
-    }
 
     pub fn get_cut_pool(&self, ms: &HighsMipSolver, num_col: &mut HighsInt, num_cut: &mut HighsInt, cut_lower: &mut Vec<f64>, cut_upper: &mut Vec<f64>, cut_matrix: &mut HighsSparseMatrix) {
         let lp = self.lpsolver.get_lp();
@@ -827,20 +561,29 @@ impl HighsLpRelaxation {
     }
 
     pub(super) fn load_model(&mut self, ms: MipView<'_>, globaldom: &HighsDomain) -> Result<(), HighsModelStatus> {
+        self.node_lp_version += 1;
         let mut lpmodel: HighsLp = ms.model().clone();
+        lpmodel.offset_ = 0.0;
+        lpmodel.integrality_.clear();
         lpmodel.col_lower_ = globaldom.col_lower_.clone();
         lpmodel.col_upper_ = globaldom.col_upper_.clone();
-        lpmodel.offset_ = 0.0;
+        let first_id = Self::take_row_ids(lpmodel.num_row_ as u64);
         self.lprows.clear();
-        self.lprows.reserve(lpmodel.num_row_ as usize);
-        for i in 0..lpmodel.num_row_ {
-            self.lprows.push(LpRow::model(i));
-        }
-        lpmodel.integrality_.clear();
+        self.lprows.extend((0..lpmodel.num_row_).map(|i| LpRow::model(i, first_id + i as u64)));
         let num_col = lpmodel.num_col_ as usize;
         self.lpsolver.clear_solver();
         self.lpsolver.clear_model();
-        Self::pass_relaxation(&mut self.lpsolver, lpmodel)?;
+        if !pass_lp(ms.options(), lpmodel, &mut self.lpsolver, true) {
+            // Propagation can move a bound beyond what counts as infinite, and the LP
+            // solver refuses such an LP. With the bounds of the model it is still a
+            // relaxation. It must not stay empty: the search relies on its rows
+            let mut model: HighsLp = ms.model().clone();
+            model.offset_ = 0.0;
+            model.integrality_.clear();
+            if !pass_lp(ms.options(), model, &mut self.lpsolver, true) {
+                return Err(HighsModelStatus::kSolveError);
+            }
+        }
         self.col_lb_buffer.resize(num_col, 0.0);
         self.col_ub_buffer.resize(num_col, 0.0);
         Ok(())
@@ -883,224 +626,6 @@ impl HighsLpRelaxation {
         );
     }
 
-    pub(super) fn compute_basic_degenerate_duals(
-        &mut self, ms: MipView<'_>, local: &HighsCutPool,
-        threshold: f64,
-        mut proof: Option<DualProofTargets<'_>>,
-    ) {
-        if !self.lpsolver.has_invert() {
-            return;
-        }
-        let mipdata = ms.mipdata();
-
-        let mut k: HighsInt = 0;
-        for &col in mipdata.integral_cols {
-            let c = col as usize;
-            let lp = self.lpsolver.get_lp();
-            if self.lpsolver.get_basis().col_status[c] != HighsBasisStatus::kBasic {
-                continue;
-            }
-            let lb = lp.col_lower_[c];
-            let ub = lp.col_upper_[c];
-            if ub - lb < mipdata.progress.feastol {
-                continue;
-            }
-
-            // const_cast of the solution in the C++
-            let solution = &mut self.lpsolver.solution_;
-            if solution.col_value[c] - lb < ub - solution.col_value[c] {
-                if solution.col_value[c] > lb + mipdata.progress.feastol {
-                    continue;
-                }
-
-                solution.col_dual[c] = 1.0;
-                k += 1;
-            } else {
-                if solution.col_value[c] < ub - mipdata.progress.feastol {
-                    continue;
-                }
-
-                solution.col_dual[c] = -1.0;
-                k += 1;
-            }
-        }
-
-        if k == 0 {
-            return;
-        }
-
-        let num_row = self.lpsolver.get_lp().num_row_;
-        let num_col = self.lpsolver.get_lp().num_col_;
-
-        if self.row_ep.size < num_row {
-            self.row_ep.setup(num_row);
-
-            if (self.row_ap.values.len() as HighsInt) < num_col {
-                self.row_ap.set_dimension(num_col);
-                self.dualproofvals.reserve(num_col as usize);
-                self.dualproofinds.reserve(num_col as usize);
-            }
-        }
-
-        // The basic index does not change while the rows of the inverse are
-        // computed below.
-        let basic_index: Vec<HighsInt> = self.lpsolver.get_basic_variables_array().to_vec();
-
-        let mut row: usize = 0;
-        while k > 0 {
-            let var = basic_index[row];
-            row += 1;
-            if var >= num_col {
-                continue;
-            }
-            let v = var as usize;
-            if self.lpsolver.solution_.col_dual[v].abs() != 1.0 {
-                continue;
-            }
-
-            k -= 1;
-            self.lpsolver.get_basis_inverse_row_sparse((row - 1) as HighsInt, &mut self.row_ep);
-
-            let sign = self.lpsolver.solution_.col_dual[v];
-            self.lpsolver.solution_.col_dual[v] = 0.0;
-            let mut degenerate_col_dual = kHighsInf;
-            {
-                let lp = self.lpsolver.get_lp();
-                let solution = self.lpsolver.get_solution();
-                for i in 0..self.row_ep.count as usize {
-                    let r = self.row_ep.index[i] as usize;
-                    let lb = lp.row_lower_[r];
-                    let ub = lp.row_upper_[r];
-                    if lb == ub {
-                        continue;
-                    }
-                    let dual = solution.row_dual[r];
-
-                    let val = -sign * self.row_ep.array[r];
-                    if val > 0.0 {
-                        if solution.row_value[r] - lb > mipdata.progress.feastol {
-                            degenerate_col_dual = min_f(degenerate_col_dual, -dual / val);
-                            if degenerate_col_dual < threshold {
-                                break;
-                            }
-                        }
-                    } else {
-                        if ub - solution.row_value[r] > mipdata.progress.feastol {
-                            degenerate_col_dual = min_f(degenerate_col_dual, -dual / val);
-                            if degenerate_col_dual < threshold {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if degenerate_col_dual < threshold {
-                continue;
-            }
-
-            self.row_ap.clear();
-            for i in 0..self.row_ep.count as usize {
-                let i_row = self.row_ep.index[i] as usize;
-
-                let (inds, vals) = self.lprows[i_row].get(ms.into(), local);
-                for j in 0..inds.len() {
-                    self.row_ap.add(inds[j], self.row_ep.array[i_row] * vals[j]);
-                }
-            }
-
-            let eps = mipdata.progress.epsilon;
-            self.row_ap.cleanup(|_, val| val.abs() <= eps);
-
-            {
-                let lp = self.lpsolver.get_lp();
-                let solution = self.lpsolver.get_solution();
-                for &i_col in &self.row_ap.nonzeroinds {
-                    if i_col == var {
-                        continue;
-                    }
-                    let c = i_col as usize;
-
-                    let lb = lp.col_lower_[c];
-                    let ub = lp.col_upper_[c];
-                    if lb == ub {
-                        continue;
-                    }
-                    let dual = solution.col_dual[c];
-
-                    let val = sign * self.row_ap.get_value(i_col);
-                    if val > mipdata.progress.epsilon {
-                        if solution.col_value[c] - lb > mipdata.progress.feastol {
-                            degenerate_col_dual = min_f(degenerate_col_dual, -dual / val);
-                            if degenerate_col_dual < threshold {
-                                break;
-                            }
-                        }
-                    } else if val < -mipdata.progress.epsilon {
-                        if ub - solution.col_value[c] > mipdata.progress.feastol {
-                            degenerate_col_dual = min_f(degenerate_col_dual, -dual / val);
-                            if degenerate_col_dual < threshold {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if degenerate_col_dual < threshold {
-                continue;
-            }
-
-            if degenerate_col_dual == kHighsInf && let Some(targets) = &mut proof {
-                let lp = self.lpsolver.get_lp();
-                let solution = self.lpsolver.get_solution();
-                let mut rhs = HighsCDouble::from(0.0);
-                for i in 0..self.row_ep.count as usize {
-                    let r = self.row_ep.index[i] as usize;
-                    let lb = lp.row_lower_[r];
-                    let ub = lp.row_upper_[r];
-
-                    let val = sign * self.row_ep.array[r];
-                    if ub == lb || val > mipdata.progress.epsilon {
-                        rhs += val * ub;
-                    } else if val < -mipdata.progress.epsilon {
-                        rhs += val * lb;
-                    } else {
-                        rhs += val * solution.row_value[r];
-                    }
-                }
-
-                let nnz = self.row_ap.nonzeroinds.len();
-                self.dualproofvals.resize(nnz, 0.0);
-                for i in 0..nnz {
-                    self.dualproofvals[i] = sign * self.row_ap.get_value(self.row_ap.nonzeroinds[i]);
-                }
-
-                let domchg = if sign == 1.0 {
-                    HighsDomainChange::new(lp.col_lower_[v], var, HighsBoundType::kUpper)
-                } else {
-                    HighsDomainChange::new(lp.col_upper_[v], var, HighsBoundType::kLower)
-                };
-
-                targets.local.conflict_analyze_reconvergence(
-                    mipdata.conflict_inputs(),
-                    &domchg,
-                    &self.row_ap.nonzeroinds,
-                    &self.dualproofvals,
-                    rhs.to_f64(),
-                    targets.conflicts,
-                    targets.global,
-                    targets.pseudocost,
-                    &mut ProofActivity::default(),
-                );
-
-                continue;
-            }
-
-            self.lpsolver.solution_.col_dual[v] = sign * degenerate_col_dual;
-        }
-    }
-
     pub fn get_avg_solve_iters(&self) -> f64 {
         self.avg_solve_iters
     }
@@ -1121,8 +646,18 @@ impl HighsLpRelaxation {
         self.lpsolver.get_solution()
     }
 
-    pub fn slack_upper(&self, row: HighsInt, globaldom: &HighsDomain) -> f64 {
-        let rowupper = self.row_upper(row);
+    // The sides that go with get_row(). Those of the LP go with its own matrix,
+    // which lacks the coefficients that the LP solver drops: see pass_lp
+    pub(super) fn row_lower(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
+        if row < ms.num_row() { ms.model().row_lower_[row as usize] } else { self.get_lp().row_lower_[row as usize] }
+    }
+
+    pub(super) fn row_upper(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
+        if row < ms.num_row() { ms.model().row_upper_[row as usize] } else { self.get_lp().row_upper_[row as usize] }
+    }
+
+    pub(super) fn slack_upper(&self, ms: CutView<'_>, row: HighsInt, globaldom: &HighsDomain) -> f64 {
+        let rowupper = self.row_upper(ms, row);
         let lprow = &self.lprows[row as usize];
         match lprow.origin {
             kCutPool => rowupper,
@@ -1141,7 +676,7 @@ impl HighsLpRelaxation {
             kCutPool => globaldom
                 .get_min_cut_activity(lprow.pool(ms, local), lprow.index),
             _ => {
-                let rowlower = self.row_lower(row);
+                let rowlower = self.row_lower(ms, row);
                 if rowlower != -kHighsInf {
                     return rowlower;
                 }
@@ -1150,22 +685,14 @@ impl HighsLpRelaxation {
         }
     }
 
-    pub fn row_lower(&self, row: HighsInt) -> f64 {
-        self.get_lp().row_lower_[row as usize]
-    }
-
-    pub fn row_upper(&self, row: HighsInt) -> f64 {
-        self.get_lp().row_upper_[row as usize]
-    }
-
     pub(super) fn col_lower(&self, ms: CutView<'_>, local: &HighsCutPool, col: HighsInt, globaldom: &HighsDomain) -> f64 {
         let num_col = self.get_lp().num_col_;
         if col < num_col { self.get_lp().col_lower_[col as usize] } else { self.slack_lower(ms, local, col - num_col, globaldom) }
     }
 
-    pub fn col_upper(&self, col: HighsInt, globaldom: &HighsDomain) -> f64 {
+    pub(super) fn col_upper(&self, ms: CutView<'_>, col: HighsInt, globaldom: &HighsDomain) -> f64 {
         let num_col = self.get_lp().num_col_;
-        if col < num_col { self.get_lp().col_upper_[col as usize] } else { self.slack_upper(col - num_col, globaldom) }
+        if col < num_col { self.get_lp().col_upper_[col as usize] } else { self.slack_upper(ms, col - num_col, globaldom) }
     }
 
     pub(super) fn is_col_integral(&self, ms: CutView<'_>, local: &HighsCutPool, col: HighsInt) -> bool {
@@ -1317,14 +844,8 @@ impl HighsLpRelaxation {
             max_f(1000.0 * mipdata.progress.feastol, objlim.abs() * kHighsTiny)
         };
 
+        self.objective_limit = objlim;
         self.lpsolver.set_option_value("objective_bound", objlim + offset);
-    }
-
-    pub fn store_basis(&mut self) {
-        if !self.currentbasisstored && self.lpsolver.get_basis().valid {
-            self.basischeckpoint = Some(Arc::new(self.lpsolver.get_basis().clone().into()));
-            self.currentbasisstored = true;
-        }
     }
 
     pub fn get_stored_basis(&self) -> Option<Arc<StoredBasis>> {
@@ -1369,46 +890,26 @@ impl HighsLpRelaxation {
         self.lprows[row as usize].origin == kModel
     }
 
-    // The sides that go with get_row(). PORT-LATER: C++ rowLower and rowUpper
-    // are these, since an LP row can have wider sides than its model row
-    pub(super) fn mip_row_lower(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
-        if row < ms.num_row() { ms.model().row_lower_[row as usize] } else { self.row_lower(row) }
-    }
-
-    pub(super) fn mip_row_upper(&self, ms: CutView<'_>, row: HighsInt) -> f64 {
-        if row < ms.num_row() { ms.model().row_upper_[row as usize] } else { self.row_upper(row) }
-    }
-
-    // PORT-LATER: the node LP kernel (HighsNodeLpHook.h). Without it no node LP
-    // has an inverse, and the four functions below are never called
-    pub fn has_node_lp_inverse(&self) -> bool {
-        false
-    }
-    pub fn node_lp_basic_variables(&self) -> &[HighsInt] {
-        unreachable!("no node LP kernel")
-    }
-    pub fn node_lp_edge_weights(&self) -> &[f64] {
-        unreachable!("no node LP kernel")
-    }
-    pub fn start_node_lp_inverse_rows(&mut self, _vars: &[HighsInt]) {
-        unreachable!("no node LP kernel")
-    }
-    pub fn next_node_lp_inverse_row(&mut self, _row_ep: &mut HVector) {
-        unreachable!("no node LP kernel")
-    }
-
-    pub(super) fn add_cuts(&mut self, _ms: CutView<'_>, _local: &HighsCutPool, cutset: &mut HighsCutSet) {
+    pub(super) fn add_cuts(&mut self, ms: CutView<'_>, local: &HighsCutPool, cutset: &mut HighsCutSet) {
         let numcuts = cutset.num_cuts();
         debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
         debug_assert!(self.lpsolver.get_lp().num_row_ == self.lprows.len() as HighsInt);
         if numcuts > 0 {
             self.status = Status::kNotSet;
+            self.node_lp_version += 1;
             self.currentbasisstored = false;
             self.basischeckpoint = None;
 
             self.lprows.reserve(numcuts as usize);
+            // with mip_warm_install a cut row takes the id of its pool slot, so a cut
+            // has the same id in every LP; otherwise every row gets its own
+            let first_id = if self.slot_ids { 0 } else { Self::take_row_ids(numcuts as u64) };
             for i in 0..numcuts as usize {
-                self.lprows.push(LpRow::cut(cutset.cutindices[i], cutset.cutpools[i]));
+                let mut row = LpRow::cut(cutset.cutindices[i], cutset.cutpools[i], first_id + i as u64);
+                if self.slot_ids {
+                    row.id = row.pool(ms, local).get_cut_id(row.index);
+                }
+                self.lprows.push(row);
             }
 
             let success = self.lpsolver.add_rows(
@@ -1427,8 +928,140 @@ impl HighsLpRelaxation {
         }
     }
 
+    pub(super) fn reset_ages(&mut self, ms: MipView<'_>) {
+        debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
+
+        if self.lpsolver.get_info().basis_validity == kBasisValidityInvalid
+            || self.lpsolver.get_info().max_dual_infeasibility > ms.mipdata().progress.feastol
+            || !self.lpsolver.get_solution().dual_valid
+        {
+            return;
+        }
+
+        let nlprows = self.num_rows();
+        let nummodelrows = ms.num_row();
+        let dual_feasibility_tolerance = self.lpsolver.get_options().dual_feasibility_tolerance;
+
+        for i in nummodelrows..nlprows {
+            let iu = i as usize;
+            debug_assert!(self.lprows[iu].origin == kCutPool);
+            if self.lpsolver.get_basis().row_status[iu] != HighsBasisStatus::kBasic
+                && self.lpsolver.get_solution().row_dual[iu].abs() > dual_feasibility_tolerance
+            {
+                self.lprows[iu].age = 0;
+            }
+        }
+    }
+
+    pub fn notify_cut_pools_lp_copied(&mut self, ms: &HighsMipSolver, n: HighsInt) {
+        for (pool, cut) in self.copied_cuts(ms.num_row()) {
+            ms.mipdata().cutpools[pool].increase_num_lps(cut, n);
+        }
+    }
+
+    pub(super) fn copied_cuts(&self, modelrows: HighsInt) -> impl Iterator<Item = (usize, HighsInt)> {
+        (modelrows..self.num_rows()).filter_map(|i| {
+            let row = &self.lprows[i as usize];
+            (row.origin == kCutPool).then_some((row.cutpoolindex as usize, row.index))
+        })
+    }
+
+    /// The LP is left unsolved if that removes a row, see `PendingSolve`
+    pub(super) fn remove_worker_specific_rows(&mut self, nummodelrows: HighsInt, firstrootbasis: &HighsBasis) {
+        let nlprows = self.num_rows();
+        let mut deletemask: Vec<HighsInt> = Vec::new();
+
+        let mut ndelcuts: HighsInt = 0;
+        for i in nummodelrows..nlprows {
+            let iu = i as usize;
+            debug_assert!(self.lprows[iu].origin == kCutPool);
+            if self.lprows[iu].cutpoolindex > 0 {
+                if ndelcuts == 0 {
+                    deletemask.resize(nlprows as usize, 0);
+                }
+                ndelcuts += 1;
+                deletemask[iu] = 1;
+            }
+        }
+
+        if ndelcuts > 0 {
+            let mut root_basis = firstrootbasis.clone();
+            root_basis.row_status.resize(self.num_rows() as usize, HighsBasisStatus::kBasic);
+            self.get_lp_solver_mut().set_basis(&root_basis, "");
+            self.pending_solve = PendingSolve::kOriginal;
+            self.delete_cut_rows(nummodelrows, ndelcuts, &mut deletemask);
+        }
+    }
+
+    /// `removeCuts(ndelcuts, deletemask)`.
+    pub(super) fn remove_cuts_masked(
+        &mut self, ms: MipView<'_>, local: &HighsCutPool, global: &HighsDomain, ndelcuts: HighsInt,
+        deletemask: &mut Vec<HighsInt>,
+    ) {
+        if ndelcuts > 0 {
+            self.delete_cut_rows(ms.num_row(), ndelcuts, deletemask);
+            self.solve_without_rows(LpContext { ms, local, global });
+        }
+    }
+
+    /// `removeCuts(ndelcuts, deletemask, solve = false)`
+    fn delete_cut_rows(&mut self, modelrows: HighsInt, ndelcuts: HighsInt, deletemask: &mut Vec<HighsInt>) {
+        debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
+        if ndelcuts > 0 {
+            let mut basis = self.lpsolver.get_basis().clone();
+            let nlprows = self.lpsolver.get_num_row();
+            self.lpsolver.delete_rows_by_mask(deletemask);
+            self.node_lp_version += 1;
+            for i in modelrows..nlprows {
+                let iu = i as usize;
+                if deletemask[iu] >= 0 {
+                    let d = deletemask[iu] as usize;
+                    self.lprows[d] = self.lprows[iu];
+                    basis.row_status[d] = basis.row_status[iu];
+                }
+            }
+
+            debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
+
+            let newlen = basis.row_status.len() - ndelcuts as usize;
+            basis.row_status.truncate(newlen);
+            let newlen = self.lprows.len() - ndelcuts as usize;
+            self.lprows.truncate(newlen);
+
+            debug_assert!(self.lpsolver.get_lp().num_row_ == self.lprows.len() as HighsInt);
+            basis.debug_origin_name = "HighsLpRelaxation::removeCuts".to_string();
+            self.lpsolver.set_basis(&basis, "");
+        }
+    }
+
+    /// `removeObsoleteRows(notifyPool = true)`.
+    pub(super) fn remove_obsolete_rows(&mut self, ms: MipView<'_>, pool: &mut HighsCutPool, notify_pool: bool, global: &HighsDomain) {
+        let nlprows = self.num_rows();
+        let nummodelrows = ms.num_row();
+        let mut deletemask: Vec<HighsInt> = Vec::new();
+
+        let mut ndelcuts: HighsInt = 0;
+        for i in nummodelrows..nlprows {
+            let iu = i as usize;
+            debug_assert!(self.lprows[iu].origin == kCutPool);
+            if self.lpsolver.get_basis().row_status[iu] == HighsBasisStatus::kBasic {
+                if ndelcuts == 0 {
+                    deletemask.resize(nlprows as usize, 0);
+                }
+                ndelcuts += 1;
+                deletemask[iu] = 1;
+                if notify_pool {
+                    debug_assert_eq!(pool.index_, self.lprows[iu].cutpoolindex);
+                    pool.lp_cut_removed(self.lprows[iu].index);
+                }
+            }
+        }
+
+        self.remove_cuts_masked(ms, pool, global, ndelcuts, &mut deletemask);
+    }
+
     /// `performAging(deleteRows = false)`.
-    pub(super) fn perform_aging(&mut self, ms: MipView<'_>, mut pools: Option<LpCutPools<'_>>, _global: &HighsDomain) {
+    pub(super) fn perform_aging(&mut self, ms: MipView<'_>, mut pools: Option<LpCutPools<'_>>, global: &HighsDomain) {
         debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
         let delete_rows = pools.is_some();
         let mut agelimit: HighsInt;
@@ -1482,141 +1115,8 @@ impl HighsLpRelaxation {
             }
         }
 
-        self.remove_cuts_masked(ms, ndelcuts, &mut deletemask);
-    }
-
-    pub(super) fn reset_ages(&mut self, ms: MipView<'_>) {
-        debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
-
-        if self.lpsolver.get_info().basis_validity == kBasisValidityInvalid
-            || self.lpsolver.get_info().max_dual_infeasibility > ms.mipdata().progress.feastol
-            || !self.lpsolver.get_solution().dual_valid
-        {
-            return;
-        }
-
-        let nlprows = self.num_rows();
-        let nummodelrows = ms.num_row();
-        let dual_feasibility_tolerance = self.lpsolver.get_options().dual_feasibility_tolerance;
-
-        for i in nummodelrows..nlprows {
-            let iu = i as usize;
-            debug_assert!(self.lprows[iu].origin == kCutPool);
-            if self.lpsolver.get_basis().row_status[iu] != HighsBasisStatus::kBasic
-                && self.lpsolver.get_solution().row_dual[iu].abs() > dual_feasibility_tolerance
-            {
-                self.lprows[iu].age = 0;
-            }
-        }
-    }
-
-    pub fn notify_cut_pools_lp_copied(&mut self, ms: &HighsMipSolver, n: HighsInt) {
-        for (pool, cut) in self.copied_cuts(ms.num_row()) {
-            ms.mipdata().cutpools[pool].increase_num_lps(cut, n);
-        }
-    }
-
-    pub(super) fn copied_cuts(&self, modelrows: HighsInt) -> impl Iterator<Item = (usize, HighsInt)> {
-        (modelrows..self.num_rows()).filter_map(|i| {
-            let row = &self.lprows[i as usize];
-            (row.origin == kCutPool).then_some((row.cutpoolindex as usize, row.index))
-        })
-    }
-
-    /// `removeObsoleteRows(notifyPool = true)`.
-    pub(super) fn remove_obsolete_rows(&mut self, ms: MipView<'_>, pool: &mut HighsCutPool, notify_pool: bool, _global: &HighsDomain) {
-        let nlprows = self.num_rows();
-        let nummodelrows = ms.num_row();
-        let mut deletemask: Vec<HighsInt> = Vec::new();
-
-        let mut ndelcuts: HighsInt = 0;
-        for i in nummodelrows..nlprows {
-            let iu = i as usize;
-            debug_assert!(self.lprows[iu].origin == kCutPool);
-            if self.lpsolver.get_basis().row_status[iu] == HighsBasisStatus::kBasic {
-                if ndelcuts == 0 {
-                    deletemask.resize(nlprows as usize, 0);
-                }
-                ndelcuts += 1;
-                deletemask[iu] = 1;
-                if notify_pool {
-                    debug_assert_eq!(pool.index_, self.lprows[iu].cutpoolindex);
-                    pool.lp_cut_removed(self.lprows[iu].index);
-                }
-            }
-        }
-
-        self.remove_cuts_masked(ms, ndelcuts, &mut deletemask);
-    }
-
-    /// The LP is left unsolved if that removes a row, see `PendingSolve`
-    pub(super) fn remove_worker_specific_rows(&mut self, nummodelrows: HighsInt, firstrootbasis: &HighsBasis) {
-        let nlprows = self.num_rows();
-        let mut deletemask: Vec<HighsInt> = Vec::new();
-
-        let mut ndelcuts: HighsInt = 0;
-        for i in nummodelrows..nlprows {
-            let iu = i as usize;
-            debug_assert!(self.lprows[iu].origin == kCutPool);
-            if self.lprows[iu].cutpoolindex > 0 {
-                if ndelcuts == 0 {
-                    deletemask.resize(nlprows as usize, 0);
-                }
-                ndelcuts += 1;
-                deletemask[iu] = 1;
-            }
-        }
-
-        if ndelcuts > 0 {
-            let mut root_basis = firstrootbasis.clone();
-            root_basis.row_status.resize(self.num_rows() as usize, HighsBasisStatus::kBasic);
-            self.get_lp_solver_mut().set_basis(&root_basis, "");
-            self.pending_solve = PendingSolve::kOriginal;
-            self.delete_cut_rows(nummodelrows, ndelcuts, &mut deletemask);
-        }
-    }
-
-    /// `removeCuts(ndelcuts, deletemask)`.
-    pub(super) fn remove_cuts_masked(&mut self, ms: MipView<'_>, ndelcuts: HighsInt, deletemask: &mut Vec<HighsInt>) {
-        if ndelcuts > 0 {
-            self.delete_cut_rows(ms.num_row(), ndelcuts, deletemask);
-            let mut profile = ms.profiling();
-            profile.solve_call("LP0", ms.submip());
-            // C++ removeCuts only re-runs the LP. A failed run leaves a cached
-            // solution that predates the row deletion; any other status, such
-            // as a cutoff at the objective bound, is a valid result.
-            if self.lpsolver.optimize_lp_with_profile(&mut profile) == HighsStatus::kError {
-                self.status = Status::kError;
-            }
-        }
-    }
-
-    /// `removeCuts(ndelcuts, deletemask, solve = false)`
-    fn delete_cut_rows(&mut self, modelrows: HighsInt, ndelcuts: HighsInt, deletemask: &mut Vec<HighsInt>) {
-        debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
-        if ndelcuts > 0 {
-            let mut basis = self.lpsolver.get_basis().clone();
-            let nlprows = self.lpsolver.get_num_row();
-            self.lpsolver.delete_rows_by_mask(deletemask);
-            for i in modelrows..nlprows {
-                let iu = i as usize;
-                if deletemask[iu] >= 0 {
-                    let d = deletemask[iu] as usize;
-                    self.lprows[d] = self.lprows[iu];
-                    basis.row_status[d] = basis.row_status[iu];
-                }
-            }
-
-            debug_assert!(self.lpsolver.get_lp().num_row_ == self.lpsolver.get_lp().row_lower_.len() as HighsInt);
-
-            let newlen = basis.row_status.len() - ndelcuts as usize;
-            basis.row_status.truncate(newlen);
-            let newlen = self.lprows.len() - ndelcuts as usize;
-            self.lprows.truncate(newlen);
-
-            debug_assert!(self.lpsolver.get_lp().num_row_ == self.lprows.len() as HighsInt);
-            basis.debug_origin_name = "HighsLpRelaxation::removeCuts".to_string();
-            self.lpsolver.set_basis(&basis, "");
+        if let Some(pools) = pools {
+            self.remove_cuts_masked(ms, pools.local, global, ndelcuts, &mut deletemask);
         }
     }
 
@@ -1627,6 +1127,7 @@ impl HighsLpRelaxation {
         let modelrows = ms.num_row();
 
         self.lpsolver.delete_rows_by_range(modelrows, nlprows - 1);
+        self.node_lp_version += 1;
         for i in modelrows..nlprows {
             let iu = i as usize;
             if self.lprows[iu].origin == kCutPool {
@@ -1672,720 +1173,6 @@ impl HighsLpRelaxation {
         (&self.dualproofinds, &self.dualproofvals, self.dualproofrhs)
     }
 
-    /// The caller decides whether the proof should update the clique table.
-    pub(super) fn compute_dual_proof(
-        &self, ms: MipView<'_>,
-        globaldomain: &HighsDomain,
-        upperbound: f64,
-        inds: &mut Vec<HighsInt>,
-        vals: &mut Vec<f64>,
-        rhs: &mut f64,
-    ) -> bool {
-        let mipdata = ms.mipdata();
-        let mut row_dual: Vec<f64> = self.lpsolver.get_solution().row_dual.clone();
-
-        let lp = self.lpsolver.get_lp();
-
-        debug_assert!(upperbound.is_finite());
-        let mut upper = HighsCDouble::from(upperbound);
-
-        for i in 0..lp.num_row_ as usize {
-            // @FlipRowDual row_dual[i] < 0 became row_dual[i] > 0
-            if row_dual[i] > 0.0 {
-                if lp.row_lower_[i] != -kHighsInf {
-                    // @FlipRowDual += became -=
-                    upper -= HighsCDouble::from(row_dual[i]) * lp.row_lower_[i];
-                } else {
-                    row_dual[i] = 0.0;
-                }
-                // @FlipRowDual row_dual[i] > 0 became row_dual[i] < 0
-            } else if row_dual[i] < 0.0 {
-                if lp.row_upper_[i] != kHighsInf {
-                    // @FlipRowDual += became -=
-                    upper -= HighsCDouble::from(row_dual[i]) * lp.row_upper_[i];
-                } else {
-                    row_dual[i] = 0.0;
-                }
-            }
-        }
-
-        inds.clear();
-        vals.clear();
-        inds.reserve(lp.num_col_ as usize);
-        vals.reserve(lp.num_col_ as usize);
-        let a = &lp.a_matrix_;
-        for i in 0..lp.num_col_ as usize {
-            let start = a.start_[i] as usize;
-            let end = a.start_[i + 1] as usize;
-
-            let mut exact_val = HighsCDouble::from(lp.col_cost_[i]);
-
-            for j in start..end {
-                if row_dual[a.index_[j] as usize] == 0.0 {
-                    continue;
-                }
-                // @FlipRowDual += became -=
-                exact_val -= HighsCDouble::from(a.value_[j]) * row_dual[a.index_[j] as usize];
-            }
-
-            let val = exact_val.to_f64();
-
-            if term_is_zero(val, globaldomain.col_lower_[i], globaldomain.col_upper_[i], mipdata.progress.epsilon) {
-                continue;
-            }
-
-            let mut remove_value = val.abs() <= mipdata.progress.feastol;
-
-            if !remove_value
-                && (globaldomain.col_lower_[i] == globaldomain.col_upper_[i] || ms.is_col_continuous(i as HighsInt))
-            {
-                let col_value = self.lpsolver.get_solution().col_value[i];
-                if val > 0.0 {
-                    remove_value = col_value - globaldomain.col_lower_[i] <= mipdata.progress.feastol;
-                } else {
-                    remove_value = globaldomain.col_upper_[i] - col_value <= mipdata.progress.feastol;
-                }
-            }
-
-            if remove_value {
-                if val < 0.0 {
-                    if globaldomain.col_upper_[i] == kHighsInf {
-                        return false;
-                    }
-                    upper -= exact_val * globaldomain.col_upper_[i];
-                } else {
-                    if globaldomain.col_lower_[i] == -kHighsInf {
-                        return false;
-                    }
-
-                    upper -= exact_val * globaldomain.col_lower_[i];
-                }
-
-                continue;
-            }
-
-            vals.push(val);
-            inds.push(i as HighsInt);
-        }
-
-        *rhs = upper.to_f64();
-        debug_assert!(rhs.is_finite());
-        globaldomain.tighten_coefficients(inds, vals, rhs);
-
-        mipdata.debug_solution.check_cut(inds, vals, *rhs);
-
-        true
-    }
-
-    pub fn compute_dual_inf_proof(&self, globaldomain: &HighsDomain, inds: &mut Vec<HighsInt>, vals: &mut Vec<f64>, rhs: &mut f64) -> bool {
-        if !self.hasdualproof {
-            return false;
-        }
-
-        debug_assert!(self.dualproofrhs.is_finite());
-
-        inds.clone_from(&self.dualproofinds);
-        vals.clone_from(&self.dualproofvals);
-        *rhs = self.dualproofrhs;
-        true
-    }
-
-    fn result(&self, ms: MipView<'_>, status: Status) -> LpResult<'_> {
-        let proof = (status == Status::kInfeasible && self.hasdualproof).then(|| self.get_dual_proof());
-        let candidate = if status == Status::kUnbounded && self.lpsolver.get_info().primal_solution_status == kSolutionStatusFeasible {
-            let sol = &self.lpsolver.get_solution().col_value;
-            ms.mipdata().feasible_objective(ms, sol).map(|obj| (sol.clone(), obj, kSolutionSourceUnbounded))
-        } else { None };
-        LpResult { status, proof, candidate }
-    }
-    pub(super) fn resolve_worker_lp(&mut self, worker: &ActiveWorker<'_>, changes: Option<&mut HighsDomain>) -> LpResult<'_> {
-        let domain = LpDomain::Local { changes, global: worker.global };
-        let inputs = worker.context.inputs();
-        self.resolve_lp(worker.context.view(&inputs), worker.cutpool, domain, worker.get_upper_limit())
-    }
-
-    /// `resolveLp(domain = nullptr)`.
-    pub(super) fn resolve_lp(&mut self, ms: MipView<'_>, local: &HighsCutPool, mut domain: LpDomain<'_>, upper_limit: f64) -> LpResult<'_> {
-        let mipdata = ms.mipdata();
-        let continuous = matches!(domain, LpDomain::Root(_));
-        self.fractionalints.clear();
-        let mut rounded = None;
-
-        // `do { ... } while (solveagain)`: `continue` solves again.
-        loop {
-            if let Some(d) = domain.changes() {
-                self.flush_domain(d, continuous);
-            }
-            self.status = self.run(ms, local, true, domain.global(), upper_limit);
-
-            match self.status {
-                Status::kUnscaledInfeasible
-                | Status::kUnscaledDualFeasible
-                | Status::kUnscaledPrimalFeasible
-                | Status::kOptimal => {
-                    let mut fracints: HighsHashTable<HighsInt, (f64, i32)> =
-                        HighsHashTable::with_capacity(self.max_num_fractional as u64);
-
-                    let mut objsum = HighsCDouble::from(0.0);
-                    let mut roundable = true;
-
-                    for &i in mipdata.integral_cols {
-                        let iu = i as usize;
-                        let sol = self.lpsolver.get_solution();
-                        let lp = self.lpsolver.get_lp();
-                        // for the fractionality we assume that LP bounds are
-                        // not violated bounds that are violated by the
-                        // unscaled LP are indicated by the return status
-                        // already
-                        let mut val = max_f(min_f(sol.col_value[iu], lp.col_upper_[iu]), lp.col_lower_[iu]);
-
-                        if fractionality(val, None) > mipdata.progress.feastol {
-                            let mut col = i;
-                            roundable = roundable
-                                && (mipdata.uplocks[col as usize] == 0 || mipdata.downlocks[col as usize] == 0);
-
-                            let mut subst = mipdata.cliquetable.get_substitution(col);
-                            while let Some(sb) = subst {
-                                let rcol = sb.replace.col() as usize;
-                                if lp.col_lower_[rcol] == lp.col_upper_[rcol] {
-                                    if let Some(d) = domain.changes() {
-                                        d.fix_col(mipdata.propagation(), col, sb.replace.weight(&lp.col_lower_), Reason::unspecified());
-                                        if d.infeasible() {
-                                            self.objective = kHighsInf;
-                                            self.status = Status::kInfeasible;
-                                            return LpResult { status: self.status, proof: None, candidate: None };
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-
-                                // Spot cases where a global domain change
-                                // during the search has led to a clique and
-                                // the local domain has branched into a state
-                                // where the clique subst. would be invalid
-                                // for the local domain.
-                                // TODO: Turn into assert when search becomes
-                                // parallel
-                                if let Some(d) = domain.changes() {
-                                    let replace_val = if sb.replace.val() == 0 { 1.0 - val } else { val };
-                                    let replace_lb = d.col_lower_[rcol];
-                                    let replace_ub = d.col_upper_[rcol];
-                                    let feastol = mipdata.progress.feastol;
-                                    if (replace_val < replace_lb - feastol) || (replace_val > replace_ub + feastol) {
-                                        break;
-                                    }
-                                }
-
-                                col = sb.replace.col();
-                                if sb.replace.val() == 0 {
-                                    val = 1.0 - val;
-                                }
-
-                                subst = mipdata.cliquetable.get_substitution(col);
-                            }
-
-                            if self.adjust_sym_branching_col {
-                                col = mipdata.symmetries.get_branching_column(&lp.col_lower_, &lp.col_upper_, col);
-                            }
-
-                            let pair = fracints.index_mut(&col);
-                            pair.0 += val;
-                            pair.1 += 1;
-                        } else {
-                            if self.lpsolver.get_basis().col_status[iu] == HighsBasisStatus::kBasic {
-                                continue;
-                            }
-
-                            let globaldom = domain.global();
-                            let glb = globaldom.col_lower_[iu];
-                            let gub = globaldom.col_upper_[iu];
-
-                            if min_f(gub - sol.col_value[iu], sol.col_value[iu] - glb) <= mipdata.progress.feastol {
-                                continue;
-                            }
-
-                            let matrix = &lp.a_matrix_;
-                            let model_a = &ms.model().a_matrix_;
-                            let col_start =
-                                matrix.start_[iu] + (model_a.start_[iu + 1] - model_a.start_[iu]);
-                            let col_end = matrix.start_[iu + 1];
-
-                            // skip further checks if the column has no
-                            // entry in any cut
-                            if col_start == col_end {
-                                continue;
-                            }
-
-                            for j in col_start as usize..col_end as usize {
-                                let row = matrix.index_[j] as usize;
-                                debug_assert!(row as HighsInt >= ms.num_row());
-
-                                // age is already zero, so irrelevant whether
-                                // we reset it
-                                if self.lprows[row].age == 0 {
-                                    continue;
-                                }
-
-                                // check that row has no slack in the current
-                                // solution
-                                if sol.row_value[row] < lp.row_upper_[row] - mipdata.progress.feastol {
-                                    continue;
-                                }
-
-                                self.lprows[row].age = 0;
-                            }
-                        }
-                    }
-
-                    self.max_num_fractional = std::cmp::max(fracints.size() as HighsInt, self.max_num_fractional);
-
-                    if let Some(d) = domain.changes() {
-                        if !d.get_changed_cols().is_empty() {
-                            // printf("resolving due to fixings of substituted columns\n");
-                            continue;
-                        }
-                    }
-
-                    for it in fracints.iter() {
-                        self.fractionalints.push((*it.key(), it.value().0 / it.value().1 as f64));
-                    }
-
-                    if roundable && !self.fractionalints.is_empty() {
-                        let lp = self.lpsolver.get_lp();
-                        let mut roundsol: Vec<f64> = self.lpsolver.get_solution().col_value.clone();
-
-                        for fracint in &self.fractionalints {
-                            // get column index
-                            let col = fracint.0 as usize;
-                            // round based on locks and sign of objective
-                            // coefficient
-                            if mipdata.uplocks[col] == 0
-                                && (ms.col_cost(fracint.0) < 0.0 || mipdata.downlocks[col] != 0)
-                            {
-                                // round up
-                                roundsol[col] = min_f(
-                                    (fracint.1 - mipdata.progress.feastol).ceil(),
-                                    if lp.col_upper_[col] == kHighsInf {
-                                        kHighsInf
-                                    } else {
-                                        (lp.col_upper_[col] + mipdata.progress.feastol).floor()
-                                    },
-                                );
-                            } else {
-                                // round down
-                                roundsol[col] = max_f(
-                                    (fracint.1 + mipdata.progress.feastol).floor(),
-                                    if lp.col_lower_[col] == -kHighsInf {
-                                        -kHighsInf
-                                    } else {
-                                        (lp.col_lower_[col] - mipdata.progress.feastol).ceil()
-                                    },
-                                );
-                            }
-                        }
-
-                        let cliquesubst = mipdata.cliquetable.get_substitutions();
-                        for k in (0..cliquesubst.len()).rev() {
-                            let sc = cliquesubst[k].substcol as usize;
-                            let rc = cliquesubst[k].replace.col() as usize;
-                            if cliquesubst[k].replace.val() == 0 {
-                                roundsol[sc] = 1.0 - roundsol[rc];
-                            } else {
-                                roundsol[sc] = roundsol[rc];
-                            }
-                        }
-
-                        for i in 0..ms.num_col() {
-                            objsum += HighsCDouble::from(roundsol[i as usize]) * ms.col_cost(i);
-                        }
-
-                        rounded = Some((roundsol, objsum.to_f64(), kSolutionSourceSolveLp));
-                        objsum = HighsCDouble::from(0.0);
-                    }
-
-                    {
-                        let sol = self.lpsolver.get_solution();
-                        for i in 0..ms.num_col() {
-                            objsum += HighsCDouble::from(sol.col_value[i as usize]) * ms.col_cost(i);
-                        }
-                    }
-
-                    if self.fractionalints.is_empty() && !Self::unscaled_primal_feasible(self.status) {
-                        let lp = self.lpsolver.get_lp();
-                        let mut fix_sol: Vec<f64> = self.lpsolver.get_solution().col_value.clone();
-                        for i in 0..ms.num_col() as usize {
-                            if fix_sol[i] < lp.col_lower_[i] {
-                                fix_sol[i] = lp.col_lower_[i];
-                            } else if fix_sol[i] > lp.col_upper_[i] {
-                                fix_sol[i] = lp.col_upper_[i];
-                            } else if ms.is_col_integral(i as HighsInt) {
-                                fix_sol[i] = fix_sol[i].round();
-                            }
-                        }
-
-                        if mipdata.feasible_objective(ms, &fix_sol).is_some() {
-                            // const_cast of the solution in the C++
-                            self.lpsolver.solution_.col_value = fix_sol;
-                            if Self::unscaled_dual_feasible(self.status) {
-                                self.status = Status::kOptimal;
-                            } else {
-                                self.status = Status::kUnscaledPrimalFeasible;
-                            }
-                        }
-                    }
-
-                    self.objective = objsum.to_f64();
-                }
-                Status::kInfeasible => {
-                    self.objective = kHighsInf;
-                }
-                _ => {}
-            }
-            break;
-        }
-
-        if self.status == Status::kError {
-            return LpResult { status: self.status, proof: None, candidate: None };
-        }
-        let mut result = self.result(ms, self.status);
-        result.candidate = rounded.or(result.candidate);
-        result
-    }
-
-    /// `run(resolve_on_error = true)`.
-    fn run(&mut self, ms: MipView<'_>, local: &HighsCutPool, resolve_on_error: bool, global: &HighsDomain, upper_limit: f64) -> Status {
-        self.run_with_profile(ms, local, resolve_on_error, &mut ms.profiling(), global, upper_limit)
-    }
-
-    fn run_with_profile(&mut self, ms: MipView<'_>, local: &HighsCutPool, resolve_on_error: bool, profiling: &mut HighsProfiling, global: &HighsDomain, upper_limit: f64) -> Status {
-        let options = ms.options();
-        let this_time_limit = max_f(self.lpsolver.get_run_time() + options.time_limit - ms.timer().read(0), 0.0);
-        self.lpsolver.set_option_value("time_limit", this_time_limit);
-        // lpsolver.setOptionValue("output_flag", true);
-        let valid_basis = self.lpsolver.get_basis().valid;
-
-        if profiling.mip_ && !ms.submip() && !self.solved_first_lp {
-            highs_log_user(
-                &options.log_options,
-                HighsLogType::kInfo,
-                &format!(
-                    "MIP-Timing: {:>11} - start first LP solve (with{} basis)\n",
-                    c_format_g(ms.timer().read(0), 2),
-                    if valid_basis { "" } else { "out" }
-                ),
-            );
-        }
-        // Determine the solver: simplex if there is a basis, otherwise
-        // mip_lp_solver, or solver selection if that is "choose"
-        let mut solver = String::new();
-        self.lpsolver.get_option_value("solver", &mut solver);
-        // Options that selection changes, which other solves of lpsolver,
-        // such as after removing cuts, must see unchanged
-        let ipm_iteration_limit = self.lpsolver.get_options().ipm_iteration_limit;
-        let solver_select_strategy = self.lpsolver.get_options().solver_select_strategy;
-        let solver_select_require_basis = self.lpsolver.get_options().solver_select_require_basis;
-        let use_solver: String;
-        if valid_basis {
-            use_solver = kSimplexString.to_string();
-        } else {
-            let mip_lp_solver = options.mip_lp_solver.clone();
-            if use_ipm(&mip_lp_solver) {
-                let use_hipo = mip_lp_solver == kHipoString;
-                use_solver = if use_hipo { kHipoString } else { kIpxString }.to_string();
-            } else if mip_lp_solver == kHighsChooseString
-                && !self.retrying_after_error
-                && use_solver_selection(options.solver_select_strategy)
-                && self.lpsolver.get_options().simplex_strategy != kSimplexStrategyPrimal
-            {
-                // Defer the choice of simplex, IPX or HiPO to solveLp, so
-                // that it is made using the LP after any presolve by
-                // lpsolver. The MIP solver requires a basis. Primal simplex
-                // is only set when the MIP solver must have it
-                use_solver = kHighsChooseString.to_string();
-                self.lpsolver.set_option_value("solver_select_strategy", options.solver_select_strategy);
-                self.lpsolver.set_option_value("solver_select_require_basis", true);
-                // LPs with a simplex iteration limit, such as those in
-                // heuristics, have a budget that selected IPM must also
-                // respect
-                let limit = if self.lpsolver.get_options().simplex_iteration_limit < kHighsIInf {
-                    kMipIpmIterationLimit
-                } else {
-                    kHighsIInf
-                };
-                self.lpsolver.set_option_value("ipm_iteration_limit", limit);
-            } else {
-                use_solver = kSimplexString.to_string();
-            }
-        }
-        let mut callstatus = HighsStatus::kOk;
-        // Now allowing the use of IPM at the root node
-        self.lpsolver.set_option_value("solver", use_solver.as_str());
-        let use_choose = use_solver == kHighsChooseString;
-        // Selection falls back to simplex itself if IPM fails, in solveLp
-        let use_ipm_solver = use_ipm(&use_solver);
-        let mut use_simplex = !use_ipm_solver;
-        if use_ipm_solver {
-            debug_assert!(!valid_basis);
-            const IPM_LOGGING: bool = false;
-            if IPM_LOGGING {
-                let mut presolve = String::new();
-                self.lpsolver.get_option_value("presolve", &mut presolve);
-                print!(
-                    "HighsLpRelaxation::run Solving the root node with IPM, using presolve = {}\n",
-                    presolve
-                );
-                let mut output_flag = false;
-                self.lpsolver.get_option_value("output_flag", &mut output_flag);
-                debug_assert!(!output_flag);
-                self.lpsolver.set_option_value("output_flag", !ms.submip());
-            }
-            const DUMP_IPM_LP: bool = false;
-            if DUMP_IPM_LP && !ms.submip() {
-                let file_name = format!("{}_root.mps", ms.model().model_name_);
-                print!("HighsMipSolverData::run Calling lpsolver.writeModel({})\n", file_name);
-                self.lpsolver.write_model(&file_name);
-                std::process::exit(1);
-            }
-            profiling.solve_call("LP1", ms.submip());
-            callstatus = self.lpsolver.optimize_lp_with_profile(profiling);
-            if IPM_LOGGING {
-                self.lpsolver.set_option_value("output_flag", false);
-            }
-            if callstatus == HighsStatus::kError {
-                crate::highs_log_dev!(
-                    &options.log_options,
-                    HighsLogType::kInfo,
-                    "HighsLpRelaxation::run Solver \"{}\" has failed: status = {}, so use simplex\n",
-                    use_solver,
-                    self.lpsolver.model_status_to_string(*self.lpsolver.get_model_status()),
-                );
-                self.lpsolver.set_option_value("solver", kSimplexString);
-                use_simplex = true;
-            }
-        }
-        if use_simplex {
-            let profiling_submip = profiling.is_sub_mip();
-            profiling.set_sub_mip(ms.submip());
-            if profiling.running(kSubSolverSubMip as HighsInt, kChooseRecord as HighsInt) {
-                let thread = profiling.my_thread();
-                print!(
-                    "HighsLpRelaxation::run Sub-MIP sub-solver clock running on thread {:2} and this is {}MIP\n",
-                    thread as i32,
-                    if ms.submip() { "sub-" } else { "" }
-                );
-            }
-            profiling.set_sub_mip(profiling_submip);
-            profiling.solve_call("LP2", ms.submip());
-            callstatus = self.lpsolver.optimize_lp_with_profile(profiling);
-        }
-        if use_choose {
-            let info = self.lpsolver.get_info();
-            crate::highs_log_dev!(
-                &options.log_options,
-                HighsLogType::kInfo,
-                "HighsLpRelaxation::run Solver selection: {} IPM and {} simplex iterations\n",
-                info.ipm_iteration_count as i32, info.simplex_iteration_count as i32,
-            );
-        }
-        // Revert the value of lpsolver.options_.solver
-        self.lpsolver.set_option_value("solver", solver.as_str());
-        if use_choose {
-            self.lpsolver.set_option_value("solver_select_strategy", solver_select_strategy);
-            self.lpsolver.set_option_value("solver_select_require_basis", solver_select_require_basis);
-            self.lpsolver.set_option_value("ipm_iteration_limit", ipm_iteration_limit);
-        }
-        if profiling.mip_ && !ms.submip() && !self.solved_first_lp {
-            highs_log_user(
-                &options.log_options,
-                HighsLogType::kInfo,
-                &format!("MIP-Timing: {:>11} - finish first LP solve\n", c_format_g(ms.timer().read(0), 2)),
-            );
-        }
-        self.solved_first_lp = true;
-        let mut itercount: HighsInt = -1;
-        if use_simplex {
-            let info = self.lpsolver.get_info();
-            itercount = std::cmp::max(0 as HighsInt, info.simplex_iteration_count);
-            // Iteration limits are multiples of the root LP's count, so must
-            // not be left at zero if selection chose IPM
-            if use_choose {
-                itercount += std::cmp::max(0 as HighsInt, info.ipm_iteration_count)
-                    + std::cmp::max(0 as HighsInt, info.crossover_iteration_count);
-            }
-            self.numlpiters += itercount as i64;
-        }
-
-        if callstatus == HighsStatus::kError {
-            self.lpsolver.clear_solver();
-
-            if resolve_on_error {
-                // still an error: now try to solve with presolve from scratch
-                self.lpsolver.set_option_value("simplex_strategy", kSimplexStrategyDual);
-                self.lpsolver.set_option_value("presolve", kHighsOnString);
-                self.retrying_after_error = true;
-                let retval = self.run_with_profile(ms, local, false, profiling, global, upper_limit);
-                self.retrying_after_error = false;
-                self.lpsolver.set_option_value("presolve", kHighsOffString);
-
-                return retval;
-            }
-
-            self.recover_basis();
-
-            return Status::kError;
-        }
-
-        let model_status = *self.lpsolver.get_model_status();
-        let feastol = ms.mipdata().progress.feastol;
-        match model_status {
-            HighsModelStatus::kObjectiveBound => {
-                self.num_solved += 1;
-                if itercount >= 0 {
-                    self.avg_solve_iters +=
-                        (itercount as f64 - self.avg_solve_iters) / self.num_solved as f64;
-                }
-
-                self.store_dual_ub_proof(ms, global, upper_limit);
-                Status::kInfeasible
-            }
-            HighsModelStatus::kInfeasible => {
-                self.num_solved += 1;
-                if itercount >= 0 {
-                    self.avg_solve_iters +=
-                        (itercount as f64 - self.avg_solve_iters) / self.num_solved as f64;
-                }
-
-                self.store_dual_inf_proof(ms, local, global);
-                // `if (true || checkDualProof()) return Status::kInfeasible;`
-                Status::kInfeasible
-            }
-            HighsModelStatus::kUnbounded => {
-                let info = self.lpsolver.get_info();
-                // If unboundedness is detected in the presolved LP, then
-                // postsolve cannot be run, so there is no basis. Returning
-                // Status::kError as a result yielded #1962, where the root
-                // node is unbounded.
-                if info.basis_validity == kBasisValidityInvalid {
-                    highs_log_user(
-                        &options.log_options,
-                        HighsLogType::kWarning,
-                        "HighsLpRelaxation::run LP is unbounded with no basis, but not returning Status::kError\n",
-                    );
-                }
-                Status::kUnbounded
-            }
-            HighsModelStatus::kUnknown | HighsModelStatus::kOptimal => {
-                let info = self.lpsolver.get_info();
-                if model_status == HighsModelStatus::kUnknown && info.basis_validity == kBasisValidityInvalid {
-                    return Status::kError;
-                }
-                // fall through
-                debug_assert!(info.max_primal_infeasibility >= 0.0);
-                debug_assert!(info.max_dual_infeasibility >= 0.0);
-                let max_primal_infeasibility = info.max_primal_infeasibility;
-                let max_dual_infeasibility = info.max_dual_infeasibility;
-                self.num_solved += 1;
-                if itercount >= 0 {
-                    self.avg_solve_iters +=
-                        (itercount as f64 - self.avg_solve_iters) / self.num_solved as f64;
-                }
-                if max_primal_infeasibility <= feastol && max_dual_infeasibility <= feastol {
-                    return Status::kOptimal;
-                }
-
-                if max_primal_infeasibility <= feastol {
-                    return Status::kUnscaledPrimalFeasible;
-                }
-
-                if max_dual_infeasibility <= feastol {
-                    return Status::kUnscaledDualFeasible;
-                }
-
-                if model_status == HighsModelStatus::kOptimal {
-                    return Status::kUnscaledInfeasible;
-                }
-
-                Status::kError
-            }
-            HighsModelStatus::kIterationLimit => {
-                if !ms.submip() && resolve_on_error {
-                    // Highs instantiation
-                    let mut ipm = Highs::new();
-                    ipm.set_option_value("output_flag", false);
-                    // check if only root presolve is allowed
-                    let use_presolve = !options.mip_root_presolve_only;
-                    let presolve = if use_presolve { kHighsChooseString } else { kHighsOffString };
-                    ipm.set_option_value("presolve", presolve);
-                    // Determine the solver
-                    let mip_ipm_solver = options.mip_ipm_solver.clone();
-                    // Currently use HiPO by default and take action on
-                    // failure here. Later pass mip_ipm_solver and take
-                    // action on failure in solveLp
-                    let use_hipo = mip_ipm_solver == kHipoString;
-                    // Later still, pass mip_ipm_solver and take action on
-                    // failure in solveLp
-                    let ipm_solver = if use_hipo { kHipoString } else { kIpxString };
-                    ipm.set_option_value("solver", ipm_solver);
-                    ipm.set_option_value("ipm_iteration_limit", kMipIpmIterationLimit);
-                    if Self::pass_relaxation(&mut ipm, self.lpsolver.get_lp().clone()).is_err() {
-                        return Status::kError;
-                    }
-                    // todo @ Julian : If you remove this you can see the
-                    // looping on istanbul-no-cutoff
-                    ipm.set_option_value("simplex_iteration_limit", self.lpsolver.get_info().simplex_iteration_count);
-                    const IPM_LOGGING: bool = false;
-                    if IPM_LOGGING {
-                        let mut presolve = String::new();
-                        ipm.get_option_value("presolve", &mut presolve);
-                        print!(
-                            "HighsLpRelaxation::run After lpsolver reached iteration limit, solving with IPM, using presolve = {}\n",
-                            presolve
-                        );
-                        let mut output_flag = false;
-                        ipm.get_option_value("output_flag", &mut output_flag);
-                        debug_assert!(!output_flag);
-                        ipm.set_option_value("output_flag", !ms.submip());
-                    }
-                    profiling.solve_call("LP3", ms.submip());
-                    ipm.optimize_lp_with_profile(profiling);
-                    if IPM_LOGGING {
-                        ipm.set_option_value("output_flag", false);
-                    }
-                    if use_hipo && !ipm.get_basis().valid {
-                        // HiPO has failed to get a solution, so try IPX
-                        crate::highs_log_dev!(
-                            &options.log_options,
-                            HighsLogType::kInfo,
-                            "HighsLpRelaxation::run HiPO has failed to get a valid basis: status = {} Try IPX\n",
-                            ipm.model_status_to_string(*ipm.get_model_status()),
-                        );
-                        ipm.set_option_value("solver", kIpxString);
-                        profiling.solve_call("LP4", ms.submip());
-                        ipm.optimize_lp_with_profile(profiling);
-                    }
-                    self.lpsolver.set_basis(ipm.get_basis(), "HighsLpRelaxation::run IPM basis");
-                    return self.run_with_profile(ms, local, false, profiling, global, upper_limit);
-                }
-
-                // printf("error: lpsolver reached iteration limit\n");
-                Status::kError
-            }
-            HighsModelStatus::kTimeLimit => Status::kError,
-            _ => {
-                highs_log_user(
-                    &options.log_options,
-                    HighsLogType::kWarning,
-                    &format!(
-                        "LP solved to unexpected status: {}\n",
-                        self.lpsolver.model_status_to_string(model_status)
-                    ),
-                );
-                Status::kError
-            }
-        }
-    }
-
     pub fn get_lp_solver(&self) -> &Highs {
         &self.lpsolver
     }
@@ -2408,18 +1195,8 @@ impl HighsLpRelaxation {
 
     /// What the last LP gives as a lower bound, if it is dual feasible
     pub fn get_objective_bound(&self) -> f64 {
+        debug_assert!(!self.bound_is_due, "finish_objective_bound is missing");
         self.objective_bound
-    }
-
-    /// The bound that the row duals of the last LP prove, or its objective if they
-    /// prove that within the tolerance that the search allows for
-    pub(super) fn compute_objective_bound(&mut self, _ms: MipView<'_>, _local: &HighsCutPool, _global: &HighsDomain, _lp_objective: f64) -> f64 {
-        todo!()
-    }
-
-    /// The part of an objective of this size that doesn't matter
-    pub(super) fn objective_tolerance(_ms: MipView<'_>, _obj: f64) -> f64 {
-        todo!()
     }
 
     /// Whether the duals prove the objective of the last LP, up to that tolerance
@@ -2427,78 +1204,20 @@ impl HighsLpRelaxation {
         self.get_objective_bound() >= self.objective - Self::objective_tolerance(ms, self.objective)
     }
 
-    /// Whether the objective of the last LP exceeds a limit that the bound which its
-    /// duals prove does not exceed
-    pub(super) fn objective_unproven(&self, _ms: MipView<'_>, _limit: f64) -> bool {
-        todo!()
-    }
-
-    /// Go on from the optimal basis of the last LP for more accurate duals.
-    /// `resolve` is `resolve_lp` with the domain, and publishes what it finds
-    pub(super) fn improve_duals(&mut self, _resolve: impl FnMut(&mut Self) -> Status) -> Status {
-        todo!()
-    }
-
-    /// Whether the last LP ends at an integral solution that is better than the
-    /// incumbent, but violates the model. `upper_bound` is that of the worker in a
-    /// parallel search, and otherwise that of the MIP
-    pub(super) fn solution_violates_model(&self, _ms: MipView<'_>, _upper_bound: f64) -> bool {
-        todo!()
-    }
-
-    /// Go on from the optimal basis of the last LP for a more accurate solution. If a
-    /// solution is returned, the caller gives it to `add_repaired_incumbent`, or to
-    /// `solutions_to_repair_` of a worker in a parallel search
-    #[must_use]
-    pub(super) fn improve_primal(&mut self, _epsilon: f64, _resolve: impl FnMut(&mut Self) -> Status) -> (Status, Option<Vec<f64>>) {
-        todo!()
-    }
-
-    /// Whether a ray improves the objective and keeps to every row and bound of the
-    /// MIP, up to rounding errors: that of the unbounded LP, or else another
-    pub(super) fn ray_proven(&mut self, _ms: MipView<'_>, _local: &HighsCutPool) -> bool {
-        todo!()
-    }
-
     /// None unless the last LP is infeasible and its ray doesn't prove that
     pub fn get_unproven_ray_cols(&self) -> Option<&[HighsInt]> {
         self.has_unproven_ray.then_some(&self.unproven_ray_cols[..])
     }
 
-    /// Which columns that are not fixed have a part in what that ray says, or
-    /// otherwise in what the duals of the last LP say
-    pub fn get_cols_of_proof(&self) -> Vec<bool> {
-        todo!()
-    }
-
-    /// `repairMultipliers`, see there
+    /// `repairMultipliers`, see `highs_lp_repair`
     #[allow(clippy::too_many_arguments)]
     pub(super) fn repair_multipliers(
-        _ms: MipView<'_>, _solver: &mut Highs, _col_lower: &mut [f64], _col_upper: &mut [f64], _max_loss: f64, _ray: bool,
-        _multipliers: &mut [f64], _row_values: &mut Vec<f64>, _cost_errors: &[f64],
+        ms: MipView<'_>, solver: &mut Highs, col_lower: &mut [f64], col_upper: &mut [f64], max_loss: f64, ray: bool,
+        multipliers: &mut [f64], row_values: &mut Vec<f64>, cost_errors: &[f64],
     ) -> Vec<f64> {
-        todo!()
-    }
-
-    /// mip_warm_install: starts the LP from a basis stored by `store_basis`, adding
-    /// the nonbasic cut rows of the basis that the LP lacks from the global pool or
-    /// this worker's own. kFull when every one could be added, kPartial when some
-    /// are gone and the basis left without them is repaired, kCold (LP unchanged)
-    /// when the basis is not a stored one
-    pub(super) fn warm_install(&mut self, _ms: MipView<'_>, _own: &mut HighsCutPool, _global: &HighsDomain, _basis: Option<&StoredBasis>) -> WarmStart {
-        todo!()
-    }
-
-    /// For a node without a basis to start from
-    pub(super) fn cold_install(&mut self, _ms: MipView<'_>, _local: &HighsCutPool, _global: &HighsDomain) {
-        todo!()
-    }
-
-    /// mip_warm_install: a copy of a basis stored by `store_basis`, with copies of
-    /// its nonbasic cut rows that the pools still hold, for a node stashed to the
-    /// queue. Any other basis is returned as it is
-    pub(super) fn carry_rows(&self, _ms: CutView<'_>, _local: &HighsCutPool, _basis: Option<&Arc<StoredBasis>>) -> Option<Arc<StoredBasis>> {
-        todo!()
+        crate::mip::highs_lp_repair::repair_multipliers(
+            ms, solver, col_lower, col_upper, max_loss, ray, multipliers, row_values, cost_errors,
+        )
     }
 
     /// `setIterationLimit(limit = kHighsIInf)`.
@@ -2538,10 +1257,10 @@ fn only_a_fresh_serial_proof_publishes_a_clique() {
     let view = active.context.view(&inputs);
     lp.lpsolver.pass_model(model.clone());
     let (mut inds, mut vals, mut rhs) = (Vec::new(), Vec::new(), 0.0);
-    lp.hasdualproof = lp.compute_dual_proof(view, active.global, 1.0, &mut inds, &mut vals, &mut rhs);
+    lp.hasdualproof = lp.compute_dual_proof(view, active.cutpool, active.global, 1.0, &mut inds, &mut vals, &mut rhs);
     (lp.dualproofinds, lp.dualproofvals, lp.dualproofrhs) = (inds, vals, rhs);
     assert!(lp.hasdualproof);
-    assert!(lp.result(view, Status::kOptimal).proof.is_none());
+    assert!(lp.result(view, Status::kOptimal).proofs().next().is_none());
     lp.result(view, Status::kInfeasible).finish(active.global, None);
     assert_eq!(active.mipdata().cliquetable.get_num_entries(), 0);
     lp.result(view, Status::kInfeasible).finish_worker(&mut active);

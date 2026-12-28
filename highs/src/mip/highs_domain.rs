@@ -3051,14 +3051,6 @@ impl HighsDomain {
         conflictPool.add_reconvergence_cut(self, &frontier, domchg);
     }
 
-    // PORT-LATER: C++ has the HighsCDouble version alone. This one goes once the
-    // dual proofs of the LP relaxation keep their side as a HighsCDouble
-    pub fn tighten_coefficients(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut f64) {
-        let mut side = HighsCDouble::from(*rhs);
-        self.tighten_coefficients_cd(inds, vals, &mut side);
-        *rhs = f64::from(side);
-    }
-
     pub fn tighten_coefficients_cd(&self, inds: &mut [HighsInt], vals: &mut [f64], rhs: &mut HighsCDouble) {
         let len = inds.len();
         let mut maxactivity = HighsCDouble::from(0.0);

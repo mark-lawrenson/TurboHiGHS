@@ -154,6 +154,9 @@ impl Separator for HighsTableauSeparator {
         if !nk && !lp_relaxation.get_lp_solver().has_invert() {
             return;
         }
+        if nk {
+            lp_relaxation.list_node_lp_basic_variables();
+        }
 
         let mip = domain.solver;
         if cutpool.get_num_available_cuts() > mip.options().mip_pool_soft_limit {
