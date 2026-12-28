@@ -1227,14 +1227,12 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
         // If the second claims that there is none, one of them is wrong
         // The values can also leave the reduced model a ray that the model does
         // not have. Only a solve without presolve checks a ray against the rows
-        // of the model, so one that denies an optimal solution needs that solve
-        bool optimal_without_values = false;
+        // of the model, so one that the second solve claims needs that solve
+        bool solved_without_values = false;
         int64_t extra_nodes = 0;
         if (solver.droppedTermsCanCount()) {
           solved_again = true;
-          optimal_without_values =
-              solver.modelstatus_ == HighsModelStatus::kOptimal &&
-              options.presolve != kHighsOffString;
+          solved_without_values = options.presolve != kHighsOffString;
           highsLogUser(options.log_options, HighsLogType::kInfo,
                        "MIP solver ended with \"%s\" without small matrix "
                        "values that can matter. Solving the MIP again with "
@@ -1257,7 +1255,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
             solver.denies_start_solution_ ? options.presolve != kHighsOffString
                                           : solver.infeasibleInDoubt();
         const bool ray_in_doubt =
-            optimal_without_values &&
+            solved_without_values &&
             (status == HighsModelStatus::kUnbounded ||
              status == HighsModelStatus::kUnboundedOrInfeasible);
         // A solution from the search beside presolve can show that the result
@@ -1274,7 +1272,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
             "again without presolve\n",
             utilModelStatusToString(status).c_str(),
             status == HighsModelStatus::kPresolveError ? "an error in presolve"
-            : ray_in_doubt ? "an optimal solve without small matrix values"
+            : ray_in_doubt ? "a solve without small matrix values"
             : solver.denies_start_solution_
                 ? "it denied the solution that it started with"
             : infeasible_in_doubt ? "presolve, which is in doubt"

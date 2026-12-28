@@ -4907,10 +4907,18 @@ HPresolve::Result HPresolve::emptyCol(HighsPostsolveStack& postsolve_stack,
   if (logging_on) analysis_.startPresolveRuleLog(kPresolveRuleEmptyCol);
   if ((model->col_cost_[col] > 0 && model->col_lower_[col] == -kHighsInf) ||
       (model->col_cost_[col] < 0 && model->col_upper_[col] == kHighsInf)) {
-    if (std::abs(model->col_cost_[col]) <= options->dual_feasibility_tolerance)
-      model->col_cost_[col] = 0;
-    else
+    const double cost = std::abs(model->col_cost_[col]);
+    if (cost > options->dual_feasibility_tolerance)
       return Result::kDualInfeasible;
+    // the column can move without limit, so in a MIP such a cost can count. but
+    // it can also be what a coefficient that was dropped has left, or the
+    // rounding of a cost in the model. so the MIP is solved again without
+    // presolve, and there a ray needs a proof
+    if (mipsolver != nullptr && cost > costError[col]) {
+      mipsolver->mipdata_->droppedBound = true;
+      return Result::kDualInfeasible;
+    }
+    model->col_cost_[col] = 0;
   }
 
   if (model->col_cost_[col] > 0) {

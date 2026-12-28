@@ -4209,3 +4209,63 @@ TEST_CASE("column-stuffing-side-error", "[highs_test_presolve]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-small-cost-of-unbounded-column", "[highs_test_presolve]") {
+  // min -6 x, x - 2e-9 y - 3 z = 7, x and y >= 0, z binary
+  // The objective is -42 - 18 z - 1.2e-8 y, so the model is unbounded. Presolve
+  // substitutes x. It then took the cost of y as zero, and HiGHS ended as
+  // optimal with -60
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-6, 0, 0};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {7};
+  lp.row_upper_ = {7};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {1, -2e-9, -3};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  const HighsModelStatus status = h.getModelStatus();
+  REQUIRE((status == HighsModelStatus::kUnbounded ||
+           status == HighsModelStatus::kUnboundedOrInfeasible));
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-dropped-term-in-small-cost", "[highs_test_presolve]") {
+  // min 0.5 a + 3 b - 1.50000000000105 c + 10 d + z,
+  // b - z <= 34.99, b - 2.1e-13 c + 2 d >= 66.25, a - 3 c = 165.59, z in 1..3
+  // The multipliers 2, 5 and 0.5 show that no direction improves the objective.
+  // The first solve drops 2.1e-13, and then c has a cost of -1.05e-12 after the
+  // substitutions, which is no ray of the model
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0.5, 3, -1.50000000000105, 10, 1};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf, 1};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 3};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger};
+  lp.row_lower_ = {-34.99, 66.25, 165.59};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 165.59};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7};
+  lp.a_matrix_.index_ = {1, 4, 1, 2, 3, 0, 2};
+  lp.a_matrix_.value_ = {-1, -1, 1, -2.1e-13, 2, 1, -3};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  // 2 * -34.99 + 5 * 66.25 + 0.5 * 165.59 + 3 * 1
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 347.065) < 1e-4);
+  h.resetThreadScheduler(true);
+}

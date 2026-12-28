@@ -216,8 +216,9 @@ struct HighsMipSolverData {
   // Matrix values of at most small_matrix_value that the first presolve dropped
   // although their columns lack a bound
   HighsInt numDroppedUnboundedTerms;
-  // Whether the model has a bound that counts as infinite in the reduced model.
-  // Then a ray of the reduced model does not show that the model is unbounded
+  // Whether the model has a bound that counts as infinite in the reduced model,
+  // or the reduced model has a cost whose sign is in doubt. Then a ray of the
+  // reduced model does not show that the model is unbounded
   bool droppedBound;
   // The least bound of the nodes that the search has given up without a proof
   // (including the offset). The lower bound never exceeds it

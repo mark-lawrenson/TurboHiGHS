@@ -19822,7 +19822,7 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
                          const HighsCallbackOutput*, HighsCallbackInput*,
                          void* data) {
     Log& log = *static_cast<Log*>(data);
-    if (message.find("after an optimal solve without small matrix values") !=
+    if (message.find("after a solve without small matrix values") !=
         std::string::npos) {
       ++log.num_ray_in_doubt;
     } else if (log.num_ray_in_doubt) {
