@@ -20481,3 +20481,38 @@ TEST_CASE("mip-subtour-cuts", "[highs_test_mip_solver]") {
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("mip-cut-with-coefficient-rounded-up", "[highs_test_mip_solver]") {
+  // x + (1 - 2^-47) y = -4 - 19 / 2^11 holds exactly at y = 19 * 2^36 and
+  // x = -y - 4. In a cut of this row the coefficient of a complemented column
+  // is just below -1. It was rounded up to -1, which is worth more than one
+  // unit over a range of 2^43. Then the cut excluded that solution, and HiGHS
+  // called the model infeasible
+  const double range = std::ldexp(1.0, 42);
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {-range, -range};
+  lp.col_upper_ = {range, range};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {-4 - 19 / 2048.0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2};
+  lp.a_matrix_.index_ = {0, 1};
+  lp.a_matrix_.value_ = {1, 1 - std::ldexp(1.0, -47)};
+
+  for (const std::string presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_max_nodes", 200);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    // The search needs not find the solution within these nodes
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
+}

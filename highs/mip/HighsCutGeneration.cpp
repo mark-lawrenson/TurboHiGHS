@@ -759,6 +759,16 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
       HighsCDouble fj = scalaj - downaj;
       HighsCDouble aj = downaj;
       if (fj > f0) aj += (fj - f0) * oneoveroneminusf0;
+      if (fj < 0.0) {
+        // The tolerance has rounded the coefficient up. That strengthens the
+        // cut by this much for each unit of the column, and the range of a
+        // column can be 1e13. Over an ordinary range it is far below epsilon
+        const HighsCDouble gain = -fj * oneoveroneminusf0;
+        if (upper[j] == kHighsInf)
+          aj -= gain;
+        else if (gain * upper[j] > epsilon)
+          rhs += gain * upper[j] * bestdelta;
+      }
 
       vals[j] = double(aj * bestdelta);
     }
