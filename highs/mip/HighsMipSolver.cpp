@@ -1068,11 +1068,18 @@ void HighsMipSolver::cleanupSolve() {
     dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   primal_bound_ = mipdata_->upper_bound + model_->offset_;
   // A solution that is repaired uses the tolerances of the model, and can be
-  // better there than in the reduced model. The bounds must not contradict it
-  if (feasible)
-    primal_bound_ =
-        std::min(primal_bound_, static_cast<HighsInt>(orig_model_->sense_) *
-                                    solution_objective_);
+  // better there than in the reduced model. The bounds must not contradict it.
+  // With a large offset the sum is rounded, and can be better than the
+  // solution. If that hides an open gap, then the MIP is solved again without
+  // presolve. Where no such solve follows, a gap that is only due to rounding
+  // stays closed
+  if (feasible) {
+    const double objective =
+        static_cast<HighsInt>(orig_model_->sense_) * solution_objective_;
+    if (objective < primal_bound_ ||
+        (!submip && options_mip_->presolve != kHighsOffString))
+      primal_bound_ = objective;
+  }
   node_count_ = mipdata_->num_nodes;
   total_lp_iterations_ = mipdata_->total_lp_iterations;
   discarded_nodes_ = mipdata_->discarded_nodes;

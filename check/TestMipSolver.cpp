@@ -20757,3 +20757,49 @@ TEST_CASE("dual-bound-of-dropped-solution-with-offset",
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("dual-bound-with-rounded-upper-bound", "[highs_test_mip_solver]") {
+  // The presolve of a restart leaves an objective offset of about 6.6e16,
+  // where doubles are 8 apart. The upper bound was better than the objective
+  // of the solution only because it was rounded. The dual bound was rounded as
+  // well and seemed to meet it, so HiGHS did not solve the MIP again
+  HighsLp lp;
+  lp.num_col_ = 10;
+  lp.num_row_ = 8;
+  lp.col_cost_ = {6, -27, 3, 31, 0, 4, -12, 1, 4, -5};
+  lp.col_lower_ = {-68,   0,          -kHighsInf, -5000, 0,
+                   -5000, -kHighsInf, 0,          -5000, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 0,         kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, 0,         5000};
+  lp.integrality_.assign(10, HighsVarType::kContinuous);
+  std::fill_n(lp.integrality_.begin(), 2, HighsVarType::kInteger);
+  lp.row_lower_ = {2.64, 1.51999999998912, 8.66, -26.02, 13.2, 0, -82, 0};
+  lp.row_upper_ = {2.64, 1.51999999998912, 8.66, -26.02, 13.2, 0,
+                   -81,  kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 13, 16, 21, 23, 25};
+  lp.a_matrix_.index_ = {3, 6, 9, 0, 3, 4, 2, 4, 7, 5, 7, 8, 9,
+                         5, 6, 8, 0, 1, 2, 3, 6, 1, 8, 1, 4};
+  lp.a_matrix_.value_ = {1,  1,  -1, 3.4e-13, -1, 1,  5.9e-13, -1, 1,
+                         1,  -1, 1,  1,       -1, -1, -1,      -2, 9,
+                         -1, -9, 7,  2e-12,   1,  1,  -1};
+
+  for (const HighsInt seed : {0, 1, 5}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const double objective = h.getInfo().objective_function_value;
+    const double optimum = -29.42;
+    REQUIRE(std::fabs(objective - optimum) < 1e-5 * std::fabs(optimum));
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - objective) <
+            1e-6 * std::fabs(optimum));
+    h.resetThreadScheduler(true);
+  }
+}
