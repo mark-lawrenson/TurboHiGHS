@@ -4889,6 +4889,8 @@ impl Highs {
                 self.callback_.set_model(&self.model_.lp_, &self.options_);
             }
             let saved_solver = self.options_.solver.clone();
+            // A MIP solve switches it off for some semi-variables
+            let saved_early_search = self.options_.mip_heuristic_run_early_search;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.called_optimize_model(&mut context)));
             self.callback_.data_in = HighsCallbackInput::default();
             match result {
@@ -4899,6 +4901,7 @@ impl Highs {
                         if self.timer_.running(i) { self.timer_.stop(i); }
                     }
                     self.options_.solver = saved_solver;
+                    self.options_.mip_heuristic_run_early_search = saved_early_search;
                     self.invalidate_solver_data();
                     let mut status = HighsStatus::kError;
                     self.optimize_model_undo_mods(&mut context, &mut status);

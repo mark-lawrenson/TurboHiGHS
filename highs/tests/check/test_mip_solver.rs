@@ -16103,11 +16103,18 @@ fn mip_early_search_dives_and_repair_chains_leave_the_mip_search() {
 
 #[test]
 fn mip_early_search_ends_with_an_exception() {
-    let EarlySearch { mut h, waited, stop, .. } = early_search();
+    let EarlySearch { mut h, num_col, waited, stop, .. } = early_search();
     stop.store(true, Relaxed);
     h.set_option_value("mip_heuristic_run_early_search", true);
     assert_eq!(h.run(), HighsStatus::kError);
     assert!(waited.load(Relaxed));
+    // A semi-variable without a bound switches the search off for the solve alone
+    waited.store(false, Relaxed);
+    h.add_var(1., kHighsInf);
+    h.change_col_integrality(num_col, HighsVarType::kSemiInteger);
+    assert_eq!(h.run(), HighsStatus::kError);
+    assert!(waited.load(Relaxed));
+    assert!(h.get_options().mip_heuristic_run_early_search);
     Highs::reset_thread_scheduler(true);
 }
 
