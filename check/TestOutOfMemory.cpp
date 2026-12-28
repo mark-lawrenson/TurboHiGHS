@@ -54,6 +54,25 @@ void operator delete(void* memory) noexcept { std::free(memory); }
 
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
+// The other forms that the program calls do what the default ones do.
+// AddressSanitizer has its own defaults: no allocation of their array new would
+// fail, and it stops the program if delete frees memory from their nothrow new
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void* operator new[](std::size_t size) { return ::operator new(size); }
+
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept {
+  return ::operator new(size, tag);
+}
+
+void operator delete[](void* memory) noexcept { std::free(memory); }
+
 // Knapsack rows that half of the weight fits into, and costs close to the
 // weights, so that the search has hundreds of nodes
 static HighsLp knapsackMip() {
