@@ -2226,20 +2226,16 @@ impl HighsNodeLp {
         lp.pt.vec().clear();
         self.lo.vec().clear();
         self.up.vec().clear();
-        for (j, &scale) in lp.scol.raw().iter().enumerate() {
-            self.lo.vec().push(cl[j] / scale);
-            self.up.vec().push(cu[j] / scale);
-            lp.pt.vec().push(1e-6 * smin(1.0, 1.0 / scale));
-        }
+        self.lo.vec().extend(cl[..n].iter().zip(lp.scol.raw()).map(|(lower, scale)| lower / scale));
+        self.up.vec().extend(cu[..n].iter().zip(lp.scol.raw()).map(|(upper, scale)| upper / scale));
+        lp.pt.vec().extend(lp.scol.raw().iter().map(|scale| 1e-6 * smin(1.0, 1.0 / scale)));
         lp.slack_lo.vec().clear();
         lp.slack_up.vec().clear();
-        for (i, &scale) in lp.srow.raw().iter().enumerate() {
-            lp.slack_lo.vec().push(-ru[i] * scale);
-            lp.slack_up.vec().push(-rl[i] * scale);
-            lp.pt.vec().push(1e-6 * smin(1.0, scale));
-            // from the slack to the activity: exact, since srow is a power of two
-            lp.scol.vec().push(-1.0 / scale);
-        }
+        lp.slack_lo.vec().extend(ru[..m].iter().zip(lp.srow.raw()).map(|(upper, scale)| -upper * scale));
+        lp.slack_up.vec().extend(rl[..m].iter().zip(lp.srow.raw()).map(|(lower, scale)| -lower * scale));
+        lp.pt.vec().extend(lp.srow.raw().iter().map(|&scale| 1e-6 * smin(1.0, scale)));
+        // from the slack to the activity: exact, since srow is a power of two
+        lp.scol.vec().extend(lp.srow.raw().iter().map(|scale| -1.0 / scale));
         lp.loaded = next_load();
         self.lo.vec().extend_from_slice(lp.slack_lo.raw());
         self.up.vec().extend_from_slice(lp.slack_up.raw());
