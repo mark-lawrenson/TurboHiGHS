@@ -4500,18 +4500,19 @@ fn fractional_root(time_limit: f64) -> (HighsMipSolver, Box<HighsMipSolverData>)
 }
 
 #[test]
-fn unresolved_root_preserves_the_bound_and_stop_reason() {
+fn unresolved_root_preserves_the_bound() {
     use crate::parallel::highs_task_executor::HighsTaskExecutor;
 
-    for (limit, expected) in [(kHighsInf, HighsModelStatus::kSolveError), (0., HighsModelStatus::kTimeLimit)] {
+    for limit in [kHighsInf, 0.] {
         let (solver, mut data) = fractional_root(limit);
-        if expected == HighsModelStatus::kSolveError {
+        if limit == kHighsInf {
             // A successful run on an empty child cannot solve this two-column LP.
             data.get_lp_mut().get_lp_solver_mut().clear_model();
         }
         let before = data.progress.lower_bound;
         assert_eq!(data.evaluate_root_lp(&solver), LpStatus::kError);
-        assert_eq!(solver.modelstatus_.get(), expected);
+        // The status is left to the caller, which goes on or meets the limit itself
+        assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kNotset);
         assert_eq!(data.progress.lower_bound, before);
         assert_eq!(data.progress.num_leaves, 0);
         assert!(data.progress.incumbent.is_empty());

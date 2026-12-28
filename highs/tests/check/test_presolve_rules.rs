@@ -35,7 +35,7 @@ fn new_mip_solver(
     profiling.initialize(true, true);
     mipsolver.set_profiling(std::mem::take(profiling));
     let mut mipdata = HighsMipSolverData::new(&mipsolver);
-    mipdata.init_with_tables(&mipsolver, None, None);
+    mipdata.init_with_tables(&mipsolver, None, None, None);
     mipsolver.set_mipdata(Some(mipdata));
     mipsolver
 }
@@ -1213,7 +1213,7 @@ fn restart_returns_cuts_to_pool_with_presolve_off() {
     let solution = HighsSolution::default();
     let mut profiling = HighsProfiling::default();
     let mut solver = presolve_test_solver(&mut callback, &options, &lp, &solution, false, &mut profiling, false);
-    solver.presolve_initialized_model(-1);
+    assert!(solver.presolve_with_data(None, -1));
 
     // The restart LP carries x + y <= 1 twice and a weaker fractional cut.
     let data = mipdata(&mut solver);
@@ -1233,7 +1233,7 @@ fn restart_returns_cuts_to_pool_with_presolve_off() {
     );
     assert_eq!(solver.model().num_row_, 4);
     assert_eq!(solver.orig_model().num_row_, 1);
-    solver.presolve_initialized_model(-1);
+    assert!(solver.presolve_with_data(None, -1));
     assert_eq!(solver.model().num_row_, 1);
     assert_eq!(solver.model().row_upper_, [3.]);
     assert_eq!(solver.orig_model().num_row_, 1);
@@ -1676,7 +1676,7 @@ fn test_inherited_substitution_fixing() {
     profiling.initialize(true, true);
     mipsolver.set_profiling(profiling);
     let mut mipdata_new = HighsMipSolverData::new(&mipsolver);
-    mipdata_new.init_with_tables(&mipsolver, Some(&parent.mipdata().cliquetable), None);
+    mipdata_new.init_with_tables(&mipsolver, None, Some(&parent.mipdata().cliquetable), None);
     mipsolver.set_mipdata(Some(mipdata_new));
 
     let mut stack = std::mem::take(&mut mipdata(&mut mipsolver).progress.post_solve_stack);

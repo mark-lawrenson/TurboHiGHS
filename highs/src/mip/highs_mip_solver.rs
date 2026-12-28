@@ -1756,7 +1756,7 @@ impl HighsMipSolver {
 
     /// `HighsMipSolverData::runMipPresolve`: returns false if presolve has to
     /// start again from the original model with `aggregator_loses_symmetry` set
-    pub(super) fn presolve_with_data(
+    pub fn presolve_with_data(
         &mut self,
         active: Option<&mut HighsMipSolverData>,
         presolve_reduction_limit: HighsInt,
