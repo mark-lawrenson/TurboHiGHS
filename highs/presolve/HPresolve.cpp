@@ -156,6 +156,7 @@ bool HPresolve::okSetupPresolveDataStructures() {
     // the initial sweep and the last presolve don't tell whether a side that
     // they changed was rounded
     if (!okResize(rowRounded, model->num_row_, HighsBool{false})) return false;
+    if (!okResize(rowLargestSide, model->num_row_, 0.0)) return false;
     auto takeAsRounded = [&](size_t numRow) {
       for (size_t row = 0; row != std::min(numRow, rowRounded.size()); ++row)
         rowRounded[row] = rowMagnitude[row] != 0.0;
@@ -1651,6 +1652,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
         assert(!std::isnan(model->row_upper_[newRowIndex[i]]));
         rowMagnitude[newRowIndex[i]] = rowMagnitude[i];
         rowRounded[newRowIndex[i]] = rowRounded[i];
+        rowLargestSide[newRowIndex[i]] = rowLargestSide[i];
         rowUnit[newRowIndex[i]] = rowUnit[i];
         rowShrinkage[newRowIndex[i]] = rowShrinkage[i];
         rowDualLower[newRowIndex[i]] = rowDualLower[i];
@@ -1715,6 +1717,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   colUpperValueError.resize(model->num_col_);
   rowMagnitude.resize(model->num_row_);
   rowRounded.resize(model->num_row_);
+  rowLargestSide.resize(model->num_row_);
   rowUnit.resize(model->num_row_);
   rowShrinkage.resize(model->num_row_);
   rowDualLower.resize(model->num_row_);
@@ -2058,6 +2061,7 @@ bool HPresolve::addToMatrix(
   // initialise row sizes
   if (!okResize(rowMagnitude, model->num_row_, 0.0)) return false;
   if (!okResize(rowRounded, model->num_row_, HighsBool{false})) return false;
+  if (!okResize(rowLargestSide, model->num_row_, 0.0)) return false;
   if (!okResize(rowUnit, model->num_row_, 1.0)) return false;
   if (!okResize(rowShrinkage, model->num_row_, 1.0)) return false;
   if (!okResize(rowroot, model->num_row_, HighsInt{-1})) return false;
@@ -2969,6 +2973,7 @@ void HPresolve::roundSidesToMultiples(HighsInt row, double scale) {
   if (sides[1] != model->row_upper_[row]) changeRowUpper(row, sides[1]);
   // the sides no longer have the error of the ones they were reduced from
   rowMagnitude[row] = 0.0;
+  rowLargestSide[row] = 0.0;
   rowRounded[row] = false;
 }
 
@@ -3011,6 +3016,7 @@ void HPresolve::scaleStoredRow(HighsInt row, double scale, bool integral) {
   model->row_upper_[row] *= scale;
   model->row_lower_[row] *= scale;
   rowMagnitude[row] *= std::abs(scale);
+  rowLargestSide[row] *= std::abs(scale);
   implRowDualLower[row] /= scale;
   implRowDualUpper[row] /= scale;
   rowDualLower[row] /= std::copysign(1.0, scale);

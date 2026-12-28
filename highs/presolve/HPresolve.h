@@ -62,6 +62,9 @@ class HPresolve {
   // whether the sides of each row can have a rounding error from presolve. a
   // side can change without one, for example by integers
   std::vector<HighsBool> rowRounded;
+  // the largest side that presolve has given a row or taken from it, without
+  // the errors that other rows and columns passed on to rowMagnitude
+  std::vector<double> rowLargestSide;
   // what a value of one in the row was before the row was scaled down to
   // integers, or one. as long as the row is integral, such a scale hides nothing
   std::vector<double> rowUnit;
@@ -605,6 +608,8 @@ class HPresolve {
   // a side of the row has had this value
   void recordSide(HighsInt row, double side) {
     increaseRowMagnitude(row, side, !isShort(side));
+    if (std::abs(side) != kHighsInf)
+      rowLargestSide[row] = std::max(rowLargestSide[row], std::abs(side));
   }
 
   // the largest side that a row has had

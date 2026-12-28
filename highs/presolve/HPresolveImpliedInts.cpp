@@ -208,7 +208,10 @@ void HPresolve::recordImpliedIntegerMiss(HighsInt col) {
       if (std::abs(side) == kHighsInf) continue;
       double sideMiss = missOf(side);
       if (sideMiss > primal_feastol) continue;
-      if (!HighsIntegers::isStorageError(sideMiss, side / val))
+      // if presolve has changed the side, it has the rounding error of the
+      // largest one that the row had, and the column doesn't miss by that
+      if (!HighsIntegers::isStorageError(
+              sideMiss, std::max(std::abs(side), rowLargestSide[row]) / val))
         onlyStored = false;
       if (!isShort(side)) sideMiss += kHighsMacheps * std::abs(side / val);
       rowMiss = rowMiss == kHighsInf ? sideMiss : std::max(rowMiss, sideMiss);
