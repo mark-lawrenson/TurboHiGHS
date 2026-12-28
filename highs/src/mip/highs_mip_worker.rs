@@ -17,6 +17,7 @@ use crate::mip::highs_mip_solver_data::{CutCliques, MipProgress, SearchInputs, S
 use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::mip::highs_search::HighsSearch;
+use crate::mip::highs_search_control::HighsPayoffs;
 use crate::mip::highs_separation::{HighsSeparation, RoundSolver};
 use crate::util::highs_int::{HighsInt, HighsUInt};
 use crate::util::highs_random::HighsRandom;
@@ -272,9 +273,16 @@ pub struct HighsMipWorker {
     pub upper_limit: f64,
     pub optimality_limit: f64,
     pub early_termination: bool,
+    /// its work clock at that time
+    pub early_termination_clock: i64,
     pub(super) lp_stop: Option<HighsModelStatus>,
 
     pub solutions_: Vec<(Vec<f64>, f64, i32)>,
+    /// Integral LP solutions that violate the model, for `add_repaired_incumbent`
+    pub solutions_to_repair_: Vec<Vec<f64>>,
+
+    /// What this worker has done since the last sync
+    pub payoffs: HighsPayoffs,
 
     pub randgen: HighsRandom,
 }
@@ -294,8 +302,11 @@ impl HighsMipWorker {
             upper_limit: progress.upper_limit,
             optimality_limit: progress.optimality_limit,
             early_termination: false,
+            early_termination_clock: 0,
             lp_stop: None,
             solutions_: Vec::new(),
+            solutions_to_repair_: Vec::new(),
+            payoffs: HighsPayoffs::default(),
             randgen: HighsRandom::new(mipsolver.options().random_seed as HighsUInt),
         });
         w.reset_search(mipsolver.submip, domain, propagation);
@@ -347,7 +358,7 @@ impl HighsMipWorker {
         true
     }
 
-    fn transform_new_integer_feasible_solution(mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64]) -> (bool, f64) {
+    pub(super) fn transform_new_integer_feasible_solution(mipsolver: MipView<'_>, progress: &MipProgress, sol: &[f64]) -> (bool, f64) {
         let mut solution = HighsSolution::default();
         solution.col_value = sol.to_vec();
         solution.value_valid = true;
