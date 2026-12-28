@@ -1772,6 +1772,9 @@ void HighsMipSolverData::polishIncumbent() {
   solution.col_value = mipsolver.solution_;
   solution.value_valid = true;
   if (!repairSolution(solution, true, true)) return;
+  // With exact integers a row with large terms can need the room for rounding
+  // errors that the solution did without
+  if (roomPrice(solution.col_value) > roomPrice(mipsolver.solution_)) return;
   MipViolation violation;
   HighsCDouble objective;
   mipsolver.solutionFeasible(&lp, solution.col_value, &solution.row_value,
@@ -2088,27 +2091,15 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
   return repaired;
 }
 
-double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+HighsLp HighsMipSolverData::moveLp(const std::vector<double>& solution) const {
+  // This LP is about the change of the solution, not about its values: they are
+  // too large for a double to tell a miss from a rounding error
   const HighsLp& lp = *mipsolver.orig_model_;
-  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
-  std::vector<double> row_value;
-  calculateRowValuesQuad(lp, solution, row_value);
-  bool needs_room = false;
-  for (HighsInt i = 0; i != lp.num_row_ && !needs_room; ++i)
-    needs_room = !mipRowFeasible(lp.row_lower_[i], row_value[i],
-                                 lp.row_upper_[i], tolerance);
-  if (!needs_room) return 0;
-
-  // The best way to meet all rows with the same integers. This LP is about the
-  // change of the solution, not about its values: they are too large for a
-  // double to tell a miss from a rounding error
   HighsLp move_lp = lp;
   move_lp.integrality_.clear();
   move_lp.offset_ = 0;
   std::vector<HighsCDouble> lower(lp.row_lower_.begin(), lp.row_lower_.end());
   std::vector<HighsCDouble> upper(lp.row_upper_.begin(), lp.row_upper_.end());
-  double objective = lp.offset_;
-  double size = std::fabs(lp.offset_);
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     if (lp.integrality_[i] == HighsVarType::kInteger) {
       move_lp.col_lower_[i] = move_lp.col_upper_[i] =
@@ -2117,8 +2108,6 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
       move_lp.col_lower_[i] = std::min(lp.col_lower_[i] - solution[i], 0.0);
       move_lp.col_upper_[i] = std::max(lp.col_upper_[i] - solution[i], 0.0);
     }
-    objective += lp.col_cost_[i] * solution[i];
-    size += std::fabs(lp.col_cost_[i] * solution[i]);
     for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
          ++el) {
       const HighsInt row = lp.a_matrix_.index_[el];
@@ -2131,6 +2120,155 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   for (HighsInt i = 0; i != lp.num_row_; ++i) {
     move_lp.row_lower_[i] = static_cast<double>(lower[i]);
     move_lp.row_upper_[i] = static_cast<double>(upper[i]);
+  }
+  return move_lp;
+}
+
+bool HighsMipSolverData::integersRefuted(
+    const std::vector<double>& solution) const {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const HighsLp move_lp = moveLp(solution);
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  auto rounding = [](const double value) {
+    const double size = std::fabs(value);
+    return size < kHighsInf ? kHighsMacheps * size : 0.0;
+  };
+  // Another solution with these integers can have much larger values in the
+  // continuous columns. So the errors of their coefficients count at the
+  // largest size that the bounds allow. That can be infinite
+  std::vector<double> largest(lp.num_col_);
+  std::vector<double> move(lp.num_col_, 0.0);
+  std::vector<double> col_room(lp.num_col_, 0.0);
+  bool all_integers = true;
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (lp.integrality_[i] == HighsVarType::kInteger) {
+      largest[i] = std::fabs(std::round(solution[i]));
+      move[i] = move_lp.col_lower_[i];
+      continue;
+    }
+    all_integers = false;
+    largest[i] =
+        std::max(std::fabs(lp.col_lower_[i]), std::fabs(lp.col_upper_[i])) +
+        tolerance;
+    col_room[i] = tolerance + rounding(solution[i]) +
+                  rounding(lp.col_lower_[i]) + rounding(lp.col_upper_[i]);
+  }
+  std::vector<double> row_room = rowReadingErrors(lp, largest);
+  std::vector<HighsBool> of_integers(lp.num_row_, true);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (lp.integrality_[i] != HighsVarType::kInteger)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el)
+        of_integers[lp.a_matrix_.index_[el]] = false;
+
+  // The moves of the integers are fixed, so they settle a row that has no other
+  // columns. The LP solver can take a miss just above the tolerance for
+  // feasible
+  std::vector<double> change;
+  calculateRowValuesQuad(move_lp, move, change);
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    if (of_integers[i] &&
+        !mipRowFeasible(move_lp.row_lower_[i] - row_room[i], change[i],
+                        move_lp.row_upper_[i] + row_room[i], tolerance))
+      return true;
+    row_room[i] += tolerance + rounding(move_lp.row_lower_[i]) +
+                   rounding(move_lp.row_upper_[i]);
+  }
+  if (all_integers) return false;
+
+  // The status of the LP solver proves nothing. Its ray does, if it still
+  // excludes every solution after paying for all errors
+  Highs solver;
+  solveLpOfModel(move_lp, solver);
+  if (solver.getModelStatus() != HighsModelStatus::kInfeasible) return false;
+  bool has_ray = false;
+  std::vector<double> ray(lp.num_row_);
+  if (solver.getDualRay(has_ray, ray.data()) != HighsStatus::kOk || !has_ray)
+    return false;
+  // The row room has the errors of the coefficients already
+  const std::vector<double> no_size(lp.num_col_, 0.0);
+  const HighsLpProofColumns columns{move_lp.col_lower_.data(),
+                                    move_lp.col_upper_.data(), col_room.data(),
+                                    col_room.data(), no_size.data()};
+  std::vector<double> col_lower = move_lp.col_lower_;
+  std::vector<double> col_upper = move_lp.col_upper_;
+  std::vector<double> row_values;
+  std::vector<double> repaired = ray;
+  std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
+      mipsolver, solver, col_lower, col_upper, 0.0, true, repaired, row_values);
+  return provesInfeasible(proveLp<HighsCDouble>(move_lp, ray, nullptr,
+                                                row_room.data(), columns),
+                          0.0) ||
+         provesInfeasible(
+             proveLp<HighsCDouble>(move_lp, repaired, nullptr, row_room.data(),
+                                   columns, std::move(rest)),
+             0.0);
+}
+
+bool HighsMipSolverData::proofsCountReadingErrors() const {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  std::vector<HighsInt> row_length(lp.num_row_);
+  for (HighsInt el = 0; el != matrix.start_[lp.num_col_]; ++el)
+    if (matrix.value_[el] != 0.0) ++row_length[matrix.index_[el]];
+  std::vector<double> size(lp.num_col_, 0.0);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    bool has_lower = lp.col_lower_[i] != -kHighsInf;
+    bool has_upper = lp.col_upper_[i] != kHighsInf;
+    // A row that has no other columns is a bound too
+    for (HighsInt el = matrix.start_[i]; el != matrix.start_[i + 1]; ++el) {
+      const HighsInt row = matrix.index_[el];
+      const double value = matrix.value_[el];
+      if (row_length[row] != 1 || value == 0.0) continue;
+      const bool row_has_lower = lp.row_lower_[row] != -kHighsInf;
+      const bool row_has_upper = lp.row_upper_[row] != kHighsInf;
+      has_lower = has_lower || (value > 0 ? row_has_lower : row_has_upper);
+      has_upper = has_upper || (value > 0 ? row_has_upper : row_has_lower);
+    }
+    if (!has_lower || !has_upper) size[i] = kHighsInf;
+  }
+  const std::vector<double> errors = rowReadingErrors(lp, size);
+  return std::all_of(errors.begin(), errors.end(),
+                     [](const double error) { return error < kHighsInf; });
+}
+
+double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  std::vector<double> row_value;
+  calculateRowValuesQuad(lp, solution, row_value);
+  bool needs_room = false;
+  for (HighsInt i = 0; i != lp.num_row_ && !needs_room; ++i)
+    needs_room = !mipRowFeasible(lp.row_lower_[i], row_value[i],
+                                 lp.row_upper_[i], tolerance);
+  if (!needs_room) return 0;
+
+  double objective = lp.offset_;
+  double size = std::fabs(lp.offset_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    objective += lp.col_cost_[i] * solution[i];
+    size += std::fabs(lp.col_cost_[i] * solution[i]);
+  }
+
+  // The best way to meet all rows with the same integers
+  HighsLp move_lp = moveLp(solution);
+  // With exact integers, a row that has no other columns can only miss a side
+  // because of its decimals: a solution that meets those can miss the doubles
+  // by their reading errors. The values of other columns are rounded, and a
+  // miss because of that can hide a gain. If the proofs of the search don't
+  // count the errors, they can close the node of a better solution that meets
+  // the decimals. This one must not become the optimum then
+  std::vector<double> reading_error(lp.num_row_, 0.0);
+  if (proofsCountReadingErrors())
+    reading_error = rowReadingErrors(lp, solution);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (lp.integrality_[i] != HighsVarType::kInteger)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el)
+        reading_error[lp.a_matrix_.index_[el]] = 0.0;
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    move_lp.row_lower_[i] -= reading_error[i];
+    move_lp.row_upper_[i] += reading_error[i];
   }
   Highs solver;
   ++total_repair_lp;
@@ -2640,8 +2778,11 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
   }
   if (possibly_store_as_new_incumbent) {
     // The bound of a node holds for solutions that its LP solution must not
-    // stand for, because it needs the room for rounding errors
-    if ((solution_source == kSolutionSourceEvaluateNode ||
+    // stand for, because it needs the room for rounding errors. Without
+    // presolve the search splits the node until such a solution is alone in a
+    // leaf, and then settles that
+    if (mipsolver.options_mip_->presolve != kHighsOffString &&
+        (solution_source == kSolutionSourceEvaluateNode ||
          solution_source == kSolutionSourceBranching) &&
         room_price == kHighsInf)
       unproven_bound =

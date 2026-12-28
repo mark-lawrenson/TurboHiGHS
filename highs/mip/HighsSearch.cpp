@@ -1447,6 +1447,20 @@ bool HighsSearch::canMatter(const HighsInt col) const {
   return false;
 }
 
+bool HighsSearch::onlyPointRefuted() const {
+  HighsSolution solution;
+  solution.col_value.resize(mipsolver.numCol());
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i) {
+    if (!mipsolver.isColInteger(i) || !localdom.isFixed(i)) return false;
+    solution.col_value[i] = localdom.col_lower_[i];
+  }
+  solution.value_valid = true;
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  mipdata.postSolveStack.undoPrimal(*mipsolver.options_mip_, solution, -1,
+                                    true);
+  return mipdata.integersRefuted(solution.col_value);
+}
+
 HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
   const HighsLp& orig_model = *mipsolver.orig_model_;
   const HighsLp& model = *mipsolver.model_;
@@ -2382,6 +2396,10 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // the LP of the model itself has not closed the node, so it is given up
     auto settled = [&]() {
       if (lpUnbounded()) return true;
+      if (own_model && onlyPointRefuted()) {
+        currnode.opensubtrees = 0;
+        return true;
+      }
       if (lp->getStatus() != HighsLpRelaxation::Status::kOptimal ||
           !(inheuristic || lp->objectiveProven()))
         return false;

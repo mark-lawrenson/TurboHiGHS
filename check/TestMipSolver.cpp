@@ -14331,6 +14331,180 @@ TEST_CASE("mip-restart-keeps-unproven-bound", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
+  auto solve = [&](const HighsLp& lp, const double optimum,
+                   const HighsInt threads = 0) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+      for (HighsInt seed = 0; seed < 3; seed++) {
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("random_seed", seed);
+        h.setOptionValue("presolve", presolve);
+        h.setOptionValue("mip_rel_gap", 0.0);
+        h.setOptionValue("mip_abs_gap", 0.0);
+        h.setOptionValue("threads", threads);
+        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        if (optimum == kHighsInf) {
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+        } else {
+          REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+          REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+                  1e-6 * std::fabs(optimum));
+        }
+        h.resetThreadScheduler(true);
+      }
+  };
+
+  // The sides are up to 5e11, and those of the equation in decimals are up to
+  // 4e-6 from their doubles. The search finds a solution within the tolerances.
+  // With exact integers it is the optimum in decimals, but misses the equation
+  // of the doubles by 7.6e-6. HiGHS returned that point as an unknown result
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 5;
+  lp.offset_ = -746.1;
+  lp.col_cost_ = {-5, -8, -3, -1, -9, -75, 0.4, 0.9};
+  lp.col_lower_ = {0, -1, -251, 0, 0, -1, 0, -1000000001};
+  lp.col_upper_ = {1, 0, -250, 1, 1, 0, 30000000000, -1};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  lp.row_lower_ = {47194596367.8119999, 56934095785.6000009, -58732009853.52,
+                   -18282008893.81, -485032740109.105};
+  lp.row_upper_ = {kHighsInf, kHighsInf, -58732009853.52, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 4, 6, 9, 13, 17, 22, 25, 27};
+  lp.a_matrix_.index_ = {0, 1, 2, 4, 0, 3, 0, 1, 4, 0, 1, 2, 4, 0,
+                         1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
+  lp.a_matrix_.value_ = {30,     -500000, -9400,  -8200, 0.078,  -1600, 600000,
+                         4.4,    9.2,     -0.006, 0.07,  470000, 0.22,  -5.1,
+                         -8,     0.08,    -7300,  -0.19, 6,      -5900, -0.19,
+                         -0.095, 7.9,     9.5,    -9.8,  98,     2600};
+  solve(lp, 2229329263);
+
+  // An LP solution of -49 is integral up to 1.5e-8. With exact integers it
+  // misses a row by more than the tolerance, so the optimum is -47. HiGHS found
+  // that without presolve, but kept -49 as the dual bound. With more threads the
+  // LP solution itself is the answer, since it is within the tolerances
+  lp = HighsLp();
+  lp.num_col_ = 10;
+  lp.num_row_ = 3;
+  lp.offset_ = -5263257;
+  lp.col_cost_ = {7, 12, 6, -2, 15, 9, 4, -12, -2, -4};
+  lp.col_lower_ = {-1, -1, 396273, -1, 0, -7, 0, -1, -1, -721411};
+  lp.col_upper_ = {0, 0, 396275, 0, 1, -6, 1, 0, 0, -721410};
+  lp.integrality_.assign(10, HighsVarType::kInteger);
+  lp.row_lower_ = {4689173645.80009, -4971936775168.001 - 8700460.5,
+                   -157111643.543 - 19251.589};
+  lp.row_upper_ = {kHighsInf, -4971936775168.001, -157111643.543};
+  lp.a_matrix_.start_ = {0, 3, 5, 8, 10, 12, 14, 16, 19, 22, 25};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2, 0, 1, 2, 0, 1, 0, 1, 0,
+                         1, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+  lp.a_matrix_.value_ = {5206.2,  -200133,   -3400.969, 535.3,    -700.158,
+                         3931.6,  -4900650,  -2400.606, -846.6,   100371,
+                         5295.9,  -2400613,  3338.1,    -5800307, 3390.1,
+                         3300057, 2358.6,    -4600628,  3300.284, 302.6,
+                         -200963, -5500.454, -4340.4,   4200070,  -1100.878};
+  solve(lp, -47, 1);
+
+  // No integers meet all rows. The best ones miss a row by 1.8e-6, which is
+  // more than the tolerance and what the decimals lose as doubles. HiGHS
+  // returned such a point as an unknown result
+  lp = HighsLp();
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  lp.offset_ = 50776379;
+  lp.col_cost_ = {1, 4, -7, -131, 8};
+  lp.col_lower_ = {0, 0, -1, 387606, 0};
+  lp.col_upper_ = {1, 3, 0, 387607, 30000000000};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.row_lower_ = {235906250.4000018, -kHighsInf};
+  lp.row_upper_ = {235906250.4000018, -34914125663.2000018};
+  lp.a_matrix_.start_ = {0, 1, 3, 3, 3, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-8000, -4.1, 2.8, 0.5, -74};
+  solve(lp, kHighsInf);
+
+  // No solution, and only the ray of an LP proves it, because the best integers
+  // leave two continuous columns
+  lp = HighsLp();
+  lp.num_col_ = 6;
+  lp.num_row_ = 9;
+  lp.col_cost_ = {6, -230, -724, 6, 0.2, -1};
+  lp.col_lower_ = {-1, -1, 0, -6, -kHighsInf, -30000000000};
+  lp.col_upper_ = {0, 0, 1, 0, kHighsInf, 0};
+  lp.integrality_.assign(6, HighsVarType::kInteger);
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.integrality_[5] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf,
+                   594454529.84,
+                   -656217000.0000024,
+                   -100000,
+                   1226073446266,
+                   -kHighsInf,
+                   19729917527529,
+                   34,
+                   0};
+  lp.row_upper_ = {-5245389.094,  594454529.84,  -656217000.0000024, kHighsInf,
+                   1226073446266, 12683518419.5, 19729917527529,     34,
+                   kHighsInf};
+  lp.a_matrix_.start_ = {0, 3, 8, 14, 18, 23, 26};
+  lp.a_matrix_.index_ = {0, 1, 7, 0, 1, 4, 6, 7, 0, 1, 2, 5, 6,
+                         7, 0, 1, 5, 7, 0, 1, 2, 3, 8, 4, 5, 6};
+  lp.a_matrix_.value_ = {-4400, 0.83,  -20,  53, 870, 92,    71,    -10,  -30,
+                         -570,  5.3,   70,   90, 25,  0.094, -0.67, -8.9, -4,
+                         68,    -7700, 8500, 1,  -1,  -87,   -0.9,  -1400};
+  solve(lp, kHighsInf);
+
+  // (282869192542, 40409884648) meets all rows in decimals, but misses the
+  // doubles. The search closes its node, because it counts the reading errors
+  // of a column without a bound at the size of the LP's value only. The one
+  // solution that is left needs the room and has other integers. That none has
+  // those doesn't make the model infeasible. With more threads the search goes
+  // on without end, as it did before
+  lp = HighsLp();
+  lp.num_col_ = 2;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_ = {4228993959.816, -384.2680449464, -kHighsInf,
+                   -2182184.422816};
+  lp.row_upper_ = {kHighsInf, -384.2680449464, -2047.608901408,
+                   -2182184.422816};
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {758712173,      -68.7591607,     -368.374740,
+                         -417577.250,    -5310985211.008, 481.3141249007,
+                         2578.623180004, 2923040.750008};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("threads", 1);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  h.resetThreadScheduler(true);
+
+  // (-742430384131, 742430384124) meets all rows in decimals, and its node is
+  // closed as well. The solution at -742355456542 meets the doubles only with
+  // room for the reading errors, so it is no optimum
+  lp.col_cost_ = {1, 0};
+  lp.row_lower_ = {5403019.941917116, -kHighsInf, -6776732.569672372,
+                   4904254.112512884};
+  lp.row_upper_ = {kHighsInf, -4860.862330456496, -6776732.569672372,
+                   4904254.112512884};
+  lp.a_matrix_.value_ = {-770905.43978,    694.12751556,      967786.46836,
+                         -701562.28371,    -770905.439779991, 694.127515559996,
+                         967786.468359997, -701562.283710009};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE((h.getModelStatus() != HighsModelStatus::kOptimal ||
+           h.getInfo().objective_function_value < -742430384130.0));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-conflict-of-large-integer-bound", "[highs_test_mip_solver]") {
   // The point (90000000000089, -50, 16, 1, 270000000000269, 810000000000798) is
   // feasible with objective 32. At an integer bound as large as that of x4 the

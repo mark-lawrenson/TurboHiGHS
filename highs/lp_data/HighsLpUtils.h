@@ -288,6 +288,11 @@ const double kRowRoundingError = 2 * kHighsMacheps;
 // The room for rounding errors in each row of lp at a solution
 std::vector<double> rowRoundingErrors(const HighsLp& lp,
                                       const std::vector<double>& col_value);
+// Errors of the rows from reading decimals as doubles: a double can be off by
+// half a unit in its last place. An integer below 2^53 is exact unless the
+// reader has rounded a number to one
+std::vector<double> rowReadingErrors(const HighsLp& lp,
+                                     const std::vector<double>& col_value);
 
 // Whether the activity of a row of a MIP is feasible. A solution of a MIP can
 // miss a side by exactly the feasibility tolerance and, as the matrix values

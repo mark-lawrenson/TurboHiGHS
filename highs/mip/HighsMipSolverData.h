@@ -333,6 +333,20 @@ struct HighsMipSolverData {
   // Zero if it does not need the room, or if the gain is within the gap that
   // counts as closed. Infinite if it is not known
   double roomPrice(const std::vector<double>& solution);
+
+  // The LP of the changes of a solution that meet all rows of the original
+  // model with the same integers
+  HighsLp moveLp(const std::vector<double>& solution) const;
+
+  // Whether it is proven that no solution of the original model has the
+  // integers of this one, not even one that misses each row by the tolerance
+  // and by the errors of reading its decimals as doubles
+  bool integersRefuted(const std::vector<double>& solution) const;
+
+  // Whether the proofs of the search count the reading errors of the original
+  // model in full. For a column without a bound they only know the size of its
+  // value in the LP, and a solution can have a much larger one
+  bool proofsCountReadingErrors() const;
   double transformNewIntegerFeasibleSolution(
       const std::vector<double>& sol, const double solobj,
       const bool possibly_store_as_new_incumbent = true,

@@ -276,6 +276,10 @@ class HighsSearch {
   // Returns one that is not fixed, a column of a violated row first, or -1 if
   // there is none
   HighsInt selectColOfViolatedRow(bool& violated) const;
+
+  // Whether all columns are integers and fixed, and that point misses a row for
+  // certain
+  bool onlyPointRefuted() const;
   // Whether the value of the column can matter in the current domain. Without a
   // cost and with rows that can't bind it doesn't
   bool canMatter(HighsInt col) const;

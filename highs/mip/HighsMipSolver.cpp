@@ -1002,6 +1002,20 @@ void HighsMipSolver::cleanupSolve() {
           mipdata_->upper_bound, sense * solution_objective_ - model_->offset_);
   }
 
+  // The search has gone through the whole model without presolve, and all it
+  // has is a solution that needs the room for rounding errors. If there is none
+  // with its integers, then the model has none, as far as the other nodes were
+  // closed by proofs that count the reading errors
+  if (!submip && options_mip_->presolve == kHighsOffString &&
+      (modelstatus_ == HighsModelStatus::kNotset ||
+       modelstatus_ == HighsModelStatus::kInfeasible) &&
+      solution_objective_ != kHighsInf && mipdata_->upper_bound == kHighsInf &&
+      !gaveUpBetterNode() && mipdata_->proofsCountReadingErrors() &&
+      mipdata_->integersRefuted(solution_)) {
+    solution_.clear();
+    solution_objective_ = kHighsInf;
+  }
+
   bool havesolution = solution_objective_ != kHighsInf;
   bool feasible;
   if (havesolution) {

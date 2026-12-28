@@ -3191,6 +3191,39 @@ std::vector<double> rowRoundingErrors(const HighsLp& lp,
   return rounding_errors;
 }
 
+std::vector<double> rowReadingErrors(const HighsLp& lp,
+                                     const std::vector<double>& col_value) {
+  assert(lp.a_matrix_.isColwise());
+  auto readingError = [&](const double value) {
+    const double size = std::fabs(value);
+    return size == 0.0 || size >= kHighsInf ||
+                   (!lp.has_rounded_integer_ && size == std::round(size) &&
+                    size < 9007199254740992.0)
+               ? 0.0
+               : 0.5 * (std::nextafter(size, kHighsInf) - size);
+  };
+  std::vector<double> errors(lp.num_row_);
+  for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
+    const double lower = lp.row_lower_[iRow];
+    const double upper = lp.row_upper_[iRow];
+    errors[iRow] = std::max(readingError(lower), readingError(upper));
+    // One of two sides can be the other one plus or minus a range, and then it
+    // has the errors of both of these numbers and of their difference
+    if (lower != upper && lower != -kHighsInf && upper != kHighsInf)
+      errors[iRow] = readingError(lower) + readingError(upper) +
+                     readingError(upper - lower);
+  }
+  for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+    for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+         iEl < lp.a_matrix_.start_[iCol + 1]; iEl++) {
+      // The value can be infinite
+      const double error = readingError(lp.a_matrix_.value_[iEl]);
+      if (error != 0.0)
+        errors[lp.a_matrix_.index_[iEl]] += error * std::fabs(col_value[iCol]);
+    }
+  return errors;
+}
+
 bool mipRowFeasible(const HighsLp& lp, const std::vector<double>& col_value,
                     const HighsInt iRow, const double value,
                     const double tolerance,
