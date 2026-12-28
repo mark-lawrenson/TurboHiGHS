@@ -809,6 +809,7 @@ impl HighsMipSolver {
                 num_col
             ),
         );
+        // PORT-LATER: early search. C++ ends it here
 
         // The user sees the model as a whole: what its data were at the start of the
         // turn, and the counts of the part when its data had been added to them
