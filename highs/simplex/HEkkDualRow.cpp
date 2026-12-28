@@ -548,7 +548,8 @@ void HEkkDualRow::chooseFinalLargeAlpha(
       }
     }
 
-    if (pass_workData[iMaxFinal].second > finalCompare) {
+    // A group can be empty, and then has no candidate
+    if (iMaxFinal >= 0 && pass_workData[iMaxFinal].second > finalCompare) {
       breakIndex = iMaxFinal;
       breakGroup = iGroup;
       break;

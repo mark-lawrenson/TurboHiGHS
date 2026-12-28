@@ -3,6 +3,8 @@
 #include "SpecialLps.h"
 #include "catch.hpp"
 #include "lp_data/HConst.h"
+#include "simplex/HEkk.h"
+#include "simplex/HEkkDualRow.h"
 
 const bool dev_run = false;
 
@@ -166,4 +168,21 @@ TEST_CASE("ekk-scaling-changed-between-solves", "[highs_test_ekk]") {
           1e-8 * std::max(1.0, std::fabs(objective)));
 
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("Ekk-large-alpha-empty-group", "[highs_test_ekk]") {
+  // The dual ratio test can end with a group without candidates. The choice of
+  // the pivot read the entry before the first candidate there, and has to go
+  // on to the group before
+  HEkk ekk;
+  HEkkDualRow row(ekk);
+  const std::vector<std::pair<HighsInt, double>> candidates = {{4, 2.0},
+                                                               {7, 3.0}};
+  const std::vector<HighsInt> group_start = {0, 2, 2};
+  HighsInt break_index = -1;
+  HighsInt break_group = -1;
+  row.chooseFinalLargeAlpha(break_index, break_group, 2, candidates,
+                            group_start);
+  REQUIRE(break_index == 1);
+  REQUIRE(break_group == 0);
 }
