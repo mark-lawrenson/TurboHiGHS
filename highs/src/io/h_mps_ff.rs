@@ -11,7 +11,7 @@ use crate::lp_data::highs_model_utils::find_model_objective_name;
 use crate::model::highs_model::HighsModel;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_utils::{
-    atof, kDoubleStatusIllegal, kDoubleStatusNan, word_is_finite_double,
+    atof, kDoubleStatusIllegal, kDoubleStatusNan, is_rounded_integer, word_is_finite_double,
 };
 use crate::util::stringutil::{
     first_word, first_word_end, is_empty, is_empty_char, is_end, kDefaultNonChars, toupper, trim,
@@ -179,6 +179,8 @@ pub struct HMpsFF {
 
     cost_row_location: HighsInt,
     has_duplicate_row_name_: bool,
+    /// As in HighsLp
+    has_rounded_integer_: bool,
     has_duplicate_col_name_: bool,
     duplicate_row_name_: String,
     duplicate_row_name_index0_: HighsInt,
@@ -247,6 +249,7 @@ impl HMpsFF {
             col_binary: Vec::new(),
             cost_row_location: 0,
             has_duplicate_row_name_: false,
+            has_rounded_integer_: false,
             has_duplicate_col_name_: false,
             duplicate_row_name_: String::new(),
             duplicate_row_name_index0_: 0,
@@ -389,8 +392,18 @@ impl HMpsFF {
         // Set the objective name, creating one if necessary
         model.lp_.objective_name_ = find_model_objective_name(&model.lp_, Some(&model.hessian_));
         model.lp_.cost_row_location_ = self.cost_row_location;
+        model.lp_.has_rounded_integer_ = self.has_rounded_integer_;
 
         FreeFormatParserReturnCode::kSuccess
+    }
+
+    /// word_is_finite_double(), and a record of the numbers that it rounds
+    fn read_number(&mut self, word: &str, value: &mut f64) -> HighsInt {
+        let status = word_is_finite_double(word, value);
+        if is_rounded_integer(word, *value) {
+            self.has_rounded_integer_ = true;
+        }
+        status
     }
 
     fn fill_matrix(&mut self) -> HighsInt {
@@ -1140,7 +1153,7 @@ impl HMpsFF {
                     continue;
                 }
                 let mut value = 0.0;
-                let value_status = word_is_finite_double(&word, &mut value);
+                let value_status = self.read_number(&word, &mut value);
                 if value_status != 0 {
                     self.log_user(
                         HighsLogType::kError,
@@ -1368,11 +1381,11 @@ impl HMpsFF {
                 let mut value = 0.0;
                 let value_status;
                 if pair == 0 {
-                    value_status = word_is_finite_double(&word, &mut value);
+                    value_status = self.read_number(&word, &mut value);
                     self.rhs_parse_name(&marker, &mut rowidx, &mut has_entry);
                 } else {
                     self.rhs_parse_name(&marker, &mut rowidx, &mut has_entry);
-                    value_status = word_is_finite_double(&word, &mut value);
+                    value_status = self.read_number(&word, &mut value);
                 }
                 if has_entry {
                     num_ignored_duplicate_rhs += 1;
@@ -1619,7 +1632,7 @@ impl HMpsFF {
                 return Parsekey::kFail;
             }
             let mut value = 0.0;
-            let value_status = word_is_finite_double(&word, &mut value);
+            let value_status = self.read_number(&word, &mut value);
             if value_status == kDoubleStatusNan || value_status == kDoubleStatusIllegal {
                 self.log_user(
                     HighsLogType::kError,
@@ -1691,6 +1704,12 @@ impl HMpsFF {
         } else if (self.row_type[r] == Boundtype::kEq && val > 0.0) || self.row_type[r] == Boundtype::kGe {
             debug_assert!(self.row_lower[r] > -kHighsInf);
             self.row_upper[r] = self.row_lower[r] + val.abs();
+        }
+        // The sum of two numbers can be rounded to an integer too
+        if val != val.floor()
+            && (self.row_lower[r] == self.row_lower[r].floor() || self.row_upper[r] == self.row_upper[r].floor())
+        {
+            self.has_rounded_integer_ = true;
         }
         self.has_row_entry_[r] = true;
     }
@@ -1772,7 +1791,7 @@ impl HMpsFF {
                             }
                         } else {
                             let mut value = 0.0;
-                            let value_status = word_is_finite_double(&word, &mut value);
+                            let value_status = self.read_number(&word, &mut value);
                             if self.has_row_entry_[rowidx as usize] {
                                 num_ignored_duplicate_range += 1;
                                 if num_ignored_duplicate_range % report_ignored_duplicate_range_frequency == 0 {
@@ -1959,7 +1978,7 @@ impl HMpsFF {
                 debug_assert!(rowidx >= 0 && rowidx < self.num_col);
 
                 let mut coeff = 0.0;
-                let value_status = word_is_finite_double(&coeff_name, &mut coeff);
+                let value_status = self.read_number(&coeff_name, &mut coeff);
                 if value_status != 0 {
                     self.log_user(
                         HighsLogType::kError,
@@ -2173,7 +2192,7 @@ impl HMpsFF {
             let mut weight = 0.0;
             if !is_end(&strline, end, kDefaultNonChars) {
                 word = first_word(&strline, end);
-                let value_status = word_is_finite_double(&word, &mut weight);
+                let value_status = self.read_number(&word, &mut weight);
                 if value_status != 0 {
                     self.log_user(
                         HighsLogType::kError,

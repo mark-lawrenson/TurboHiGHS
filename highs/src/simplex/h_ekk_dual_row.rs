@@ -207,11 +207,8 @@ impl HEkkDualRow {
         analysis.simplex_timer_start(Chuzc4bClock);
         let mut break_index: HighsInt = -1;
         let mut break_group: HighsInt = -1;
-        self.choose_final_large_alpha(
-            &ekk.info_.numTotPermutation_,
-            &mut break_index,
-            &mut break_group,
-        );
+        self.choose_final_large_alpha(ekk, &mut break_index, &mut break_group);
+        let analysis = &mut ekk.analysis_;
         analysis.simplex_timer_stop(Chuzc4bClock);
         analysis.simplex_timer_start(Chuzc4cClock);
         let move_out: HighsInt = if self.work_delta < 0.0 { -1 } else { 1 };
@@ -266,6 +263,7 @@ impl HEkkDualRow {
         let mut prev_select_theta = select_theta;
         while select_theta < kMaxSelectTheta {
             let mut remain_theta = kInitialRemainTheta;
+            let mut remain_index = 0;
             for i in self.work_count as usize..full_count as usize {
                 let i_col = self.work_data[i].0 as usize;
                 let value = self.work_data[i].1;
@@ -276,7 +274,17 @@ impl HEkkDualRow {
                     total_change += value * ekk.info_.workRange_[i_col];
                 } else if dual + td < remain_theta * value {
                     remain_theta = (dual + td) / value;
+                    remain_index = i;
                 }
+            }
+            // A dual value can be so large that it doesn't change when the
+            // tolerance is added. Then the candidate that gave select_theta can fail
+            // the test above, by the rounding of select_theta
+            if self.work_count == prev_work_count && remain_theta == select_theta {
+                let (i_col, value) = self.work_data[remain_index];
+                total_change += value * ekk.info_.workRange_[i_col as usize];
+                self.work_data.swap(self.work_count as usize, remain_index);
+                self.work_count += 1;
             }
             self.work_group.push(self.work_count);
             select_theta = remain_theta;
@@ -323,7 +331,7 @@ impl HEkkDualRow {
     /// chooseFinalLargeAlpha on this row's workCount, workData and workGroup
     fn choose_final_large_alpha(
         &self,
-        work_num_tot_permutation: &[HighsInt],
+        ekk: &mut HEkk,
         break_index: &mut HighsInt,
         break_group: &mut HighsInt,
     ) {
@@ -347,7 +355,8 @@ impl HEkkDualRow {
                 } else if d_max_final == self.work_data[i].1 {
                     let j_col = self.work_data[i_max_final as usize].0 as usize;
                     let i_col = self.work_data[i].0 as usize;
-                    if work_num_tot_permutation[i_col] < work_num_tot_permutation[j_col] {
+                    let permutation = ekk.simplex_lp_permutation();
+                    if permutation[i_col] < permutation[j_col] {
                         i_max_final = i as HighsInt;
                     }
                 }
@@ -386,6 +395,16 @@ impl HEkkDualRow {
         let pack_count = self.pack_count as usize;
         let pack_index = &self.pack_index[..pack_count];
         let pack_value = &self.pack_value[..pack_count];
+        // Between rebuilds, which compute the dual objective afresh, only the test
+        // against the objective bound reads the updated value (and the log of
+        // single iterations). The sum also makes each entry wait for the last
+        if ekk.options_.objective_bound >= kHighsInf {
+            for (&i_col, &value) in pack_index.iter().zip(pack_value) {
+                work_dual[i_col as usize] -= theta * value;
+            }
+            ekk.analysis_.simplex_timer_stop(UpdateDualClock);
+            return;
+        }
         let mut dual_objective_value_change = 0.0;
         for i in 0..pack_count {
             work_dual[pack_index[i] as usize] -= theta * pack_value[i];

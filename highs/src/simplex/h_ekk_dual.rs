@@ -8,7 +8,7 @@ use crate::io::highs_io::{c_format_g, highs_log_dev, highs_log_user};
 use crate::lp_data::h_const::*;
 use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_status::{interpret_call_status, HighsStatus};
-use crate::simplex::h_ekk::{f64_max, f64_min, HEkk};
+use crate::simplex::h_ekk::{f64_max, f64_min, reset_buffer, HEkk};
 use crate::simplex::h_ekk_dual_rhs::HEkkDualRHS;
 use crate::simplex::h_ekk_dual_row::{HEkkDualRow, PricingData};
 use crate::simplex::h_ekk_primal::HEkkPrimal;
@@ -435,11 +435,11 @@ impl HEkkDual {
         self.solver_num_row = ekk.lp_.num_row_;
         self.solver_num_tot = self.solver_num_col + self.solver_num_row;
         self.inv_solver_num_row = 1.0 / self.solver_num_row as f64;
-        self.col_DSE.setup_fresh(self.solver_num_row);
-        self.col_BFRT.setup_fresh(self.solver_num_row);
-        self.col_aq.setup_fresh(self.solver_num_row);
-        self.row_ep.setup_fresh(self.solver_num_row);
-        self.row_ap.setup_fresh(self.solver_num_col);
+        reset_buffer(&mut self.col_DSE, self.solver_num_row);
+        reset_buffer(&mut self.col_BFRT, self.solver_num_row);
+        reset_buffer(&mut self.col_aq, self.solver_num_row);
+        reset_buffer(&mut self.row_ep, self.solver_num_row);
+        reset_buffer(&mut self.row_ap, self.solver_num_col);
         self.dualRow.setup(self.solver_num_tot);
         self.dualRHS.setup(self.solver_num_row);
     }
@@ -643,7 +643,9 @@ impl HEkkDual {
                 break;
             }
             loop {
-                if self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
+                if ekk.options().diagnostics()
+                    && self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError
+                {
                     self.solve_phase = kSolvePhaseError;
                     return;
                 }
@@ -778,7 +780,9 @@ impl HEkkDual {
                 break;
             }
             loop {
-                if self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError {
+                if ekk.options().diagnostics()
+                    && self.debug_dual_simplex(ekk, "Before iteration", false) == HighsDebugStatus::kLogicalError
+                {
                     self.solve_phase = kSolvePhaseError;
                     return;
                 }
@@ -1273,6 +1277,13 @@ impl HEkkDual {
         ekk.analysis_.simplex_timer_start(Chuzc5Clock);
         self.dualRow.delete_freemove(ekk);
         ekk.analysis_.simplex_timer_stop(Chuzc5Clock);
+        // No candidate is left. The pivots were too small, or the row has no
+        // entries once it is more accurate. Without an entering column the
+        // iteration can't go on
+        if self.dualRow.work_pivot < 0 {
+            self.rebuild_reason = kRebuildReasonPossiblyDualUnbounded;
+            return;
+        }
         self.variable_in = self.dualRow.work_pivot;
         self.alpha_row = self.dualRow.work_alpha;
         self.theta_dual = self.dualRow.work_theta;
@@ -2104,8 +2115,10 @@ impl HEkkDual {
         let mut reached_exact_objective_bound = false;
         let perturbed_dual_objective_value = ekk.info_.updated_dual_objective_value;
         let perturbed_value_residual = perturbed_dual_objective_value - self.objective_bound_;
-        let mut dual_col = HVector::default();
-        let mut dual_row = HVector::default();
+        // The buffers of compute_dual() hold its last result, which this drops
+        ekk.dual_reuse_.valid = false;
+        let mut dual_col = std::mem::take(&mut ekk.compute_dual_col_);
+        let mut dual_row = std::mem::take(&mut ekk.compute_dual_row_);
         let exact_dual_objective_value = self.compute_exact_dual_objective_value(ekk, &mut dual_col, &mut dual_row);
         let exact_value_residual = exact_dual_objective_value - self.objective_bound_;
         let action;
@@ -2138,6 +2151,8 @@ impl HEkkDual {
         } else {
             action = "No   DualUB bailout";
         }
+        ekk.compute_dual_col_ = dual_col;
+        ekk.compute_dual_row_ = dual_row;
         crate::highs_log_dev!(
             &ekk.options().log_options,
             HighsLogType::kInfo,
@@ -2155,8 +2170,7 @@ impl HEkkDual {
     pub fn compute_exact_dual_objective_value(&mut self, ekk: &mut HEkk, dual_col: &mut HVector, dual_row: &mut HVector) -> f64 {
         let lp = &ekk.lp_;
         let sense: f64 = if lp.sense_ == ObjSense::kMinimize { 1.0 } else { -1.0 };
-        dual_col.setup(lp.num_row_);
-        dual_col.clear();
+        reset_buffer(dual_col, lp.num_row_);
         for i_row in 0..lp.num_row_ as usize {
             let i_var = ekk.basis_.basicIndex_[i_row];
             if i_var < lp.num_col_ {
@@ -2170,12 +2184,19 @@ impl HEkkDual {
             }
         }
         let num_tot = lp.num_col_ + lp.num_row_;
-        dual_row.setup(lp.num_col_);
-        dual_row.clear();
+        reset_buffer(dual_row, lp.num_col_);
         if dual_col.count != 0 {
             let quad_precision = false;
             let expected_density = 1.0;
             ekk.nla().btran(dual_col, expected_density, None);
+            // The dual of a basic row is zero, but its rounding error can be large
+            // if the basis is nearly singular. Any row duals give a bound, so use
+            // zero before the error gets into the duals of the columns
+            for (value, &flag) in dual_col.array.iter_mut().zip(&ekk.basis_.nonbasicFlag_[lp.num_col_ as usize..num_tot as usize]) {
+                if flag == 0 {
+                    *value = 0.0;
+                }
+            }
             lp.a_matrix_.price_by_column(quad_precision, dual_row, dual_col, kDebugReportOff);
         }
         ekk.compute_simplex_dual_infeasible();
@@ -2195,10 +2216,12 @@ impl HEkkDual {
         let mut norm_dual = 0.0;
         let mut norm_delta_dual = 0.0;
         for i_col in 0..lp.num_col_ as usize {
-            if ekk.basis_.nonbasicFlag_[i_col] == 0 {
+            let exact_dual = sense * lp.col_cost_[i_col] - dual_row.array[i_col];
+            // For the same reason the dual of a basic column can be large, and the
+            // bound has to allow for it
+            if ekk.basis_.nonbasicFlag_[i_col] == 0 && exact_dual.abs() <= ekk.options().small_matrix_value {
                 continue;
             }
-            let exact_dual = sense * lp.col_cost_[i_col] - dual_row.array[i_col];
             let active_value = if exact_dual > ekk.options().small_matrix_value {
                 lp.col_lower_[i_col]
             } else if exact_dual < -ekk.options().small_matrix_value {

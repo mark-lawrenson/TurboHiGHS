@@ -147,3 +147,32 @@ fn ekk_excessive_primal_value() {
 
     Highs::reset_thread_scheduler(true);
 }
+
+#[test]
+fn ekk_scaling_changed_between_solves() {
+    // A change of simplex_scale_strategy writes new scaling factors into the
+    // same LP between solves of one Highs object. Nothing that HEkk keeps
+    // from one solve to the next may survive that
+    let filename = crate::instance("adlittle.mps");
+    let new = |strategy: i32| {
+        let mut h = Highs::default();
+        h.set_option_value("output_flag", dev_run);
+        h.set_option_value("presolve", "off");
+        assert!(h.read_model(&filename) == HighsStatus::kOk);
+        h.set_option_value("simplex_scale_strategy", strategy);
+        h
+    };
+    let mut fresh = new(kSimplexScaleStrategyMaxValue);
+    assert!(fresh.run() == HighsStatus::kOk);
+    let objective = fresh.get_info().objective_function_value;
+
+    let mut highs = new(kSimplexScaleStrategyEquilibration);
+    assert!(highs.run() == HighsStatus::kOk);
+    // Solved again unchanged, so the row-wise matrix is as built
+    assert!(highs.run() == HighsStatus::kOk);
+    highs.set_option_value("simplex_scale_strategy", kSimplexScaleStrategyMaxValue);
+    assert!(highs.run() == HighsStatus::kOk);
+    assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+    assert!((highs.get_info().objective_function_value - objective).abs() <= 1e-8 * objective.abs().max(1.0));
+    Highs::reset_thread_scheduler(true);
+}

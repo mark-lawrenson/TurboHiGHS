@@ -136,16 +136,20 @@ pub fn get_unscaled_infeasibilities(
         if info.workLower_[i_var] == info.workUpper_[i_var] {
             continue;
         }
+        // Scaling factors are positive, so the scaled dual has the sign that
+        // decides whether there is an infeasibility to measure
+        let free = highs_is_infinity(-info.workLower_[i_var]) && highs_is_infinity(info.workUpper_[i_var]);
+        if if free { info.workDual_[i_var] == 0.0 } else { -(basis.nonbasicMove_[i_var] as f64) * info.workDual_[i_var] <= 0.0 } {
+            continue;
+        }
         if i_var < num_col {
             scale_mu = 1.0 / (scale.col[i_var] / scale.cost);
         } else {
             scale_mu = scale.row[i_var - num_col] * scale.cost;
         }
         let dual = info.workDual_[i_var];
-        let lower = info.workLower_[i_var];
-        let upper = info.workUpper_[i_var];
         let unscaled_dual = dual * scale_mu;
-        let dual_infeasibility = if highs_is_infinity(-lower) && highs_is_infinity(upper) {
+        let dual_infeasibility = if free {
             unscaled_dual.abs()
         } else {
             -(basis.nonbasicMove_[i_var] as f64) * unscaled_dual
@@ -159,6 +163,10 @@ pub fn get_unscaled_infeasibilities(
         }
     }
     for ix in 0..scale.num_row as usize {
+        // A value within its scaled bounds is within its unscaled bounds
+        if info.baseValue_[ix] >= info.baseLower_[ix] && info.baseValue_[ix] <= info.baseUpper_[ix] {
+            continue;
+        }
         let i_var = basis.basicIndex_[ix] as usize;
         if i_var < num_col {
             scale_mu = scale.col[i_var];

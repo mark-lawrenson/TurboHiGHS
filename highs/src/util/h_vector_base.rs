@@ -333,6 +333,24 @@ impl<Real: HVectorReal> HVectorBase<Real> {
         self.count = Real::scan_nonzeros(&self.array, self.size, &mut self.index);
     }
 
+    /// Zero the values of the whole array below kHighsTiny in magnitude and
+    /// index the others, NaN included, in increasing order
+    pub fn tight_re_index(&mut self) {
+        let size = self.size as usize;
+        let (array, index) = (&mut self.array[..size], &mut self.index[..size]);
+        // Counting and zeroing are separate passes, so the compiler can
+        // vectorize the second and neither branches per entry
+        let mut num_nz = 0;
+        for (i, value) in array.iter().enumerate() {
+            index[num_nz] = i as HighsInt;
+            num_nz += !value.abs_lt(kHighsTiny) as usize;
+        }
+        for value in array.iter_mut() {
+            *value = if value.abs_lt(kHighsTiny) { Real::zero() } else { *value };
+        }
+        self.count = num_nz as HighsInt;
+    }
+
     /// Compute the squared 2-norm of the vector
     pub fn norm2(&self) -> Real {
         let mut result = Real::zero();

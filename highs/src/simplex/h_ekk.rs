@@ -4,7 +4,7 @@
 //! the order of HEkk.cpp; `HighsSimplexStats::initialise`/`report`, which
 //! HEkk.cpp defines, are here too.
 use crate::lp_data::h_const::*;
-use crate::lp_data::h_struct::{HighsSimplexStats, HotStart};
+use crate::lp_data::h_struct::{HighsScale, HighsSimplexStats, HotStart};
 use crate::lp_data::highs_callback::HighsCallback;
 use crate::lp_data::highs_lp::HighsLp;
 use crate::lp_data::highs_options::HighsOptions;
@@ -46,7 +46,16 @@ pub struct HEkk {
     pub model_status_: HighsModelStatus,
     pub basis_: SimplexBasis,
     pub visited_basis_: HighsHashTable<u64>,
+    /// Those that were found to be singular in this solve
+    pub singular_basis_: HighsHashTable<u64>,
     pub random_: HighsRandom,
+    // The generators that the random vectors of the current solve are drawn
+    // from, their dimension, and whether they have been drawn
+    permutation_random_: HighsRandom,
+    value_random_: HighsRandom,
+    random_vector_dim_: HighsInt,
+    permutation_drawn_: bool,
+    values_drawn_: bool,
     pub dual_edge_weight_: Vec<f64>,
     pub scattered_dual_edge_weight_: Vec<f64>,
 
@@ -58,6 +67,26 @@ pub struct HEkk {
 
     pub simplex_in_scaled_space_: bool,
     pub ar_matrix_: HighsSparseMatrix,
+    /// Whether ar_matrix_ is as initialise_partitioned_rowwise_matrix() built
+    /// it, with no basis change since, and what it was built for
+    ar_matrix_as_built_: bool,
+    ar_matrix_nonbasic_flag_: Vec<i8>,
+    /// The columns that have entered or left the basis since then, once for
+    /// each time, which are those whose rows are no longer as they were built
+    ar_matrix_moved_col_: Vec<HighsInt>,
+    // What the matrix was when ar_matrix_ was built, and the same matrix
+    // row-wise with the columns of each row in order. The latter is formed
+    // when ar_matrix_ is built a second time from one matrix. From it, only the
+    // rows with an entry in a column that has moved need to be built again
+    ar_matrix_version_ok_: bool,
+    ar_matrix_version_: u64,
+    ordered_ar_matrix_ok_: bool,
+    ordered_ar_matrix_: HighsSparseMatrix,
+    ar_matrix_row_moved_: Vec<i8>,
+    /// The scaling that kept solves and the row-wise matrix were made with
+    kept_is_scaled_: bool,
+    kept_scale_: HighsScale,
+    kept_matrix_value_: KeptMatrixValue,
     pub scaled_a_matrix_: HighsSparseMatrix,
     pub simplex_nla_: HSimplexNla,
 
@@ -82,6 +111,17 @@ pub struct HEkk {
     // Data to be retained after proving primal infeasibility
     pub proof_index_: Vec<HighsInt>,
     pub proof_value_: Vec<f64>,
+
+    /// Whether the last solve refused a claim of primal infeasibility because
+    /// its proof is too weak for the size of its multipliers, or because
+    /// primal simplex has no proof
+    pub refused_infeasibility_: bool,
+
+    /// Whether the LP is as the user passed it, and not from presolve
+    pub exact_lp_: bool,
+
+    /// Whether a panic ended a solve, so that kept data may be incomplete
+    incomplete_: bool,
 
     // Data to be retained after computing primal or dual ray
     pub dual_ray_record_: HighsRayRecord,
@@ -127,8 +167,30 @@ pub struct HEkk {
     pub compute_primal_col_: HVector,
     pub compute_dual_col_: HVector,
     pub compute_dual_row_: HVector,
+    /// Counts changes to the factor and to the matrix or dimensions of the
+    /// LP, so that compute_primal() and compute_dual() can tell that they solve
+    /// with the factor and matrix of their last call
+    factor_version_: u64,
+    /// Counts changes to the matrix or dimensions of the LP alone, so not to
+    /// its basis, so that data formed from the matrix can be kept until it
+    /// changes. check_matrix_version() finds the changes that update_status()
+    /// isn't told of, by comparing the unscaled matrix with matrix_record_
+    matrix_version_: u64,
+    matrix_record_: MatrixRecord,
+    // Each right-hand side is formed in its own buffer, and the result of a
+    // solve stays in compute_primal_col_, or in compute_dual_col_ with
+    // compute_dual_row_, for as long as its record is valid. Whatever else
+    // writes to those buffers drops the record
+    compute_primal_rhs_: HVector,
+    compute_dual_rhs_: HVector,
+    primal_reuse_: SolveReuse,
+    pub(super) dual_reuse_: SolveReuse,
     pub factor_btran_rhs_: HVector,
     pub factor_ftran_rhs_: HVector,
+    // Zeroed between calls to factor_solve_error(), which marks and clears
+    // only the entries it uses
+    factor_solution_nonzero_: Vec<i8>,
+    factor_btran_scattered_rhs_: Vec<f64>,
     pub dual_workspace_: HEkkDualWorkspace,
 
     pub simplex_stats_: HighsSimplexStats,
@@ -138,6 +200,62 @@ pub struct HEkk {
     pub price_start_: Vec<HighsInt>,
     pub price_columns_: [Vec<HighsInt>; (K_LONG_COLUMN + 1) as usize],
 }
+
+/// The values of the matrix of the LP with the scaling kept_scale_ if the
+/// LP is unscaled, or without it if it's scaled. The LP swaps its values for
+/// these to change from one to the other. They belong to one version of the
+/// matrix
+#[derive(Default)]
+struct KeptMatrixValue {
+    valid: bool,
+    is_scaled: bool,
+    matrix_version: u64,
+    value: Vec<f64>,
+}
+
+#[derive(Default)]
+struct MatrixRecord {
+    valid: bool,
+    version: u64,
+    start: Vec<HighsInt>,
+    index: Vec<HighsInt>,
+    value: Vec<f64>,
+}
+
+/// What decided the result of a solve with the factor, kept from one call of
+/// compute_primal() or compute_dual() to the next, within a solve and across
+/// solves
+#[derive(Default)]
+pub(super) struct SolveReuse {
+    pub(super) valid: bool,
+    factor_version: u64,
+    /// Whether the solve was for an LP whose factor is scaled. The C++ compares
+    /// the address of the scaling factors: move_lp() raises factor_version_
+    /// when the factors differ, so this says as much
+    has_scale: bool,
+    l_sparse: bool,
+    u_sparse: bool,
+    local_density: f64,
+    rhs: HVector,
+    basic_index: Vec<HighsInt>,
+}
+
+fn same_bits(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The sums that decide whether multipliers prove primal infeasibility
+struct ProofSums {
+    proof_lower: HighsCDouble,
+    /// Sum of the multipliers of the row sides used, and sum of the absolute
+    /// values of the terms that they contribute
+    row_size: f64,
+    row_terms: f64,
+}
+
+/// Below this expected density, a dense steepest edge weight is summed
+/// over a list of its nonzeros rather than over the whole array
+const kDseWeightScanDensity: f64 = 0.5;
 
 /// The C++ HEkk::kLongColumn
 pub const K_LONG_COLUMN: HighsInt = 17;
@@ -193,13 +311,30 @@ impl Default for HEkk {
             model_status_: HighsModelStatus::kNotset,
             basis_: SimplexBasis::default(),
             visited_basis_: HighsHashTable::default(),
+            singular_basis_: HighsHashTable::default(),
             random_: HighsRandom::default(),
+            permutation_random_: HighsRandom::default(),
+            value_random_: HighsRandom::default(),
+            random_vector_dim_: 0,
+            permutation_drawn_: true,
+            values_drawn_: true,
             dual_edge_weight_: Vec::new(),
             scattered_dual_edge_weight_: Vec::new(),
             dual_edge_weight_record_: Vec::new(),
             dual_edge_weight_inputs_: Vec::new(),
             simplex_in_scaled_space_: false,
             ar_matrix_: HighsSparseMatrix::default(),
+            ar_matrix_as_built_: false,
+            ar_matrix_nonbasic_flag_: Vec::new(),
+            ar_matrix_moved_col_: Vec::new(),
+            ar_matrix_version_ok_: false,
+            ar_matrix_version_: 0,
+            ordered_ar_matrix_ok_: false,
+            ordered_ar_matrix_: HighsSparseMatrix::default(),
+            ar_matrix_row_moved_: Vec::new(),
+            kept_is_scaled_: false,
+            kept_scale_: HighsScale::default(),
+            kept_matrix_value_: KeptMatrixValue::default(),
             scaled_a_matrix_: HighsSparseMatrix::default(),
             simplex_nla_: HSimplexNla::default(),
             hot_start_: HotStart::default(),
@@ -217,6 +352,9 @@ impl Default for HEkk {
             return_dual_solution_status_: 0,
             proof_index_: Vec::new(),
             proof_value_: Vec::new(),
+            refused_infeasibility_: false,
+            exact_lp_: false,
+            incomplete_: false,
             dual_ray_record_: HighsRayRecord::default(),
             primal_ray_record_: HighsRayRecord::default(),
             original_num_col_: 0,
@@ -249,8 +387,17 @@ impl Default for HEkk {
             compute_primal_col_: HVector::default(),
             compute_dual_col_: HVector::default(),
             compute_dual_row_: HVector::default(),
+            factor_version_: 0,
+            matrix_version_: 0,
+            matrix_record_: MatrixRecord::default(),
+            compute_primal_rhs_: HVector::default(),
+            compute_dual_rhs_: HVector::default(),
+            primal_reuse_: SolveReuse::default(),
+            dual_reuse_: SolveReuse::default(),
             factor_btran_rhs_: HVector::default(),
             factor_ftran_rhs_: HVector::default(),
+            factor_solution_nonzero_: Vec::new(),
+            factor_btran_scattered_rhs_: Vec::new(),
             dual_workspace_: HEkkDualWorkspace::default(),
             simplex_stats_: HighsSimplexStats::default(),
             price_start_: Vec::new(),
@@ -382,6 +529,8 @@ impl HEkk {
         self.clear_ekk_dual_edge_weight_data();
         self.basis_.clear();
         self.simplex_nla_.clear();
+        self.factor_version_ += 1;
+        self.matrix_version_ += 1;
         self.clear_ekk_all_status();
         self.clear_ray_records();
     }
@@ -465,6 +614,7 @@ impl HEkk {
 
         self.proof_index_.clear();
         self.proof_value_.clear();
+        self.refused_infeasibility_ = false;
 
         self.clear_ray_records();
 
@@ -503,7 +653,6 @@ impl HEkk {
         info.baseValue_.clear();
         info.numTotRandomValue_.clear();
         info.numTotPermutation_.clear();
-        info.numColPermutation_.clear();
         info.devex_index_.clear();
         info.pivot_.clear();
         info.index_chosen_.clear();
@@ -606,6 +755,7 @@ impl HEkk {
     }
 
     pub fn invalidate_basis_matrix(&mut self) {
+        self.matrix_version_ += 1;
         self.status_.has_nla = false;
         self.invalidate_basis();
     }
@@ -629,6 +779,15 @@ impl HEkk {
     pub fn update_status(&mut self, action: LpAction) {
         debug_assert!(!self.status_.is_dualized);
         debug_assert!(!self.status_.is_permuted);
+        // The solves that compute_primal() and compute_dual() keep depend on the
+        // matrix and dimensions of the LP, but not on its costs or bounds,
+        // which reach them only through the right-hand sides they compare
+        if action != LpAction::kNewCosts && action != LpAction::kNewBounds {
+            self.factor_version_ += 1;
+            if action != LpAction::kNewBasis && action != LpAction::kBacktracking {
+                self.matrix_version_ += 1;
+            }
+        }
         match action {
             LpAction::kScale => self.invalidate_basis_matrix(),
             LpAction::kNewCosts | LpAction::kNewBounds => {
@@ -665,9 +824,120 @@ impl HEkk {
     pub fn set_nla_refactor_info(&mut self) {
         self.simplex_nla_.factor_.refactor_info_ = self.hot_start_.refactor_info.clone();
         self.simplex_nla_.factor_.refactor_info_.use_ = true;
+        self.factor_version_ += 1;
     }
 
+    /// Count a change to the matrix if that of the incumbent LP, which must be
+    /// unscaled, isn't that of the last solve
+    pub fn check_matrix_version(&mut self, matrix: &HighsSparseMatrix) {
+        // Not every change to the matrix of the incumbent LP is reported to
+        // update_status(): a change of format and back leaves the entries of a
+        // column in another order. So compare the matrix with that of the last
+        // solve
+        let record = &mut self.matrix_record_;
+        if record.valid && record.version == self.matrix_version_ {
+            if record.start == matrix.start_ && record.index == matrix.index_ && same_bits(&record.value, &matrix.value_) {
+                return;
+            }
+            self.matrix_version_ += 1;
+        }
+        record.valid = true;
+        record.version = self.matrix_version_;
+        record.start.clone_from(&matrix.start_);
+        record.index.clone_from(&matrix.index_);
+        record.value.clone_from(&matrix.value_);
+    }
 
+    fn kept_scale_is(&self, scale: &HighsScale) -> bool {
+        let kept = &self.kept_scale_;
+        scale.has_scaling == kept.has_scaling
+            && scale.strategy == kept.strategy
+            && scale.cost == kept.cost
+            && same_bits(&scale.col, &kept.col)
+            && same_bits(&scale.row, &kept.row)
+    }
+
+    /// Swap the matrix values of the LP for those kept, if they are what
+    /// scaling or unscaling the LP would give
+    fn swap_kept_matrix_value(&mut self, lp: &mut HighsLp) -> bool {
+        let kept = &self.kept_matrix_value_;
+        if !(kept.valid
+            && kept.is_scaled != lp.is_scaled_
+            && kept.matrix_version == self.matrix_version_
+            && self.kept_scale_is(&lp.scale_))
+        {
+            return false;
+        }
+        let kept = &mut self.kept_matrix_value_;
+        debug_assert!(kept.value.len() == lp.a_matrix_.value_.len());
+        std::mem::swap(&mut lp.a_matrix_.value_, &mut kept.value);
+        kept.is_scaled = lp.is_scaled_;
+        true
+    }
+
+    /// Scale the incumbent LP by any factors that it has, as consider_scaling()
+    /// would, but swapping the values of the matrix for those kept from last
+    /// time if nothing they depend on has changed
+    pub fn apply_kept_scaling(&mut self, options: &HighsOptions, incumbent_lp: &mut HighsLp) {
+        // Only when consider_scaling() would apply the factors that the LP has,
+        // rather than clear them or find others
+        let strategy = options.simplex_scale_strategy;
+        if strategy == kSimplexScaleStrategyOff
+            || (strategy != kSimplexScaleStrategyChoose && strategy != incumbent_lp.scale_.strategy)
+        {
+            return;
+        }
+        if !incumbent_lp.is_scaled_ && incumbent_lp.scale_.has_scaling && self.swap_kept_matrix_value(incumbent_lp) {
+            incumbent_lp.apply_scale_to_costs_and_bounds();
+        }
+    }
+
+    /// Move the incumbent LP back and unscale it, by swapping the values of the
+    /// matrix as apply_kept_scaling() does if possible
+    pub fn move_back_lp_and_unapply_scaling(&mut self, incumbent_lp: &mut HighsLp) {
+        debug_assert!(incumbent_lp.is_moved_);
+        *incumbent_lp = self.lp_.take_moved();
+        debug_assert!(!incumbent_lp.is_moved_);
+        if !incumbent_lp.is_scaled_ {
+            return;
+        }
+        if self.swap_kept_matrix_value(incumbent_lp) {
+            incumbent_lp.unapply_scale_to_costs_and_bounds();
+            return;
+        }
+        // Keep the scaled values for the next solve
+        self.kept_matrix_value_.value.clone_from(&incumbent_lp.a_matrix_.value_);
+        incumbent_lp.unapply_scale();
+        self.kept_matrix_value_.valid = self.kept_scale_is(&incumbent_lp.scale_);
+        self.kept_matrix_value_.is_scaled = true;
+        self.kept_matrix_value_.matrix_version = self.matrix_version_;
+    }
+
+    /// Give the LP back when a panic ends the solve. original_lp is a copy
+    /// from before the LP was dualized
+    pub fn recover_lp(&mut self, incumbent_lp: &mut HighsLp, original_lp: Option<HighsLp>) {
+        if let Some(original_lp) = original_lp {
+            *incumbent_lp = original_lp;
+            incumbent_lp.is_moved_ = false;
+        } else if incumbent_lp.is_moved_ {
+            *incumbent_lp = self.lp_.take_moved();
+            incumbent_lp.is_moved_ = false;
+        }
+        incumbent_lp.unapply_scale();
+        // Buffers that are kept from one solve to the next may be incomplete,
+        // so clear just the status values, and have reset_if_incomplete()
+        // drop everything before the next solve
+        self.status_ = HighsSimplexStatus::default();
+        self.clear_ray_records();
+        self.incomplete_ = true;
+    }
+
+    /// Start again with a new instance if recover_lp() has been called
+    pub fn reset_if_incomplete(&mut self) {
+        if self.incomplete_ {
+            *self = HEkk::default();
+        }
+    }
 
     pub fn move_lp(
         &mut self,
@@ -678,7 +948,34 @@ impl HEkk {
         // Move the incumbent LP to EKK
         self.lp_ = incumbent_lp.take_moved();
         incumbent_lp.is_moved_ = true;
-        self.status_.has_ar_matrix = false;
+        // Scaling can change in place between solves (consider_scaling writes
+        // new factors into the same HighsScale), with no change of status, so
+        // a solve kept by compute_primal() or compute_dual() and the row-wise
+        // matrix are kept only for the scaling they were made with
+        let same_scale = self.kept_scale_is(&self.lp_.scale_);
+        if !same_scale {
+            self.kept_matrix_value_.valid = false;
+        }
+        if self.lp_.is_scaled_ != self.kept_is_scaled_ || !same_scale {
+            self.factor_version_ += 1;
+            self.status_.has_ar_matrix = false;
+            self.ar_matrix_version_ok_ = false;
+            self.kept_is_scaled_ = self.lp_.is_scaled_;
+            self.kept_scale_.clone_from(&self.lp_.scale_);
+        }
+        // Keep the row-wise matrix only as it was built, from a matrix that no
+        // change to the LP has replaced since (each such change clears
+        // has_ar_matrix) and the same nonbasic flags. A matrix that basis
+        // changes have updated is partitioned in another order, so it is built
+        // again
+        if !(self.status_.has_ar_matrix
+            && self.ar_matrix_as_built_
+            && self.ar_matrix_.num_col_ == self.lp_.num_col_
+            && self.ar_matrix_.num_row_ == self.lp_.num_row_
+            && self.ar_matrix_nonbasic_flag_ == self.basis_.nonbasicFlag_)
+        {
+            self.status_.has_ar_matrix = false;
+        }
         self.simplex_in_scaled_space_ = self.lp_.is_scaled_;
         self.options_.clone_from(options);
         // The run clock stays running throughout simplex. Keep its original
@@ -697,6 +994,8 @@ impl HEkk {
     }
 
     pub fn dualize(&mut self) -> HighsStatus {
+        self.factor_version_ += 1;
+        self.matrix_version_ += 1;
         debug_assert!(self.lp_.a_matrix_.is_colwise());
         self.original_num_col_ = self.lp_.num_col_;
         self.original_num_row_ = self.lp_.num_row_;
@@ -926,6 +1225,8 @@ impl HEkk {
         if !self.status_.is_dualized {
             return HighsStatus::kOk;
         }
+        self.factor_version_ += 1;
+        self.matrix_version_ += 1;
         let dual_num_col = self.lp_.num_col_;
         let original_num_col = self.original_num_col_;
         let original_num_row = self.original_num_row_;
@@ -1053,8 +1354,10 @@ impl HEkk {
 
         self.clear_ekk_dualize();
         self.status_.is_dualized = false;
+        // Any dual steepest edge weights are for the rows of the dual LP
         self.status_.has_basis = true;
         self.status_.has_ar_matrix = false;
+        self.status_.has_dual_steepest_edge_weights = false;
         self.status_.has_nla = false;
         self.status_.has_invert = false;
         let mut primal_solve_iteration_count = -self.iteration_count_;
@@ -1209,6 +1512,7 @@ impl HEkk {
     pub fn add_rows(&mut self, lp: &HighsLp, scaled_ar_matrix: &HighsSparseMatrix) {
         if kExtendInvertWhenAddingRows && self.status_.has_nla {
             self.simplex_nla_.factor_.add_rows(scaled_ar_matrix, &self.basis_.basicIndex_);
+            self.factor_version_ += 1;
             self.debug_nla_check_invert(lp, "HEkk::addRows - on entry", kHighsDebugLevelExpensive + 1);
         }
         self.lp_.num_row_ = lp.num_row_;
@@ -1320,6 +1624,7 @@ impl HEkk {
             let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
             self.simplex_nla_.setup(&self.options_, matrix, self.info_.factor_pivot_threshold);
             debug_assert!(self.nla().debug_check_data(self.options(), matrix, "After HSimplexNla::setup") == HighsDebugStatus::kOk);
+            self.factor_version_ += 1;
             self.status_.has_nla = true;
         }
 
@@ -1338,6 +1643,13 @@ impl HEkk {
                         HighsLogType::kError,
                         "Supposed to be a full-rank basis, but incorrect\n",
                     );
+                    // INVERT has put logicals in the place of the variables
+                    // without a pivot. Undo that, because otherwise the next call
+                    // has an INVERT, but for another basis than that of nonbasicFlag
+                    let factor = &self.simplex_nla_.factor_;
+                    for k in 0..rank_deficiency as usize {
+                        self.basis_.basicIndex_[factor.row_with_no_pivot[k] as usize] = factor.var_with_no_pivot[k];
+                    }
                     return HighsStatus::kError;
                 }
                 self.handle_rank_deficiency();
@@ -1389,6 +1701,7 @@ impl HEkk {
         self.initialise_control();
         self.initialise_simplex_lp_random_vectors();
         self.simplex_nla_.clear();
+        self.factor_version_ += 1;
         self.clear_bad_basis_change(BadBasisChangeReason::kAll);
         self.status_.initialised_for_new_lp = true;
     }
@@ -1430,6 +1743,7 @@ impl HEkk {
         let primal_feasible = self.info_.num_primal_infeasibilities == 0;
         let dual_feasible = self.info_.num_dual_infeasibilities == 0;
         self.visited_basis_.clear();
+        self.singular_basis_.clear();
         self.visited_basis_.insert(self.basis_.hash, ());
         self.model_status_ = HighsModelStatus::kNotset;
         if primal_feasible && dual_feasible {
@@ -1456,31 +1770,50 @@ impl HEkk {
     }
 
     pub fn initialise_simplex_lp_random_vectors(&mut self) {
+        // Many solves use neither the permutation nor the random values, so just
+        // record the generator that each is drawn from, and leave random_ as
+        // drawing them would. They are drawn by simplex_lp_permutation() and
+        // draw_simplex_lp_random_values()
         let num_col = self.lp_.num_col_;
         let num_tot = self.lp_.num_col_ + self.lp_.num_row_;
         if num_tot == 0 {
             return;
         }
-        let random = &mut self.random_;
-        if num_col != 0 {
-            let p = &mut self.info_.numColPermutation_;
-            p.resize(num_col as usize, 0);
-            for i in 0..num_col as usize {
-                p[i] = i as HighsInt;
-            }
-            random.shuffle(&mut p[..], num_col);
+        self.random_vector_dim_ = num_tot;
+        // hsol drew a permutation of the columns first. It is not used, but
+        // passing over its draws maintains repeatable performance
+        self.random_.skip_shuffle(num_col);
+
+        self.permutation_random_ = self.random_.clone();
+        self.permutation_drawn_ = false;
+        self.random_.skip_shuffle(num_tot);
+
+        self.value_random_ = self.random_.clone();
+        self.values_drawn_ = false;
+        self.random_.skip_fractions(num_tot);
+    }
+
+    pub fn simplex_lp_permutation(&mut self) -> &[HighsInt] {
+        let permutation = &mut self.info_.numTotPermutation_;
+        if !self.permutation_drawn_ {
+            permutation.clear();
+            permutation.extend(0..self.random_vector_dim_);
+            self.permutation_random_.shuffle(&mut permutation[..], self.random_vector_dim_);
+            self.permutation_drawn_ = true;
         }
-        let p = &mut self.info_.numTotPermutation_;
-        p.resize(num_tot as usize, 0);
-        for i in 0..num_tot as usize {
-            p[i] = i as HighsInt;
+        permutation
+    }
+
+    pub fn draw_simplex_lp_random_values(&mut self) {
+        if self.values_drawn_ {
+            return;
         }
-        random.shuffle(&mut p[..], num_tot);
-        let v = &mut self.info_.numTotRandomValue_;
-        v.resize(num_tot as usize, 0.0);
-        for i in 0..num_tot as usize {
-            v[i] = random.fraction();
+        let values = &mut self.info_.numTotRandomValue_;
+        values.resize(self.random_vector_dim_ as usize, 0.0);
+        for value in values.iter_mut() {
+            *value = self.value_random_.fraction();
         }
+        self.values_drawn_ = true;
     }
 
     pub fn choose_simplex_strategy_threads(options: &HighsOptions, info: &mut HighsSimplexInfo) {
@@ -1565,6 +1898,7 @@ impl HEkk {
             self.visited_basis_.clear();
             self.visited_basis_.insert(self.basis_.hash, ());
             self.visited_basis_.insert(deficient_hash, ());
+            self.singular_basis_.insert(deficient_hash, ());
             self.update_status(LpAction::kBacktracking);
             let backtrack_rank_deficiency = self.compute_factor();
             if backtrack_rank_deficiency != 0 {
@@ -1717,6 +2051,7 @@ impl HEkk {
         self.analysis_.simplex_timer_start(InvertClock);
         let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
         let rank_deficiency = self.simplex_nla_.invert(matrix, &mut self.basis_.basicIndex_, &self.analysis_);
+        self.factor_version_ += 1;
         self.analysis_.simplex_timer_stop(InvertClock);
         self.hot_start_.refactor_info = self.simplex_nla_.factor_.refactor_info_.clone();
         self.hot_start_.nonbasicMove = self.basis_.nonbasicMove_.clone();
@@ -1805,7 +2140,7 @@ impl HEkk {
         row_ep.index[0] = i_row;
         row_ep.array[i_row as usize] = 1.0;
         row_ep.pack_flag = false;
-        self.simplex_nla_.factor_.btran_call_unindexed(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
+        let sorted = self.simplex_nla_.factor_.btran_call_unindexed(row_ep, self.info_.row_ep_density, self.analysis_.pointer_serial_factor_clocks());
         // btranCall would end with reIndex, which leaves a sparse result as it
         // is and lists the nonzeros of a denser one in increasing order. For the
         // latter, one pass sums the squares in that order (a zero adds nothing),
@@ -1814,6 +2149,25 @@ impl HEkk {
         let mut result_count = row_ep.count;
         if result_count as f64 <= row_ep.size as f64 * 0.1 {
             weight = row_ep.norm2();
+        } else if self.info_.row_ep_density < kDseWeightScanDensity {
+            // A zero adds +0 to the sum, so summing the squares of just the
+            // nonzeros, listed in increasing order, gives the same weight as the
+            // pass below, with a chain of additions as long as the nonzeros and
+            // the same count. The array is then cleared, entry by entry when
+            // under a third of it is nonzero
+            if !sorted {
+                row_ep.re_index();
+            }
+            weight = row_ep.norm2();
+            result_count = row_ep.count;
+            if result_count * 3 < row_ep.size {
+                for &i in &row_ep.index[..result_count as usize] {
+                    row_ep.array[i as usize] = 0.0;
+                }
+            } else {
+                row_ep.array[..row_ep.size as usize].fill(0.0);
+            }
+            row_ep.count = 0;
         } else {
             let size = row_ep.size as usize;
             let mut num_nz: HighsInt = 0;
@@ -1926,12 +2280,61 @@ impl HEkk {
             return;
         }
         self.analysis_.simplex_timer_start(matrixSetupClock);
-        self.ar_matrix_.create_rowwise_partitioned(&self.lp_.a_matrix_, Some(&self.basis_.nonbasicFlag_));
+        if !self.rebuild_partitioned_rowwise_matrix() {
+            self.ar_matrix_.create_rowwise_partitioned(&self.lp_.a_matrix_, Some(&self.basis_.nonbasicFlag_));
+        }
         self.ar_matrix_.name_ = "partitioned row-wise constraint".to_string();
         debug_assert!(self.ar_matrix_.legal_dimensions(&self.options().log_options));
         debug_assert!(self.ar_matrix_.debug_partition_ok(&self.basis_.nonbasicFlag_));
         self.analysis_.simplex_timer_stop(matrixSetupClock);
         self.status_.has_ar_matrix = true;
+        self.ar_matrix_as_built_ = true;
+        self.ar_matrix_nonbasic_flag_.clone_from(&self.basis_.nonbasicFlag_);
+        self.ar_matrix_moved_col_.clear();
+    }
+
+    /// Build ar_matrix_ for the current basis from what it was for an earlier
+    /// one, if the matrix of the LP and its scaling are still the same
+    fn rebuild_partitioned_rowwise_matrix(&mut self) -> bool {
+        let lp = &self.lp_;
+        let a_matrix = &lp.a_matrix_;
+        let flag = &self.basis_.nonbasicFlag_[..];
+        let same_matrix = self.ar_matrix_version_ok_
+            && self.ar_matrix_version_ == self.matrix_version_
+            && self.ar_matrix_.num_col_ == lp.num_col_
+            && self.ar_matrix_.num_row_ == lp.num_row_
+            && self.ar_matrix_.num_nz() == a_matrix.num_nz()
+            && self.ar_matrix_nonbasic_flag_.len() == flag.len();
+        if !same_matrix {
+            self.ar_matrix_version_ok_ = true;
+            self.ar_matrix_version_ = self.matrix_version_;
+            self.ordered_ar_matrix_ok_ = false;
+            return false;
+        }
+        if !self.ordered_ar_matrix_ok_ {
+            self.ordered_ar_matrix_.create_rowwise_partitioned(a_matrix, None);
+            self.ordered_ar_matrix_ok_ = true;
+        }
+        let num_col = lp.num_col_ as usize;
+        for (i_col, (now, then)) in flag[..num_col].iter().zip(&self.ar_matrix_nonbasic_flag_[..num_col]).enumerate() {
+            if now != then {
+                self.ar_matrix_moved_col_.push(i_col as HighsInt);
+            }
+        }
+        self.ar_matrix_row_moved_.clear();
+        self.ar_matrix_row_moved_.resize(lp.num_row_ as usize, 0);
+        for &i_col in &self.ar_matrix_moved_col_ {
+            let c = i_col as usize;
+            for &i_row in &a_matrix.index_[a_matrix.start_[c] as usize..a_matrix.start_[c + 1] as usize] {
+                self.ar_matrix_row_moved_[i_row as usize] = 1;
+            }
+        }
+        for i_row in 0..lp.num_row_ {
+            if self.ar_matrix_row_moved_[i_row as usize] != 0 {
+                self.ar_matrix_.repartition_row(&self.ordered_ar_matrix_, i_row, flag);
+            }
+        }
+        true
     }
 
     pub fn lp_factor_row_compatible(&self) -> bool {
@@ -2125,6 +2528,8 @@ impl HEkk {
             HighsLogType::kInfo,
             "   Perturbation column base = {}\n", c_format_g(self.cost_perturbation_base_, 6),
         );
+        self.draw_simplex_lp_random_values();
+        let log_options = &self.options_.log_options;
         let info = &mut self.info_;
         for i in 0..num_col {
             let lower = self.lp_.col_lower_[i];
@@ -2165,6 +2570,7 @@ impl HEkk {
             if !perturb || self.info_.primal_simplex_bound_perturbation_multiplier == 0.0 {
                 return;
             }
+            self.draw_simplex_lp_random_values();
             let info = &mut self.info_;
             let basis = &self.basis_;
             let base = info.primal_simplex_bound_perturbation_multiplier * 5e-7;
@@ -2486,32 +2892,111 @@ impl HEkk {
         self.analysis_.simplex_timer_stop(PriceFullClock);
     }
 
+    fn same_solve(&self, reuse: &SolveReuse, rhs: &HVector, l_sparse: bool, u_sparse: bool) -> bool {
+        let num_row = self.lp_.num_row_;
+        let last = &reuse.rhs;
+        let count = rhs.count as usize;
+        reuse.valid
+            && reuse.factor_version == self.factor_version_
+            && reuse.has_scale == self.factor_has_scale()
+            && reuse.l_sparse == l_sparse
+            && reuse.u_sparse == u_sparse
+            && last.size == num_row
+            && last.count == rhs.count
+            && last.index[..count] == rhs.index[..count]
+            // Both are zero away from their indices, so the same indices and the
+            // same values at them make the same right-hand side, bitwise
+            && rhs.index[..count]
+                .iter()
+                .all(|&i| last.array[i as usize].to_bits() == rhs.array[i as usize].to_bits())
+            && reuse.basic_index[..num_row as usize] == self.basis_.basicIndex_[..num_row as usize]
+    }
+
+    /// Whether the C++ simplex_nla_.scale_ is not null
+    fn factor_has_scale(&self) -> bool {
+        self.lp_.scale_.has_scaling && !self.lp_.is_scaled_
+    }
+
+    /// Copies rhs into the buffer of the solve and moves it into the record
+    fn record_solve(&self, reuse: &mut SolveReuse, rhs: &mut HVector, solve: &mut HVector, l_sparse: bool, u_sparse: bool) {
+        let num_row = self.lp_.num_row_;
+        setup_buffer_for_dim(solve, num_row);
+        // The solve buffer holds the last result. When it and rhs are both
+        // sparse it is cleared and rhs scattered into it, otherwise the whole of
+        // rhs is copied over it
+        let sparse_count = num_row / 10;
+        let count = rhs.count as usize;
+        if rhs.count <= sparse_count && solve.count >= 0 && solve.count <= sparse_count {
+            solve.clear();
+            for (to, &i) in solve.index.iter_mut().zip(&rhs.index[..count]) {
+                *to = i;
+                solve.array[i as usize] = rhs.array[i as usize];
+            }
+        } else {
+            solve.clear_scalars();
+            solve.array[..num_row as usize].copy_from_slice(&rhs.array[..num_row as usize]);
+            solve.index[..count].copy_from_slice(&rhs.index[..count]);
+        }
+        solve.count = rhs.count;
+        reuse.valid = true;
+        reuse.factor_version = self.factor_version_;
+        reuse.has_scale = self.factor_has_scale();
+        reuse.l_sparse = l_sparse;
+        reuse.u_sparse = u_sparse;
+        // rhs takes the last right-hand side, to be cleared by its indices
+        let last = &mut reuse.rhs;
+        std::mem::swap(&mut last.array, &mut rhs.array);
+        std::mem::swap(&mut last.index, &mut rhs.index);
+        std::mem::swap(&mut last.count, &mut rhs.count);
+        std::mem::swap(&mut last.size, &mut rhs.size);
+        reuse.basic_index.clear();
+        reuse.basic_index.extend_from_slice(&self.basis_.basicIndex_[..num_row as usize]);
+    }
+
     pub fn compute_primal(&mut self) {
         self.analysis_.simplex_timer_start(ComputePrimalClock);
         let num_row = self.lp_.num_row_;
         let num_col = self.lp_.num_col_;
-        let mut primal_col = std::mem::take(&mut self.compute_primal_col_);
-        setup_buffer_for_dim(&mut primal_col, num_row);
-        primal_col.clear();
+        // Buffer for the right-hand side
+        let mut primal_rhs = std::mem::take(&mut self.compute_primal_rhs_);
+        setup_buffer_for_dim(&mut primal_rhs, num_row);
+        primal_rhs.clear();
         for i in 0..(num_col + num_row) as usize {
             if self.basis_.nonbasicFlag_[i] != 0 && self.info_.workValue_[i] != 0.0 {
-                self.lp_.a_matrix_.collect_aj(&mut primal_col, i as HighsInt, self.info_.workValue_[i]);
+                self.lp_.a_matrix_.collect_aj(&mut primal_rhs, i as HighsInt, self.info_.workValue_[i]);
             }
         }
-        if primal_col.count != 0 {
-            self.nla().ftran(&mut primal_col, self.info_.primal_col_density, self.analysis_.pointer_serial_factor_clocks());
-            let local_primal_col_density = primal_col.count as f64 / num_row as f64;
+        // It's possible that the buffer has no nonzeros, so performing FTRAN is
+        // unnecessary.
+        //
+        // The ftran gives the same result for the same factor and RHS. The
+        // expected density only chooses between the sparse and hyper-sparse
+        // ftran, by the thresholds of HFactor::ftranL and HFactor::ftranU
+        let has_solve = primal_rhs.count != 0;
+        let mut primal_col = std::mem::take(&mut self.compute_primal_col_);
+        if has_solve {
+            let l_sparse = self.info_.primal_col_density > kHyperFtranL;
+            let u_sparse = self.info_.primal_col_density > kHyperFtranU;
+            let mut reuse = std::mem::take(&mut self.primal_reuse_);
+            if !self.same_solve(&reuse, &primal_rhs, l_sparse, u_sparse) {
+                self.record_solve(&mut reuse, &mut primal_rhs, &mut primal_col, l_sparse, u_sparse);
+                self.nla().ftran(&mut primal_col, self.info_.primal_col_density, self.analysis_.pointer_serial_factor_clocks());
+                reuse.local_density = primal_col.count as f64 / num_row as f64;
+            }
             let mut d = self.info_.primal_col_density;
-            self.update_operation_result_density(local_primal_col_density, &mut d);
+            self.update_operation_result_density(reuse.local_density, &mut d);
             self.info_.primal_col_density = d;
+            self.primal_reuse_ = reuse;
         }
+        let primal_value = if has_solve { &primal_col.array } else { &primal_rhs.array };
         for i in 0..num_row as usize {
             let i_col = self.basis_.basicIndex_[i] as usize;
-            self.info_.baseValue_[i] = -primal_col.array[i];
+            self.info_.baseValue_[i] = -primal_value[i];
             self.info_.baseLower_[i] = self.info_.workLower_[i_col];
             self.info_.baseUpper_[i] = self.info_.workUpper_[i_col];
         }
         self.compute_primal_col_ = primal_col;
+        self.compute_primal_rhs_ = primal_rhs;
         self.info_.num_primal_infeasibilities = kHighsIllegalInfeasibilityCount;
         self.info_.max_primal_infeasibility = kHighsIllegalInfeasibilityMeasure;
         self.info_.sum_primal_infeasibilities = kHighsIllegalInfeasibilityMeasure;
@@ -2522,40 +3007,70 @@ impl HEkk {
         self.analysis_.simplex_timer_start(ComputeDualClock);
         let num_row = self.lp_.num_row_;
         let num_col = self.lp_.num_col_ as usize;
-        let mut dual_col = std::mem::take(&mut self.compute_dual_col_);
-        setup_buffer_for_dim(&mut dual_col, num_row);
-        dual_col.clear();
+        // Buffer for the basic costs
+        let mut dual_rhs = std::mem::take(&mut self.compute_dual_rhs_);
+        setup_buffer_for_dim(&mut dual_rhs, num_row);
+        dual_rhs.clear();
         for i_row in 0..num_row as usize {
             let b = self.basis_.basicIndex_[i_row] as usize;
             let value = self.info_.workCost_[b] + self.info_.workShift_[b];
             if value != 0.0 {
-                dual_col.index[dual_col.count as usize] = i_row as HighsInt;
-                dual_col.count += 1;
-                dual_col.array[i_row] = value;
+                dual_rhs.index[dual_rhs.count as usize] = i_row as HighsInt;
+                dual_rhs.count += 1;
+                dual_rhs.array[i_row] = value;
             }
         }
         let num_tot = num_col + num_row as usize;
-        {
+        if dual_rhs.count == 0 {
+            // The duals are the costs when the basic costs are all zero
             let info = &mut self.info_;
             for ((d, &c), &sh) in info.workDual_[..num_tot].iter_mut().zip(&info.workCost_[..num_tot]).zip(&info.workShift_[..num_tot]) {
                 *d = c + sh;
             }
-        }
-        if dual_col.count != 0 {
-            self.full_btran(&mut dual_col);
+        } else {
+            // The btran and price give the same result for the same factor,
+            // basic costs and matrix. The expected density only chooses
+            // between the sparse and hyper-sparse btran, by the thresholds of
+            // HFactor::btranL and HFactor::btranU. The matrix changes only
+            // between solves, when the record is dropped
+            let l_sparse = self.info_.dual_col_density > kHyperBtranL;
+            let u_sparse = self.info_.dual_col_density > kHyperBtranU;
+            let mut reuse = std::mem::take(&mut self.dual_reuse_);
+            // Buffers for the pi vector and the values of reduced costs, the
+            // latter cleared by full_price()
+            let mut dual_col = std::mem::take(&mut self.compute_dual_col_);
             let mut dual_row = std::mem::take(&mut self.compute_dual_row_);
-            setup_buffer_for_dim(&mut dual_row, num_col as HighsInt);
-            self.full_price(&dual_col, &mut dual_row);
-            let (structural, logical) = self.info_.workDual_[..num_tot].split_at_mut(num_col);
-            for (d, &v) in structural.iter_mut().zip(&dual_row.array[..num_col]) {
-                *d -= v;
+            if self.same_solve(&reuse, &dual_rhs, l_sparse, u_sparse)
+                && dual_row.size as usize == num_col
+                && dual_row.array.len() == crate::util::h_vector_base::dense_len(num_col as HighsInt)
+            {
+                let mut d = self.info_.dual_col_density;
+                self.update_operation_result_density(reuse.local_density, &mut d);
+                self.info_.dual_col_density = d;
+            } else {
+                self.record_solve(&mut reuse, &mut dual_rhs, &mut dual_col, l_sparse, u_sparse);
+                self.full_btran(&mut dual_col);
+                setup_buffer_for_dim(&mut dual_row, num_col as HighsInt);
+                self.full_price(&dual_col, &mut dual_row);
+                reuse.local_density = dual_col.count as f64 / num_row as f64;
             }
-            for (d, &v) in logical.iter_mut().zip(&dual_col.array[..num_tot - num_col]) {
-                *d -= v;
+            // Each dual is the cost less what the btran and price give, the two
+            // operations of a copy of the costs and a later subtraction
+            let info = &mut self.info_;
+            let (structural, logical) = info.workDual_[..num_tot].split_at_mut(num_col);
+            let (col_cost, row_cost) = info.workCost_[..num_tot].split_at(num_col);
+            let (col_shift, row_shift) = info.workShift_[..num_tot].split_at(num_col);
+            for (((d, &c), &sh), &v) in structural.iter_mut().zip(col_cost).zip(col_shift).zip(&dual_row.array[..num_col]) {
+                *d = (c + sh) - v;
+            }
+            for (((d, &c), &sh), &v) in logical.iter_mut().zip(row_cost).zip(row_shift).zip(&dual_col.array[..num_row as usize]) {
+                *d = (c + sh) - v;
             }
             self.compute_dual_row_ = dual_row;
+            self.compute_dual_col_ = dual_col;
+            self.dual_reuse_ = reuse;
         }
-        self.compute_dual_col_ = dual_col;
+        self.compute_dual_rhs_ = dual_rhs;
         self.info_.num_dual_infeasibilities = kHighsIllegalInfeasibilityCount;
         self.info_.max_dual_infeasibility = kHighsIllegalInfeasibilityMeasure;
         self.info_.sum_dual_infeasibilities = kHighsIllegalInfeasibilityMeasure;
@@ -2613,6 +3128,7 @@ impl HEkk {
                 );
                 self.info_.factor_pivot_threshold = new_pivot_threshold;
                 self.simplex_nla_.set_pivot_threshold(new_pivot_threshold);
+                self.factor_version_ += 1;
             }
         }
         reinvert
@@ -2620,6 +3136,7 @@ impl HEkk {
 
     pub fn transform_for_update(&mut self, column: &mut HVector, row_ep: &mut HVector, variable_in: HighsInt, row_out: &mut HighsInt) {
         self.nla().transform_for_update(column, row_ep, variable_in, *row_out);
+        self.factor_version_ += 1;
     }
 
     pub fn flip_bound(&mut self, i_col: HighsInt) {
@@ -2633,6 +3150,14 @@ impl HEkk {
         self.analysis_.simplex_timer_start(UpdateFactorClock);
         let matrix = Self::factor_matrix(&self.lp_, &self.scaled_a_matrix_);
         self.simplex_nla_.update(pivots, hint, matrix, &self.basis_.basicIndex_);
+        self.factor_version_ += 1;
+        // The factor records one update per call (update_pivots has counted it),
+        // except that the multiple-iteration dual passes several at once
+        debug_assert!(
+            self.info_.simplex_strategy == kSimplexStrategyDualMulti
+                || self.simplex_nla_.factor_.num_update() < 0
+                || self.simplex_nla_.factor_.num_update() == self.info_.update_count
+        );
         self.status_.has_invert = true;
         if self.info_.update_count >= self.info_.update_limit {
             *hint = kRebuildReasonUpdateLimitReached;
@@ -2644,8 +3169,9 @@ impl HEkk {
         }
         self.analysis_.simplex_timer_stop(UpdateFactorClock);
         let alt_debug_level = self.options().highs_debug_level - 1;
-        let debug_status = self.debug_nla_check_invert(&self.lp_, "HEkk::updateFactor", alt_debug_level);
-        if debug_status == HighsDebugStatus::kError {
+        if self.options().diagnostics()
+            && self.debug_nla_check_invert(&self.lp_, "HEkk::updateFactor", alt_debug_level) == HighsDebugStatus::kError
+        {
             *hint = kRebuildReasonPossiblySingularBasis;
         }
     }
@@ -2714,6 +3240,13 @@ impl HEkk {
         HighsHashHelpers::sparse_inverse_combine_index(&mut currhash, variable_out);
         HighsHashHelpers::sparse_combine_index(&mut currhash, variable_in);
 
+        // Backtracking forgets the visited bases. So without this, simplex can go
+        // to the same singular basis and back without end
+        if self.singular_basis_.find(&currhash).is_some() {
+            self.add_bad_basis_change(row_out, variable_out, variable_in, BadBasisChangeReason::kSingular, true);
+            return true;
+        }
+
         let mut cycling_detected = false;
         let posible_cycling = self.visited_basis_.find(&currhash).is_some();
         if posible_cycling {
@@ -2750,6 +3283,20 @@ impl HEkk {
     pub fn update_matrix(&mut self, variable_in: HighsInt, variable_out: HighsInt) {
         self.analysis_.simplex_timer_start(UpdateMatrixClock);
         self.ar_matrix_.update(variable_in, variable_out, &self.lp_.a_matrix_);
+        self.ar_matrix_as_built_ = false;
+        // Once as many columns have moved as there are, forget them and build the
+        // whole matrix next time
+        let num_col = self.lp_.num_col_;
+        if self.ar_matrix_moved_col_.len() < num_col as usize {
+            if variable_in < num_col {
+                self.ar_matrix_moved_col_.push(variable_in);
+            }
+            if variable_out < num_col {
+                self.ar_matrix_moved_col_.push(variable_out);
+            }
+        } else {
+            self.ar_matrix_version_ok_ = false;
+        }
         self.analysis_.simplex_timer_stop(UpdateMatrixClock);
     }
 }
@@ -2757,8 +3304,41 @@ impl HEkk {
 /// Set up the buffer only if its dimension has changed
 fn setup_buffer_for_dim(buffer: &mut HVector, dim: HighsInt) {
     if buffer.size != dim || buffer.array.len() != crate::util::h_vector_base::dense_len(dim) {
-        buffer.setup(dim);
+        reset_buffer(buffer, dim);
     }
+}
+
+/// The C++ HEkk::resetBuffer: leaves a buffer as setup_fresh(dim) would in
+/// everything that is read before it is written, keeping its storage.
+///
+/// Every solve with the factor clears the marks it sets in cwork, so they
+/// stay clear. iwork, the indices and the packed data beyond their counts
+/// are never read before they are written. So only the values need zeroing
+pub(super) fn reset_buffer(vector: &mut HVector, dim: HighsInt) {
+    let size = dim as usize;
+    let len = crate::util::h_vector_base::dense_len(dim);
+    if vector.size == dim && vector.array.len() == len {
+        // A vector whose indices list its nonzeros, as every operation on
+        // one leaves them, is zeroed by them while they are few
+        if vector.count < 0 || vector.count as f64 > dim as f64 * 0.3 {
+            vector.array[..size].fill(0.0);
+        } else {
+            for &i in &vector.index[..vector.count as usize] {
+                vector.array[i as usize] = 0.0;
+            }
+        }
+    } else {
+        vector.array.clear();
+        vector.array.resize(len, 0.0);
+    }
+    vector.size = dim;
+    vector.index.resize(size, 0);
+    vector.pack_index.resize(size, 0);
+    vector.pack_value.resize(size, 0.0);
+    vector.cwork.resize(size + 6400, 0);
+    vector.iwork.resize(size * 4, 0);
+    vector.clear_scalars();
+    vector.pack_count = 0;
 }
 
 // HEkk.cpp, from computeInfeasibilitiesForReporting() to the end, and solve().
@@ -2796,6 +3376,7 @@ impl HEkk {
         let mut call_status;
         let algorithm_name;
         self.clear_ray_records();
+        self.refused_infeasibility_ = false;
         self.info_.allow_cost_shifting = true;
         self.info_.allow_cost_perturbation = true;
         self.info_.allow_bound_perturbation = true;
@@ -3219,8 +3800,16 @@ impl HEkk {
         let num_row = self.lp_.num_row_;
         let mut btran_rhs = std::mem::take(&mut self.factor_btran_rhs_);
         let mut ftran_rhs = std::mem::take(&mut self.factor_ftran_rhs_);
-        btran_rhs.setup_fresh(num_row);
-        ftran_rhs.setup_fresh(num_row);
+        // Vectors kept from a call of the same dimension end it with their
+        // indices listing their nonzeros, so clear() zeroes them
+        for rhs in [&mut btran_rhs, &mut ftran_rhs] {
+            if rhs.size == num_row && rhs.array.len() == crate::util::h_vector_base::dense_len(num_row) {
+                rhs.clear();
+                rhs.pack_count = 0;
+            } else {
+                reset_buffer(rhs, num_row);
+            }
+        }
         let mut random = HighsRandom::new(1);
         ftran_rhs.clear();
         let ideal_solution_num_nz: HighsInt = 50;
@@ -3228,7 +3817,8 @@ impl HEkk {
         debug_assert!(solution_num_nz > 0);
         let mut solution_value: Vec<f64> = Vec::new();
         let mut solution_index: Vec<HighsInt> = Vec::new();
-        let mut solution_nonzero = vec![0i8; num_row as usize];
+        let solution_nonzero = &mut self.factor_solution_nonzero_;
+        solution_nonzero.resize(num_row as usize, 0);
         loop {
             let i_row = random.integer_sup(num_row);
             debug_assert!(i_row < num_row);
@@ -3245,8 +3835,12 @@ impl HEkk {
                 break;
             }
         }
+        for &i_row in &solution_index {
+            solution_nonzero[i_row as usize] = 0;
+        }
         btran_rhs.clear();
-        let mut btran_scattered_rhs = vec![0.0f64; (num_col + num_row) as usize];
+        let btran_scattered_rhs = &mut self.factor_btran_scattered_rhs_;
+        btran_scattered_rhs.resize((num_col + num_row) as usize, 0.0);
         let ar = &self.ar_matrix_;
         for i_x in 0..solution_value.len() {
             let i_row = solution_index[i_x] as usize;
@@ -3267,6 +3861,14 @@ impl HEkk {
             btran_rhs.array[i_row] = btran_scattered_rhs[i_col];
             btran_rhs.index[btran_rhs.count as usize] = i_row as HighsInt;
             btran_rhs.count += 1;
+        }
+        // Zero the entries that were set
+        for &i_row in &solution_index {
+            let r = i_row as usize;
+            for &i_col in &ar.index_[ar.p_end_[r] as usize..ar.start_[r + 1] as usize] {
+                btran_scattered_rhs[i_col as usize] = 0.0;
+            }
+            btran_scattered_rhs[num_col as usize + r] = 0.0;
         }
         let expected_density = solution_num_nz as f64 * self.info_.col_aq_density;
         self.nla().ftran(&mut ftran_rhs, expected_density, None);
@@ -3429,7 +4031,18 @@ impl HEkk {
         };
         let use_row_wise_matrix = self.status_.has_ar_matrix;
         let small_matrix_value = self.options().small_matrix_value;
-        let mut proof_lower = HighsCDouble::from(0.0);
+        // The multipliers before small ones are removed, to be refined if they are
+        // no proof. Presolve rounds the data of its LP, and a refined proof could
+        // rest on that rounding. So only the LP as the user passed it gets one
+        let may_refine = self.exact_lp_ && row_ep.count != 0;
+        let mut multiplier: Vec<HighsCDouble> = Vec::new();
+        if may_refine {
+            multiplier.resize(self.lp_.num_row_ as usize, HighsCDouble::from(0.0));
+            for &i_row in &row_ep.index[..row_ep.count as usize] {
+                multiplier[i_row as usize] = HighsCDouble::from(move_out as f64 * row_ep.array[i_row as usize]);
+            }
+        }
+        let mut sums = ProofSums { proof_lower: HighsCDouble::from(0.0), row_size: 0.0, row_terms: 0.0 };
         for i_x in 0..row_ep.count as usize {
             let i_row = row_ep.index[i_x] as usize;
             let row_ep_value = row_ep.array[i_row];
@@ -3456,7 +4069,10 @@ impl HEkk {
                     continue;
                 }
             }
-            proof_lower += row_ep.array[i_row] * row_bound;
+            let term = HighsCDouble::from(row_ep.array[i_row]) * row_bound;
+            sums.proof_lower += term;
+            sums.row_size += row_ep.array[i_row].abs();
+            sums.row_terms += f64::from(term).abs();
         }
         self.proof_value_.clear();
         self.proof_index_.clear();
@@ -3482,42 +4098,308 @@ impl HEkk {
                 }
             }
         }
-        let mut implied_upper = HighsCDouble::from(0.0);
-        let mut sum_inf = HighsCDouble::from(0.0);
-        for i in 0..proof_num_nz {
-            let i_col = proof_index[i] as usize;
-            let value = proof_value[i];
-            if value > 0.0 {
-                if highs_is_infinity(self.lp_.col_upper_[i_col]) {
-                    sum_inf += value;
-                    if sum_inf > small_matrix_value {
-                        break;
-                    }
-                    continue;
-                }
-                implied_upper += value * self.lp_.col_upper_[i_col];
-            } else {
-                if highs_is_infinity(-self.lp_.col_lower_[i_col]) {
-                    sum_inf += -value;
-                    if sum_inf > small_matrix_value {
-                        break;
-                    }
-                    continue;
-                }
-                implied_upper += value * self.lp_.col_lower_[i_col];
-            }
-        }
         self.proof_value_ = proof_value;
         self.proof_index_ = proof_index;
-        let infinite_implied_upper = sum_inf > small_matrix_value;
-        let gap = f64::from(proof_lower - implied_upper);
-        let gap_ok = gap > self.options().primal_feasibility_tolerance;
-        if debug {
-            print!("HEkk::proofOfPrimalInfeasibility has {}finite implied upper bound", if infinite_implied_upper { "in" } else { "" });
-            if !infinite_implied_upper { print!(" and gap = {}", c_format_g(gap, 6)); }
-            println!(" so proof is {}", !infinite_implied_upper && gap_ok);
+        // The multipliers are rounded, so a proof constraint coefficient that is
+        // zero for the true multipliers can have either sign. Its rounding error
+        // is bounded by that of the sum of its terms, computed once it is needed
+        let mut rounding: Vec<f64> = Vec::new();
+        let (mut is_proof, mut gap) = self.gap_is_proof(&sums, row_ep, &mut rounding, None);
+        if !is_proof && row_ep.count != 0 {
+            // The rounding error of a coefficient can be worth more than the gap,
+            // if the column has a large bound or none. Its rows can imply a small one
+            if rounding.is_empty() {
+                rounding = self.proof_rounding(row_ep);
+            }
+            let num_col = self.lp_.num_col_ as usize;
+            let mut coefficient = vec![0.0; num_col];
+            for (&i_col, &value) in self.proof_index_.iter().zip(&self.proof_value_) {
+                coefficient[i_col as usize] = value;
+            }
+            let mut bounds: Option<(Vec<f64>, Vec<f64>)> = None;
+            for i_col in 0..num_col {
+                if rounding[i_col] == 0.0
+                    || coefficient[i_col].abs() > rounding[i_col]
+                    || f64_max(-self.lp_.col_lower_[i_col], self.lp_.col_upper_[i_col]) <= kInfeasibilityProofLargeValue
+                {
+                    continue;
+                }
+                let (lower, upper) = bounds.get_or_insert_with(|| (self.lp_.col_lower_.clone(), self.lp_.col_upper_.clone()));
+                let mut row_lower = lower[i_col];
+                let mut row_upper = upper[i_col];
+                self.tighten_by_rows(i_col, &mut row_lower, &mut row_upper);
+                // A column without a bound is charged at the large value, so a
+                // larger bound is of no use
+                if row_lower >= -kInfeasibilityProofLargeValue || !highs_is_infinity(-lower[i_col]) {
+                    lower[i_col] = row_lower;
+                }
+                if row_upper <= kInfeasibilityProofLargeValue || !highs_is_infinity(upper[i_col]) {
+                    upper[i_col] = row_upper;
+                }
+            }
+            if let Some((lower, upper)) = &bounds {
+                (is_proof, gap) = self.gap_is_proof(&sums, row_ep, &mut rounding, Some((lower, upper)));
+            }
         }
-        !infinite_implied_upper && gap_ok
+        if !is_proof && may_refine {
+            // Basic columns have a zero coefficient but for the rounding of the
+            // multipliers, which leaves about 1e-12. For a column without a bound
+            // this is charged at the large value, which can be more than the gap. So
+            // take the rounding out. If the proof still fails, the LP is treated as
+            // it was
+            let refused_infeasibility = self.refused_infeasibility_;
+            self.refine_proof_multipliers(&mut multiplier);
+            sums = ProofSums { proof_lower: HighsCDouble::from(0.0), row_size: 0.0, row_terms: 0.0 };
+            for i_row in 0..self.lp_.num_row_ as usize {
+                let value = f64::from(multiplier[i_row]);
+                let side = if value > 0.0 { self.lp_.row_lower_[i_row] } else { self.lp_.row_upper_[i_row] };
+                if highs_is_infinity(side.abs()) {
+                    // Infinite sides are not used
+                    multiplier[i_row] = HighsCDouble::from(0.0);
+                    continue;
+                }
+                let term = multiplier[i_row] * side;
+                sums.proof_lower += term;
+                sums.row_size += value.abs();
+                sums.row_terms += f64::from(term).abs();
+            }
+            self.proof_value_.clear();
+            self.proof_index_.clear();
+            for i_col in 0..self.lp_.num_col_ {
+                let value = f64::from(self.proof_coefficient(&multiplier, i_col));
+                if value == 0.0 {
+                    continue;
+                }
+                self.proof_value_.push(value);
+                self.proof_index_.push(i_col);
+            }
+            (is_proof, gap) = self.gap_is_proof(&sums, row_ep, &mut rounding, None);
+            self.refused_infeasibility_ = refused_infeasibility;
+        }
+        if debug {
+            println!("HEkk::proofOfPrimalInfeasibility has gap = {} so proof is {is_proof}", c_format_g(gap, 6));
+        }
+        is_proof
+    }
+
+    /// Bound of the rounding error of each proof constraint coefficient by that
+    /// of the sum of its terms
+    fn proof_rounding(&self, row_ep: &HVector) -> Vec<f64> {
+        // Created when the multipliers were first used
+        debug_assert!(self.status_.has_ar_matrix);
+        let ar = &self.ar_matrix_;
+        let num_col = self.lp_.num_col_ as usize;
+        let mut rounding = vec![0.0; num_col];
+        let mut num_term: Vec<HighsInt> = vec![0; num_col];
+        for &i_row in &row_ep.index[..row_ep.count as usize] {
+            let r = i_row as usize;
+            let multiplier = row_ep.array[r].abs();
+            if multiplier == 0.0 {
+                continue;
+            }
+            for i_el in ar.start_[r] as usize..ar.start_[r + 1] as usize {
+                let i_col = ar.index_[i_el] as usize;
+                rounding[i_col] += multiplier * ar.value_[i_el].abs();
+                num_term[i_col] += 1;
+            }
+        }
+        for (value, &num) in rounding.iter_mut().zip(&num_term) {
+            *value *= kHighsMacheps * (num + 2) as f64;
+        }
+        rounding
+    }
+
+    /// Whether the proof constraint in proof_index_ and proof_value_ can't be
+    /// satisfied within these column bounds, or those of the LP, and the gap
+    fn gap_is_proof(
+        &mut self,
+        sums: &ProofSums,
+        row_ep: &HVector,
+        rounding: &mut Vec<f64>,
+        bounds: Option<(&[f64], &[f64])>,
+    ) -> (bool, f64) {
+        let small_matrix_value = self.options_.small_matrix_value;
+        let tolerance = self.options_.primal_feasibility_tolerance;
+        let (lower, upper) = bounds.unwrap_or((&self.lp_.col_lower_, &self.lp_.col_upper_));
+        let mut implied_upper = HighsCDouble::from(0.0);
+        let mut sum_inf = HighsCDouble::from(0.0);
+        let mut proof_size = sums.row_size;
+        let mut proof_terms = sums.row_terms;
+        for (&i_col, &value) in self.proof_index_.iter().zip(&self.proof_value_) {
+            let bound = if value > 0.0 { upper[i_col as usize] } else { lower[i_col as usize] };
+            if highs_is_infinity(bound.abs()) {
+                sum_inf += value.abs();
+                if sum_inf > small_matrix_value {
+                    break;
+                }
+                continue;
+            }
+            let term = HighsCDouble::from(value) * bound;
+            implied_upper += term;
+            proof_size += value.abs();
+            proof_terms += f64::from(term).abs();
+        }
+        let infinite_implied_upper = sum_inf > small_matrix_value;
+        // Charge what the rounding of the multipliers is worth at the larger
+        // finite bound of each column
+        let mut multiplier_rounding = 0.0;
+        if !infinite_implied_upper && row_ep.count != 0 {
+            if rounding.is_empty() {
+                *rounding = self.proof_rounding(row_ep);
+            }
+            for i_col in 0..self.lp_.num_col_ as usize {
+                if rounding[i_col] == 0.0 {
+                    continue;
+                }
+                let mut bound = 0.0;
+                if !highs_is_infinity(-lower[i_col]) {
+                    bound = lower[i_col].abs();
+                }
+                if !highs_is_infinity(upper[i_col]) {
+                    bound = f64_max(bound, upper[i_col].abs());
+                }
+                multiplier_rounding += rounding[i_col] * bound;
+            }
+        }
+        // The gap is only evidence of infeasibility if it is not due to
+        // errors in the data of the LP. Row sides and column bounds may be
+        // violated by the feasibility tolerance, so the proof must at least
+        // survive moving each of them by a small fraction of it. When the
+        // basis matrix is nearly singular the multipliers can be so large that
+        // changes near machine precision remove the gap
+        //
+        // Small coefficients of columns at an infinite bound are charged at a
+        // large value
+        let exact_gap = f64::from(sums.proof_lower - implied_upper);
+        let gap = exact_gap
+            - kHighsMacheps * proof_terms
+            - multiplier_rounding
+            - kInfeasibilityProofLargeValue * f64::from(sum_inf);
+        let gap_ok = gap > tolerance * f64_max(1.0, kInfeasibilityProofMargin * proof_size);
+        if !infinite_implied_upper && !gap_ok && exact_gap > tolerance {
+            self.refused_infeasibility_ = true;
+        }
+        (!infinite_implied_upper && gap_ok, gap)
+    }
+
+    /// Tighten the bounds of the column by those that each of its rows implies
+    /// with the bounds of the other columns. A row may be violated by the
+    /// feasibility tolerance
+    fn tighten_by_rows(&self, col: usize, lower: &mut f64, upper: &mut f64) {
+        let lp = &self.lp_;
+        let ar = &self.ar_matrix_;
+        let tolerance = self.options_.primal_feasibility_tolerance;
+        debug_assert!(self.status_.has_ar_matrix);
+        for i_el in lp.a_matrix_.start_[col] as usize..lp.a_matrix_.start_[col + 1] as usize {
+            let i_row = lp.a_matrix_.index_[i_el] as usize;
+            let coefficient = lp.a_matrix_.value_[i_el];
+            // Activity bounds of the other columns
+            let mut min_activity = 0.0;
+            let mut max_activity = 0.0;
+            let mut size = 0.0;
+            for k in ar.start_[i_row] as usize..ar.start_[i_row + 1] as usize {
+                let j_col = ar.index_[k] as usize;
+                if j_col == col {
+                    continue;
+                }
+                let value = ar.value_[k];
+                let at_lower = value * lp.col_lower_[j_col];
+                let at_upper = value * lp.col_upper_[j_col];
+                min_activity += if value > 0.0 { at_lower } else { at_upper };
+                max_activity += if value > 0.0 { at_upper } else { at_lower };
+                if at_lower.is_finite() {
+                    size += at_lower.abs();
+                }
+                if at_upper.is_finite() {
+                    size += at_upper.abs();
+                }
+            }
+            let room = |side: f64| tolerance + 1e-14 * (size + side.abs());
+            let mut low = lp.row_lower_[i_row] - max_activity;
+            let mut high = lp.row_upper_[i_row] - min_activity;
+            if low.is_finite() {
+                low -= room(lp.row_lower_[i_row]);
+            }
+            if high.is_finite() {
+                high += room(lp.row_upper_[i_row]);
+            }
+            low /= coefficient;
+            high /= coefficient;
+            if coefficient < 0.0 {
+                std::mem::swap(&mut low, &mut high);
+            }
+            // No comparison with an undefined value holds
+            if low > *lower {
+                *lower = low;
+            }
+            if high < *upper {
+                *upper = high;
+            }
+        }
+    }
+
+    /// Coefficient of a variable in the sum of the rows with these multipliers
+    fn proof_coefficient(&self, multiplier: &[HighsCDouble], i_var: HighsInt) -> HighsCDouble {
+        if i_var >= self.lp_.num_col_ {
+            return multiplier[(i_var - self.lp_.num_col_) as usize];
+        }
+        let matrix = &self.lp_.a_matrix_;
+        debug_assert!(matrix.is_colwise());
+        let v = i_var as usize;
+        let mut value = HighsCDouble::from(0.0);
+        for i_el in matrix.start_[v] as usize..matrix.start_[v + 1] as usize {
+            value += multiplier[matrix.index_[i_el] as usize] * matrix.value_[i_el];
+        }
+        value
+    }
+
+    fn refine_proof_multipliers(&mut self, multiplier: &mut [HighsCDouble]) {
+        // The basic variables that a proof of infeasibility is about have a
+        // coefficient of about one, and the others have zero but for rounding.
+        // Take the rounding out, by solving with the factor for the multipliers
+        // that are worth it. Twice, so that about 1e-12 becomes 1e-28
+        let num_row = self.lp_.num_row_ as usize;
+        let mut coefficient = vec![0.0; num_row];
+        let mut max_coefficient = 0.0;
+        for i_row in 0..num_row {
+            coefficient[i_row] = f64::from(self.proof_coefficient(multiplier, self.basis_.basicIndex_[i_row]));
+            max_coefficient = f64_max(max_coefficient, coefficient[i_row].abs());
+        }
+        for value in coefficient.iter_mut() {
+            if value.abs() <= 1e-6 * max_coefficient {
+                *value = 0.0;
+            }
+        }
+        // The density is an average over the solves of simplex, and not of these
+        let dual_col_density = self.info_.dual_col_density;
+        for _pass in 0..2 {
+            let mut error = HVector::default();
+            error.setup(num_row as HighsInt);
+            let mut max_error = 0.0;
+            for i_row in 0..num_row {
+                error.array[i_row] =
+                    f64::from(self.proof_coefficient(multiplier, self.basis_.basicIndex_[i_row]) - coefficient[i_row]);
+                max_error = f64_max(max_error, error.array[i_row].abs());
+            }
+            if max_error == 0.0 {
+                break;
+            }
+            // Scaled, since tiny values are dropped
+            let scale = nearest_power_of_two_scale(max_error);
+            for i_row in 0..num_row {
+                if error.array[i_row] == 0.0 {
+                    continue;
+                }
+                error.array[i_row] *= scale;
+                error.index[error.count as usize] = i_row as HighsInt;
+                error.count += 1;
+            }
+            self.full_btran(&mut error);
+            for i_row in 0..num_row {
+                multiplier[i_row] -= error.array[i_row] / scale;
+            }
+        }
+        self.info_.dual_col_density = dual_col_density;
     }
 
     pub fn get_value_scale(&self, count: HighsInt, value: &[f64]) -> f64 {
@@ -3831,7 +4713,11 @@ mod nla_facing {
         pub fn put_iterate(&mut self) {
             debug_assert!(self.status_.has_invert);
             self.simplex_nla_.put_invert();
-            self.simplex_nla_.simplex_iterate_.basis_ = self.basis_.clone();
+            let iterate = &mut self.simplex_nla_.simplex_iterate_;
+            iterate.basis_ = self.basis_.clone();
+            iterate.update_count_ = self.info_.update_count;
+            iterate.has_fresh_invert_ = self.status_.has_fresh_invert;
+            iterate.multi_ = self.info_.simplex_strategy == kSimplexStrategyDualMulti;
             if self.status_.has_dual_steepest_edge_weights {
                 // Copy the dual edge weights
                 self.simplex_nla_.simplex_iterate_.dual_edge_weight_ = self.dual_edge_weight_.clone();
@@ -3841,18 +4727,42 @@ mod nla_facing {
             }
         }
 
+        pub fn drop_iterate(&mut self) {
+            self.simplex_nla_.simplex_iterate_.clear();
+        }
+
         pub fn get_iterate(&mut self) -> HighsStatus {
             if !self.simplex_nla_.simplex_iterate_.valid_ {
                 return HighsStatus::kError;
             }
+            // The factor of an LP with other dimensions can't solve for this one
+            let num_row = self.lp_.num_row_ as usize;
+            let num_tot = num_row + self.lp_.num_col_ as usize;
+            let basis = &self.simplex_nla_.simplex_iterate_.basis_;
+            if basis.basicIndex_.len() != num_row || basis.nonbasicFlag_.len() != num_tot {
+                return HighsStatus::kError;
+            }
             self.simplex_nla_.get_invert();
+            self.factor_version_ += 1;
             self.basis_ = self.simplex_nla_.simplex_iterate_.basis_.clone();
+            // The weights were stored only when they were valid
             if !self.simplex_nla_.simplex_iterate_.dual_edge_weight_.is_empty() {
                 self.dual_edge_weight_ = self.simplex_nla_.simplex_iterate_.dual_edge_weight_.clone();
+                self.status_.has_dual_steepest_edge_weights = true;
             } else {
                 self.status_.has_dual_steepest_edge_weights = false;
             }
+            // The restored factor has the updates it had when it was stored
+            let iterate = &self.simplex_nla_.simplex_iterate_;
+            self.info_.update_count = iterate.update_count_;
+            self.status_.has_fresh_invert = iterate.has_fresh_invert_;
+            self.status_.has_basis = true;
             self.status_.has_invert = true;
+            debug_assert!(
+                iterate.multi_
+                    || self.simplex_nla_.factor_.num_update() < 0
+                    || self.simplex_nla_.factor_.num_update() == self.info_.update_count
+            );
             HighsStatus::kOk
         }
     }

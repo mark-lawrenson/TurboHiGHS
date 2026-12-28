@@ -1440,3 +1440,110 @@ fn issue_3672() {
     h.add_cols(1, &[1.], &[0.], &[10.], 0, &[], &[], &[]);
     assert_eq!(h.change_objective_sense_raw(42), kError);
 }
+
+#[test]
+fn small_matrix_value_of_mip() {
+    // By default, values up to 1e-9 are dropped from an LP, and none from a MIP.
+    // Another value of the option holds for both
+    let num_nz = |integrality, small_matrix_value: f64, small: f64| {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 2;
+        lp.num_row_ = 1;
+        lp.col_cost_ = vec![0., 0.];
+        lp.col_lower_ = vec![0., 0.];
+        lp.col_upper_ = vec![1., 1.];
+        lp.row_lower_ = vec![0.];
+        lp.row_upper_ = vec![1.];
+        if integrality != HighsVarType::kContinuous {
+            lp.integrality_ = vec![integrality, HighsVarType::kContinuous];
+        }
+        lp.a_matrix_.start_ = vec![0, 1, 2];
+        lp.a_matrix_.index_ = vec![0, 0];
+        lp.a_matrix_.value_ = vec![1., small];
+        let mut h = quiet();
+        assert_eq!(h.set_option_value("small_matrix_value", small_matrix_value), kOk);
+        assert_ne!(h.pass_model(lp), kError);
+        // one value of the new row, one of the new column and one that is changed
+        assert_ne!(h.add_row(0., 1., 2, &[0, 1], &[1., small]), kError);
+        assert_ne!(h.add_col(0., 0., 1., 2, &[0, 1], &[1., small]), kError);
+        assert_ne!(h.change_coeff(0, 2, small), kError);
+        h.get_lp().a_matrix_.num_nz()
+    };
+    // in all, two values are 1 and four are small. The last of these replaces a 1
+    let small = 5e-10;
+    assert_eq!(num_nz(HighsVarType::kContinuous, 1e-9, small), 2);
+    assert_eq!(num_nz(HighsVarType::kInteger, 1e-9, small), 6);
+    assert_eq!(num_nz(HighsVarType::kInteger, 1e-9, 1e-20), 6);
+    assert_eq!(num_nz(HighsVarType::kInteger, 1e-12, 1e-20), 2);
+    assert_eq!(num_nz(HighsVarType::kInteger, 1e-8, small), 2);
+    assert_eq!(num_nz(HighsVarType::kInteger, 2e-9, small), 2);
+
+    // The LP that is left when the integrality of a MIP is removed keeps the
+    // values: min x + z,  x + 5e-10 y >= 2.5,  z - 5e-10 y >= -4,  y <= 1e10.
+    // Without them the optimal value would be 2.5
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![1., 0., 1.];
+    lp.col_lower_ = vec![0.; 3];
+    lp.col_upper_ = vec![10., 1e10, 10.];
+    lp.row_lower_ = vec![2.5, -4.];
+    lp.row_upper_ = vec![INF; 2];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous, HighsVarType::kContinuous];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 2, 4];
+    lp.a_matrix_.index_ = vec![0, 1, 1, 2];
+    lp.a_matrix_.value_ = vec![1., 5e-10, -5e-10, 1.];
+    for clear in [false, true] {
+        let mut h = quiet();
+        assert_eq!(h.pass_model(lp.clone()), kOk);
+        assert_eq!(h.run(), kOk);
+        assert!(h.get_info().objective_function_value.abs() < 1e-6);
+        if clear {
+            assert_eq!(h.clear_integrality(), kOk);
+        } else {
+            assert_eq!(h.change_col_integrality(0, HighsVarType::kContinuous), kOk);
+        }
+        assert_eq!(h.run(), kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        assert!(h.get_info().objective_function_value.abs() < 1e-6);
+        assert_eq!(h.get_lp().a_matrix_.num_nz(), 4);
+    }
+}
+
+#[test]
+fn raise_small_matrix_value() {
+    // Raising small_matrix_value makes Highs::run() remove matrix entries from
+    // the incumbent model, and return an error. The model has then changed, so
+    // no status, solution or factor of the original model can be used
+    //
+    // Min 5x + y s.t. 2x + 0.05y >= 2; 2y >= 2 has optimal objective 5.875, and
+    // 6 without the entry of 0.05
+    let mut h = quiet();
+    h.set_option_value("presolve", kHighsOffString);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![5., 1.];
+    lp.col_lower_ = vec![0., 0.];
+    lp.col_upper_ = vec![10., 10.];
+    lp.row_lower_ = vec![2., 2.];
+    lp.row_upper_ = vec![INF, INF];
+    lp.a_matrix_.start_ = vec![0, 1, 3];
+    lp.a_matrix_.index_ = vec![0, 0, 1];
+    lp.a_matrix_.value_ = vec![2., 0.05, 2.];
+    assert_eq!(h.pass_model(lp), kOk);
+    assert_eq!(h.run(), kOk);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert!((h.get_info().objective_function_value - 5.875).abs() < 1e-6);
+
+    assert_eq!(h.set_option_value("small_matrix_value", 0.1), kOk);
+    assert_eq!(h.run(), kError);
+    assert_eq!(h.get_lp().a_matrix_.num_nz(), 2);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kNotset);
+    assert!(!h.get_solution().value_valid);
+
+    assert_eq!(h.run(), kOk);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert!((h.get_info().objective_function_value - 6.).abs() < 1e-6);
+}

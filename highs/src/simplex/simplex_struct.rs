@@ -92,7 +92,6 @@ pub struct HighsSimplexInfo {
 
     pub numTotRandomValue_: Vec<f64>,
     pub numTotPermutation_: Vec<HighsInt>,
-    pub numColPermutation_: Vec<HighsInt>,
 
     pub devex_index_: Vec<HighsInt>,
 
@@ -216,7 +215,6 @@ impl Default for HighsSimplexInfo {
             baseValue_: Vec::new(),
             numTotRandomValue_: Vec::new(),
             numTotPermutation_: Vec::new(),
-            numColPermutation_: Vec::new(),
             devex_index_: Vec::new(),
             index_chosen_: Vec::new(),
             pivot_: Vec::new(),

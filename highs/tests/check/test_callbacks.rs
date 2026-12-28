@@ -595,3 +595,142 @@ fn issue_3821() {
         Highs::reset_thread_scheduler(true);
     }
 }
+
+/// The C++ throws std::bad_alloc from a line on, so that a second exception is
+/// thrown in the clean-up, or an int once, which run() lets through. Here both
+/// are panics, and those within a solve end in kSolveError. The C++ cases whose
+/// callback changes the options can't be written: a callback has no access to
+/// the Highs object
+#[test]
+fn highs_exception_in_clean_up_then_solve_again() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let line = "Solving the presolved LP";
+    for (line, from_line_on, user_scaling) in [
+        (line, true, false),
+        (line, false, false),
+        (line, true, true),
+        (line, false, true),
+        ("Coefficient ranges", false, true),
+    ] {
+        let mut h = Highs::new();
+        h.set_option_value("log_to_console", false);
+        // Whether to panic, and whether that has happened
+        let state = Arc::new(Mutex::new((true, false)));
+        let shared = state.clone();
+        h.set_callback(move |_, message, _, _| {
+            {
+                let mut state = shared.lock().unwrap();
+                if !state.0 || (!state.1 && !message.contains(line)) || (!from_line_on && state.1) {
+                    return;
+                }
+                state.1 = true;
+            }
+            panic!("test exception");
+        });
+        h.start_callback(kCallbackLogging);
+        h.read_model(&crate::instance("adlittle.mps"));
+        if user_scaling {
+            h.set_option_value("user_objective_scale", 3);
+            h.set_option_value("user_bound_scale", 2);
+        } else {
+            // run() fixes a column with infinite cost, and must undo this
+            h.change_col_cost(0, kHighsInf);
+        }
+        let lp = h.get_lp().clone();
+        let status = catch_unwind(AssertUnwindSafe(|| h.run()));
+        if line == "Coefficient ranges" || (from_line_on && user_scaling) {
+            // Outside of the solve, or HiGHS logs after it has undone the
+            // scaling, so panics again
+            assert!(status.is_err());
+        } else {
+            assert_eq!(status.unwrap(), kError);
+            assert_eq!(*h.get_model_status(), HighsModelStatus::kSolveError);
+        }
+        assert!(state.lock().unwrap().1);
+        assert_eq!(h.get_lp().col_cost_, lp.col_cost_);
+        assert_eq!(h.get_lp().col_upper_, lp.col_upper_);
+        assert_eq!(h.get_lp().row_lower_, lp.row_lower_);
+        state.lock().unwrap().0 = false;
+        assert_eq!(h.run(), kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        if user_scaling {
+            let objective = h.get_info().objective_function_value;
+            assert!((objective - 225494.96316).abs() < 1e-9 * 225494.96316);
+        }
+        Highs::reset_thread_scheduler(true);
+    }
+}
+
+/// Simplex moves the user's LP into its own data and scales it, and must give
+/// it back when a panic ends the solve
+#[test]
+fn highs_exception_in_simplex_keeps_lp() {
+    let mut h = no_presolve();
+    h.set_option_value("simplex_callback_frequency", 1);
+    h.set_callback(|_, _, _, _| panic!("test exception"));
+    assert_eq!(h.read_model(&crate::instance("adlittle.mps")), kOk);
+    let lp = h.get_lp().clone();
+    h.start_callback(kCallbackSimplexInterrupt);
+    assert_eq!(h.run(), kError);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kSolveError);
+    assert!(h.get_lp().scale_.has_scaling);
+    assert!(h.get_lp().equal_but_for_scaling_and_names(&lp));
+    assert!(h.get_lp().equal_names(&lp));
+    h.stop_callback(kCallbackSimplexInterrupt);
+    assert_eq!(h.run(), kOk);
+    let objective = h.get_info().objective_function_value;
+    assert!((objective - 225494.96316).abs() < 1e-9 * 225494.96316);
+    Highs::reset_thread_scheduler(true);
+}
+
+/// A user solution given before a dive can prune every node, so that there is
+/// none left to take. The dual bound must then hold for the optimal objective,
+/// even if the solution is only within the gap of it
+#[test]
+#[ignore = "needs MIP"]
+fn highs_user_solution_prunes_all_nodes() {
+    let optimum = 21166.0;
+    // The gap, and the least objective of the solution given
+    for (gap, least) in [(0.0, optimum), (0.1, 1.05 * optimum)] {
+        let mut h = quiet();
+        h.set_option_value("mip_rel_gap", 0.0);
+        h.set_option_value("mip_abs_gap", 0.0);
+        assert_eq!(h.read_model(&crate::instance("gt2.mps")), kOk);
+        // Find the solution to give
+        let lp = h.get_lp().clone();
+        let index: Vec<HighsInt> = (0..lp.num_col_).collect();
+        h.add_row(least, kHighsInf, lp.num_col_, &index, &lp.col_cost_);
+        assert_eq!(h.run(), kOk);
+        let solution = Arc::new(Mutex::new(h.get_solution().col_value.clone()));
+        assert!(h.get_info().objective_function_value >= least - 1e-3);
+
+        assert_eq!(h.pass_model(lp), kOk);
+        // Leave open nodes at the first query before a dive
+        h.set_option_value("presolve", kHighsOffString);
+        h.set_option_value("mip_rel_gap", gap);
+        // A search that goes on without a node need not end
+        h.set_option_value("time_limit", 10.0);
+        h.set_option_value("mip_heuristic_effort", 0.0);
+        for heuristic in ["feasibility_jump", "rins", "rens", "root_reduced_cost", "shifting", "zi_round", "lanes"] {
+            h.set_option_value(&format!("mip_heuristic_run_{heuristic}"), false);
+        }
+        let shared = solution.clone();
+        h.set_callback(move |_, _, out, input| {
+            let mut solution = shared.lock().unwrap();
+            if solution.is_empty() || out.external_solution_query_origin != kExternalMipSolutionQueryOriginBeforeDive {
+                return;
+            }
+            input.user_has_solution = true;
+            input.user_solution = std::mem::take(&mut *solution);
+        });
+        h.start_callback(kCallbackMipUserSolution);
+        assert_eq!(h.run(), kOk);
+        assert!(solution.lock().unwrap().is_empty());
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        let info = h.get_info();
+        assert!(info.objective_function_value <= optimum * (1. + gap));
+        assert!(info.mip_dual_bound <= optimum + 1e-3);
+        assert!(info.mip_gap <= gap + 1e-9);
+        Highs::reset_thread_scheduler(true);
+    }
+}

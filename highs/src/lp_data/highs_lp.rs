@@ -586,6 +586,42 @@ impl HighsLp {
         }
         self.mods_.clear();
     }
+    /// Removes all rows from new_num_row on, for use when a panic ends a solve.
+    /// Allows for rows that were only partly added
+    pub fn truncate_rows(&mut self, new_num_row: HighsInt) {
+        let n = new_num_row as usize;
+        self.num_row_ = new_num_row;
+        self.row_lower_.truncate(n);
+        self.row_upper_.truncate(n);
+        self.row_names_.truncate(n);
+        self.row_hash_.clear();
+        // The scaling factors may be for more rows
+        self.clear_scale();
+        let matrix = &mut self.a_matrix_;
+        matrix.num_row_ = new_num_row;
+        if matrix.is_colwise() {
+            let mut num_nz = 0;
+            let mut from_el = 0;
+            for i_col in 0..matrix.num_col_ as usize {
+                let to_el = matrix.start_[i_col + 1] as usize;
+                for i_el in from_el..to_el {
+                    if matrix.index_[i_el] >= new_num_row {
+                        continue;
+                    }
+                    matrix.index_[num_nz] = matrix.index_[i_el];
+                    matrix.value_[num_nz] = matrix.value_[i_el];
+                    num_nz += 1;
+                }
+                matrix.start_[i_col + 1] = num_nz as HighsInt;
+                from_el = to_el;
+            }
+        } else {
+            matrix.start_.truncate(n + 1);
+        }
+        let num_nz = matrix.num_nz() as usize;
+        matrix.index_.truncate(num_nz);
+        matrix.value_.truncate(num_nz);
+    }
     pub fn clear_all_name_hash(&mut self) {
         self.col_hash_.clear();
         self.row_hash_.clear();
@@ -776,7 +812,7 @@ impl HighsLp {
     pub fn assess(&mut self, options: &HighsOptions) -> HighsStatus {
         // Just in case it's not yet been done
         self.set_matrix_dimensions();
-        crate::lp_data::highs_lp_utils::assess_lp(self, options)
+        crate::lp_data::highs_lp_utils::assess_lp(self, options, true)
     }
 
     pub fn clear(&mut self) {

@@ -46,6 +46,10 @@ pub fn return_from_solve_lp_simplex(
     debug_assert!(!incumbent_lp.is_scaled_);
     if return_status == HighsStatus::kError {
         ekk_instance.clear();
+        // The caller must see that the solve failed
+        if solver_object.model_status_ == HighsModelStatus::kNotset {
+            solver_object.model_status_ = HighsModelStatus::kSolveError;
+        }
         return return_status;
     }
     debug_assert!(ekk_instance.status_.has_invert);
@@ -70,6 +74,20 @@ pub fn return_from_solve_lp_simplex(
 }
 
 pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus {
+    solver_object.ekk_instance_.reset_if_incomplete();
+    let mut original_lp = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solve_lp_simplex_or_panic(solver_object, &mut original_lp)
+    }));
+    result.unwrap_or_else(|payload| {
+        // For example, a user callback panicked
+        solver_object.ekk_instance_.recover_lp(solver_object.lp_, original_lp);
+        std::panic::resume_unwind(payload)
+    })
+}
+
+/// If the LP is dualized, original_lp becomes a copy of it from before
+fn solve_lp_simplex_or_panic(solver_object: &mut HighsLpSolverObject, original_lp: &mut Option<crate::lp_data::highs_lp::HighsLp>) -> HighsStatus {
     let mut return_status = HighsStatus::kOk;
     let options = &*solver_object.options_;
     let incumbent_lp = &mut *solver_object.lp_;
@@ -123,6 +141,8 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
     }
     debug_assert!(!incumbent_lp.is_scaled_);
     debug_assert!(!incumbent_lp.is_moved_);
+    ekk_instance.check_matrix_version(&incumbent_lp.a_matrix_);
+    ekk_instance.apply_kept_scaling(options, incumbent_lp);
     consider_scaling(options, incumbent_lp);
     let was_scaled = incumbent_lp.is_scaled_;
     if !ekk_instance.status_.has_basis && !basis.valid && basis.useful {
@@ -161,6 +181,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
                     dualize_lp = false;
                 }
                 if dualize_lp {
+                    *original_lp = Some(ekk_instance.lp_.clone());
                     ekk_instance.dualize();
                 }
             }
@@ -225,7 +246,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             *basis = ekk_instance.get_highs_basis(&ekk_instance.lp_);
             debug_assert!(basis.valid);
             highs_info.basis_validity = kBasisValidityValid;
-            incumbent_lp.move_back_lp_and_unapply_scaling(&mut ekk_instance.lp_);
+            ekk_instance.move_back_lp_and_unapply_scaling(incumbent_lp);
             unscale_solution(solution, &incumbent_lp.scale_);
             get_unscaled_infeasibilities(
                 options,

@@ -36,6 +36,12 @@ pub struct SimplexIterate {
     pub basis_: SimplexBasis,
     pub invert_: InvertibleRepresentation,
     pub dual_edge_weight_: Vec<f64>,
+    /// Updates in invert_ since it was built, and whether it was fresh
+    pub update_count_: HighsInt,
+    pub has_fresh_invert_: bool,
+    /// Stored by the multiple-iteration dual, whose factor records several
+    /// updates per counted one
+    pub multi_: bool,
 }
 
 #[derive(Debug, Default)]
