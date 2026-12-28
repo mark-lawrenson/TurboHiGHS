@@ -1,5 +1,5 @@
 //! Port of the C++ in `mip`: see rust/PORTING.md.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // see highs_node_sure
 
 pub mod feasibilityjump;
 pub mod highs_box;
@@ -39,6 +39,7 @@ pub mod highs_node_lp_hook;
 pub mod highs_node_lp_rows;
 pub mod highs_node_lu;
 pub mod highs_node_queue;
+pub mod highs_node_sure;
 pub mod highs_objective_function;
 pub mod highs_path_separator;
 pub mod highs_primal_heuristics;

@@ -1,5 +1,5 @@
 //! HiGHS in Rust: a faithful port of the C++ solver at PORT_BASE. See PORTING.md.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // only mip::highs_node_sure and the node LP kernel may: see there
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, unused_variables, unused_mut, unused_imports, clippy::all)]
 
 #[forbid(unsafe_code)]
@@ -8,6 +8,7 @@ pub mod ext;
 pub mod highs_api;
 #[forbid(unsafe_code)]
 pub mod io;
+#[forbid(unsafe_code)]
 pub mod ipm;
 #[forbid(unsafe_code)]
 pub mod lp_data;
@@ -24,4 +25,5 @@ pub mod presolve;
 pub mod qpsolver;
 #[forbid(unsafe_code)]
 pub mod simplex;
+#[forbid(unsafe_code)]
 pub mod util;

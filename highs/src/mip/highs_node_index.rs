@@ -24,6 +24,14 @@ pub trait Key: Copy {
     fn at(self) -> usize;
 }
 
+/// a plain place in a list
+impl Key for usize {
+    #[inline(always)]
+    fn at(self) -> usize {
+        self
+    }
+}
+
 macro_rules! index_types {
     ($($(#[$doc:meta])* $name:ident)*) => { $(
         $(#[$doc])*

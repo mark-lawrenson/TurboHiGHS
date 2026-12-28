@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use crate::mip::highs_node_index::{entries, Col, Cut, CutMut, Place, Pos, Row, Table, Var};
 use crate::mip::highs_node_lu::{NodeLu, Pivots};
+use crate::mip::highs_node_sure::{Pairs, Sure, SureMut};
 use crate::mip::highs_work_clock::{Cost, HighsWorkClock};
 
 pub const INF: f64 = f64::INFINITY;
@@ -505,13 +506,13 @@ fn make_pass<const DOWN: bool>(
     }
 }
 
-/// The places of the set bits of a byte, and how many there are
-const PLACES: [[u8; 8]; 256] = {
-    let mut of = [[0; 8]; 256];
+/// The places of the set bits of four
+const PLACES: [[u32; 4]; 16] = {
+    let mut of = [[0; 4]; 16];
     let mut bits = 0;
-    while bits < 256 {
+    while bits < 16 {
         let (mut l, mut num) = (0, 0);
-        while l < 8 {
+        while l < 4 {
             if bits >> l & 1 != 0 {
                 of[bits][num] = l;
                 num += 1;
@@ -522,15 +523,6 @@ const PLACES: [[u8; 8]; 256] = {
     }
     of
 };
-const NUM: [u8; 256] = {
-    let mut num = [0; 256];
-    let mut bits = 0;
-    while bits < 256 {
-        num[bits] = bits.count_ones() as u8;
-        bits += 1;
-    }
-    num
-};
 
 /// zeroes the values of a with |value| <= TINY and lists the other positions in
 /// ascending order; returns how many. ix has room for all
@@ -538,17 +530,26 @@ pub fn list_nonzeros(a: &mut [f64], ix: &mut [Pos]) -> usize {
     let ix = &mut ix[..a.len()];
     let mut nz = 0;
     let mut p = 0;
-    let (eights, rest) = a.as_chunks_mut::<8>();
-    for v in eights {
-        let keep = v.map(|v| (v.abs() > TINY) as u8);
-        *v = core::array::from_fn(|l| f64::from_bits(v[l].to_bits() & (keep[l] as u64).wrapping_neg()));
-        // the eight flags as the bits of one byte
-        let bits = (u64::from_le_bytes(keep).wrapping_mul(0x0102_0408_1020_4080) >> 56) as usize;
-        // nz <= p, so all eight stay inside ix, also those that don't count
-        let out: &mut [Pos; 8] = (&mut ix[nz..nz + 8]).try_into().unwrap();
-        *out = PLACES[bits].map(|l| Pos::new(p + l as usize));
-        nz += NUM[bits] as usize;
-        p += 8;
+    let (fours, rest) = a.as_chunks_mut::<4>();
+    for v in fours {
+        // The flags as whole words: LLVM makes one comparison, one mask and one movemask of these loops
+        let mut keep = [0u64; 4];
+        for l in 0..4 {
+            keep[l] = if v[l].abs() > TINY { !0 } else { 0 };
+        }
+        for l in 0..4 {
+            v[l] = f64::from_bits(v[l].to_bits() & keep[l]);
+        }
+        let mut bits = 0;
+        for l in 0..4 {
+            bits |= ((keep[l] != 0) as usize) << l;
+        }
+        // nz <= p, so all four stay inside ix, also those that don't count
+        let out: &mut [Pos; 4] = (&mut ix[nz..nz + 4]).try_into().unwrap();
+        let first = p as u32;
+        *out = PLACES[bits].map(|l| Pos::new((first + l) as usize));
+        nz += bits.count_ones() as usize;
+        p += 4;
     }
     for v in rest {
         let keep = v.abs() > TINY;
@@ -571,17 +572,18 @@ impl Solves {
 
     /// false: the caller has to go through the stream
     #[inline]
-    fn by_pairs(&mut self, which: usize, f: &mut Factor, a: &mut [f64]) -> bool {
+    #[allow(unsafe_code)] // see sure.rs
+    fn by_pairs(tmpi: &mut [i32], cap: usize, which: usize, f: &mut Factor, a: &mut [f64]) -> bool {
         let Factor { passes, k0, us, ui, uv, uinv, ls, li, lv, lrs, lri, lrv, .. } = f;
-        let mut a = CutMut::<Pos, f64>::of(a);
+        // SAFETY: F, V. The pairs have the positions of the factor, and Z, below CAP
+        let mut a = unsafe { SureMut::<Pos, _>::new(a) };
         let pass = &mut passes[which];
         if pass.uses < kPairUses {
             pass.uses += 1;
             if pass.uses < kPairUses {
                 return false;
             }
-            let none = Pos::new(self.cap - 1); // Z
-            let tmpi = &mut self.tmpi[..];
+            let none = Pos::new(cap - 1); // Z
             match which {
                 kFtranL => {
                     make_pass::<true>(pass, *k0, none, tmpi, lrs.raw(), lri, |e, _| lrv[e])
@@ -684,17 +686,24 @@ impl Solves {
     /// update to the last, from zero again after its own pivot, and subtracted at
     /// once. Terms that are zero can be left out: a sum starts at 0.0, so it is
     /// never -0.0, and adding a zero of either sign keeps its bits.
+    #[allow(unsafe_code)] // see sure.rs
     pub fn apply_updates(&mut self, f: &Factor, mut a: CutMut<Pos, f64>) {
         if self.cols.len() < f.er.len() {
             self.pack_updates(f);
         }
-        let s = &mut self.sums[..];
-        let so = self.slotOf.cut();
+        let num_lines = self.sums.len();
+        // SAFETY: F and V for the updates and a. pack_updates() gives each position that they have a slot, below nslot,
+        // and there is a sum for each slot below CAP, in whole lines
+        let (mut a, mut s, so, joined, eta) = unsafe {
+            (
+                SureMut::<Pos, _>::new(a.raw_mut()), SureMut::<usize, _>::new(&mut self.sums),
+                Sure::<Pos, _>::new(self.slotOf.raw()), Pairs::new(&f.eri, &f.erv), Pairs::new(&f.ei, &f.ev),
+            )
+        };
         for (e, c) in self.cols.iter().enumerate() {
             let (pos, slot) = (c.pos, c.slot as usize);
             let mut x = a[pos] - s[slot >> 3].0[slot & 7];
-            let joined = c.from as usize..c.to as usize;
-            for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
+            for (i, v) in joined.part(c.from as usize..c.to as usize) {
                 let t = so[i] as usize;
                 x -= v * (a[i] - s[t >> 3].0[t & 7]);
             }
@@ -705,10 +714,9 @@ impl Solves {
                 continue;
             }
             if c.first < c.end {
-                add_lines(s, &self.col_val[c.first as usize..c.end as usize], x);
+                add_lines(s.part(0..num_lines), &self.col_val[c.first as usize..c.end as usize], x);
             } else {
-                let entries = range(&f.es, e);
-                for (&i, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
+                for (i, v) in eta.part(range(&f.es, e)) {
                     let t = so[i] as usize;
                     s[t >> 3].0[t & 7] += v * x;
                 }
@@ -716,7 +724,7 @@ impl Solves {
         }
         // Slot 0 and the padding are zero already, unless this solve overflowed.
         // That must not spoil later ones
-        let mut lines = s.iter_mut();
+        let mut lines = s.part(0..num_lines).iter_mut();
         for (l, p) in self.posOf[..self.nslot].chunks(8).enumerate() {
             let line = lines.next().unwrap();
             for (k, (&p, &v)) in p.iter().zip(&line.0).enumerate() {
@@ -731,6 +739,7 @@ impl Solves {
 
     /// solve with the factor and the updates; right-hand side by position in v,
     /// result in place
+    #[allow(unsafe_code)] // see sure.rs
     pub fn ftran(&mut self, f: &mut Factor, v: &mut NodeVec, dens: &mut f64) {
         let (k0, na, cap) = (f.k0, f.na, self.cap);
         let dense = self.use_stream(f, *dens);
@@ -740,11 +749,13 @@ impl Solves {
         // stream's bits
         let sparseL = !dense || 16 * v.nz < f.SL.len();
         let NodeVec { a, ix, .. } = v;
-        let mut a = a.cut_mut();
+        let size = a.len();
+        // SAFETY: V, and F for the positions in ix
+        let (mut a, mut ix) = unsafe { (SureMut::<Pos, _>::new(a.raw_mut()), SureMut::<usize, _>::new(ix)) };
         let mut ns = 0;
         {
             let (b, sb) = (&mut self.B[..], &mut self.sbuf[..]);
-            for &p in &ix[..v.nz] {
+            for &p in &*ix.part(0..v.nz) {
                 if p.is_home(cap) {
                     sb[ns] = p;
                     ns += 1;
@@ -756,7 +767,8 @@ impl Solves {
         let nw = (k0 >> 6) + 1;
         if sparseL {
             let drop = if dense { 0.0 } else { TINY };
-            let b = &mut self.B[..];
+            // SAFETY: B, F
+            let (mut b, l) = unsafe { (SureMut::<usize, _>::new(&mut self.B), Pairs::new(&f.li, &f.lv)) };
             for wd in 0..nw {
                 let mut done = 0u64;
                 let mask = f.Lm[wd];
@@ -773,16 +785,17 @@ impl Solves {
                         continue;
                     }
                     let entries = entries(&f.ls, t);
-                    for (&i, &l) in f.li[entries.clone()].iter().zip(&f.lv[entries]) {
+                    for (i, l) in l.part(entries) {
                         a[i] -= l * xv;
-                        setb(b, i.at());
+                        b.set(i.at());
                     }
                 }
             }
         }
         let mut nk = 0;
         if !dense {
-            let b = &mut self.B[..];
+            // SAFETY: B, F
+            let (mut b, u) = unsafe { (SureMut::<usize, _>::new(&mut self.B), Pairs::new(&f.ui, &f.uv)) };
             for wd in (0..nw).rev() {
                 while b[wd] != 0 {
                     let s = 63 - b[wd].leading_zeros();
@@ -798,9 +811,9 @@ impl Solves {
                     ix[nk] = t;
                     nk += 1;
                     let entries = entries(&f.us, t);
-                    for (&i, &u) in f.ui[entries.clone()].iter().zip(&f.uv[entries]) {
+                    for (i, u) in u.part(entries) {
                         a[i] -= u * xv;
-                        setb(b, i.at());
+                        b.set(i.at());
                     }
                 }
             }
@@ -814,7 +827,7 @@ impl Solves {
                 }
                 end = if wd > 0 { 64 * wd - b[wd - 1].leading_zeros() as usize } else { 0 };
                 b[..wd].fill(0);
-            } else if !self.by_pairs(kFtranL, f, a.raw_mut()) {
+            } else if !Self::by_pairs(&mut self.tmpi, cap, kFtranL, f, a.part(0..size)) {
                 for e in &f.SL {
                     a[e.i] -= e.v * a[e.t];
                 }
@@ -822,7 +835,7 @@ impl Solves {
             for u in f.SU[..f.us[Pos::new(end)] as usize].iter().rev() {
                 a[u.i] -= u.v * a[u.t];
             }
-            for (x, un) in a.raw_mut()[..end].iter_mut().zip(&f.uinv.raw()[..end]) {
+            for (x, un) in a.part(0..end).iter_mut().zip(&f.uinv.raw()[..end]) {
                 *x *= un;
             }
         }
@@ -837,18 +850,18 @@ impl Solves {
             if denseUpdates { na as i64 * ne as i64 } else { f.ei.len() as i64 },
         );
         if denseUpdates {
-            self.apply_updates(f, a.cut_mut());
+            self.apply_updates(f, CutMut::of(a.part(0..size)));
         } else {
             let etype = &f.etype[..ne];
             let einv = &f.einv[..ne];
             let (er, es) = (&f.er[..ne], &f.es[..ne + 1]);
-            let (ei, ev) = (&f.ei[..], &f.ev[..f.ei.len()]);
+            // SAFETY: F
+            let (eta, joined) = unsafe { (Pairs::new(&f.ei, &f.ev), Pairs::new(&f.eri, &f.erv)) };
             for e in 0..ne {
                 let r = er[e];
                 let mut xr = a[r];
                 if etype[e] != 0 {
-                    let joined = range(&f.ers, e);
-                    for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
+                    for (i, v) in joined.part(range(&f.ers, e)) {
                         xr -= v * a[i];
                     }
                     if xr.abs() <= TINY {
@@ -864,14 +877,13 @@ impl Solves {
                 }
                 xr *= einv[e];
                 a[r] = xr;
-                let entries = range(es, e);
-                let entries = ei[entries.clone()].iter().zip(&ev[entries]);
+                let entries = eta.part(range(es, e));
                 if dense {
-                    for (&i, &v) in entries {
+                    for (i, v) in entries {
                         a[i] -= v * xr;
                     }
                 } else {
-                    for (&i, &v) in entries {
+                    for (i, v) in entries {
                         let y = &mut a[i];
                         let mut t = *y;
                         ix[nk] = i;
@@ -884,7 +896,7 @@ impl Solves {
         }
         let mut k2 = 0;
         if dense {
-            k2 = list_nonzeros(&mut a.raw_mut()[..na], ix);
+            k2 = list_nonzeros(a.part(0..na), ix.part(0..na));
         } else {
             for k in 0..nk {
                 let p = ix[k];
@@ -914,19 +926,38 @@ impl Solves {
     pub fn slack_rows(&mut self, f: &Factor, v: &mut NodeVec, plain: bool) -> usize {
         if plain { self.slack_rows_as::<true>(f, v) } else { self.slack_rows_as::<false>(f, v) }
     }
+    #[allow(unsafe_code)] // see sure.rs
     fn slack_rows_as<const PLAIN: bool>(&mut self, f: &Factor, v: &mut NodeVec) -> usize {
-        let mut a = v.a.cut_mut();
-        let sb = &mut self.sbuf[..];
         let mut ns = self.nsl;
+        // SAFETY: V, F
+        let (mut a, mut sb, from, to, column) = unsafe {
+            (
+                SureMut::<Pos, _>::new(v.a.raw_mut()), SureMut::<usize, _>::new(&mut self.sbuf),
+                Sure::<Pos, _>::new(f.ss.raw()), Sure::<Pos, _>::new(f.se.raw()), Pairs::new(&f.si, &f.sv),
+            )
+        };
         for &p in &v.ix[..v.nk] {
             let x = -a[p]; // t + s * -x has the bits of t - s * x
-            let entries = f.ss[p] as usize..f.se[p] as usize;
-            for (&i, &s) in f.si[entries.clone()].iter().zip(&f.sv[entries]) {
+            let (fours, last) = column.fours(from[p] as usize..to[p] as usize);
+            let mut add = |i: Pos, s: f64, to: &mut Pos| {
                 let y = &mut a[i];
                 let t = *y + s * x;
-                sb[ns] = i;
-                ns += (y.to_bits() == 0) as usize; // no zero is negative here
+                *to = i;
+                let first = y.to_bits() == 0; // no zero is negative here
                 *y = if PLAIN || t != 0.0 { t } else { MARK };
+                first as usize
+            };
+            // Four at a time: their places in the list are checked at once
+            for (i, s) in fours {
+                let sb: &mut [Pos; 4] = sb.part(ns..ns + 4).try_into().unwrap();
+                let mut num = 0;
+                for l in 0..4 {
+                    num += add(i[l], s[l], &mut sb[num & 3]);
+                }
+                ns += num;
+            }
+            for (i, s) in last {
+                ns += add(i, s, &mut sb[ns]);
             }
         }
         ns
@@ -934,9 +965,13 @@ impl Solves {
     /// Moves the values on the first num rows in sbuf from v.a to v.sl, without
     /// the tiny ones, and lists their rows in v.ix. A row that comes again is zero
     /// by then
+    #[allow(unsafe_code)] // see sure.rs
     pub fn pack_slacks(&self, v: &mut NodeVec, num: usize) {
         let NodeVec { a, ix, sl, nz, nk, .. } = v;
-        let ix = &mut ix[*nk..];
+        // SAFETY: V. No more rows than there are entries in sl have a value, and one place more is written
+        let (mut a, mut ix, mut sl) = unsafe {
+            (SureMut::<Pos, _>::new(a.raw_mut()), SureMut::<usize, _>::new(&mut ix[*nk..]), SureMut::<usize, _>::new(sl))
+        };
         let mut end = 0;
         for &i in &self.sbuf[..num] {
             let t = std::mem::replace(&mut a[i], 0.0);
@@ -963,16 +998,18 @@ impl Solves {
     /// branch per column. For a v from the dense loops of ftran, which list the
     /// positions in ascending order and leave exact zeros on the others. Rows that
     /// left the slack rows get sums too, which nobody reads.
+    #[allow(unsafe_code)] // see sure.rs
     fn slack_sums(&mut self, f: &Factor, v: &mut NodeVec, stream: bool) {
-        fn column(f: &Factor, a: &mut CutMut<Pos, f64>, p: Pos) {
+        // SAFETY: F
+        let entries = unsafe { Pairs::new(&f.si, &f.sv) };
+        let column = |f: &Factor, a: &mut SureMut<Pos, f64>, p: Pos| {
             let x = -a[p]; // t + s * -x has the bits of t - s * x
-            let entries = f.ss[p] as usize..f.se[p] as usize;
-            for (&i, &s) in f.si[entries.clone()].iter().zip(&f.sv[entries]) {
+            for (i, s) in entries.part(f.ss[p] as usize..f.se[p] as usize) {
                 a[i] += s * x;
             }
-        }
+        };
         // the columns at p..q-1
-        fn run(f: &Factor, a: &mut CutMut<Pos, f64>, p: usize, q: usize) {
+        fn run(f: &Factor, a: &mut SureMut<Pos, f64>, p: usize, q: usize) {
             if p == q {
                 return;
             }
@@ -981,7 +1018,8 @@ impl Solves {
                 a[i] -= s * a[c];
             }
         }
-        let a = &mut v.a.cut_mut();
+        // SAFETY: V
+        let a = &mut unsafe { SureMut::<Pos, _>::new(v.a.raw_mut()) };
         if !stream {
             for &p in &v.ix[..v.nk] {
                 column(f, a, p);
@@ -1013,19 +1051,25 @@ impl Solves {
 }
 
 /// B' y = c for a cost of each active position, which y holds at first
+#[allow(unsafe_code)] // see sure.rs
 fn solve_duals(f: &Factor, mut y: CutMut<Pos, f64>) {
+    // SAFETY: V, F
+    let (mut y, eta, joined, l, u) = unsafe {
+        (
+            SureMut::<Pos, _>::new(y.raw_mut()), Pairs::new(&f.ei, &f.ev), Pairs::new(&f.eri, &f.erv),
+            Pairs::new(&f.lri, &f.lrv), Pairs::new(&f.uri, &f.urv),
+        )
+    };
     for e in (0..f.er.len()).rev() {
         let r = f.er[e];
         let mut s = y[r];
-        let entries = range(&f.es, e);
-        for (&i, &v) in f.ei[entries.clone()].iter().zip(&f.ev[entries]) {
+        for (i, v) in eta.part(range(&f.es, e)) {
             s -= v * y[i];
         }
         s *= f.einv[e];
         y[r] = s;
         if f.etype[e] != 0 {
-            let joined = range(&f.ers, e);
-            for (&i, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
+            for (i, v) in joined.part(range(&f.ers, e)) {
                 y[i] -= v * s;
             }
         }
@@ -1037,16 +1081,14 @@ fn solve_duals(f: &Factor, mut y: CutMut<Pos, f64>) {
         }
         v *= f.uinv[t];
         y[t] = v;
-        let entries = entries(&f.urs, t);
-        for (&i, &u) in f.uri[entries.clone()].iter().zip(&f.urv[entries]) {
+        for (i, u) in u.part(entries(&f.urs, t)) {
             y[i] -= u * v;
         }
     }
     for &t in f.lrows.iter().rev() {
         let v = y[t];
         if v != 0.0 {
-            let entries = entries(&f.lrs, t);
-            for (&i, &l) in f.lri[entries.clone()].iter().zip(&f.lrv[entries]) {
+            for (i, l) in l.part(entries(&f.lrs, t)) {
                 y[i] -= l * v;
             }
         }
@@ -1239,7 +1281,7 @@ struct Weights {
 /// through L, the slots from num on, and returns the end of the slots. The
 /// terms of a pivot begin at base + begin, and the next one goes to fill. U
 /// leaves its pivots in B for L, which clears them
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unsafe_code)] // see sure.rs
 fn reach<const UP: bool>(
     b: &mut [u64],
     nw: usize,
@@ -1254,6 +1296,15 @@ fn reach<const UP: bool>(
     mut slot: CutMut<Pos, u32>,
     stops: &mut [Stop],
 ) -> usize {
+    // SAFETY: B, F for the lists of U or L. begin and fill are the starts of the other way through the same entries, so
+    // that next is inside the terms of its pivot, and each pivot has one stop
+    let (mut b, start, entry, begin, mut fill, mut term, mut slot, mut stops) = unsafe {
+        (
+            SureMut::<usize, _>::new(b), Sure::<Pos, _>::new(start.raw()), Pairs::new(index, value),
+            Sure::<Pos, _>::new(begin.raw()), SureMut::<Pos, _>::new(fill.raw_mut()), SureMut::<usize, _>::new(term),
+            SureMut::<Pos, _>::new(slot.raw_mut()), SureMut::<usize, _>::new(stops),
+        )
+    };
     for k in 0..nw {
         let wd = if UP { k } else { nw - 1 - k };
         let mut left = b[wd];
@@ -1273,8 +1324,7 @@ fn reach<const UP: bool>(
             };
             num += 1;
             fill[t] = begin[t];
-            let entries = entries(&start, t);
-            for (&i, &v) in index[entries.clone()].iter().zip(&value[entries]) {
+            for (i, v) in entry.part(start[t] as usize..start[Pos::new(t.at() + 1)] as usize) {
                 let bit = 1u64 << (i.at() & 63);
                 left |= if i.at() >> 6 == wd { bit } else { 0 };
                 b[i.at() >> 6] |= bit;
@@ -1291,6 +1341,7 @@ fn reach<const UP: bool>(
 }
 
 impl Weights {
+    #[allow(unsafe_code)] // see sure.rs
     fn group(
         &mut self,
         first: usize,
@@ -1319,32 +1370,43 @@ impl Weights {
         if self.batch.len() < end {
             self.batch.resize(end + end / 2, Run([0.0; kRun]));
         }
-        let A = &mut self.batch[..end];
         let stops = &self.stops[..end];
+        // SAFETY: reach() gave each pivot that a row or a term leads to a slot below end, and the terms of a stop lie
+        // inside the lists of its pivot
+        let (mut A, terms, slot, uinv) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut self.batch), Sure::<usize, _>::new(&self.terms),
+                Sure::<Pos, _>::new(self.slot.raw()), Sure::<Pos, _>::new(f.uinv.raw()),
+            )
+        };
         for r in r.chunks(kRun) {
-            for a in &mut A[..nu] {
+            for a in A.part(0..nu) {
                 a.0 = [0.0; kRun];
             }
             for (l, r) in r.iter().enumerate() {
                 for e in &self.rhs[r.begin as usize..r.end as usize] {
-                    A[self.slot[e.at] as usize].0[l] = e.v;
+                    A[slot[e.at] as usize].0[l] = e.v;
                 }
             }
-            let mut sum = [0.0; kRun];
-            for (s, p) in stops.iter().enumerate().skip(1) {
+            // The value at a stop, before the pivot
+            let value = |A: Sure<usize, Run>, p: &Stop| {
                 let mut x = A[p.from as usize].0;
-                for e in &self.terms[p.term as usize..p.end as usize] {
+                for e in terms.part(p.term as usize..p.end as usize) {
                     let y = &A[e.at as usize].0;
                     // written as a whole: entry by entry this stays scalar code
                     x = core::array::from_fn(|h| x[h] - y[h] * e.v);
                 }
-                if s < nu {
-                    let inv = f.uinv[p.t];
-                    x = x.map(|x| x * inv);
-                } else {
-                    sum = core::array::from_fn(|h| sum[h] + x[h] * x[h]);
-                }
+                x
+            };
+            for (s, p) in stops.iter().enumerate().take(nu).skip(1) {
+                let inv = uinv[p.t];
+                A[s].0 = value(A.read(), p).map(|x| x * inv);
+            }
+            let mut sum = [0.0; kRun];
+            for (s, p) in stops.iter().enumerate().skip(nu) {
+                let x = value(A.read(), p);
                 A[s].0 = x;
+                sum = core::array::from_fn(|h| sum[h] + x[h] * x[h]);
             }
             for (l, r) in r.iter().enumerate() {
                 w[r.p] = sum[l] + if r.p.is_home(cap) { 1.0 } else { 0.0 };
@@ -1427,6 +1489,38 @@ impl Rows {
         self.c2r[self.r2c[a] as usize] = a as i32;
         self.c2r[self.r2c[b] as usize] = b as i32;
     }
+    /// Moves the entries of column j to the active ones of their rows, or from them
+    #[allow(unsafe_code)] // see sure.rs
+    pub(crate) fn shift<const IN: bool>(&mut self, lp: &LoadedLp, j: Col) {
+        let Rows { ri, rv, ract, c2r, r2c } = self;
+        // SAFETY: R. The place where the active entries of a row end is inside the row, since entry k is on the
+        // other side: nbp tells that
+        let (mut ri, mut rv, mut ract, mut c2r, mut r2c, ci) = unsafe {
+            (
+                SureMut::<usize, _>::new(ri), SureMut::<usize, _>::new(rv), SureMut::<Row, _>::new(ract.raw_mut()),
+                SureMut::<usize, _>::new(c2r), SureMut::<usize, _>::new(r2c), Sure::<usize, _>::new(&lp.ci),
+            )
+        };
+        for k in entries(&lp.cs, j) {
+            let next = &mut ract[ci[k]];
+            let to = if IN { *next } else { *next - 1 };
+            *next = if IN { to + 1 } else { to };
+            let at = c2r[k];
+            if at == to {
+                continue;
+            }
+            let (a, b) = (at as usize, to as usize);
+            let (j, v) = (ri[a], rv[a]);
+            (ri[a], rv[a]) = (ri[b], rv[b]);
+            (ri[b], rv[b]) = (j, v);
+            // entry k stood at a, and another one of the row at b
+            let other = r2c[b];
+            r2c[a] = other;
+            r2c[b] = k as i32;
+            c2r[other as usize] = at;
+            c2r[k] = to;
+        }
+    }
     /// moves the entry at `at` of row i to the active ones, or from them
     #[inline(always)]
     fn enter(&mut self, at: i32, i: Row) {
@@ -1448,8 +1542,8 @@ impl Rows {
 /// there, not even the sign of a zero
 trait Places: Copy {
     fn index(self, k: usize) -> Pos;
-    fn four(self, a: &[f64], k: usize) -> [f64; 4];
-    fn set(self, a: &mut [f64], k: usize, v: [f64; 4]);
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4];
+    fn set(self, a: &mut SureMut<usize, f64>, k: usize, v: [f64; 4]);
     fn gate(v: f64, col: f64) -> f64;
 }
 #[derive(Clone, Copy)]
@@ -1466,12 +1560,12 @@ impl Places for All {
         Pos::new(k)
     }
     #[inline(always)]
-    fn four(self, a: &[f64], k: usize) -> [f64; 4] {
-        a[k..k + 4].try_into().unwrap()
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4] {
+        a.part(k..k + 4).try_into().unwrap()
     }
     #[inline(always)]
-    fn set(self, a: &mut [f64], k: usize, v: [f64; 4]) {
-        a[k..k + 4].copy_from_slice(&v);
+    fn set(self, a: &mut SureMut<usize, f64>, k: usize, v: [f64; 4]) {
+        a.part(k..k + 4).copy_from_slice(&v);
     }
     #[inline(always)]
     fn gate(v: f64, col: f64) -> f64 {
@@ -1484,12 +1578,12 @@ impl Places for Listed<'_> {
         self.0[k]
     }
     #[inline(always)]
-    fn four(self, a: &[f64], k: usize) -> [f64; 4] {
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4] {
         let ix: &[Pos; 4] = self.0[k..k + 4].try_into().unwrap();
         [a[ix[0].at()], a[ix[1].at()], a[ix[2].at()], a[ix[3].at()]]
     }
     #[inline(always)]
-    fn set(self, a: &mut [f64], k: usize, v: [f64; 4]) {
+    fn set(self, a: &mut SureMut<usize, f64>, k: usize, v: [f64; 4]) {
         let ix: &[Pos; 4] = self.0[k..k + 4].try_into().unwrap();
         for l in 0..4 {
             a[ix[l].at()] = v[l];
@@ -1503,37 +1597,37 @@ impl Places for Listed<'_> {
 
 /// Reads the entries of tau, or those of the entering column
 trait Reads: Copy {
-    fn one(self, a: &[f64], k: usize) -> f64;
-    fn four(self, a: &[f64], k: usize) -> [f64; 4];
+    fn one(self, a: Sure<usize, f64>, k: usize) -> f64;
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4];
 }
 impl Reads for All {
     #[inline(always)]
-    fn one(self, a: &[f64], k: usize) -> f64 {
+    fn one(self, a: Sure<usize, f64>, k: usize) -> f64 {
         a[k]
     }
     #[inline(always)]
-    fn four(self, a: &[f64], k: usize) -> [f64; 4] {
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4] {
         Places::four(self, a, k)
     }
 }
 impl Reads for Listed<'_> {
     #[inline(always)]
-    fn one(self, a: &[f64], k: usize) -> f64 {
+    fn one(self, a: Sure<usize, f64>, k: usize) -> f64 {
         a[self.0[k].at()]
     }
     #[inline(always)]
-    fn four(self, a: &[f64], k: usize) -> [f64; 4] {
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4] {
         Places::four(self, a, k)
     }
 }
 impl Reads for NotTiny<'_> {
     #[inline(always)]
-    fn one(self, a: &[f64], k: usize) -> f64 {
+    fn one(self, a: Sure<usize, f64>, k: usize) -> f64 {
         let v = a[self.0[k].at()];
         if v.abs() > TINY { v } else { 0.0 }
     }
     #[inline(always)]
-    fn four(self, a: &[f64], k: usize) -> [f64; 4] {
+    fn four(self, a: Sure<usize, f64>, k: usize) -> [f64; 4] {
         Places::four(Listed(self.0), a, k)
             .map(|v| f64::from_bits(v.to_bits() & if v.abs() > TINY { !0 } else { 0 }))
     }
@@ -1568,6 +1662,22 @@ impl Basics {
         self.nil += (out & (1 - self.inl[p])) as usize;
         self.inl[p] |= out;
     }
+    /// the same for the positions below num, of which none is listed
+    fn set_infs(&mut self, num: usize) {
+        let (xb, lb, ub) = (&self.xb.raw()[..num], &self.lb.raw()[..num], &self.ub.raw()[..num]);
+        let (ptb, inf) = (&self.ptb.raw()[..num], &mut self.inf.raw_mut()[..num]);
+        let (inl, il) = (&mut self.inl.raw_mut()[..num], &mut self.il[self.nil..][..num]);
+        let mut end = 0;
+        for p in 0..num {
+            let q = smax(lb[p] - xb[p], xb[p] - ub[p]);
+            let f = if q > ptb[p] { q * q } else { 0.0 };
+            inf[p] = f;
+            il[end] = Pos::new(p);
+            end += (f > 0.0) as usize;
+            inl[p] = (f > 0.0) as u8;
+        }
+        self.nil += end;
+    }
     fn clear_list(&mut self) {
         for &p in &self.il[..self.nil] {
             self.inl[p] = 0;
@@ -1575,24 +1685,30 @@ impl Basics {
         self.nil = 0;
     }
 
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
     pub fn choose_row(&mut self) -> Option<Pos> {
         let (mut bn, mut bd) = (0.0, 1.0);
         let mut br = None;
         let mut k = 0;
-        let len = self.inf.len();
-        let (inf, w, inl) = (&self.inf.raw()[..len], &self.w.raw()[..len], &mut self.inl.raw_mut()[..len]);
-        let il = &mut self.il[..];
+        // SAFETY: P. il lists a position once, and it has one place more than there are
+        let (inf, w, mut inl, mut il) = unsafe {
+            (
+                Sure::<Pos, _>::new(self.inf.raw()), Sure::<Pos, _>::new(self.w.raw()),
+                SureMut::<Pos, _>::new(self.inl.raw_mut()), SureMut::<usize, _>::new(&mut self.il),
+            )
+        };
         for t in 0..self.nil {
             let p = il[t];
-            let v = inf[p.at()];
+            let v = inf[p];
             il[k] = p; // no branch on v: which rows leave looks random
             k += (v > 0.0) as usize;
-            inl[p.at()] = (v > 0.0) as u8;
+            inl[p] = (v > 0.0) as u8;
             // A branch, for few rows are better than all before them. Blended, each comparison would wait for the last
-            if v * bd > bn * w[p.at()] {
+            if v * bd > bn * w[p] {
                 cold_path();
                 bn = v;
-                bd = w[p.at()];
+                bd = w[p];
                 br = Some(p);
             }
         }
@@ -1606,8 +1722,9 @@ impl Basics {
     /// The C++ takes four or two positions at a time, and one at the end if num
     /// is odd. That one is skipped where the column is zero. The others take in a
     /// tau that isn't finite even there, so these two loops differ like that
-    #[allow(private_bounds, clippy::too_many_arguments)]
-    pub fn step<P: Places, C: Reads, T: Reads>(
+    #[allow(private_bounds, clippy::too_many_arguments, unsafe_code)] // see sure.rs
+    #[inline(never)]
+    pub(crate) fn step<P: Places, C: Reads, T: Reads>(
         &mut self,
         num: usize,
         at: P,
@@ -1620,11 +1737,15 @@ impl Basics {
         kai: f64,
     ) {
         let Basics { xb, lb, ub, w, inf, ptb, least, il, inl, nil } = self;
-        // All of one length: a place that is inside the first is inside them all
-        let len = xb.len();
-        let (xb, w, inf) = (&mut xb.raw_mut()[..len], &mut w.raw_mut()[..len], &mut inf.raw_mut()[..len]);
-        let (lb, ub) = (&lb.raw()[..len], &ub.raw()[..len]);
-        let (ptb, least) = (&ptb.raw()[..len], &least.raw()[..len]);
+        // SAFETY: P for the arrays by position, and V: the lists have positions, and col and t a value for each of them or
+        // one for each place in the list. il lists a position once, and it has one place more than there are
+        let (xb, w, inf, lb, ub, ptb, least, col, t, mut il, mut inl) = unsafe {
+            (
+                &mut SureMut::new(xb.raw_mut()), &mut SureMut::new(w.raw_mut()), &mut SureMut::new(inf.raw_mut()),
+                Sure::new(lb.raw()), Sure::new(ub.raw()), Sure::new(ptb.raw()), Sure::new(least.raw()),
+                Sure::new(col), Sure::new(t), SureMut::<usize, _>::new(il), SureMut::<Pos, _>::new(inl.raw_mut()),
+            )
+        };
         let mut end = *nil;
         let mut add = |p: Pos| {
             il[end] = p;
@@ -1635,8 +1756,8 @@ impl Basics {
         while k + 4 <= num {
             let v = of_col.four(col, k);
             let tau = of_tau.four(t, k);
-            let x0 = at.four(xb, k);
-            let w0 = at.four(w, k);
+            let x0 = at.four(xb.read(), k);
+            let w0 = at.four(w.read(), k);
             let min = at.four(least, k);
             let (l, u, tol) = (at.four(lb, k), at.four(ub, k), at.four(ptb, k));
             let mut x = [0.0; 4];
@@ -1904,32 +2025,36 @@ fn new_scales(lp: &mut LoadedLp, val: &[f64]) {
     if mn >= 0.2 && mx <= 5.0 {
         return;
     }
-    let mut lo1 = Table::<Row, f64>::of(vec![0.0; m]);
-    let mut hi1 = Table::<Row, f64>::of(vec![0.0; m]);
+    // 1 / sqrt(smallest * largest), or one without a nonzero entry
+    let product = |least: f64, most: f64| if most > 0.0 { least * most } else { 1.0 };
+    let invert = |scale: &mut [f64]| scale.iter_mut().for_each(|s| *s = 1.0 / s.sqrt());
+    let (mut lo1, mut hi1) = (vec![0.0; m], vec![0.0; m]);
     for _ in 0..4 {
-        lo1.raw_mut().fill(INF);
-        hi1.raw_mut().fill(0.0);
-        for j in Col::first(n) {
-            let (scale, column) = (scol[j.var()], entries(cs, j));
+        lo1.fill(INF);
+        hi1.fill(0.0);
+        for (column, &scale) in cs.raw().windows(2).zip(scol.raw()) {
+            let column = column[0] as usize..column[1] as usize;
             for (&i, v) in ci[column.clone()].iter().zip(&val[column]) {
                 let v = v.abs() * scale;
-                lo1[i] = smin(lo1[i], v);
-                hi1[i] = smax(hi1[i], v);
+                lo1[i.at()] = smin(lo1[i.at()], v);
+                hi1[i.at()] = smax(hi1[i.at()], v);
             }
         }
-        for i in Row::first(m) {
-            srow[i] = if hi1[i] > 0.0 { 1.0 / (lo1[i] * hi1[i]).sqrt() } else { 1.0 };
+        for ((s, &lo), &hi) in srow.raw_mut().iter_mut().zip(&lo1).zip(&hi1) {
+            *s = product(lo, hi);
         }
-        for j in Col::first(n) {
+        invert(srow.raw_mut());
+        for (column, s) in cs.raw().windows(2).zip(scol.raw_mut()) {
             let (mut a, mut b) = (INF, 0.0);
-            let column = entries(cs, j);
+            let column = column[0] as usize..column[1] as usize;
             for (&i, v) in ci[column.clone()].iter().zip(&val[column]) {
                 let v = v.abs() * srow[i];
                 a = smin(a, v);
                 b = smax(b, v);
             }
-            scol[j.var()] = if b > 0.0 { 1.0 / (a * b).sqrt() } else { 1.0 };
+            *s = product(a, b);
         }
+        invert(scol.raw_mut());
     }
     for s in srow.raw_mut() {
         *s = nearest_power(*s);
@@ -1963,6 +2088,7 @@ impl HighsNodeLp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(unsafe_code)] // see sure.rs
     pub fn load<I: Copy + Into<i64>>(
         &mut self,
         nc: usize,
@@ -2019,22 +2145,37 @@ impl HighsNodeLp {
         r.ract.vec().clear(); // for now the next place in a row
         r.ract.vec().extend_from_slice(&lp.rs.raw()[..m]);
         assign_table(&mut lp.wfl, n + m, 1.0);
-        for j in Col::first(n) {
-            let mut q = 0.0;
-            for k in entries(&lp.cs, j) {
-                let i = lp.ci[k];
-                let p = r.ract[i] as usize;
-                r.ract[i] += 1;
-                let v = val[k] * (lp.scol[j.var()] * lp.srow[i]);
-                lp.cv[k] = v;
-                r.ri[p] = j;
-                r.rv[p] = v;
-                r.c2r[k] = p as i32;
-                r.r2c[p] = k as i32;
-                q += v * v;
-            }
-            if q > 0.0 {
-                lp.wfl[j.var()] = 1.0 / q;
+        {
+            // SAFETY: the loop above has read a count for each row index, checked, so that they are below m, and next
+            // goes through the places of its row, which end before nz
+            let (mut next, srow, mut ri, mut rv, mut r2c) = unsafe {
+                (
+                    SureMut::<Row, _>::new(r.ract.raw_mut()), Sure::<Row, _>::new(lp.srow.raw()),
+                    SureMut::<usize, _>::new(&mut r.ri), SureMut::<usize, _>::new(&mut r.rv),
+                    SureMut::<usize, _>::new(&mut r.r2c),
+                )
+            };
+            let columns = lp.cs.raw().windows(2).zip(lp.scol.raw()).zip(lp.wfl.raw_mut());
+            for (j, ((column, &scale), wfl)) in columns.enumerate() {
+                let column = column[0] as usize..column[1] as usize;
+                let mut q = 0.0;
+                let to = lp.cv[column.clone()].iter_mut().zip(&mut r.c2r[column.clone()]);
+                for (((k, &i), &v), (cv, c2r)) in
+                    column.clone().zip(&lp.ci[column.clone()]).zip(&val[column]).zip(to)
+                {
+                    let p = next[i] as usize;
+                    next[i] += 1;
+                    let v = v * (scale * srow[i]);
+                    *cv = v;
+                    ri[p] = Col::new(j);
+                    rv[p] = v;
+                    *c2r = p as i32;
+                    r2c[p] = k as i32;
+                    q += v * v;
+                }
+                if q > 0.0 {
+                    *wfl = 1.0 / q;
+                }
             }
         }
         r.ract.raw_mut().copy_from_slice(&lp.rs.raw()[..m]);
@@ -2220,9 +2361,7 @@ impl HighsNodeLp {
         self.nbp[j] = self.nnb as i32;
         self.nbl[self.nnb] = j;
         self.nnb += 1;
-        for k in entries(&self.lp.cs, j) {
-            self.r.enter(self.r.c2r[k], self.lp.ci[k]);
-        }
+        self.r.shift::<true>(&self.lp, j);
     }
     fn deactivate(&mut self, j: Col) {
         let q = self.nbp[j];
@@ -2237,9 +2376,7 @@ impl HighsNodeLp {
         self.nbl[q as usize] = last;
         self.nbp[last] = q;
         self.nbp[j] = -1;
-        for k in entries(&self.lp.cs, j) {
-            self.r.leave(self.r.c2r[k], self.lp.ci[k]);
-        }
+        self.r.shift::<false>(&self.lp, j);
     }
     #[inline]
     fn set_active(&mut self, v: Var) {
@@ -2336,6 +2473,7 @@ impl HighsNodeLp {
     /// The columns in `basic` are basic, in this order, on the rows in `open`, which
     /// are as many and have OPEN in rowpos. The slacks of all other rows are basic
     /// and in place
+    #[allow(unsafe_code)] // see sure.rs
     fn refactor(&mut self) -> bool {
         let k = self.basic.len();
         self.clear_e(0);
@@ -2410,19 +2548,27 @@ impl HighsNodeLp {
             }
         }
         f.lrs[Pos::new(k)] = sum;
+        // SAFETY: the counts of the rows of L add up to nl, and next goes through the places of its row
+        let (mut lri, mut lrv, mut next) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut f.lri), SureMut::<usize, _>::new(&mut f.lrv),
+                SureMut::<Pos, _>::new(rc.raw_mut()),
+            )
+        };
         for t in Pos::first(k) {
             let entries = entries(&f.ls, t);
             if entries.is_empty() {
                 continue;
             }
             setb(&mut f.Lm, t.at());
-            for e in entries {
-                let (p, v) = (f.li[e], f.lv[e]);
-                let q = rc[p] as usize;
-                rc[p] += 1;
-                f.lri[q] = t;
-                f.lrv[q] = v;
-                f.SL[e] = Ent { i: p, t, v };
+            let column = f.li[entries.clone()].iter().zip(&f.lv[entries.clone()]);
+            for ((&p, &v), to) in column.zip(&mut f.SL[entries]) {
+                let next = &mut next[p];
+                let q = *next as usize;
+                *next += 1;
+                lri[q] = t;
+                lrv[q] = v;
+                *to = Ent { i: p, t, v };
             }
         }
         // the same for U
@@ -2447,23 +2593,36 @@ impl HighsNodeLp {
             sum += num;
         }
         f.urs[Pos::new(k)] = sum;
+        // SAFETY: as for L
+        let (mut uri, mut urv, mut next) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut f.uri), SureMut::<usize, _>::new(&mut f.urv),
+                SureMut::<Pos, _>::new(rc.raw_mut()),
+            )
+        };
         for t in Pos::first(k) {
             let inv = f.uinv[t];
-            for e in entries(&f.us, t) {
-                let (p, v) = (f.ui[e], f.uv[e]);
-                let q = rc[p] as usize;
-                rc[p] += 1;
-                f.uri[q] = t;
-                f.urv[q] = v;
-                f.SU[e] = Ent { i: p, t, v: v * inv };
+            let entries = entries(&f.us, t);
+            let column = f.ui[entries.clone()].iter().zip(&f.uv[entries.clone()]);
+            for ((&p, &v), to) in column.zip(&mut f.SU[entries]) {
+                let next = &mut next[p];
+                let q = *next as usize;
+                *next += 1;
+                uri[q] = t;
+                urv[q] = v;
+                *to = Ent { i: p, t, v: v * inv };
             }
         }
         self.s.grow_e(k + self.maxup + 2);
         f.clear_updates();
         // three more than are used: that is the size that Factor::held counts
         f.sc.resize(f.stop_ + 3, Pos::default());
-        for p in Pos::first(k) {
-            f.sc[f.ss[p] as usize..f.se[p] as usize].fill(p);
+        // four at a time: what is too much belongs to the columns that follow
+        let sc = &mut f.sc[..];
+        for (p, (&begin, &end)) in Pos::first(k).zip(f.ss.raw().iter().zip(f.se.raw())) {
+            for e in (begin as usize..end as usize).step_by(4) {
+                sc[e..e + 4].fill(p);
+            }
         }
         for p in Pos::first(k) {
             self.place(p, self.bv[p]);
@@ -2793,6 +2952,7 @@ impl HighsNodeLp {
         self.snaps.iter().rposition(|s| s.stat == stat[..self.N])
     }
 
+    #[inline(never)] // see run()
     /// false: the stored factor does not fit the snapshot, and the kernel has to
     /// be loaded again.
     ///
@@ -3065,6 +3225,8 @@ impl HighsNodeLp {
         self.d[j] = 0.0;
         self.perturbed = true;
     }
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
     fn compute_primal(&mut self) {
         let (n, m, N, cap, none) = (self.n, self.m, self.N, self.CAP, self.Z);
         let na = self.f.na;
@@ -3077,13 +3239,17 @@ impl HighsNodeLp {
             list[num] = Var::new(j);
             num += ((at == none) & (v != 0.0)) as usize;
         }
-        let mut a = self.aq.a.cut_mut();
+        // SAFETY: V, R, P
+        let (mut a, row_at, column) = unsafe {
+            (
+                SureMut::<Pos, _>::new(self.aq.a.raw_mut()), Sure::<Row, _>::new(row.raw()), Pairs::new(&lp.ci, &lp.cv),
+            )
+        };
         for &j in &list[..num] {
             let v = self.x[j];
             let Some(j) = j.col(n) else { break }; // the list has columns only
-            let entries = entries(&lp.cs, j);
-            for (&i, &c) in lp.ci[entries.clone()].iter().zip(&lp.cv[entries]) {
-                a[row[i].pos()] -= c * v;
+            for (i, c) in column.part(entries(&lp.cs, j)) {
+                a[row_at[i].pos()] -= c * v;
             }
         }
         for p in Pos::first(na) {
@@ -3109,9 +3275,7 @@ impl HighsNodeLp {
         self.b.clear_list();
         let a = &mut self.aq.a;
         self.b.xb.raw_mut()[..na].copy_from_slice(&a.raw()[..na]);
-        for p in Pos::first(na) {
-            self.b.set_inf(p);
-        }
+        self.b.set_infs(na);
         for p in row.raw() {
             if p.is_home(cap) {
                 let p = p.pos();
@@ -3208,23 +3372,26 @@ impl HighsNodeLp {
     }
     /// Solves for the row multipliers that take d to zero on the basis, and takes
     /// their rows from d
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
     fn add_duals(&mut self) {
         let na = self.f.na;
         let y = &mut self.tau.a;
-        for p in Pos::first(na) {
-            y[p] = self.d[self.bv[p]];
+        // SAFETY: P, R
+        let (mut d, rows) =
+            unsafe { (SureMut::<Var, _>::new(self.d.raw_mut()), Pairs::new(&self.r.ri, &self.r.rv)) };
+        for (y, &v) in y.raw_mut()[..na].iter_mut().zip(&self.bv.raw()[..na]) {
+            *y = d[v];
         }
         solve_duals(&self.f, y.cut_mut());
-        for p in Pos::first(na) {
-            let v = std::mem::replace(&mut y[p], 0.0);
+        for (y, &i) in y.raw_mut()[..na].iter_mut().zip(&self.f.rowOf.raw()[..na]) {
+            let v = std::mem::replace(y, 0.0);
             if v == 0.0 {
                 continue;
             }
-            let i = self.f.rowOf[p];
-            self.d[i.slack(self.n)] -= v;
-            let entries = entries(&self.lp.rs, i);
-            for (&j, &a) in self.r.ri[entries.clone()].iter().zip(&self.r.rv[entries]) {
-                self.d[j.var()] -= a * v;
+            d[i.slack(self.n)] -= v;
+            for (j, a) in rows.part(entries(&self.lp.rs, i)) {
+                d[j.var()] -= a * v;
             }
         }
     }
@@ -3478,6 +3645,7 @@ impl HighsNodeLp {
         self.compute_primal();
         wrong_signs || self.fresh_weights()
     }
+    #[inline(never)] // see run()
     fn hot(&mut self, idx: &[Col], nl: &[f64], nu: &[f64]) {
         let none = self.Z;
         self.bf.nz = 0;
@@ -3531,15 +3699,22 @@ impl HighsNodeLp {
     /// What btran does before the factor: the right-hand side for row p of B^{-1}
     /// and the first num updates, from the last one back. The result is in rho.a,
     /// at the positions rho.ix[0..returned value)
+    #[allow(unsafe_code)] // see sure.rs
     pub fn btran_updates(&mut self, p: Pos, num: usize) -> usize {
         let NodeVec { a, ix, .. } = &mut self.rho;
         let f = &self.f;
+        // SAFETY: V, R, P, F
+        let (mut a, mut ix, pos, row, joined) = unsafe {
+            (
+                SureMut::<Pos, _>::new(a.raw_mut()), SureMut::<usize, _>::new(ix), Sure::<Var, _>::new(self.pos.raw()),
+                Pairs::new(&self.r.ri, &self.r.rv), Pairs::new(&f.eri, &f.erv),
+            )
+        };
         let mut nk = 0;
         if p.is_home(self.CAP) {
             let none = self.Z;
-            let row = self.r.passive(&self.lp, p.home_row(self.CAP));
-            for (&j, &v) in self.r.ri[row.clone()].iter().zip(&self.r.rv[row]) {
-                let l = self.pos[j.var()];
+            for (j, v) in row.part(self.r.passive(&self.lp, p.home_row(self.CAP))) {
+                let l = pos[j.var()];
                 if l != none {
                     a[l] = -v;
                     ix[nk] = l;
@@ -3560,7 +3735,7 @@ impl HighsNodeLp {
         let (E, stride) = (&self.s.E[..], self.s.stride);
         let row = |p: Pos, blocks: usize| &E[p.at() * stride..p.at() * stride + blocks];
         let G = &mut self.s.g[..blocks];
-        for &l in &ix[..nk] {
+        for &l in &*ix.part(0..nk) {
             add_lines(G, row(l, blocks), a[l]);
         }
         for e in (0..num).rev() {
@@ -3580,8 +3755,7 @@ impl HighsNodeLp {
             a[r] = if nw == 0.0 { MARK } else { nw };
             add_lines(&mut G[..before], row(r, before), nw - old);
             if f.etype[e] != 0 && nw != 0.0 {
-                let joined = range(&f.ers, e);
-                for (&l, &v) in f.eri[joined.clone()].iter().zip(&f.erv[joined]) {
+                for (l, v) in joined.part(range(&f.ers, e)) {
                     let dv = -v * nw;
                     let y = &mut a[l];
                     let mut t = *y;
@@ -3597,23 +3771,28 @@ impl HighsNodeLp {
         nk
     }
     /// row p of B^{-1} by position (= by row); returns its squared norm
+    #[allow(unsafe_code)] // see sure.rs
     pub fn btran(&mut self, p: Pos) -> f64 {
         let nk = self.btran_updates(p, self.f.er.len());
         let dense = self.s.use_stream(&self.f, self.densB);
         self.s.count_btran(&self.f, nk, dense);
         let NodeVec { a, ix, nz, nk: num_active, .. } = &mut self.rho;
-        let mut a = a.cut_mut();
+        let size = a.len();
+        // SAFETY: V
+        let (mut a, mut ix, mut touched) = unsafe {
+            (SureMut::<Pos, _>::new(a.raw_mut()), SureMut::<usize, _>::new(ix), SureMut::<usize, _>::new(&mut self.s.sbuf))
+        };
         let f = &mut self.f;
         let k0 = f.k0;
         // joined rows are final; the others go through the factor
         let mut out = 0;
         let mut nrm = 0.0;
         let mut start = k0;
-        for &t in &ix[..nk] {
+        for &t in &*ix.part(0..nk) {
             if t.at() >= k0 {
                 let v = a[t];
                 if v.abs() > TINY {
-                    self.s.sbuf[out] = t;
+                    touched[out] = t;
                     out += 1;
                     nrm += v * v;
                 } else {
@@ -3628,7 +3807,13 @@ impl HighsNodeLp {
         let mut kk = 0;
         if !dense {
             let nw = (k0 >> 6) + 1;
-            let (b, b2) = (&mut self.s.B[..], &mut self.s.B2[..]);
+            // SAFETY: B, F
+            let (mut b, mut b2, l, u) = unsafe {
+                (
+                    SureMut::<usize, _>::new(&mut self.s.B), SureMut::<usize, _>::new(&mut self.s.B2),
+                    Pairs::new(&f.lri, &f.lrv), Pairs::new(&f.uri, &f.urv),
+                )
+            };
             for wd in 0..nw {
                 while b[wd] != 0 {
                     let t = Pos::new(wd * 64 + b[wd].trailing_zeros() as usize);
@@ -3640,11 +3825,10 @@ impl HighsNodeLp {
                     }
                     yv *= f.uinv[t];
                     a[t] = yv;
-                    setb(b2, t.at());
-                    let row = entries(&f.urs, t);
-                    for (&i, &u) in f.uri[row.clone()].iter().zip(&f.urv[row]) {
+                    b2.set(t.at());
+                    for (i, u) in u.part(entries(&f.urs, t)) {
                         a[i] -= u * yv;
-                        setb(b, i.at());
+                        b.set(i.at());
                     }
                 }
             }
@@ -3660,10 +3844,9 @@ impl HighsNodeLp {
                     done |= !((1u64 << s) - 1);
                     let t = Pos::new(wd * 64 + s as usize);
                     let yv = a[t];
-                    let row = entries(&f.lrs, t);
-                    for (&i, &l) in f.lri[row.clone()].iter().zip(&f.lrv[row]) {
+                    for (i, l) in l.part(entries(&f.lrs, t)) {
                         a[i] -= l * yv;
-                        setb(b2, i.at());
+                        b2.set(i.at());
                     }
                 }
             }
@@ -3683,26 +3866,26 @@ impl HighsNodeLp {
                 }
             }
         } else {
-            for (x, un) in a.raw_mut()[start..k0].iter_mut().zip(&f.uinv.raw()[start..k0]) {
+            for (x, un) in a.part(start..k0).iter_mut().zip(&f.uinv.raw()[start..k0]) {
                 *x *= un;
             }
-            if !self.s.by_pairs(kBtranU, f, a.raw_mut()) {
+            if !Solves::by_pairs(&mut self.s.tmpi, self.s.cap, kBtranU, f, a.part(0..size)) {
                 for e in &f.SU[f.us[Pos::new(start)] as usize..] {
                     a[e.t] -= e.v * a[e.i];
                 }
             }
-            if !self.s.by_pairs(kBtranL, f, a.raw_mut()) {
+            if !Solves::by_pairs(&mut self.s.tmpi, self.s.cap, kBtranL, f, a.part(0..size)) {
                 for e in f.SL.iter().rev() {
                     a[e.t] -= e.v * a[e.i];
                 }
             }
-            kk = list_nonzeros(&mut a.raw_mut()[..k0], ix);
-            for &t in &ix[..kk] {
+            kk = list_nonzeros(a.part(0..k0), ix.part(0..k0));
+            for &t in &*ix.part(0..kk) {
                 let v = a[t];
                 nrm += v * v;
             }
         }
-        ix[kk..kk + out].copy_from_slice(&self.s.sbuf[..out]);
+        ix.part(kk..kk + out).copy_from_slice(touched.part(0..out));
         kk += out;
         *num_active = kk;
         self.densB += 0.1 * (kk as f64 / (f.na as f64 + 1.0) - self.densB);
@@ -3786,36 +3969,36 @@ impl HighsNodeLp {
         np
     }
     /// pivotal row on the active columns and the nonbasic slacks
+    #[allow(unsafe_code)] // see sure.rs
     fn price(&mut self) {
         let NodeVec { a, ix, nz, nk, .. } = &self.rho;
-        let row = self.f.rowOf.cut();
+        // SAFETY: F for the rows by position, and V
+        let (row, a, ix) =
+            unsafe { (Sure::<Pos, _>::new(self.f.rowOf.raw()), Sure::<Pos, _>::new(a.raw()), Sure::<usize, _>::new(ix)) };
         // The terms of all rows, in the order of rho. The next row overwrites
         // what is copied beyond a row's active entries
         let mut work = 0;
-        for &p in &ix[..*nz] {
+        // SAFETY: R. tl and tv have a place for each entry of the LP and three more
+        let (mut tl, mut tv, entries, from, to) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut self.tl), SureMut::<usize, _>::new(&mut self.tv),
+                Pairs::new(&self.r.ri, &self.r.rv), Sure::<Row, _>::new(self.lp.rs.raw()),
+                Sure::<Row, _>::new(self.r.ract.raw()),
+            )
+        };
+        for &p in ix.part(0..*nz) {
             let i = row[p];
             let x = a[p];
-            let begin = self.lp.rs[i] as usize;
-            let len = self.r.ract[i] as usize - begin;
-            // Four at least, so that a short row takes no branch on its length
-            let (to, term) = (&mut self.tl[work..], &mut self.tv[work..]);
-            let (col, val) = (&self.r.ri[begin..], &self.r.rv[begin..]);
-            let (to, more_to) = to.split_first_chunk_mut::<4>().unwrap();
-            let (term, more_term) = term.split_first_chunk_mut::<4>().unwrap();
-            let (col, more_col) = col.split_first_chunk::<4>().unwrap();
-            let (val, more_val) = val.split_first_chunk::<4>().unwrap();
-            *to = *col;
-            *term = val.map(|v| v * x);
-            if len > 4 {
-                let more = (len - 4).next_multiple_of(4);
-                let (to, _) = more_to[..more].as_chunks_mut::<4>();
-                let (term, _) = more_term[..more].as_chunks_mut::<4>();
-                let (col, _) = more_col[..more].as_chunks::<4>();
-                let (val, _) = more_val[..more].as_chunks::<4>();
-                for (((to, term), col), val) in to.iter_mut().zip(term).zip(col).zip(val) {
-                    *to = *col;
-                    *term = val.map(|v| v * x);
-                }
+            let begin = from[i] as usize;
+            let len = to[i] as usize - begin;
+            // whole fours, with what comes after the last active entry
+            let part = len.next_multiple_of(4);
+            let (fours, _) = entries.fours(begin..begin + part);
+            let (to, _) = tl.part(work..work + part).as_chunks_mut::<4>();
+            let (term, _) = tv.part(work..work + part).as_chunks_mut::<4>();
+            for ((to, term), (col, val)) in to.iter_mut().zip(term).zip(fours) {
+                *to = *col;
+                *term = val.map(|v| v * x);
             }
             work += len;
         }
@@ -3823,7 +4006,13 @@ impl HighsNodeLp {
         let list = work < self.nnb / 2;
         let to = &self.tl[..work];
         let term = &self.tv[..work];
-        let mut y = self.acc.cut_mut();
+        // SAFETY: R and P for the columns in to and nbl, and N + 1 places in tj and ta
+        let (mut y, mut jx, mut va, pos) = unsafe {
+            (
+                SureMut::<Col, _>::new(self.acc.raw_mut()), SureMut::<usize, _>::new(&mut self.tj),
+                SureMut::<usize, _>::new(&mut self.ta), Sure::<Var, _>::new(self.pos.raw()),
+            )
+        };
         if list && !self.lp.plainSums {
             for (&j, &t) in to.iter().zip(term) {
                 let y = &mut y[j];
@@ -3838,8 +4027,6 @@ impl HighsNodeLp {
         // Few terms: their columns in the order of the first term of each. The
         // other terms of a column find the zero that the first one leaves
         let from = if list { to } else { &self.nbl[..self.nnb] };
-        let jx = &mut self.tj[..];
-        let va = &mut self.ta[..jx.len()];
         let mut end = 0;
         for &j in from {
             let v = std::mem::replace(&mut y[j], 0.0);
@@ -3849,11 +4036,11 @@ impl HighsNodeLp {
         }
         // The slack of an active row is nonbasic, at Z, or at an active position,
         // below Z. The row of a leaving slack comes after rho.nk: that is basic
-        for &p in &ix[..*nk] {
+        for &p in ix.part(0..*nk) {
             let j = row[p].slack(self.n);
             jx[end] = j;
             va[end] = a[p];
-            end += (self.pos[j] >= self.Z) as usize;
+            end += (pos[j] >= self.Z) as usize;
         }
         self.nt = end;
     }
@@ -3865,6 +4052,8 @@ impl HighsNodeLp {
     /// which each candidate lowers by alpha times its range, and returns their
     /// number. If left is infinite, it is NaN after a candidate without a bound:
     /// that one can't be passed either
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
     pub fn groups(&mut self, sg: f64, Ta: f64, left: &mut f64) -> usize {
         self.grpv[0] = 0;
         if self.fewTaken && self.first_group(sg, Ta, left) {
@@ -3872,9 +4061,17 @@ impl HighsNodeLp {
             self.fewTaken = self.grpv[1] as usize <= self.nt / 16;
             return (self.grpv[1] > 0) as usize;
         }
-        let a = &mut self.ca[..];
-        let (dj, var) = (&mut self.cd[..a.len()], &mut self.cj[..a.len()]);
-        let (grp, hit, C) = (&mut self.grpv[..], &mut self.at[..], &mut self.cand[..]);
+        // SAFETY: P. The lists of candidates have more places than there are variables, and hit has their places
+        let (mut a, mut dj, mut var, mut hit, mut C, mv, d, lo, up) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut self.ca), SureMut::<usize, _>::new(&mut self.cd),
+                SureMut::<usize, _>::new(&mut self.cj), SureMut::<usize, _>::new(&mut self.at),
+                SureMut::<usize, _>::new(&mut self.cand), Sure::<Var, _>::new(self.mv.raw()),
+                Sure::<Var, _>::new(self.d.raw()), Sure::<Var, _>::new(self.lo.raw()),
+                Sure::<Var, _>::new(self.up.raw()),
+            )
+        };
+        let grp = &mut self.grpv[..];
         let mut slope = *left;
         let (mut cn, mut ng) = (0, 0);
 
@@ -3884,10 +4081,10 @@ impl HighsNodeLp {
         let dirsg = [-sg, 0.0, sg, sg];
         let mut nc = 0;
         for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-            let mj = self.mv[j];
+            let mj = mv[j];
             let h = (mj + 1) as usize & 3;
             let mut al = t * dirsg[h];
-            let mut dual = self.d[j] * DIR[h];
+            let mut dual = d[j] * DIR[h];
             if mj == 2 {
                 al = al.abs();
                 dual = 0.0;
@@ -3922,7 +4119,7 @@ impl HighsNodeLp {
                 ($k:expr) => {{
                     let k = $k;
                     let j = var[k];
-                    let range = self.up[j] - self.lo[j];
+                    let range = up[j] - lo[j];
                     C[cn] = Cand { a: a[k], dj: dj[k], range, j };
                     slope -= range * a[k];
                     hit[cn] = k as i32;
@@ -3972,22 +4169,27 @@ impl HighsNodeLp {
     /// and the others need no place in a list. If another group may follow, this
     /// returns false and leaves slope as it was. A test that takes many candidates
     /// or groups is slower this way: the next one then goes without this scan
+    #[allow(unsafe_code)] // see sure.rs
     fn first_group(&mut self, sg: f64, Ta: f64, slope: &mut f64) -> bool {
         // A fixed variable is no candidate. A free one is at an alpha of any sign,
         // with a dual value of zero
         const DIR: [f64; 4] = [-1.0, f64::NAN, 1.0, 0.0];
-        let a = &mut self.ca[..];
-        let (dj, var) = (&mut self.cd[..a.len()], &mut self.cj[..a.len()]);
-        let mv = &self.mv.raw()[..self.N];
-        let d = &self.d.raw()[..self.N];
+        // SAFETY: P. The lists of candidates have more places than there are variables
+        let (mut a, mut dj, mut var, mv, d) = unsafe {
+            (
+                SureMut::<usize, _>::new(&mut self.ca), SureMut::<usize, _>::new(&mut self.cd),
+                SureMut::<usize, _>::new(&mut self.cj), Sure::<Var, _>::new(self.mv.raw()),
+                Sure::<Var, _>::new(self.d.raw()),
+            )
+        };
         let mut nc = 0;
         // Not infinite, so that a product with zero is zero
         let mut step = f64::MAX;
         let mut meet = |j: Var, t: f64, step: &mut f64| {
-            let mj = mv[j.at()];
+            let mj = mv[j];
             let dir = DIR[(mj + 1) as usize & 3];
             let al = if mj == 2 { t.abs() } else { t * dir * sg };
-            let dual = d[j.at()] * dir;
+            let dual = d[j] * dir;
             if !(al > Ta) || !(dual <= *step * al) {
                 return;
             }
@@ -4006,7 +4208,7 @@ impl HighsNodeLp {
         for (j, t) in twos.iter().zip(row) {
             // true wherever meet() keeps one, and at a free variable: 0 <= 0
             let near = |l: usize| {
-                let j = j[l].at();
+                let j = j[l];
                 let side = DIR[(mv[j] + 1) as usize & 3];
                 d[j] * side <= t[l] * side * limit
             };
@@ -4021,7 +4223,7 @@ impl HighsNodeLp {
         }
         let mut rest = *slope;
         let mut cn = 0;
-        for ((&a, &dj), &j) in a[..nc].iter().zip(&*dj).zip(&*var) {
+        for ((&a, &dj), &j) in a.part(0..nc).iter().zip(&*dj.part(0..nc)).zip(&*var.part(0..nc)) {
             if dj <= step * a {
                 let range = self.up[j] - self.lo[j];
                 self.cand[cn] = Cand { a, dj, range, j };
@@ -4040,16 +4242,20 @@ impl HighsNodeLp {
     /// counted until there are enough
     fn slack_entries(&self, v: &NodeVec, enough: i64) -> i64 {
         let f = &self.f;
-        let len = |p: Pos| (f.se[p] - f.ss[p]) as i64;
+        let (from, to) = (f.ss.raw(), &f.se.raw()[..f.ss.len()]);
+        let len = |p: Pos| (to[p.at()] - from[p.at()]) as i64;
         let mut sum = 0;
         if 2 * v.nk > f.na {
-            for (a, first) in v.a.raw()[..f.na].chunks(64).zip((0..).step_by(64)) {
+            let parts = v.a.raw()[..f.na].chunks(64).zip(to.chunks(64)).zip(from.chunks(64));
+            for ((a, to), from) in parts {
                 if sum >= enough {
                     break;
                 }
-                for (k, &a) in a.iter().enumerate() {
-                    sum += if a != 0.0 { len(Pos::new(first + k)) } else { 0 };
+                let mut some = 0;
+                for ((&a, &to), &from) in a.iter().zip(to).zip(from) {
+                    some += if a != 0.0 { to - from } else { 0 };
                 }
+                sum += some as i64;
             }
         } else {
             for ix in v.ix[..v.nk].chunks(64) {
@@ -4063,6 +4269,8 @@ impl HighsNodeLp {
     }
     /// steepest-edge solve on rho, on the slack rows only where aq is nonzero;
     /// then primal values and weights
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
     fn dse_and_update(&mut self, alpha: f64, thp: f64, wr: f64) {
         let dense = self.s.use_stream(&self.f, self.densT); // as ftran decides
         std::mem::swap(&mut self.rho, &mut self.tau);
@@ -4091,12 +4299,22 @@ impl HighsNodeLp {
         }
         if by_row <= by_col {
             let sum = &mut self.ta[..num];
-            let (r, lp, pos) = (&self.r, &*self.lp, self.pos.cut());
-            let (col, val) = (&r.ri[..], &r.rv[..]);
+            let (r, lp) = (&self.r, &*self.lp);
+            // SAFETY: R, P, V. A basic column has a position with a value, and one that is not basic has Z, below CAP
+            let (entries, pos, t) = unsafe {
+                (
+                    Pairs::new(&r.ri, &r.rv), Sure::<Var, _>::new(self.pos.raw()), Sure::<Pos, _>::new(t.raw()),
+                )
+            };
             for (sum, &p) in sum.iter_mut().zip(rows) {
                 let mut v = t[p];
-                let row = r.passive(lp, p.home_row(cap));
-                for (&j, &a) in col[row.clone()].iter().zip(&val[row]) {
+                let (fours, last) = entries.fours(r.passive(lp, p.home_row(cap)));
+                for (j, a) in fours {
+                    for l in 0..4 {
+                        v -= a[l] * t[pos[j[l].var()]];
+                    }
+                }
+                for (j, a) in last {
                     v -= a * t[pos[j.var()]];
                 }
                 *sum = v;
@@ -4129,6 +4347,7 @@ impl HighsNodeLp {
         }
         self.tau.clear_active(na);
     }
+    #[inline(never)] // see run()
     #[allow(clippy::too_many_arguments)]
     pub fn basis_change(
         &mut self,
@@ -4228,6 +4447,24 @@ impl HighsNodeLp {
             self.c[j] += e;
             self.d[j] += e;
             self.z += e * self.x[j];
+        }
+    }
+
+    /// Adds the pivotal row times `by` to the duals: d + x * -t has the bits of d - t * x
+    #[inline(never)] // see run()
+    #[allow(unsafe_code)] // see sure.rs
+    fn step_duals(&mut self, by: f64) {
+        // SAFETY: P
+        let mut d = unsafe { SureMut::<Var, _>::new(self.d.raw_mut()) };
+        let (js, last) = self.tj[..self.nt].as_chunks::<4>();
+        let (ts, last_ts) = self.ta[..self.nt].as_chunks::<4>();
+        for (j, t) in js.iter().zip(ts) {
+            for l in 0..4 {
+                d[j[l]] += t[l] * by;
+            }
+        }
+        for (&j, &t) in last.iter().zip(last_ts) {
+            d[j] += t * by;
         }
     }
 
@@ -4425,10 +4662,7 @@ impl HighsNodeLp {
                 }
                 self.move_primal();
             }
-            let by = -thd; // d + x * -t has the bits of d - t * x
-            for (&j, &t) in self.tj[..self.nt].iter().zip(&self.ta) {
-                self.d[j] += t * by;
-            }
+            self.step_duals(-thd);
             self.d[q] = 0.0;
             self.d[self.bv[r]] = -thd;
 
