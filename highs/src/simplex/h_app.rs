@@ -46,6 +46,10 @@ pub fn return_from_solve_lp_simplex(
     debug_assert!(!incumbent_lp.is_scaled_);
     if return_status == HighsStatus::kError {
         ekk_instance.clear();
+        // The caller must see that the solve failed
+        if solver_object.model_status_ == HighsModelStatus::kNotset {
+            solver_object.model_status_ = HighsModelStatus::kSolveError;
+        }
         return return_status;
     }
     debug_assert!(ekk_instance.status_.has_invert);
@@ -123,6 +127,8 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
     }
     debug_assert!(!incumbent_lp.is_scaled_);
     debug_assert!(!incumbent_lp.is_moved_);
+    ekk_instance.check_matrix_version(&incumbent_lp.a_matrix_);
+    ekk_instance.apply_kept_scaling(options, incumbent_lp);
     consider_scaling(options, incumbent_lp);
     let was_scaled = incumbent_lp.is_scaled_;
     if !ekk_instance.status_.has_basis && !basis.valid && basis.useful {
@@ -225,7 +231,7 @@ pub fn solve_lp_simplex(solver_object: &mut HighsLpSolverObject) -> HighsStatus 
             *basis = ekk_instance.get_highs_basis(&ekk_instance.lp_);
             debug_assert!(basis.valid);
             highs_info.basis_validity = kBasisValidityValid;
-            incumbent_lp.move_back_lp_and_unapply_scaling(&mut ekk_instance.lp_);
+            ekk_instance.move_back_lp_and_unapply_scaling(incumbent_lp);
             unscale_solution(solution, &incumbent_lp.scale_);
             get_unscaled_infeasibilities(
                 options,
