@@ -687,7 +687,6 @@ fn highs_exception_in_simplex_keeps_lp() {
 /// none left to take. The dual bound must then hold for the optimal objective,
 /// even if the solution is only within the gap of it
 #[test]
-#[ignore = "needs MIP"]
 fn highs_user_solution_prunes_all_nodes() {
     let optimum = 21166.0;
     // The gap, and the least objective of the solution given

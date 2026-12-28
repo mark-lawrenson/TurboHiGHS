@@ -25,8 +25,9 @@ use highs::mip::highs_node_queue::HighsNodeQueue;
 use highs::mip::highs_pseudocost::HighsPseudocost;
 use highs::util::highs_int::HighsInt;
 use highs::util::highs_random::HighsRandom;
+use highs::util::highs_utils::fractionality;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const DEV_RUN: bool = false;
 const DOUBLE_EQUAL_TOLERANCE: f64 = 1e-5;
@@ -3810,7 +3811,35 @@ fn strengthen_coefs_fractional_bound() {
     assert_eq!(h.read_model(&crate::instance("strengthen-coefs-fractional-bound.mps")), HighsStatus::kOk);
     assert_eq!(h.run(), HighsStatus::kOk);
     assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert_eq!(h.get_info().mip_solved_again, 0);
     assert!((h.get_info().objective_function_value - 239.25).abs() < 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn implied_bound_cut_infinite_bound() {
+    // Probing finds that a free integer column, which propagation at the root
+    // has narrowed to [0, 1], implies an upper bound on a continuous column that
+    // has no upper bound. The implied bound cut built from this takes the
+    // infinite bound as its big-M and has an infinite coefficient; it used to
+    // make the root LP infeasible, so that HiGHS declared this feasible model
+    // infeasible, or optimal at 817.5. It is a reduced version of a model of
+    // mip-torture (wrong-false-infeasible-db242d40)
+    let mut h = Highs::new();
+    assert_eq!(h.read_model(&crate::instance("implied-bound-cut-infinite-bound.mps")), HighsStatus::kOk);
+    for seed in [0, 1, 3, 4, 7, 8] {
+        h.set_option_value("output_flag", DEV_RUN);
+        h.set_option_value("presolve", kHighsOffString);
+        h.set_option_value("mip_heuristic_run_feasibility_jump", false);
+        h.set_option_value("mip_rel_gap", 0);
+        h.set_option_value("mip_abs_gap", 0);
+        h.set_option_value("threads", 1);
+        h.set_option_value("random_seed", seed);
+        h.clear_solver();
+        assert_eq!(h.run(), HighsStatus::kOk, "seed {seed}");
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal, "seed {seed}");
+        assert!((h.get_info().objective_function_value - 6305. / 6.).abs() < 1e-6, "seed {seed}");
+    }
     Highs::reset_thread_scheduler(true);
 }
 
@@ -4015,6 +4044,146 @@ fn add_binary_equations(lp: &mut HighsLp, costs: &[f64], rows: &[Vec<f64>], side
         lp.integrality_.push(HighsVarType::kInteger);
     }
     lp.num_col_ += costs.len() as HighsInt;
+}
+
+#[test]
+fn analytic_centre_error() {
+    let mut check_optimum = |lp: &HighsLp, optimum: f64, tolerance: f64| {
+        for seed in 0..20 {
+            let mut h = Highs::new();
+            h.set_option_value("output_flag", DEV_RUN);
+            h.set_option_value("random_seed", seed);
+            h.set_option_value("mip_rel_gap", 0);
+            assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+            assert!(h.run() == HighsStatus::kOk);
+            assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+            assert!((h.get_info().objective_function_value - optimum).abs() < tolerance);
+        }
+    };
+
+    // The only optimum has x5 at -4.4999999125, between its bounds of -4.5 and
+    // -4.4999999. The interior point solver puts x5 3.7e-7 below the lower bound.
+    // That counted as sitting at the bound, so x5 was fixed there, a cut then
+    // rounded off the optimum, and the model ended one unit higher for six of
+    // these seeds. The second model is the first with x4 and the sides moved by
+    // a whole number. HiGHS 1.16.1 gets that one wrong too
+    struct Shifted {
+        lower4: f64,
+        side0: f64,
+        side1: f64,
+        side2: f64,
+    }
+    for shifted in [Shifted { lower4: -730942.0, side0: 6619144.2697778374, side1: 26224186226.0467509654, side2: -44715377.101 }, Shifted { lower4: -7309411.0, side0: 66088504.0297778375, side1: 26251157948.9467509654, side2: -447153218.176 }] {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 7;
+        lp.num_row_ = 3;
+        lp.col_cost_ = vec![-1.0, 0.0, -1.0, 2.0, 0.0, -1.0, -23.0];
+        lp.col_lower_ = vec![0.0, 0.0, 0.0, 0.0, shifted.lower4, -4.5, 348.0];
+        lp.col_upper_ = vec![1.0, 1.0, 1.0, 1.0, shifted.lower4 + 1.0, -4.4999999, 349.0];
+        lp.integrality_ = vec![HighsVarType::kInteger; 5];
+        lp.integrality_.resize(7, HighsVarType::kContinuous);
+        lp.row_lower_ = vec![shifted.side0, -kHighsInf, shifted.side2];
+        lp.row_upper_ = vec![shifted.side0, shifted.side1, kHighsInf];
+        lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+        lp.a_matrix_.start_ = vec![0, 5, 7, 11];
+        lp.a_matrix_.index_ = vec![1, 2, 3, 4, 5, 4, 6, 0, 1, 2, 4];
+        lp.a_matrix_.value_ = vec![8.13, -0.34, 4.34, -9.04, -2539.0, -4.1, 75294000.0, -70.0, -58.8, 70.0, 61.175];
+        check_optimum(&lp, -8005.26645508757, 1e-3);
+    }
+
+    // min x18 - 35421.466697 with x18 and x19 as slacks of the rows 3 and 4. The
+    // sides of up to 9.2e6 allow the interior point solver a large error, and it
+    // measures its gap against the constant in the objective. So it puts x0 at
+    // -0.03. That counted as sitting at 0, x0 was fixed there, and the model
+    // ended as infeasible for most seeds, although x0 = 1 has solutions. HiGHS
+    // 1.16.1 has the same error
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 20;
+    lp.num_row_ = 8;
+    lp.offset_ = -35421.466697;
+    lp.col_cost_ = vec![0.0; 20];
+    lp.col_cost_[18] = 1.0;
+    lp.col_lower_ = vec![0.0; 20];
+    lp.col_upper_ = vec![
+        1.0, 1.0, 5.0, 5.0, 5.0, 1.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, kHighsInf,
+        kHighsInf,
+    ];
+    lp.integrality_ = vec![HighsVarType::kInteger; 20];
+    for col in [8, 18, 19] {
+        lp.integrality_[col as usize] = HighsVarType::kContinuous;
+    }
+    lp.row_lower_ = vec![-kHighsInf, 564.0, -919992.0, 677.94, 439630.5, 42972.6, -kHighsInf, -9199800.0013];
+    lp.row_upper_ = vec![-459996.53, 564.0, kHighsInf, 677.94, 439630.5, 42972.6, -919993.0, kHighsInf];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 3, 12, 15, 25, 35, 45, 48, 52];
+    lp.a_matrix_.index_ = vec![
+        0, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 2, 8, 2, 3, 4, 6, 7, 8, 11, 14, 16, 18, 2, 3, 4, 6, 7,
+        10, 11, 13, 14, 19, 2, 4, 5, 6, 7, 10, 11, 13, 14, 16, 0, 2, 8, 0, 1, 2, 8,
+    ];
+    lp.a_matrix_.value_ = vec![
+        1.0, 2.0, -1e6, 18.0, 56.0, 80.0, 12.0, 108.0, 180.0, 108.0, 186.0, 94.0, 2.0, 2.0, -2e6, 64.0, 85.0,
+        61.0, 65.0, 21.0, -1.0, 93.0, 84.0, 12.0, 10.0, 41334.0, 38730.0, 54567.0, 13845.0, 8876.8, 89787.0,
+        7635.0, 2046.7, 39393.0, -10.0, 648.2, 9954.0, 8143.0, 2139.0, 1778.0, 7368.0, 1408.0, 2056.0, 5640.0,
+        7849.0, 1.0, 2.0, -2e6, 20.0, 120.0, 19.9999, -2e7,
+    ];
+    check_optimum(&lp, -35417.026697, 1e-3);
+
+    // min 9 a + 7 b - 8.7 c + 5 e,  6.2e6 a + 9.575e6 c + 9.046e6 d - e = 0
+    // The second row is -4 times the first, and the third is the first, apart
+    // from terms of 8e-6 and 24e-6. The first and the third row give b >= 1. The
+    // interior point solver doesn't see terms that small next to those of 4e7, so
+    // it puts b at 0. b was fixed there, and the model ended as infeasible
+    lp.clear();
+    lp.num_col_ = 5;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![9.0, 7.0, -8.7, 0.0, 5.0];
+    lp.col_lower_ = vec![0.0; 5];
+    lp.col_upper_ = vec![1.0, 1.0, 1.0, 1.0, 49600000.0];
+    lp.integrality_ = vec![HighsVarType::kInteger; 5];
+    lp.row_lower_ = vec![0.0, -8e-6, 8e-6];
+    lp.row_upper_ = vec![0.0, -8e-6, kHighsInf];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 4, 9, 14];
+    lp.a_matrix_.index_ = vec![0, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4];
+    lp.a_matrix_.value_ = vec![
+        6.2e6, 9.575e6, 9.046e6, -1.0, -24800000.000008, 8e-6, -38300000.000008, -36184000.000024, 4.0, 6.2e6,
+        8e-6, 9.575e6, 9.046e6, -1.0,
+    ];
+    check_optimum(&lp, 78875007.3, 1e-3);
+
+    // min -x0 - 5 x1. The second row is 7 times the first, apart from the terms
+    // 5e-5 x1 and -9e-9 x2, so x1 = -3 + 1.8e-4 x2. With x0 = 1, x2 can be 0.3.
+    // The other rows only keep presolve from solving the model. Presolve scales
+    // x1 to a range of 9.5e-7. IPX moved it onto its lower bound, as it does with
+    // any variable within 1e-9 of a bound. x1 was fixed at -3, and the model
+    // ended at 14 for half of the seeds
+    lp.clear();
+    lp.num_col_ = 14;
+    lp.num_row_ = 5;
+    lp.col_cost_ = vec![0.0; 14];
+    lp.col_cost_[0] = -1.0;
+    lp.col_cost_[1] = -5.0;
+    lp.col_lower_ = vec![0.0; 14];
+    lp.col_lower_[1] = -3.0;
+    lp.col_upper_ = vec![1.0; 14];
+    lp.integrality_ = vec![HighsVarType::kInteger; 14];
+    for col in [1, 2, 3] {
+        lp.integrality_[col as usize] = HighsVarType::kContinuous;
+    }
+    lp.row_lower_ = vec![0.0, -0.00015, 203.0, 283.0, 219.0];
+    lp.row_upper_ = lp.row_lower_.clone();
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 3, 7, 17, 27, 37];
+    lp.a_matrix_.index_ = vec![
+        0, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13,
+    ];
+    lp.a_matrix_.value_ = vec![
+        -9.0, 30.0, 8.5, -63.0, 5e-5, 209.999999991, 59.5, 12.0, 74.0, 40.0, 73.0, 38.0, 98.0, 37.0, 42.0,
+        88.0, 59.0, 77.0, 91.0, 24.0, 27.0, 36.0, 91.0, 33.0, 46.0, 85.0, 56.0, 74.0, 3.0, 27.0, 46.0, 19.0,
+        56.0, 50.0, 73.0, 15.0, 83.0,
+    ];
+    check_optimum(&lp, 13.99973, 1e-5);
 }
 
 #[test]
@@ -11028,6 +11197,64 @@ fn mip_best_first_strong_branching() {
 }
 
 #[test]
+fn node_lp_kernel_large_duals() {
+    // min 8 a - 3 b + 3 x + 6 y,  3 a + 0.1 x + 90000 y = 31950000.1,
+    // -58000 x + 40900000 y >= 14519441998.6,  4 b + 600 x + 62000 y >= 22010592,
+    // sum_j w_j z_j = 3000,  a and z binary,  b in {-2, ..., 1},  x <= 1,
+    // y <= 355,  x and y >= 0
+    // The optimum is 2130 at a = 0, b = x = 1 and y = 355. There the reduced cost
+    // of y is -2.7e6. What the certificate of the node LP kernel charges for it
+    // kept the bound of each node 0.005 below the optimum. So no node closed, and
+    // the search went through the solutions of the last row, which cost nothing
+    let w = vec![677.0, 158.0, 244.0, 945.0, 310.0, 593.0, 178.0, 117.0, 39.0, 184.0, 734.0, 634.0, 995.0, 764.0];
+    let num_z = w.len() as i32;
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", DEV_RUN);
+    h.add_var(0.0, 1.0);
+    h.add_var(-2.0, 1.0);
+    h.add_var(0.0, 1.0);
+    h.add_var(0.0, 355.0);
+    let cost = vec![8.0, -3.0, 3.0, 6.0];
+    for col in 0..4 {
+        h.change_col_cost(col, cost[col as usize]);
+    }
+    let mut z = vec![0; num_z as usize];
+    for j in 0..num_z {
+        z[j as usize] = 4 + j;
+        h.add_var(0.0, 1.0);
+    }
+    for col in 0..4 + num_z {
+        if col != 2 && col != 3 {
+            h.change_col_integrality(col, HighsVarType::kInteger);
+        }
+    }
+    let a_x_y = vec![0, 2, 3];
+    let b_x_y = vec![1, 2, 3];
+    let row0 = vec![3.0, 0.1, 90000.0];
+    let row1 = vec![-58000.0, 40900000.0];
+    let row2 = vec![4.0, 600.0, 62000.0];
+    h.add_row(31950000.1, 31950000.1, 3, &a_x_y, &row0);
+    h.add_row(14519441998.6, kHighsInf, 2, &a_x_y[1..], &row1);
+    h.add_row(22010592.0, kHighsInf, 3, &b_x_y, &row2);
+    h.add_row(3000.0, 3000.0, num_z, &z, &w);
+    h.set_option_value("presolve", kHighsOffString);
+    h.set_option_value("mip_rel_gap", 0.0);
+    h.set_option_value("mip_abs_gap", 0.0);
+    for kernel in [true, false] {
+        h.set_option_value("mip_node_lp_kernel", kernel);
+        for seed in 0..3 {
+            h.set_option_value("random_seed", seed);
+            h.clear_solver();
+            assert!(h.run() == HighsStatus::kOk);
+            assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+            assert!((h.get_info().objective_function_value - 2130.0).abs() < 0.1);
+            assert!(h.get_info().mip_node_count < 100);
+        }
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn node_lp_kernel_rounded_objective() {
     // min 13 x - 0.62 a - 0.17 b + 0.41 c - 0.59 d,
     // 0.01 x + 62 a + 17 b - 41 c + 59 d = 51376204.06,  x >= 0,
@@ -11205,6 +11432,60 @@ fn node_lp_kernel_integral_solution() {
 }
 
 #[test]
+fn node_lp_kernel_big_m_integers() {
+    // Fixed charges: min c'x + f'y with x <= upper y, each such row scaled, and
+    // the sum of x at least a demand. The node LP kernel used to return points
+    // with y at 1e-16, which the coefficients turn into violations of up to 1e-7
+    let upper = vec![37.0, 25.0, 42.0, 27.0, 11.0, 17.0, 7.0, 38.0, 30.0, 28.0];
+    let cost = vec![3.0, 1.0, 9.0, 5.0, 5.0, 4.0, 0.0, 1.0, 4.0, 2.0];
+    let charge = vec![9.0, 48.0, 15.0, 37.0, 26.0, 45.0, 21.0, 31.0, 30.0, 47.0];
+    let scale = vec![0.015625, 0.03125, 0.015625, 0.015625, 1.0, 4.0, 0.015625, 1.0, 0.125, 0.5];
+    let num_pair: HighsInt = 10;
+    let mut h = Highs::new();
+    h.set_option_value("output_flag", DEV_RUN);
+    h.set_option_value("mip_rel_gap", 0.0);
+    h.set_option_value("mip_abs_gap", 0.0);
+    for i in 0..num_pair {
+        h.add_col(cost[i as usize], 0.0, upper[i as usize], 0, &[], &[]);
+    }
+    for i in 0..num_pair {
+        h.add_col(charge[i as usize], 0.0, 1.0, 0, &[], &[]);
+        h.change_col_integrality(num_pair + i, HighsVarType::kInteger);
+        let index = vec![i, num_pair + i];
+        let value = vec![scale[i as usize], -1e8 * scale[i as usize]];
+        h.add_row(-kHighsInf, 0.0, 2, &index, &value);
+    }
+    let all = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut four = vec![4.0; num_pair as usize];
+    h.add_row(0.0, kHighsInf, num_pair, &all, &four);
+    for demand in (10..=260).step_by(5) {
+        h.change_row_bounds(num_pair, 4.0 * demand as f64, kHighsInf);
+        let mut objective = [0.0_f64; 2];
+        let mut miss = [0.0_f64, 0.0];
+        for kernel in [false, true] {
+            h.clear_solver();
+            h.set_option_value("mip_node_lp_kernel", kernel);
+            assert!(h.run() == HighsStatus::kOk);
+            assert!(*h.get_model_status() == HighsModelStatus::kOptimal);
+            objective[kernel as usize] = h.get_info().objective_function_value;
+            for i in 0..num_pair {
+                let y = h.get_solution().col_value[(num_pair + i) as usize];
+                miss[kernel as usize] = (miss[kernel as usize]).max((y - y.round()).abs());
+            }
+        }
+        assert!((objective[0] - objective[1]).abs() < 1e-6);
+        // Without presolve, x = 8 with y = 8e-8 is within the tolerances at a
+        // demand of 15, and then both solves may end with it. The kernel must not
+        // be the reason that a point needs them
+        assert!(miss[1] <= 1e-6);
+        if miss[0] == 0.0 {
+            assert!(miss[1] == 0.0);
+        }
+    }
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
 fn degenerate_dual_small_entry() {
     // The first row is 9e9 k <= q. In the root LP both columns are at zero, their
     // upper bound, and k is basic. The entry of q in its row of the tableau is
@@ -11253,6 +11534,205 @@ fn degenerate_dual_small_entry() {
     check(3.0, -2.25e9, 1.0, 15.0, -11.4, 2.7e10 + (-11.4 + 25.0 / 3.0 - 9.0) / 7.6e-9, &mut lp);
     // and this one without: a = 1, w = 10 / 3, u = 4
     check(6.0, -1.125e9, 7.0, 24.0, 12.6, 2.7e10 + (12.6 + 50.0 / 3.0 - 36.0) / 7.6e-9, &mut lp);
+}
+
+#[test]
+fn mip_final_solution_without_tolerance() {
+    // The search looks for a solution that is better than the incumbent by 1e-6
+    // or more. With the room that bounds have for rounding errors, it found one
+    // here that misses a row by 3e-8, and gave 4.250001 and 17.3214275714 as
+    // optimal
+    let mut solve = |lp: &HighsLp, presolve: &str, seed: i32, optimum: f64| {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("presolve", presolve);
+        highs.set_option_value("random_seed", seed);
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(highs.run() == HighsStatus::kOk);
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal);
+        assert!((highs.get_info().objective_function_value - optimum).abs() < 1e-9);
+        let solution = highs.get_solution();
+        for i in 0..lp.num_row_ {
+            assert!(solution.row_value[i as usize] >= lp.row_lower_[i as usize] - 1e-9);
+            assert!(solution.row_value[i as usize] <= lp.row_upper_[i as usize] + 1e-9);
+        }
+        for i in 0..lp.num_col_ {
+            if lp.integrality_[i as usize] == HighsVarType::kInteger {
+                assert!((fractionality(solution.col_value[i as usize], None)) < 1e-9);
+            }
+        }
+    };
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.sense_ = ObjSense::kMaximize;
+    lp.offset_ = -1.0;
+    lp.col_cost_ = vec![7.0, -1.0];
+    lp.col_lower_ = vec![0.0, -2.0];
+    lp.col_upper_ = vec![1.0, 8.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.row_lower_ = vec![0.0078125, -0.1328125];
+    lp.row_upper_ = vec![kHighsInf, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 2, 4];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![-0.109375, -0.1875, 0.09375, 0.03125];
+    for presolve in [kHighsOffString, kHighsChooseString] {
+        for seed in 0..4 {
+            solve(&lp, presolve, seed, 4.25);
+        }
+    }
+
+    lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 5;
+    lp.offset_ = -3.0;
+    lp.col_cost_ = vec![-4.0, 6.0, -5.0, 0.0];
+    lp.col_lower_ = vec![0.0, -1.0, 0.0, -2.0];
+    lp.col_upper_ = vec![1.0, 9.0, 1.0, 0.0];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous, HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.row_lower_ = vec![-0.65625, -kHighsInf, 2.765625, -kHighsInf, -kHighsInf];
+    lp.row_upper_ = vec![-0.28125, -5.5, kHighsInf, -149.0, 8.5];
+    lp.a_matrix_.start_ = vec![0, 2, 6, 9, 13];
+    lp.a_matrix_.index_ = vec![2, 3, 1, 2, 3, 4, 0, 1, 2, 0, 1, 3, 4];
+    lp.a_matrix_.value_ = vec![0.375, 64.0, -4.0, 0.625, -56.0, 2.0, 0.625, 8.0, -0.75, 1.125, 4.0, -56.0, 7.0];
+    for presolve in [kHighsOffString, kHighsChooseString] {
+        for seed in 0..4 {
+            solve(&lp, presolve, seed, 485.0 / 28.0);
+        }
+    }
+}
+
+#[test]
+fn mip_closes_nodes_by_proof() {
+    // The LPs of these models have bases that are nearly singular. The status and
+    // the objective of simplex are then wrong by far more than a tolerance, and
+    // HiGHS cut off the optimum
+    let mut solve = |lp: &HighsLp, presolve: &str, seed: i32, optimum: f64, tolerance: f64| {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("mip_feasibility_tolerance", tolerance);
+        highs.set_option_value("presolve", presolve);
+        highs.set_option_value("random_seed", seed);
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(highs.run() != HighsStatus::kError);
+        let status = *highs.get_model_status();
+        let info = highs.get_info();
+        let limit = optimum + 1e-5 * optimum.abs();
+        assert!(status == HighsModelStatus::kOptimal || status == HighsModelStatus::kUnknown);
+        assert!(info.mip_dual_bound <= limit);
+        if status == HighsModelStatus::kOptimal {
+            assert!(info.objective_function_value <= limit);
+        }
+        return status;
+    };
+
+    // An equation of the first five columns, and two inequalities almost parallel
+    // to it. The optimum is 64, at (0, 3, 3, 2, 1, 2) and zeros. HiGHS ended at
+    // 67 or 69 for one random seed in five
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 10;
+    lp.num_row_ = 7;
+    lp.col_cost_ = vec![9.0, 8.0, 9.0, 0.0, 1.0, 6.0, 1.0, 0.0, 7.0, 0.0];
+    lp.col_lower_ = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf];
+    lp.col_upper_ = vec![4.0, 3.0, 4.0, 4.0, 4.0, 4.0, kHighsInf, kHighsInf, kHighsInf, kHighsInf];
+    lp.integrality_ = vec![HighsVarType::kContinuous; 10];
+    lp.integrality_[..6].fill(HighsVarType::kInteger);
+    lp.row_lower_ = vec![-74.000003202000002, -kHighsInf, -62.500000061900003, 0.0, 0.0, 0.0, 0.0];
+    lp.row_upper_ = vec![-74.000003202000002, -73.999999990000006, kHighsInf, 0.0, 0.0, 0.0, 0.0];
+    lp.a_matrix_.start_ = vec![0, 3, 6, 9, 12, 15, 16, 18, 20, 22, 24];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 3, 4, 3, 4, 5, 6, 5, 6];
+    lp.a_matrix_.value_ = vec![
+        4.0, -10.0, -10.0, -8.0, -8.0, -7.5, -10.0, -9.999999996, -10.0, -10.0000016, -10.0, -10.0, -2e-9,
+        -2e-9, -2e-9, 5.0, 1.0, 0.6, -1.0, 0.7, 1.0, 0.1, -1.0, 0.1,
+    ];
+    for seed in [0, 13] {
+        assert!(solve(&lp, kHighsOffString, seed, 64.0, 1e-6) == HighsModelStatus::kOptimal);
+    }
+
+    // min t - z1 - z2, x = f t, g x >= 0.002 + h t, 3 z1 + 2 z2 <= 4, where h is
+    // g f but for a relative difference of 1e-12. The optimum is 4999. The
+    // rounding of these numbers to doubles can move it by up to 1, so there can
+    // be no proof of an optimum. HiGHS returned 4999.3 as optimal, and the bound
+    // of the only node must not get lost
+    lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 3;
+    lp.col_cost_ = vec![0.0, 1.0, -1.0, -1.0];
+    lp.col_lower_ = vec![-kHighsInf, 0.0, 0.0, 0.0];
+    lp.col_upper_ = vec![kHighsInf, 10000.0, 1.0, 1.0];
+    lp.integrality_ = vec![HighsVarType::kContinuous, HighsVarType::kContinuous, HighsVarType::kInteger, HighsVarType::kInteger];
+    lp.row_lower_ = vec![0.0, 0.0020205, -kHighsInf];
+    lp.row_upper_ = vec![0.0, kHighsInf, 4.0];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 5, 6];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 2, 2];
+    lp.a_matrix_.value_ = vec![1.0, 54.168, -7460.563, -404123.7765835959, 3.0, 2.0];
+    solve(&lp, kHighsOffString, 0, 4999.0, 1e-6);
+
+    // min -z + 7062.87 a - 46.13 b + 7109 c, a + b = 1, c - b = 2, b >= -1e13 and
+    // 3 z - a <= 37 with free a, b and c. The costs of a, b and c along the
+    // equations add up to 1.1e-13, so the optimum is at b = -1e13, and 1.07 below
+    // that of b = -2. In doubles they add up to zero. HiGHS returned 21278.87
+    lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 4;
+    lp.col_cost_ = vec![-1.0, 7062.87, -46.13, 7109.0];
+    lp.col_lower_ = vec![0.0, -kHighsInf, -kHighsInf, -kHighsInf];
+    lp.col_upper_ = vec![2.0, kHighsInf, kHighsInf, kHighsInf];
+    lp.integrality_ = vec![HighsVarType::kContinuous; 4];
+    lp.integrality_[0] = HighsVarType::kInteger;
+    lp.row_lower_ = vec![1.0, 2.0, -1e13, -kHighsInf];
+    lp.row_upper_ = vec![1.0, 2.0, kHighsInf, 37.0];
+    lp.a_matrix_.start_ = vec![0, 1, 3, 6, 7];
+    lp.a_matrix_.index_ = vec![3, 0, 3, 0, 1, 2, 1];
+    lp.a_matrix_.value_ = vec![3.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0];
+    solve(&lp, kHighsOffString, 0, 21277.804185896, 1e-6);
+
+    // The optimum is 2514.32, at (36.12, 81, 57.7, 47, 1, 29). The third row has
+    // a range, so its lower side is the upper one less 0.001. That is rounded
+    // once more than the upper side, and the multiplier of the row is 1.2e7.
+    // HiGHS charged for one rounding and closed the leaf as infeasible. With the
+    // default tolerance it finds a point that misses the rows by a little
+    lp = HighsLp::default();
+    lp.num_col_ = 6;
+    lp.num_row_ = 4;
+    lp.col_cost_ = vec![6.0, 19.0, 8.0, -1.0, -4.0, 12.0];
+    lp.col_lower_ = vec![0.0; 6];
+    lp.col_upper_ = vec![100000.0, kHighsInf, 1000.0, 50.0, 1.0, 50.0];
+    lp.integrality_ = vec![HighsVarType::kInteger; 6];
+    lp.integrality_[..3].fill(HighsVarType::kContinuous);
+    lp.row_lower_ = vec![-kHighsInf, -293671.9201154, 256564.33712 - 0.001, -49378760.0047];
+    lp.row_upper_ = vec![-48945320.0, -293671.9201154, 256564.33712, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 4, 7, 10, 14, 15, 19];
+    lp.a_matrix_.index_ = vec![0, 1, 2, 3, 0, 1, 3, 0, 1, 3, 0, 1, 2, 3, 2, 0, 1, 2, 3];
+    lp.a_matrix_.value_ = vec![
+        -6000.0, -36.0, 0.001, -18000.0, -38000.0, -228.0, -38000.0, 2000.0, 11.999998, 2000.0, -954000.0,
+        -5724.0, 606.1, -954000.0001, 485.6, -32000.0, -192.0, 7848.0, -32000.0,
+    ];
+    solve(&lp, kHighsOffString, 0, 2514.32, 1e-8);
+
+    // min 3.4e7 (1 - x) + z with x, y1 and y2 at most 1, and the row gives
+    // z >= 4367 / 1024. Its terms are 4e12, so the LP ends at 4368 / 1024. The
+    // errors that do not matter are a part of the objective, and that is 4.26.
+    // HiGHS took a part of 3.4e7
+    lp = HighsLp::default();
+    lp.num_col_ = 4;
+    lp.num_row_ = 1;
+    lp.offset_ = 34000000.0;
+    lp.col_cost_ = vec![0.0, 0.0, -34000000.0, 1.0];
+    lp.col_lower_ = vec![-kHighsInf; 4];
+    lp.col_upper_ = vec![1.0, 1.0, 1.0, kHighsInf];
+    lp.integrality_ = vec![HighsVarType::kContinuous; 4];
+    lp.integrality_[2] = HighsVarType::kInteger;
+    lp.row_lower_ = vec![8796093023529.0 + 356.0 / 1024.0];
+    lp.row_upper_ = vec![kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 1, 2, 2, 3];
+    lp.a_matrix_.index_ = vec![0, 0, 0];
+    lp.a_matrix_.value_ = vec![4398046511567.0 + 1015.0 / 1024.0, 4398046511957.0 + 94.0 / 1024.0, 1.0];
+    solve(&lp, kHighsOffString, 0, 4367.0 / 1024.0, 1e-6);
 }
 
 #[test]
@@ -11683,6 +12163,159 @@ fn mip_restart_reduces_to_empty_with_open_gap() {
 }
 
 #[test]
+fn mip_restart_keeps_unproven_bound() {
+    // With s = 1 this is the last model above: its optimum of 4999 has no proof,
+    // so the search has to give up leaves. With s = 0 it is three equations of
+    // binary columns at a cost of 4998.9, which have no solution, and a tree that
+    // is large enough for a restart.
+    //
+    // Once the leaves with s = 1 are given up, all open nodes have s = 0. That
+    // gets into the global domain, and a restart leaves out s = 1. HiGHS then
+    // returned 4999.3 as optimal
+    let num_binary: HighsInt = 17;
+    let num_equation: HighsInt = 3;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 5 + num_binary;
+    lp.num_row_ = 6 + num_equation;
+    lp.offset_ = 4998.9;
+    // Columns s, x, t, z1 and z2, rows x = f t, g x >= 0.0020205 s + h t,
+    // 3 z1 + 2 z2 <= 4 s, t <= 10000 s, z1 <= s and z2 <= s
+    lp.col_cost_ = vec![-4998.9, 0.0, 1.0, -1.0, -1.0];
+    lp.col_cost_.resize(lp.num_col_ as usize, 0.0);
+    lp.col_lower_ = vec![0.0; lp.num_col_ as usize];
+    lp.col_lower_[1] = -kHighsInf;
+    lp.col_upper_ = vec![1.0; lp.num_col_ as usize];
+    lp.col_upper_[1] = kHighsInf;
+    lp.col_upper_[2] = 10000.0;
+    lp.integrality_ = vec![HighsVarType::kInteger; lp.num_col_ as usize];
+    lp.integrality_[2] = HighsVarType::kContinuous;
+    lp.integrality_[1] = HighsVarType::kContinuous;
+    lp.row_lower_ = vec![0.0, 0.0, -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf];
+    lp.row_upper_ = vec![0.0, kHighsInf, 0.0, 0.0, 0.0, 0.0];
+    let mut weights = vec![Vec::<f64>::new(); num_equation as usize];
+    let mut sides: Vec<f64> = Vec::new();
+    let mut draw: HighsInt = 1;
+    for row in weights.iter_mut() {
+        let mut sum: HighsInt = 0;
+        for j in 0..num_binary {
+            draw = draw * 75 % 65537;
+            row.push((1 + draw % 99) as f64);
+            sum += 1 + draw % 99;
+        }
+        sides.push((sum / 2) as f64);
+    }
+    // The equations have the side times 1 - s
+    lp.row_lower_.extend_from_slice(&sides);
+    lp.row_upper_.extend_from_slice(&sides);
+    let mut add = |row: i32, value: f64, lp: &mut HighsLp| {
+        lp.a_matrix_.index_.push(row);
+        lp.a_matrix_.value_.push(value);
+    };
+    let mut end_col = |lp: &mut HighsLp| {
+        lp.a_matrix_.start_.push(lp.a_matrix_.index_.len() as i32);
+    };
+    add(1, -0.0020205, &mut lp);
+    add(2, -4.0, &mut lp);
+    add(3, -10000.0, &mut lp);
+    add(4, -1.0, &mut lp);
+    add(5, -1.0, &mut lp);
+    for i in 0..num_equation {
+        add(6 + i, sides[i as usize], &mut lp);
+    }
+    end_col(&mut lp);
+    add(0, 1.0, &mut lp);
+    add(1, 54.168, &mut lp);
+    end_col(&mut lp);
+    add(0, -7460.563, &mut lp);
+    add(1, -404123.7765835959, &mut lp);
+    add(3, 1.0, &mut lp);
+    end_col(&mut lp);
+    add(2, 3.0, &mut lp);
+    add(4, 1.0, &mut lp);
+    end_col(&mut lp);
+    add(2, 2.0, &mut lp);
+    add(5, 1.0, &mut lp);
+    end_col(&mut lp);
+    for j in 0..num_binary {
+        for i in 0..num_equation {
+            add(6 + i, weights[i as usize][j as usize], &mut lp);
+        }
+        end_col(&mut lp);
+    }
+    for min_estimates in [2.0, 3.0, 5.0] {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("presolve", kHighsOffString);
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        // Restart once, after some 100 nodes for each estimate
+        highs.set_option_value("mip_restart_tree_size_factor", 0.0);
+        highs.set_option_value("mip_restart_tree_gap_reduction", 1e9);
+        highs.set_option_value("mip_restart_tree_min_estimates", min_estimates);
+        highs.set_option_value("mip_restart_tree_growth", 1000.0);
+        assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(highs.run() != HighsStatus::kError);
+        // The rounding errors of f, g, h and the coefficient of x change t by up to
+        // 1.6, and the LP of the model itself can have a solution that proves the
+        // optimum up to that
+        assert!(*highs.get_model_status() == HighsModelStatus::kOptimal || *highs.get_model_status() == HighsModelStatus::kUnknown);
+        assert!(highs.get_info().mip_dual_bound <= 4999.0 + 0.05);
+        if *highs.get_model_status() == HighsModelStatus::kOptimal {
+            assert!(highs.get_info().objective_function_value >= 4997.3);
+        }
+    }
+}
+
+#[test]
+fn mip_conflict_of_large_integer_bound() {
+    // The point (90000000000089, -50, 16, 1, 270000000000269, 810000000000798) is
+    // feasible with objective 32. At an integer bound as large as that of x4 the
+    // tolerance is lost in rounding. Then the conflict of x4 <= 270000000000269
+    // had x4 >= 270000000000269 in place of x4 >= 270000000000270, and it closed
+    // the node with this point
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 6;
+    lp.num_row_ = 5;
+    lp.col_cost_ = vec![0.0, 2.0, 2.0, 100.0, 0.0, 0.0];
+    lp.col_lower_ = vec![0.0, -50.0, -50.0, 0.0, -kHighsInf, -kHighsInf];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, 100.0, 1.0, kHighsInf, kHighsInf];
+    lp.integrality_ = vec![HighsVarType::kInteger; lp.num_col_ as usize];
+    lp.integrality_[0] = HighsVarType::kContinuous;
+    lp.integrality_[5] = HighsVarType::kContinuous;
+    lp.row_lower_ = vec![-2.016, 8.9, 90000000000089.0, 810000000000802.0, -kHighsInf];
+    lp.row_upper_ = vec![-2.016, 8.9, kHighsInf, 810000000000802.0, 161.0];
+    lp.a_matrix_.start_ = vec![0, 2, 3, 5, 8, 10, 12];
+    lp.a_matrix_.index_ = vec![0, 2, 4, 0, 4, 1, 3, 4, 0, 1, 1, 3];
+    lp.a_matrix_.value_ = vec![3.0, 1.0, 8.0, -0.001, 4.0, -0.1, 4.0, 1.0, -1.0, 3.0, -1.0, 1.0];
+    // With one thread the search meets that conflict. With two and without
+    // presolve it met the same loss in the node queue: the node with this point
+    // has x4 >= 270000000000269, and once x4 <= 270000000000269 held everywhere,
+    // the node was deleted as infeasible
+    for threads in [1, 2] {
+        Highs::reset_global_scheduler(true);
+        for presolve in ["on", "off"] {
+            for seed in 0..10 {
+                let mut highs = Highs::new();
+                highs.set_option_value("output_flag", DEV_RUN);
+                highs.set_option_value("threads", threads);
+                highs.set_option_value("presolve", presolve);
+                highs.set_option_value("random_seed", seed);
+                highs.set_option_value("mip_node_lp_kernel", false);
+                highs.set_option_value("mip_root_sepa_rounds_factor", 2.0);
+                highs.set_option_value("mip_rel_gap", 0.0);
+                highs.set_option_value("mip_abs_gap", 0.0);
+                // The terms are too large for a proof of 32, so the search goes on
+                highs.set_option_value("mip_max_nodes", 150);
+                assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+                assert!(highs.run() != HighsStatus::kError);
+                assert!(highs.get_info().mip_dual_bound <= 32.0 + 1e-3);
+            }
+        }
+    }
+    Highs::reset_global_scheduler(true);
+}
+
+#[test]
 fn mip_explanation_of_large_integer_bound() {
     // The optimum is 147 at (20000000000009, 25, 22, 0, 140000000000061). A row
     // was infeasible with x4 <= 140000000000060, and its explanation was relaxed
@@ -11716,6 +12349,150 @@ fn mip_explanation_of_large_integer_bound() {
         }
     }
     Highs::reset_global_scheduler(true);
+}
+
+#[test]
+fn mip_unproven_lp_beside_free_column() {
+    // Each model has a free column without part in the reason why an LP is
+    // infeasible. If the search has no proof of that, then it can split this
+    // column without end
+    let dual_bound = std::cell::Cell::new(f64::NAN);
+    let solve = |mut lp: HighsLp, status: HighsModelStatus, may_lack_proof: bool| {
+        lp.num_col_ = lp.col_cost_.len() as i32;
+        lp.num_row_ = lp.row_lower_.len() as i32;
+        lp.integrality_.resize(lp.num_col_ as usize, HighsVarType::kInteger);
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("presolve", kHighsOffString);
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        highs.set_option_value("mip_max_nodes", 1000);
+        highs.set_option_value("time_limit", 10.0);
+        assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(highs.run() != HighsStatus::kError);
+        assert!(*highs.get_model_status() == status || (may_lack_proof && *highs.get_model_status() == HighsModelStatus::kUnknown));
+        dual_bound.set(highs.get_info().mip_dual_bound);
+        return highs.get_info().objective_function_value;
+    };
+    // 140 x - 420 z = 2780938859.99991 has no integral solution, and its sides
+    // are rounded past each other. So the LP is infeasible without a ray
+    let mut lp = HighsLp::default();
+    lp.col_cost_ = vec![-2.0, -2.0, 0.0];
+    lp.col_lower_ = vec![0.0, -kHighsInf, -6621283.0];
+    lp.col_upper_ = vec![3.0, kHighsInf, kHighsInf];
+    lp.row_lower_ = vec![-kHighsInf, 2780938859.99991];
+    lp.row_upper_ = vec![-3178226.84, 2780938859.99991];
+    lp.a_matrix_.start_ = vec![0, 2, 3, 5];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 0, 1];
+    lp.a_matrix_.value_ = vec![-0.48, 140.0, 0.64, 0.48, -420.0];
+    solve(lp.clone(), HighsModelStatus::kInfeasible, false);
+
+    // 8.89 x >= 383059547.57001 needs x > 43088813. The free columns have costs,
+    // so the primal simplex solver finds that
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![5.0, 2.0, -2.0];
+    lp.col_lower_ = vec![43088811.0, -kHighsInf, -kHighsInf];
+    lp.col_upper_ = vec![43088813.0, kHighsInf, kHighsInf];
+    lp.row_lower_ = vec![383059547.57001];
+    lp.row_upper_ = vec![kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 1, 1, 1];
+    lp.a_matrix_.index_ = vec![0];
+    lp.a_matrix_.value_ = vec![8.89];
+    solve(lp.clone(), HighsModelStatus::kInfeasible, false);
+
+    // The equations fix the columns at -753109588, 7 and 5. z <= 4 misses the
+    // last one by 4e-4, and its side is 4.7e11
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0, 3.0, 2.0];
+    lp.col_lower_ = vec![-kHighsInf, -kHighsInf, 0.0];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, kHighsInf];
+    lp.row_lower_ = vec![-5610666430600.0, 0.000042, -693.0, -466927944560.002];
+    lp.row_upper_ = vec![-5610666430600.0, kHighsInf, -693.0, -466927944560.002];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 5];
+    lp.a_matrix_.index_ = vec![0, 3, 1, 2, 3];
+    lp.a_matrix_.value_ = vec![7450.0, 620.0, 0.000006, -99.0, -0.0004];
+    assert!(solve(lp.clone(), HighsModelStatus::kOptimal, false) == 31.0);
+
+    // The equation is exact at (-1e7, 2999999999291308), where the LP is optimal.
+    // Rounding leaves the bound a few units lower. The search split y at its
+    // lower bound then, 3e15 below that point, and each split moved this by one
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![-3.0, -2.0];
+    lp.col_lower_ = vec![-10000000.0, -kHighsInf];
+    lp.col_upper_ = vec![10000000.0, kHighsInf];
+    lp.row_lower_ = vec![-2.126076, -2763898801.2];
+    lp.row_upper_ = vec![-2.126076, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 2, 4];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![900.0, -8.000000005, 0.000003, 3900.0];
+    assert!(solve(lp.clone(), HighsModelStatus::kOptimal, false) == -5999999968582616.0);
+
+    // x = z = 2^55, where the integers that a double holds are 8 apart. So there
+    // is no split beside this point, and the search used to split z at 0. The last
+    // row fixes y at 4367 / 1024, up to a few units of 1 / 1024 that its large
+    // terms lose
+    let sum = 56.0_f64.exp2();
+    let first = 4398046511567.0 + 1015.0 / 1024.0;
+    let second = 4398046511957.0 + 94.0 / 1024.0;
+    let side = 8796093023529.0 + 356.0 / 1024.0;
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0, 0.0, 0.0, 0.0, 1.0];
+    lp.col_lower_ = vec![-kHighsInf, -kHighsInf, 1.0, 1.0, 0.0];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, 1.0, 1.0, kHighsInf];
+    lp.integrality_ = vec![
+        HighsVarType::kInteger, HighsVarType::kInteger, HighsVarType::kContinuous, HighsVarType::kContinuous,
+        HighsVarType::kContinuous,
+    ];
+    lp.row_lower_ = vec![sum, 0.0, side];
+    lp.row_upper_ = vec![sum, 0.0, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 2, 4, 5, 6, 7];
+    lp.a_matrix_.index_ = vec![0, 1, 0, 1, 2, 2, 2];
+    lp.a_matrix_.value_ = vec![1.0, 1.0, 1.0, -1.0, first, second, 1.0];
+    // What the solution gains from that is more than a gap of zero
+    assert!((solve(lp.clone(), HighsModelStatus::kOptimal, true) - 4367.0 / 1024.0).abs() < 0.01);
+    assert!(dual_bound.get() < 4367.0 / 1024.0 + 1e-6);
+
+    // -4 x + 5e-6 z = -4 and 0.01 z = 6.1e-6, so x is 1 + 7.6e-10. The row that
+    // proves that this is no integer isn't the one of the ray
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0, 0.0];
+    lp.col_lower_ = vec![0.0, -kHighsInf];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf];
+    lp.integrality_ = vec![HighsVarType::kInteger, HighsVarType::kContinuous];
+    lp.row_lower_ = vec![-4.0, 0.0000061];
+    lp.row_upper_ = vec![-4.0, 0.0000061];
+    lp.a_matrix_.start_ = vec![0, 1, 3];
+    lp.a_matrix_.index_ = vec![0, 0, 1];
+    lp.a_matrix_.value_ = vec![-4.0, 0.000005, 0.01];
+    solve(lp.clone(), HighsModelStatus::kInfeasible, false);
+
+    // 2400.00000006 x = -0.000002 has no solution with x >= 0, but x = 0 misses
+    // the scaled row by less than the tolerance. The LP is unbounded in the other
+    // column, and that was split without end
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![0.0, -1.0];
+    lp.col_lower_ = vec![0.0, -kHighsInf];
+    lp.col_upper_ = vec![3.0, kHighsInf];
+    lp.row_lower_ = vec![-0.000002];
+    lp.row_upper_ = vec![-0.000002];
+    lp.a_matrix_.start_ = vec![0, 1, 1];
+    lp.a_matrix_.index_ = vec![0];
+    lp.a_matrix_.value_ = vec![2400.00000006];
+    solve(lp.clone(), HighsModelStatus::kInfeasible, false);
+
+    // 5 y + z = 47000000.00001 x = 47000000. The binary x would have to be one,
+    // which misses the side by 0.00001, but not after scaling. The search went
+    // through the values of y and z
+    lp = HighsLp::default();
+    lp.col_cost_ = vec![-7.0, 0.0, -2.0];
+    lp.col_lower_ = vec![0.0, 0.0, 0.0];
+    lp.col_upper_ = vec![1.0, 9400000.0, 9400000.0];
+    lp.row_lower_ = vec![0.0, 47000000.0];
+    lp.row_upper_ = vec![0.0, 47000000.0];
+    lp.a_matrix_.start_ = vec![0, 1, 3, 5];
+    lp.a_matrix_.index_ = vec![0, 0, 1, 0, 1];
+    lp.a_matrix_.value_ = vec![47000000.00001, -5.0, 5.0, -1.0, 1.0];
+    solve(lp.clone(), HighsModelStatus::kInfeasible, false);
 }
 
 #[test]
@@ -12690,6 +13467,42 @@ fn implied_integer_of_decimal_side() {
         HighsVarType::kContinuous,
     ];
     check_optimum_of_presolve(&lp, -480796684.0, false, 2.5, false);
+}
+
+#[test]
+fn unbounded_without_dropped_bound() {
+    // Presolve gives y a bound of at least 1e20, which counts as infinite. The LP
+    // of the reduced model then has a ray, and the solver ended with kUnbounded
+    let mut lp = HighsLp::default();
+    // y = 1000 x passes on the bound of x
+    lp.num_col_ = 6;
+    lp.num_row_ = 5;
+    lp.col_cost_ = vec![0.0, 0.0, 1.0, 0.0, -1.0, -1.0];
+    lp.col_lower_ = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    lp.col_upper_ = vec![5e18, kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1.0];
+    lp.row_lower_ = vec![0.0, -18.0, -kHighsInf, -16.0, -kHighsInf];
+    lp.row_upper_ = vec![0.0, kHighsInf, 10.0, kHighsInf, 9.0];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 2, 4, 7, 10, 12];
+    lp.a_matrix_.index_ = vec![0, 1, 1, 2, 2, 3, 5, 1, 3, 5, 1, 4];
+    lp.a_matrix_.value_ = vec![-1000.0, 1.0, -0.5, 1.0, -1.0, 1.0, 2.0, -0.5, 1.0, -4.0, -1.0, 1.0];
+    lp.integrality_ = vec![HighsVarType::kContinuous; 5];
+    lp.integrality_.push(HighsVarType::kInteger);
+    check_optimum_of_presolve(&lp, -2.5e21, true, 1e13, false);
+
+    // 0.01 y <= 9e19 becomes a bound of y
+    lp.num_col_ = 4;
+    lp.num_row_ = 4;
+    lp.col_cost_ = vec![0.0, -1.0, 0.0, 0.0];
+    lp.col_lower_ = vec![0.0, 0.0, 0.0, 0.0];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, kHighsInf, 1.0];
+    lp.row_lower_ = vec![-kHighsInf, -kHighsInf, -kHighsInf, -5.0];
+    lp.row_upper_ = vec![9e19, 18.0, 11.0, kHighsInf];
+    lp.a_matrix_.start_ = vec![0, 1, 3, 5, 7];
+    lp.a_matrix_.index_ = vec![0, 0, 1, 1, 2, 0, 2];
+    lp.a_matrix_.value_ = vec![0.01, -2.0, 1.0, -1.0, 1.0, -0.5, 1.0];
+    lp.integrality_.drain(..2);
+    check_optimum_of_presolve(&lp, -1.8e22, true, 1e14, false);
 }
 
 #[test]
@@ -13670,6 +14483,57 @@ fn mip_lp_of_model_keeps_small_terms() {
 }
 
 #[test]
+fn mip_lp_stand_in_keeps_tiny_steps() {
+    // min cost c - (k + 1000) v_0 + k v_1 + 1000 v_2
+    // v_1 >= v_0, v_1 >= v_2, v_2 >= v_0, a c + small v_1 >= side
+    // tiny c + b <= 1
+    // The costs of v_0, v_1 and v_2 cancel, so they can grow at no cost until c
+    // is zero, and the optimum is zero. Per unit of v_1 the column c moves by
+    // less than 1e-14. That step was left out, and with it the bound of c, so the
+    // LP seemed to prove that c is large. Without presolve HiGHS returned 500000
+    // and 5 as optimal
+    struct Numbers {
+        cost: f64,
+        k: f64,
+        a: f64,
+        small: f64,
+        side: f64,
+        tiny: f64,
+    }
+    for n in [Numbers { cost: 1e5, k: 1e7, a: 1e6, small: 1e-9, side: 5e6, tiny: 0.0 }, Numbers { cost: 1.0, k: 1e5, a: 1.0, small: 2e-12, side: 5.0, tiny: 2.0_f64.powi(-59) }] {
+        let mut lp = HighsLp::default();
+        lp.num_col_ = 5;
+        lp.num_row_ = 5;
+        lp.col_cost_ = vec![n.cost, -(n.k + 1000.0), n.k, 1000.0, 0.0];
+        lp.col_lower_ = vec![0.0; 5];
+        lp.col_upper_ = vec![kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1.0];
+        lp.integrality_ = vec![HighsVarType::kContinuous; 5];
+        lp.integrality_[4] = HighsVarType::kInteger;
+        lp.row_lower_ = vec![0.0, 0.0, 0.0, n.side, -kHighsInf];
+        lp.row_upper_ = vec![kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1.0];
+        lp.a_matrix_.start_ = vec![0, 2, 4, 7, 9, 10];
+        lp.a_matrix_.index_ = vec![3, 4, 0, 2, 0, 1, 3, 1, 2, 4];
+        lp.a_matrix_.value_ = vec![n.a, n.tiny, -1.0, -1.0, 1.0, 1.0, n.small, -1.0, 1.0, 1.0];
+        if n.tiny == 0.0 {
+            // The matrix has no zeros
+            lp.a_matrix_.start_ = vec![0, 1, 3, 6, 8, 9];
+            lp.a_matrix_.index_.remove(1);
+            lp.a_matrix_.value_.remove(1);
+        }
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("threads", 1);
+        highs.set_option_value("presolve", kHighsOffString);
+        highs.set_option_value("mip_rel_gap", 0.0);
+        highs.set_option_value("mip_abs_gap", 0.0);
+        assert!(highs.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(highs.run() != HighsStatus::kError);
+        assert!(highs.get_info().mip_dual_bound <= 1e-6);
+        Highs::reset_thread_scheduler(true);
+    }
+}
+
+#[test]
 fn mip_second_run_has_dual_bound() {
     // max 18 x - 0.0002 y
     // 2 x <= 20000000 d + b + e - 8807876,  4 x <= 40000000 c,
@@ -14248,5 +15112,799 @@ fn mip_merged_columns_of_huge_range() {
         // 10.520000000001406 * 5.9 / 74
         assert!((h.get_info().objective_function_value - 0.8387567565).abs() < 1e-6);
         Highs::reset_thread_scheduler(true);
+    }
+}
+
+/// Writes the model to a file, and solves that with presolve off and on. The
+/// optimum is 1
+fn check_lp_file_with_optimum_1(name: &str, text: &str) {
+    let filename = std::env::temp_dir().join(format!("{name}-{}.lp", std::process::id()));
+    std::fs::write(&filename, text).unwrap();
+    let filename = filename.to_str().unwrap();
+    for presolve in [kHighsOffString, kHighsOnString] {
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", DEV_RUN);
+        highs.set_option_value("presolve", presolve);
+        assert!(highs.read_model(filename) == HighsStatus::kOk);
+        highs.run();
+        assert_eq!(*highs.get_model_status(), HighsModelStatus::kOptimal);
+        assert!(approx(highs.get_info().objective_function_value, 1.));
+    }
+    std::fs::remove_file(filename).unwrap();
+}
+
+#[test]
+fn bound_from_rounded_integer() {
+    // min x,  1000 x + y = 1000 + 5e-14,  z = 1e8 y,  z >= 4e-6 with x binary and
+    // y <= 1. So x = 1 and y = 5e-14. The side is stored as 1000. Taken as exact,
+    // it gives y = 0, and then z misses its row by more than the tolerance
+    check_lp_file_with_optimum_1(
+        "bound-from-rounded-integer",
+        "min\n x\nst\n 1000 x + y = 1000.00000000000005\n z - 1e8 y = 0\n \
+         z - 4e-6 w >= 0\nbounds\n y <= 1\n w = 1\nbinary\n x\nend\n",
+    );
+}
+
+#[test]
+fn doubleton_equation_error_of_other_column() {
+    // the side of the second row is stored as 2000139, so s <= 139 is off by up
+    // to 1e-10. y >= 0 gives s >= 139. so presolve fixes s at 139 and y at 0, but
+    // y = 9e-11 is right, and z needs it. the numbers of the third row are exact
+    check_lp_file_with_optimum_1(
+        "doubleton-equation-error-of-other-column",
+        "min\n x\nst\n g = 1\n 2000000 g + s <= 2000139.0000000000931\n \
+         y - s = -139\n z - 1e8 y = 0\n z - 7e-3 w >= 0\n \
+         s - 417 x <= 0\n s + 2 x <= 556\n\
+         bounds\n g <= 2\n s <= 278\n y <= 1\n w = 1\nbinary\n x\nend\n",
+    );
+}
+
+#[test]
+fn doubleton_equation_rounded_integer() {
+    // min x,  S x + y = S + d,  z = F y,  z >= need  with x binary and y <= 1. So
+    // x = 1 and y = d. The side is stored as S. Presolve then gives y its lower
+    // bound 0, and z misses its row by more than the tolerance unless the error
+    // of the equation counts. In the last section y = 1 - d is at its upper bound
+    for rows in [
+        // large factor
+        " 1000 x + y = 1000.00000000000005\n z - 1e10 y = 0\n z - 4e-4 w >= 0\n",
+        // large side
+        " 1e9 x + y = 1000000000.00000005\n z - 1e4 y = 0\n z - 4e-4 w >= 0\n",
+        // decimal side: no number is rounded to an integer, both are stored as the
+        // same double
+        " 1000.3 x + y = 1000.30000000000001\n z - 1e11 y = 0\n z - 4e-4 w >= 0\n",
+        // lost fraction above the tolerance: the double nearest to the side is
+        // 1.6e-5 below it
+        " 4e11 x + y = 400000000000.000016\n z - 1e4 y = 0\n z - 0.12 w >= 0\n",
+        // upper bound
+        " 1e9 x + y = 1000000000.99999995\n z + 1e4 y = 10000\n z - 4e-4 w >= 0\n",
+    ] {
+        check_lp_file_with_optimum_1(
+            "doubleton-equation-rounded-integer",
+            &format!("min\n x\nst\n{rows}bounds\n y <= 1\n w = 1\nbinary\n x\nend\n"),
+        );
+    }
+}
+
+#[test]
+fn singleton_row_at_other_bound() {
+    // min x,  S x + y = S + d,  v = F1 y,  z = F2 v,  z >= need  with x binary and
+    // 0 <= y <= 1. So x = 1 and y = d, but S + d is stored as S, and presolve
+    // fixes y at its lower bound 0. Then v = 0 is a row with one column. It moves
+    // the upper bound of v to the lower one, with an error that z needs
+    for rows in [
+        // integer side
+        " 1000 x + y = 1000.00000000000005\n v - 1e3 y = 0\n z - 1e7 v = 0\n",
+        // decimal side
+        " 1000.3 x + y = 1000.30000000000001\n v - 1e4 y = 0\n z - 1e7 v = 0\n",
+    ] {
+        check_lp_file_with_optimum_1(
+            "singleton-row-at-other-bound",
+            &format!("min\n x\nst\n{rows} z - 4e-4 w >= 0\nbounds\n y <= 1\n w = 1\nbinary\n x\nend\n"),
+        );
+    }
+}
+
+#[test]
+fn restart_reduces_to_violating_solution() {
+    // The optimum is 3.7499964. Presolve removes a row that the solution of the
+    // reduced model misses by 5e-7, stored at a quarter of its size, so the model
+    // misses it by 2e-6. That happens after a restart, where HiGHS used to ignore
+    // that the solution violates the model. It then ended as optimal at an
+    // incumbent of 4.149996, with a bound of 1.749996
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 9;
+    lp.num_row_ = 2;
+    lp.col_cost_ = vec![2., 7., 4., 1., 2., 7., 9., 7., 3.];
+    lp.col_lower_ = vec![0.; 9];
+    lp.col_upper_ = vec![3., 1., 1., 1., 1., 1., 1., 1., 1.];
+    lp.integrality_ = vec![HighsVarType::kInteger; 8];
+    lp.integrality_.push(HighsVarType::kContinuous);
+    lp.row_lower_ = vec![7.24999375, 16.7500080001];
+    lp.row_upper_ = vec![kHighsInf, kHighsInf];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 7, 15];
+    lp.a_matrix_.index_ = vec![0, 2, 3, 5, 6, 7, 8, 0, 2, 3, 4, 5, 6, 7, 8];
+    lp.a_matrix_.value_ = vec![
+        -6., 7., 6., -6., 5., -9., 4.999999, //
+        -17.999995, 20.9999999999, 18.0000000002, 2.9999999993, -8., 15., 9., -5.,
+    ];
+    // The second solve can find 1.75 within the tolerances, with an integer
+    // column that is off by 7e-7
+    {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", DEV_RUN);
+        assert!(h.set_option_value("mip_rel_gap", 0) == HighsStatus::kOk);
+        assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(h.run() == HighsStatus::kOk);
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        assert_eq!(h.get_info().mip_solved_again, 1);
+        let tolerance = 1e-6;
+        let x = &h.get_solution().col_value;
+        let mut objective = 0.;
+        for col in 0..lp.num_col_ as usize {
+            objective += lp.col_cost_[col] * x[col];
+            assert!(x[col] >= lp.col_lower_[col] - tolerance);
+            assert!(x[col] <= lp.col_upper_[col] + tolerance);
+            if lp.integrality_[col] == HighsVarType::kInteger {
+                assert!((x[col] - x[col].round()).abs() <= tolerance);
+            }
+        }
+        for row in 0..lp.num_row_ as usize {
+            let mut activity = 0.;
+            for el in lp.a_matrix_.start_[row] as usize..lp.a_matrix_.start_[row + 1] as usize {
+                activity += lp.a_matrix_.value_[el] * x[lp.a_matrix_.index_[el] as usize];
+            }
+            assert!(activity >= lp.row_lower_[row] - tolerance);
+            assert!(activity <= lp.row_upper_[row] + tolerance);
+        }
+        // No point within the tolerances is below 1.74993
+        assert!(objective > 1.7499);
+        assert!(objective < 3.7499974);
+        assert!((h.get_info().objective_function_value - objective).abs() < 1e-6);
+        Highs::reset_thread_scheduler(true);
+    }
+    check_optimum(&lp, kHighsOffString, 3.7499964, false, 1e-6, false);
+
+    // The bounds are then those from before the restart. The dual bound used to
+    // be the zero that presolve sets when it reduces the model to empty
+    lp.offset_ = -10.;
+    let mut h = Highs::new();
+    // The callback needs output_flag
+    h.set_option_value("log_to_console", DEV_RUN);
+    let largest_dual_bound = Arc::new(Mutex::new(-kHighsInf));
+    let largest = largest_dual_bound.clone();
+    let status = h.set_callback(move |_, _, data_out, _| {
+        let mut largest = largest.lock().unwrap();
+        *largest = data_out.mip_dual_bound.max(*largest);
+    });
+    assert!(status == HighsStatus::kOk);
+    assert!(h.start_callback(kCallbackMipLogging) == HighsStatus::kOk);
+    assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+    assert!(h.run() == HighsStatus::kOk);
+    assert_eq!(h.get_info().mip_solved_again, 1);
+    assert!(*largest_dual_bound.lock().unwrap() < -6.2500036 + 1e-6);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn mip_saved_solution_not_feasible() {
+    // While HiGHS has no feasible solution, it saves one that violates the
+    // tolerances. A restart whose presolve finds the MIP infeasible,
+    // objective_target and an unbounded root LP took it for a feasible solution
+    //
+    // The MIP is infeasible: no values of the integer columns x0, ..., x4 and x7
+    // leave room for the 8e-6 in rows 0 and 2. The user solution is feasible
+    // within the tolerances, but x0 + x7 is 3 + 9e-7. Presolve removes x0, and
+    // with x0 = 3 - x7 = 0 the solution violates row 0 by 7.2e-6
+    //
+    // The user solution is offered once. HiGHS solves the MIP again without
+    // presolve as it dropped a solution, and then the user solution is feasible.
+    // If it were offered again, kOptimal and kObjectiveTarget would be right
+    let integer = HighsVarType::kInteger;
+    let continuous = HighsVarType::kContinuous;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 8;
+    lp.num_row_ = 5;
+    lp.col_cost_ = vec![8., 5., 3., 7., 2., 2., 2., 0.];
+    lp.col_lower_ = vec![0.; 8];
+    lp.col_upper_ = vec![3., 2., 3., 2., 2., 9., 9., 3.];
+    lp.integrality_ = vec![integer, integer, integer, integer, integer, continuous, continuous, integer];
+    lp.row_lower_ = vec![5.000008, -INF, 31.000008, -INF, 3.];
+    lp.row_upper_ = vec![INF, 6., INF, 3., 3.];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 4, 10, 16, 21, 23];
+    lp.a_matrix_.index_ = vec![
+        0, 1, 4, 5, //
+        1, 2, 3, 4, 5, 7, //
+        0, 1, 2, 3, 4, 6, //
+        1, 3, 4, 6, 7, //
+        0, 7,
+    ];
+    lp.a_matrix_.value_ = vec![
+        7., 3., 3., 1., //
+        2., 3., 2., 3., 1., -3., //
+        2., 1., 3., 9., 2., 1., //
+        2., 1., 1., 1., -2., //
+        1., 1.,
+    ];
+    let mut user_solution = vec![9e-7, 9e-7, 2. - 9e-7, 2. + 9e-7, 9e-7, 5. - 4.6e-6, 7. - 2.7e-6, 3.];
+
+    let check = |lp: &HighsLp, user_solution: &[f64], objective_target: f64, model_status: HighsModelStatus| {
+        for seed in 0..4 {
+            let mut h = Highs::new();
+            h.set_option_value("output_flag", DEV_RUN);
+            h.set_option_value("random_seed", seed);
+            h.set_option_value("objective_target", objective_target);
+            assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+            let offer = Arc::new(Mutex::new(user_solution.to_vec()));
+            let offered = offer.clone();
+            h.set_callback(move |_, _, _, data_in| {
+                let mut offer = offered.lock().unwrap();
+                if offer.is_empty() {
+                    return;
+                }
+                data_in.user_has_solution = true;
+                data_in.user_solution = std::mem::take(&mut *offer);
+            });
+            h.start_callback(kCallbackMipUserSolution);
+            h.run();
+            assert!(offer.lock().unwrap().is_empty());
+            assert_eq!(*h.get_model_status(), model_status);
+            if model_status == HighsModelStatus::kUnboundedOrInfeasible {
+                // The MIP isn't solved again, so the user solution is still saved, and
+                // it violates the tolerances
+                assert!(h.get_solution().value_valid);
+                assert_eq!(h.get_info().primal_solution_status, kSolutionStatusInfeasible);
+            }
+        }
+    };
+    check(&lp, &user_solution, -INF, HighsModelStatus::kInfeasible);
+    // The objective of the user solution is 44
+    check(&lp, &user_solution, 45., HighsModelStatus::kInfeasible);
+
+    // Add columns z0, z1 and z2 that can grow together, which presolve misses. An
+    // LP that is unbounded doesn't show that the MIP is feasible
+    lp.num_col_ += 3;
+    lp.num_row_ += 3;
+    let num_col = lp.num_col_ as usize;
+    lp.col_cost_.extend([-1., 0., 0.]);
+    lp.col_lower_.resize(num_col, 0.);
+    lp.col_upper_.resize(num_col, INF);
+    lp.integrality_.resize(num_col, continuous);
+    lp.row_lower_.extend([-2., -3., -4.]);
+    lp.row_upper_.extend([3., 2., 1.]);
+    lp.a_matrix_.start_.extend([26, 29, 32]);
+    lp.a_matrix_.index_.extend([8, 9, 10, 8, 9, 10, 8, 9, 10]);
+    lp.a_matrix_.value_.extend([1., 1., -2., 2., -1., -1., -1., 2., -1.]);
+    user_solution.resize(num_col, 0.);
+    check(&lp, &user_solution, -INF, HighsModelStatus::kUnboundedOrInfeasible);
+
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn solve_again_denies_solution() {
+    // u + 1e-10 z = 1,  v = 10 u >= 10,  z - w = 9000
+    // Without the small value u = 1 is a solution, and it misses the first row by
+    // 9e-7. With the value, v is 9e-6 below its bound, so presolve of the second
+    // solve finds the MIP infeasible. One of the two has to be wrong, and only a
+    // solve without presolve can tell. The solution stands in either case
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 6;
+    lp.num_row_ = 4;
+    lp.col_cost_ = vec![0., 1., 1., -1., 0., 0.];
+    lp.col_lower_ = vec![0., 10., 0., 0., 0., 0.];
+    lp.col_upper_ = vec![kHighsInf, kHighsInf, 5., 5., kHighsInf, 100.];
+    lp.integrality_ = vec![HighsVarType::kContinuous; 6];
+    lp.integrality_[2] = HighsVarType::kInteger;
+    lp.integrality_[3] = HighsVarType::kInteger;
+    lp.row_lower_ = vec![1., 0., 9000., -kHighsInf];
+    lp.row_upper_ = vec![1., 0., 9000., 3.];
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = vec![0, 2, 4, 6, 8];
+    lp.a_matrix_.index_ = vec![0, 4, 0, 1, 4, 5, 2, 3];
+    lp.a_matrix_.value_ = vec![1., 1e-10, -10., 1., 1., -1., 1., 1.];
+    let num_denied = Arc::new(AtomicI32::new(0));
+    for presolve in [kHighsOnString, kHighsOffString] {
+        num_denied.store(0, Relaxed);
+        let mut h = Highs::new();
+        // The logging callback is only called when output_flag is true
+        h.set_option_value("log_to_console", DEV_RUN);
+        h.set_option_value("presolve", presolve);
+        let denied = num_denied.clone();
+        h.set_callback(move |_, message, _, _| {
+            if message.contains("after it denied the solution") {
+                denied.fetch_add(1, Relaxed);
+            }
+        });
+        h.start_callback(kCallbackLogging);
+        assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+        assert!(h.run() == HighsStatus::kOk);
+        assert_eq!(num_denied.load(Relaxed), if presolve == kHighsOnString { 1 } else { 0 });
+        assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+        assert!((h.get_info().objective_function_value - 7.).abs() < 1e-4);
+        Highs::reset_thread_scheduler(true);
+    }
+}
+
+#[test]
+fn mip_path_separator_time_limit() {
+    // Lot sizing with a stock after each period, and an equation of all stocks
+    // and many other columns. A path of rows from almost any period reaches it,
+    // and to go over its entries for each path takes much longer than the limit
+    let num_period: HighsInt = 2000;
+    let num_other: HighsInt = 100000;
+    let long_row = 2 * num_period;
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 3 * num_period + num_other + 2;
+    lp.num_row_ = 2 * num_period + 1;
+    let num_col = lp.num_col_ as usize;
+    lp.col_lower_ = vec![0.; num_col];
+    lp.col_upper_ = vec![kHighsInf; num_col];
+    lp.integrality_ = vec![HighsVarType::kContinuous; num_col];
+    let add = |lp: &mut HighsLp, cost: f64, index: &[HighsInt], value: &[f64]| {
+        lp.col_cost_.push(cost);
+        lp.a_matrix_.index_.extend_from_slice(index);
+        lp.a_matrix_.value_.extend_from_slice(value);
+        lp.a_matrix_.start_.push(lp.a_matrix_.index_.len() as HighsInt);
+    };
+    // Production, which is cheap in every tenth period, and the setups for it
+    for i in 0..num_period {
+        add(&mut lp, if i % 10 == 0 { 1. } else { 5. }, &[i, num_period + i], &[1., 1.]);
+    }
+    for i in 0..num_period {
+        let col = lp.col_cost_.len();
+        lp.integrality_[col] = HighsVarType::kInteger;
+        lp.col_upper_[col] = 1.;
+        add(&mut lp, (50 + 7 * i % 31) as f64, &[num_period + i], &[-100.]);
+        lp.row_lower_.push((5 + 13 * i % 7) as f64);
+    }
+    for i in 0..num_period - 1 {
+        add(&mut lp, 0.01, &[i, i + 1, long_row], &[-1., 1., 1.]);
+    }
+    add(&mut lp, 0.01, &[num_period - 1, long_row], &[-1., 1.]);
+    for _ in 0..num_other {
+        let col = lp.col_cost_.len();
+        lp.col_upper_[col] = 1.;
+        add(&mut lp, 1., &[long_row], &[1.]);
+    }
+    // The sum of the others. With two such columns the row propagates nothing
+    add(&mut lp, 0., &[long_row], &[-1.]);
+    add(&mut lp, 0., &[long_row], &[-1.]);
+    lp.row_upper_ = lp.row_lower_.clone();
+    lp.row_lower_.resize(long_row as usize, -kHighsInf);
+    lp.row_lower_.push(0.);
+    lp.row_upper_.resize(lp.num_row_ as usize, 0.);
+
+    let mut highs = Highs::new();
+    highs.set_option_value("output_flag", DEV_RUN);
+    highs.set_option_value("presolve", kHighsOffString);
+    highs.set_option_value("time_limit", 2.);
+    assert!(highs.pass_model(lp) == HighsStatus::kOk);
+    assert!(highs.run() == HighsStatus::kWarning);
+    assert_eq!(*highs.get_model_status(), HighsModelStatus::kTimeLimit);
+    assert!(highs.get_run_time() < 7.);
+    Highs::reset_thread_scheduler(true);
+}
+
+#[test]
+fn ray_denies_optimal_solution() {
+    // The first solve leaves out the small value, and ends with the optimum. The
+    // second keeps it, and errors of presolve then leave the reduced model a ray
+    // that the model does not have. HiGHS returned the status of the second solve
+    //
+    // The last two rows give 3 x1 + 7 x2 = 0 and x5 = x3 + x4, and the first
+    // gives x4 = small_value * x1. So the objective is x0 + x3 if x4 costs -1
+    let mut small = HighsLp::default();
+    small.num_col_ = 6;
+    small.num_row_ = 3;
+    small.sense_ = ObjSense::kMaximize;
+    small.col_cost_ = vec![1., 3., 7., 0., -1., 1.];
+    small.col_lower_ = vec![-kHighsInf; 6];
+    small.col_lower_[0] = 0.;
+    small.col_upper_ = vec![3., kHighsInf, 0., 5000., kHighsInf, kHighsInf];
+    small.integrality_ = vec![HighsVarType::kContinuous; 6];
+    small.integrality_[0] = HighsVarType::kInteger;
+    small.row_lower_ = vec![0.; 3];
+    small.row_upper_ = vec![0.; 3];
+    small.a_matrix_.format_ = MatrixFormat::kRowwise;
+    small.a_matrix_.start_ = vec![0, 2, 5, 7];
+    small.a_matrix_.index_ = vec![1, 4, 3, 4, 5, 1, 2];
+    small.a_matrix_.value_ = vec![1e-16, -1., 1., 1., -1., -3., -7.];
+
+    let solve = |lp: &HighsLp, presolve: &str, seed: HighsInt, status: HighsModelStatus, objective: f64, time_limit: f64| {
+        let num_ray_in_doubt = Arc::new(AtomicI32::new(0));
+        let in_doubt = num_ray_in_doubt.clone();
+        let mut sleep = if time_limit < kHighsInf { time_limit } else { 0. };
+        let mut h = Highs::new();
+        // The logging callback is only called when output_flag is true
+        h.set_option_value("log_to_console", DEV_RUN);
+        h.set_option_value("presolve", presolve);
+        h.set_option_value("random_seed", seed);
+        h.set_option_value("time_limit", time_limit);
+        h.set_callback(move |_, message, _, _| {
+            if message.contains("after an optimal solve without small matrix values") {
+                in_doubt.fetch_add(1, Relaxed);
+            } else if in_doubt.load(Relaxed) != 0 {
+                // The last solve is running, and so is the clock of the MIP solver
+                std::thread::sleep(std::time::Duration::from_secs_f64(std::mem::take(&mut sleep)));
+            }
+        });
+        h.start_callback(kCallbackLogging);
+        assert!(h.pass_model(lp.clone()) == HighsStatus::kOk);
+        h.run();
+        assert_eq!(*h.get_model_status(), status, "presolve {presolve} seed {seed}");
+        // Without presolve the second solve has checked the ray already
+        assert_eq!(num_ray_in_doubt.load(Relaxed), if presolve == kHighsOnString { 1 } else { 0 });
+        assert_eq!(h.get_info().primal_solution_status, kSolutionStatusFeasible);
+        if status != HighsModelStatus::kUnbounded {
+            assert!((h.get_info().objective_function_value - objective).abs() < 1e-6);
+        }
+        Highs::reset_thread_scheduler(true);
+    };
+
+    // Presolve of the second solve claimed the ray
+    for presolve in [kHighsOnString, kHighsOffString] {
+        for seed in 0..10 {
+            solve(&small, presolve, seed, HighsModelStatus::kOptimal, 5003., kHighsInf);
+        }
+    }
+
+    // The time limit holds for all solves together. If it ends the last one, then
+    // the ray is not claimed, and the solution of the first solve is returned
+    solve(&small, kHighsOnString, 0, HighsModelStatus::kTimeLimit, 5003., 2.);
+
+    // The value can also give the model a ray that the first solve does not see:
+    // the objective is x0 + x3 + 1e-10 x1 here. Then the last solve confirms it
+    let mut unbounded = small.clone();
+    unbounded.a_matrix_.value_[0] = 1e-10;
+    unbounded.col_cost_[4] = 0.;
+    for presolve in [kHighsOnString, kHighsOffString] {
+        solve(&unbounded, presolve, 0, HighsModelStatus::kUnbounded, 0., kHighsInf);
+    }
+
+    // The search of the second solve claimed the ray, on a reduced model without
+    // integer columns
+    let mut search = HighsLp::default();
+    search.num_col_ = 9;
+    search.num_row_ = 7;
+    search.col_cost_ = vec![0., 0., 2., -3., 0., -2., -2., -2., 3.];
+    search.col_lower_ = vec![-5000., 0., -5000., -kHighsInf, -kHighsInf, -5000., 0., -kHighsInf, 0.];
+    search.col_upper_ = vec![kHighsInf; 9];
+    search.col_upper_[6] = 1.;
+    search.integrality_ = vec![HighsVarType::kContinuous; 9];
+    search.integrality_[6] = HighsVarType::kInteger;
+    search.row_lower_ =
+        vec![1.13, 176.55, -7.959999999999766, -33.56, -3.6999999999999984, 56.53000000000005, -12.44];
+    search.row_upper_ = search.row_lower_.clone();
+    search.a_matrix_.format_ = MatrixFormat::kRowwise;
+    search.a_matrix_.start_ = vec![0, 2, 6, 9, 12, 15, 19, 21];
+    search.a_matrix_.index_ = vec![3, 8, 3, 4, 7, 8, 1, 2, 4, 2, 3, 7, 0, 4, 5, 0, 1, 4, 7, 5, 8];
+    search.a_matrix_.value_ = vec![
+        1., -1., 6., 3., 4., -3., 1., -1., 3.9e-14, 1., -1., -1., -1., 2.8e-16, 1., 1., -1., 8.3e-15, 1., -1., 1.,
+    ];
+    for presolve in [kHighsOnString, kHighsOffString] {
+        for seed in 0..10 {
+            solve(&search, presolve, seed, HighsModelStatus::kOptimal, -95.13, kHighsInf);
+        }
+    }
+}
+
+/// `std::mt19937`
+struct Mt19937 {
+    x: [u32; 624],
+    p: usize,
+}
+
+impl Mt19937 {
+    fn new(seed: u32) -> Self {
+        let mut x = [seed; 624];
+        for i in 1..624 {
+            x[i] = 1812433253u32.wrapping_mul(x[i - 1] ^ (x[i - 1] >> 30)).wrapping_add(i as u32);
+        }
+        Mt19937 { x, p: 624 }
+    }
+    fn next(&mut self) -> u32 {
+        if self.p == 624 {
+            for k in 0..624 {
+                let y = (self.x[k] & 0x80000000) | (self.x[(k + 1) % 624] & 0x7fffffff);
+                let a = if y & 1 != 0 { 0x9908b0df } else { 0 };
+                self.x[k] = self.x[(k + 397) % 624] ^ (y >> 1) ^ a;
+            }
+            self.p = 0;
+        }
+        let mut z = self.x[self.p];
+        self.p += 1;
+        z ^= z >> 11;
+        z ^= (z << 7) & 0x9d2c5680;
+        z ^= (z << 15) & 0xefc60000;
+        z ^ (z >> 18)
+    }
+}
+
+#[test]
+fn mt19937_as_in_the_standard() {
+    // [rand.predef]: the 10000th value of a default-constructed engine
+    let mut random = Mt19937::new(5489);
+    for _ in 1..10000 {
+        random.next();
+    }
+    assert_eq!(random.next(), 4123659995);
+}
+
+/// A model whose rows and columns are added in blocks without a common column
+struct ModelOfParts {
+    lp: HighsLp,
+    rng: Mt19937,
+}
+
+impl ModelOfParts {
+    fn new() -> Self {
+        let mut lp = HighsLp::default();
+        lp.a_matrix_.format_ = MatrixFormat::kColwise;
+        lp.a_matrix_.start_ = vec![0];
+        ModelOfParts { lp, rng: Mt19937::new(1) }
+    }
+    fn draw(&mut self, from: i32, to: i32) -> i32 {
+        from + (self.rng.next() % (to - from) as u32) as i32
+    }
+    fn add_row(&mut self, lower: f64, upper: f64) {
+        self.lp.row_lower_.push(lower);
+        self.lp.row_upper_.push(upper);
+        self.lp.num_row_ = self.lp.row_lower_.len() as HighsInt;
+        self.lp.a_matrix_.num_row_ = self.lp.num_row_;
+    }
+    /// Adds an integer column with these values in the last rows
+    fn add_col(&mut self, cost: f64, upper: f64, values: &[f64]) {
+        let lp = &mut self.lp;
+        lp.col_cost_.push(cost);
+        lp.col_lower_.push(0.);
+        lp.col_upper_.push(upper);
+        lp.integrality_.push(HighsVarType::kInteger);
+        for (k, &value) in values.iter().enumerate() {
+            lp.a_matrix_.index_.push(lp.num_row_ - (values.len() - k) as HighsInt);
+            lp.a_matrix_.value_.push(value);
+        }
+        lp.a_matrix_.start_.push(lp.a_matrix_.index_.len() as HighsInt);
+        lp.num_col_ = lp.col_cost_.len() as HighsInt;
+        lp.a_matrix_.num_col_ = lp.num_col_;
+    }
+    /// Adds a cover: binary columns with these costs, and weights that have to sum
+    /// to the side at least. Returns the least cost, from a table over all sums
+    fn add_cover_of(&mut self, weight: &[i32], cost: &[f64], side: i32) -> f64 {
+        self.add_row(side as f64, kHighsInf);
+        let side = side as usize;
+        let mut least = vec![kHighsInf; side + 1];
+        least[0] = 0.;
+        for (&weight, &cost) in weight.iter().zip(cost) {
+            self.add_col(cost, 1., &[weight as f64]);
+            for sum in (0..=side).rev() {
+                let to = side.min(sum + weight as usize);
+                least[to] = least[to].min(least[sum] + cost);
+            }
+        }
+        least[side]
+    }
+    fn add_cover(&mut self, num_cols: i32) -> f64 {
+        let mut weight = Vec::new();
+        let mut cost = Vec::new();
+        for _ in 0..num_cols {
+            weight.push(self.draw(100, 1000));
+            cost.push((20 * weight.last().unwrap() + self.draw(0, 2000)) as f64);
+        }
+        self.add_cover_of(&weight, &cost, weight.iter().sum::<i32>() / 2)
+    }
+    /// The status and objective. Requires that each part is solved alone or none
+    fn solve(&self, solve_parts: bool, rel_gap: f64) -> (HighsModelStatus, f64) {
+        let mut h = Highs::new();
+        let log = Arc::new(Mutex::new(String::new()));
+        h.set_option_value("log_to_console", DEV_RUN);
+        let sink = log.clone();
+        h.set_callback(move |_, message, _, _| sink.lock().unwrap().push_str(message));
+        h.start_callback(kCallbackLogging);
+        h.set_option_value("mip_solve_parts", solve_parts);
+        h.set_option_value("mip_rel_gap", rel_gap);
+        assert!(h.pass_model(self.lp.clone()) == HighsStatus::kOk);
+        assert!(h.run() == HighsStatus::kOk);
+        let log = log.lock().unwrap();
+        assert_eq!(log.contains("independent parts"), solve_parts);
+        assert!(!log.contains("Solving the MIP again"));
+        (*h.get_model_status(), h.get_info().objective_function_value)
+    }
+}
+
+#[test]
+fn mip_independent_parts() {
+    // Covers and a pack at a profit of about the same size, so the objective of
+    // the model is small beside those of its parts
+    let mut model = ModelOfParts::new();
+    let mut expected = 0.;
+    for num_cols in [70, 80] {
+        expected += model.add_cover(num_cols);
+    }
+    // The pack is the cover of what it leaves out
+    let pack_from = model.lp.num_col_ as usize;
+    let mut sum = 0.;
+    let mut sum_cost = 0.;
+    let left_out = model.add_cover(120);
+    for col in pack_from..model.lp.num_col_ as usize {
+        let cost = &mut model.lp.col_cost_[col];
+        sum += model.lp.a_matrix_.value_[col];
+        sum_cost += *cost;
+        *cost = -*cost;
+    }
+    expected += left_out - sum_cost;
+    let last = model.lp.row_lower_.len() - 1;
+    model.lp.row_upper_[last] = sum - model.lp.row_lower_[last];
+    model.lp.row_lower_[last] = -kHighsInf;
+
+    let test = |model: &ModelOfParts, status: HighsModelStatus| {
+        for solve_parts in [true, false] {
+            for rel_gap in [0., 1e-4] {
+                let result = model.solve(solve_parts, rel_gap);
+                assert_eq!(result.0, status);
+                if status == HighsModelStatus::kOptimal {
+                    assert!((result.1 - expected).abs() <= f64::max(1e-6, rel_gap * expected.abs()));
+                }
+            }
+        }
+    };
+    test(&model, HighsModelStatus::kOptimal);
+
+    // A callback sees the counts of the model as a whole. Once each part has had
+    // a turn it shows a solution and a bound of the model, and an interrupt
+    // leaves both. The interrupt can't wait for a number of nodes, since how many
+    // a solve takes depends on the number of threads
+    for interrupt in [false, true] {
+        let mut h = Highs::new();
+        h.set_option_value("output_flag", DEV_RUN);
+        let num_nodes = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let seen = num_nodes.clone();
+        h.set_callback(move |_, _, output, input| {
+            assert!(output.mip_node_count >= seen.load(Relaxed));
+            seen.store(output.mip_node_count, Relaxed);
+            input.user_interrupt =
+                interrupt && output.mip_primal_bound < kHighsInf && output.mip_dual_bound > -kHighsInf;
+        });
+        h.start_callback(kCallbackMipInterrupt);
+        h.set_option_value("mip_rel_gap", 0);
+        assert!(h.pass_model(model.lp.clone()) == HighsStatus::kOk);
+        assert!(h.run() == if interrupt { HighsStatus::kWarning } else { HighsStatus::kOk });
+        let status = if interrupt { HighsModelStatus::kInterrupt } else { HighsModelStatus::kOptimal };
+        assert_eq!(*h.get_model_status(), status);
+        let info = h.get_info();
+        assert!(info.mip_node_count >= num_nodes.load(Relaxed));
+        assert_eq!(info.primal_solution_status, kSolutionStatusFeasible);
+        assert!(info.objective_function_value >= expected - 1e-6);
+        assert!(info.mip_dual_bound <= expected + 1e-6);
+        assert!(info.mip_dual_bound > -kHighsInf);
+    }
+
+    // One part without a solution leaves none for the model: the last one has no
+    // point at a sum near the middle
+    let weight: Vec<i32> = (0..12).map(|_| model.draw(100, 1000)).collect();
+    let mut sum_exists = vec![false; 12000];
+    for point in 0..1 << 12 {
+        let point_sum: i32 = (0..12).filter(|j| point >> j & 1 != 0).map(|j| weight[j]).sum();
+        sum_exists[point_sum as usize] = true;
+    }
+    let mut missing_sum = 3000;
+    while sum_exists[missing_sum] {
+        missing_sum += 1;
+    }
+    model.add_row(missing_sum as f64, missing_sum as f64);
+    for value in weight {
+        model.add_col((value % 7) as f64, 1., &[value as f64]);
+    }
+    test(&model, HighsModelStatus::kInfeasible);
+}
+
+#[test]
+fn mip_independent_parts_tolerances() {
+    let objective = |model: &ModelOfParts| {
+        let result = model.solve(true, 0.);
+        assert_eq!(result.0, HighsModelStatus::kOptimal);
+        result.1
+    };
+
+    // 1820000.000001 x = 2 y + 0.000001 z only has the point 1, 910000, 1 beside
+    // zero. Presolve leaves a rounding error in the small coefficient of the
+    // reduced model, and the solver of a part has to know that
+    let mut fragile = ModelOfParts::new();
+    let mut expected = 0.;
+    for _ in 0..2 {
+        fragile.add_row(0., 0.);
+        fragile.add_col(-3., 1., &[1820000.000001]);
+        fragile.add_col(-1., 910000., &[-2.]);
+        fragile.add_col(-2., 1., &[-0.000001]);
+        expected += -910005. + fragile.add_cover(100);
+    }
+    assert!((objective(&fragile) - expected).abs() < 1e-6);
+
+    // Covers whose points of least weight cost the same but for a few 1e-7. The
+    // search may miss the best one by 1e-6 in the model, not in each part
+    let mut alike = ModelOfParts::new();
+    expected = 0.;
+    for _ in 0..30 {
+        let mut weight = Vec::new();
+        let mut cost = Vec::new();
+        for _ in 0..10 {
+            weight.push(alike.draw(3, 9));
+            cost.push(*weight.last().unwrap() as f64 + 1e-7 * alike.draw(0, 10) as f64);
+        }
+        expected += alike.add_cover_of(&weight, &cost, 27);
+    }
+    for _ in 0..4 {
+        expected += alike.add_cover(400);
+    }
+    assert!((objective(&alike) - expected).abs() <= 1.1e-6);
+}
+
+#[test]
+fn mip_independent_parts_again() {
+    // The first solve leaves out the small matrix value of the column without a
+    // bound, and takes few nodes since it solves each part alone. The second solve
+    // gets a number of nodes that depends on that, so it has to do the same
+    let mut model = ModelOfParts::new();
+    let mut expected = 0.;
+    for num_cols in [70, 80, 90] {
+        expected += model.add_cover(num_cols);
+    }
+    model.add_col(1., kHighsInf, &[1e-10]);
+    let mut h = Highs::new();
+    let log = Arc::new(Mutex::new(String::new()));
+    h.set_option_value("log_to_console", DEV_RUN);
+    let sink = log.clone();
+    h.set_callback(move |_, message, _, _| sink.lock().unwrap().push_str(message));
+    h.start_callback(kCallbackLogging);
+    h.set_option_value("mip_rel_gap", 0);
+    assert!(h.pass_model(model.lp.clone()) == HighsStatus::kOk);
+    assert!(h.run() == HighsStatus::kOk);
+    assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+    assert!((h.get_info().objective_function_value - expected).abs() < 1e-6);
+    let log = log.lock().unwrap();
+    assert_eq!(log.matches("independent parts").count(), 2);
+    assert!(!log.contains("without presolve"));
+}
+
+#[test]
+fn mip_limit_in_solve_without_small_terms() {
+    // A cover, and a binary column w of cost 1e6 with w + 1e-10 z >= 1. The
+    // integer column z has no upper bound, so z = 1e10 allows w = 0. The first
+    // solve leaves 1e-10 out. If a limit ends it, then its bound has the cost of
+    // w, but it is no bound of the model
+    for maximize in [false, true] {
+        for solve_parts in [false, true] {
+            let mut model = ModelOfParts::new();
+            let expected = model.add_cover(90);
+            model.add_row(1., kHighsInf);
+            model.add_col(1e6, 1., &[1.]);
+            model.add_col(0., kHighsInf, &[1e-10]);
+            let sense = if maximize { -1. } else { 1. };
+            if maximize {
+                model.lp.sense_ = ObjSense::kMaximize;
+                for cost in &mut model.lp.col_cost_ {
+                    *cost = -*cost;
+                }
+            }
+            let mut h = Highs::new();
+            h.set_option_value("output_flag", DEV_RUN);
+            h.set_option_value("mip_solve_parts", solve_parts);
+            h.set_option_value("mip_rel_gap", 0);
+            assert!(h.pass_model(model.lp.clone()) == HighsStatus::kOk);
+            h.set_option_value("mip_max_nodes", 1);
+            assert!(h.run() == HighsStatus::kWarning);
+            assert_eq!(*h.get_model_status(), HighsModelStatus::kSolutionLimit);
+            assert!(sense * h.get_info().mip_dual_bound <= expected + 1e-6);
+            assert_eq!(h.get_info().mip_gap, kHighsInf);
+            assert!(h.clear_solver() == HighsStatus::kOk);
+            h.set_option_value("mip_max_nodes", kHighsIInf);
+            assert!(h.run() == HighsStatus::kOk);
+            assert_eq!(*h.get_model_status(), HighsModelStatus::kOptimal);
+            assert!((sense * h.get_info().objective_function_value - expected).abs() < 1e-6);
+            assert!((sense * h.get_info().mip_dual_bound - expected).abs() < 1e-6);
+            Highs::reset_thread_scheduler(true);
+        }
     }
 }

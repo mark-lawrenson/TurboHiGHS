@@ -34,7 +34,7 @@ use crate::util::highs_integers::HighsIntegers;
 use std::sync::{Arc, mpsc};
 use crate::util::highs_utils::{fractionality, highs_sparse_transpose};
 use crate::highs_api::highs::Highs;
-use crate::io::highs_io::{highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
+use crate::io::highs_io::{c_format_g, highs_double_to_string, highs_fprintf_string, highs_log_dev, highs_log_user, HighsOutput};
 use crate::lp_data::h_const::kHighsSolutionValueToStringTolerance;
 use crate::lp_data::highs_model_utils::write_primal_solution;
 use crate::lp_data::h_const::{kCentringStatusSuccess, kHighsOffString, kSubSolverHipoAc, kSubSolverIpxAc, HighsLogType};
@@ -3551,9 +3551,11 @@ impl HighsMipSolverData {
         if self.num_restarts == 0 {
             max_rounds = max_rounds.min((ms.options().mip_root_sepa_rounds_factor * (self.max_tree_size_log2 as f64).sqrt()) as HighsInt);
         }
-        // PORT-LATER: lanes. C++ makes them here with mip_heuristic_run_lanes, which
-        // is off by default. Each separation round, root reduced cost and RENS then run
-        // beside them, and an incumbent ends the root's heuristics
+        // PORT-LATER: lanes. C++ makes them here if there is more than one worker and
+        // each has a thread of its own, unless mip_heuristic_run_lanes is set to false.
+        // Its default is true: HighsOptions.h starts the field at false, but its record
+        // sets it. Each separation round, root reduced cost and RENS then run beside
+        // them, and an incumbent ends the root's heuristics
         let policy = self.search_policy.clone();
         // Asked where the search would start the root again
         let policy_restarts = |md: &Self, ms: &HighsMipSolver, fixing_rate: f64| match &policy {
@@ -4438,7 +4440,7 @@ fn convert_to_print_string_f64(val: f64, trailing_str: &str) -> String {
         6..=10 => 13,
         _ => 9,
     };
-    let mut s = format!("{}{}", fmt_g(val, 0, prec), trailing_str);
+    let mut s = format!("{}{}", c_format_g(val, prec), trailing_str);
     // the C++ prints into a char[22]
     s.truncate(21);
     s
@@ -4504,10 +4506,13 @@ fn unresolved_root_preserves_the_bound() {
             // A successful run on an empty child cannot solve this two-column LP.
             data.get_lp_mut().get_lp_solver_mut().clear_model();
         }
+        // The set-up of the root has met the time limit if that is zero
+        let status = if limit == 0. { HighsModelStatus::kTimeLimit } else { HighsModelStatus::kNotset };
+        assert_eq!(solver.modelstatus_.get(), status);
         let before = data.progress.lower_bound;
         assert_eq!(data.evaluate_root_lp(&solver), LpStatus::kError);
-        // The status is left to the caller, which goes on or meets the limit itself
-        assert_eq!(solver.modelstatus_.get(), HighsModelStatus::kNotset);
+        // A failed LP is left to the caller, which goes on or meets the limit itself
+        assert_eq!(solver.modelstatus_.get(), status);
         assert_eq!(data.progress.lower_bound, before);
         assert_eq!(data.progress.num_leaves, 0);
         assert!(data.progress.incumbent.is_empty());
@@ -4595,6 +4600,78 @@ fn abandoned_root_does_not_publish_its_centre() {
     assert!((data.analytic_center.iter().sum::<f64>() - 1.).abs() < 1e-6);
     assert_eq!(solver.profiling().unwrap().record.iter().map(|r| r.num_call[kSubSolverIpxAc as usize]).sum::<HighsInt>(), 1);
     HighsTaskExecutor::shutdown(true);
+}
+
+/// `mip-worker-lp-time-limit` of `check/TestMipSolver.cpp`. A new worker takes the
+/// cuts of another worker's pool out of its LP, and solves it before it installs its
+/// first node. That solve has the time that the MIP has left, not the limit of the
+/// last LP that was solved
+#[test]
+fn worker_lp_has_the_time_left() {
+    use crate::lp_data::highs_callback::HighsCallback;
+    use crate::mip::highs_cut_pool::HighsCutSet;
+    use crate::parallel::highs_task_executor::HighsTaskExecutor;
+
+    HighsTaskExecutor::initialize(1);
+    let mut lp = HighsLp::default();
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = vec![-1., -1.];
+    lp.col_lower_ = vec![0.; 2];
+    lp.col_upper_ = vec![1.; 2];
+    lp.integrality_ = vec![HighsVarType::kInteger; 2];
+    lp.row_lower_ = vec![-kHighsInf];
+    lp.row_upper_ = vec![3.];
+    lp.a_matrix_.start_ = vec![0, 1, 2];
+    lp.a_matrix_.index_ = vec![0, 0];
+    lp.a_matrix_.value_ = vec![2., 2.];
+    lp.set_matrix_dimensions();
+    for late in [false, true] {
+        // The clock of this MIP stands at zero
+        let mut highs = Highs::new();
+        highs.set_option_value("output_flag", false);
+        highs.set_option_value("time_limit", if late { 0. } else { kHighsInf });
+        let callback = HighsCallback::new(&mut highs);
+        let mut solver = HighsMipSolver::new(&callback, highs.get_options(), &lp, &HighsSolution::default(), false, 0);
+        solver.set_profiling(HighsProfiling::default().for_worker(false));
+        let mut data = HighsMipSolverData::new(&solver);
+        data.progress.feastol = 1e-6;
+        data.setup_propagation_rows(&lp);
+        data.domains[0].setup_propagation(
+            &solver, &data.ar_start_, &data.ar_index_, &data.ar_value_, &data.row_side_magnitude, &data.row_coef_error, None,
+        );
+        data.rowintegral = vec![1];
+        data.firstrootbasis.valid = true;
+        data.firstrootbasis.col_status = vec![HighsBasisStatus::kLower; 2];
+        data.firstrootbasis.row_status = vec![HighsBasisStatus::kBasic];
+        // x + y <= 1 from the pool of a worker
+        let mut pool = Box::new(HighsCutPool::new(2, 30, 10000, 1));
+        let cut = pool.insert_cut(
+            &lp, &data.debug_solution, Some(&data.cutpools[0]), &mut [0, 1], &mut [1., 1.], 1., false, true, false,
+        );
+        data.cutpools.push(pool);
+        let mut cuts = HighsCutSet { cutindices: vec![cut], cutpools: vec![1], ..Default::default() };
+        cuts.resize(2);
+        cuts.upper_ = vec![1.];
+        cuts.ar_start_ = vec![0, 2];
+        cuts.ar_index_ = vec![0, 1];
+        cuts.ar_value_ = vec![1., 1.];
+
+        let inputs = search_inputs!(data, false);
+        let view = MipView::Serial(&solver, &inputs);
+        let first = &mut data.lps[0];
+        first.load_model(view, &data.domains[0]).unwrap();
+        first.add_cuts(view.into(), &data.cutpools[1], &mut cuts);
+        assert_eq!(first.num_rows(), 2);
+        first.get_lp_solver_mut().set_option_value("time_limit", kHighsInf);
+
+        let mut second = HighsLpRelaxation::clone_from_other(first).unwrap();
+        second.remove_worker_specific_rows(1, &data.firstrootbasis);
+        assert_eq!(second.num_rows(), 1);
+        second.cold_install(view, &data.cutpools[1], &data.domains[0]);
+        let status = if late { HighsModelStatus::kTimeLimit } else { HighsModelStatus::kOptimal };
+        assert_eq!(*second.get_lp_solver().get_model_status(), status);
+    }
 }
 
 #[cfg(test)]

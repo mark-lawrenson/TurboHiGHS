@@ -3599,7 +3599,6 @@ fn coefficient_underflow() {
 }
 
 #[test]
-#[ignore = "needs HighsSolve: a MIP is solved again without presolve after an error in presolve"]
 fn coefficient_underflow_mip() {
     coefficient_underflow_model(true);
 }

@@ -163,7 +163,6 @@ const kModel: &str = "lseu";
 const kOptimum: f64 = 1120.0;
 
 #[test]
-#[ignore = "needs rc-lp and rc-mip"]
 fn mip_search_policy_that_changes_nothing_leaves_the_path_alone() {
     struct Nothing;
     impl HighsSearchPolicy for Nothing {}
@@ -178,7 +177,6 @@ fn mip_search_policy_that_changes_nothing_leaves_the_path_alone() {
 }
 
 #[test]
-#[ignore = "needs rc-lp and rc-mip"]
 fn mip_search_policy_each_hook_changes_the_search_and_not_the_optimum() {
     let none = solve_with_policy(kModel, 8, None);
     let none_of_other = solve_with_policy("dcmulti", 8, None);
@@ -203,7 +201,6 @@ fn mip_search_policy_each_hook_changes_the_search_and_not_the_optimum() {
 }
 
 #[test]
-#[ignore = "needs rc-lp and rc-mip"]
 fn mip_search_policy_sees_the_same_whatever_the_threads_do() {
     let first = solve_with_policy(kModel, 8, Some(Arc::new(HashPolicy)));
     let second = solve_with_policy(kModel, 8, Some(Arc::new(HashPolicy)));

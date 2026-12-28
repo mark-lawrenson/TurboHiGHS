@@ -1511,7 +1511,6 @@ fn every_worker_of_a_round_gets_a_thread_after_an_owned_group() {
 
 /// `TEST_CASE("mip-fresh-lp-reports-to-worker")` of `check/TestMipSolver.cpp`
 #[test]
-#[ignore = "needs rc-lp"]
 fn mip_fresh_lp_reports_to_worker() {
     use crate::highs_api::highs::Highs;
     use crate::lp_data::h_const::HighsVarType;
