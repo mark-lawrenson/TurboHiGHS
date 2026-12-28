@@ -3,8 +3,8 @@
 
 use crate::lp_data::h_const::{kHighsIInf, kHighsInf};
 use crate::mip::highs_domain::{HighsDomain, Propagation};
+use crate::mip::highs_lp_relaxation::StoredBasis;
 use crate::mip::highs_domain_change::HighsDomainChange;
-use crate::lp_data::h_struct::HighsBasis;
 use crate::util::highs_c_double::HighsCDouble;
 use crate::util::highs_int::HighsInt;
 use crate::util::highs_rb_tree::{RbTree, RbTreeLinks};
@@ -79,7 +79,7 @@ pub struct OpenNode {
     pub estimate: f64,
     pub depth: HighsInt,
     /// mip_warm_install: the basis the node's LP starts from, `None` otherwise
-    pub warm_basis: Option<Arc<HighsBasis>>,
+    pub warm_basis: Option<Arc<StoredBasis>>,
     pub lower_links: RbTreeLinks<i64>,
     pub hybrid_estim_links: RbTreeLinks<i64>,
     /// the slot of the node, which the C++ trees take from the link itself
@@ -103,7 +103,7 @@ impl Default for OpenNode {
 }
 
 impl OpenNode {
-    pub fn new(domchgstack: Vec<HighsDomainChange>, branchings: Vec<HighsInt>, lower_bound: f64, estimate: f64, depth: HighsInt, warm_basis: Option<Arc<HighsBasis>>) -> Self {
+    pub fn new(domchgstack: Vec<HighsDomainChange>, branchings: Vec<HighsInt>, lower_bound: f64, estimate: f64, depth: HighsInt, warm_basis: Option<Arc<StoredBasis>>) -> Self {
         OpenNode { domchgstack, branchings, lower_bound, estimate, depth, warm_basis, ..Default::default() }
     }
 }
@@ -477,7 +477,7 @@ impl HighsNodeQueue {
         self.col_upper_nodes = vec![BoundNodes::new(kHighsInf); numcol as usize];
     }
 
-    pub fn emplace_node(&mut self, domchgs: Vec<HighsDomainChange>, branchings: Vec<HighsInt>, lower_bound: f64, estimate: f64, depth: HighsInt, warm_basis: Option<Arc<HighsBasis>>) -> f64 {
+    pub fn emplace_node(&mut self, domchgs: Vec<HighsDomainChange>, branchings: Vec<HighsInt>, lower_bound: f64, estimate: f64, depth: HighsInt, warm_basis: Option<Arc<StoredBasis>>) -> f64 {
         debug_assert!(estimate != kHighsInf);
         let pos: i64;
         let mut node = OpenNode::new(domchgs, branchings, lower_bound, estimate, depth, warm_basis);

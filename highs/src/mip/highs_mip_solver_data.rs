@@ -3337,7 +3337,7 @@ impl HighsMipSolverData {
     }
 
     fn remove_obsolete_root_rows(&mut self, ms: &HighsMipSolver) -> bool {
-        self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
+        self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
         if self.get_lp().get_status() == LpStatus::kError {
             let failure = self.get_lp().failure_status();
             if failure != HighsModelStatus::kSolveError {
@@ -3417,13 +3417,13 @@ impl HighsMipSolverData {
                 debug_assert_ne!(self.num_restarts, 0);
                 let mut cuts = HighsCutSet::default();
                 self.get_cut_pool_mut().separate_lp_cuts_after_restart(&mut cuts);
-                self.get_lp_mut().add_cuts(&mut cuts);
+                self.lps[0].add_cuts(MipView::Serial(ms, &search_inputs!(self, false)).into(), &self.cutpools[0], &mut cuts);
                 status = self.evaluate_root_lp(ms);
                 if Self::root_stopped(ms, status) { return; }
                 if HighsLpRelaxation::scaled_optimal(status) {
                     if !self.remove_obsolete_root_rows(ms) { return; }
                 } else {
-                    self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), Some(&mut self.cutpools[0]));
+                    self.lps[0].remove_obsolete_rows(MipView::Serial(ms, &search_inputs!(self, false)), &mut self.cutpools[0], true, &self.domains[0]);
                 }
             }
             self.lps[0].set_iteration_limit(10000.max((10.0 * self.avgrootlpiters) as HighsInt));

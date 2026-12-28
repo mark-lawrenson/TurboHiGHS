@@ -7,17 +7,17 @@ use crate::mip::highs_domain::{Propagation, Reason};
 use crate::mip::highs_mip_solver_data::MipProgress;
 use crate::util::highs_c_double::std_ldexp;
 use crate::util::highs_utils::fractionality;
-use crate::lp_data::h_struct::HighsBasis;
 use crate::mip::highs_domain::HighsDomain;
 use crate::mip::highs_domain_change::{HighsBoundType, HighsDomainChange};
-use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpDomain, Playground, Status};
+use crate::mip::highs_lp_relaxation::{DualProofTargets, HighsLpRelaxation, LpDomain, Playground, Status, StoredBasis};
 use crate::mip::highs_mip_solver_data::{kSolutionSourceBranching, kSolutionSourceEvaluateNode, kSolutionSourceHeuristic};
 use crate::mip::highs_redcost_fixing::HighsRedcostFixing;
 use crate::lp_data::h_const::{kHighsOnString, kSolutionStatusFeasible};
 use crate::simplex::simplex_const::{kSimplexStrategyDual, kSimplexStrategyPrimal};
 use crate::io::highs_io::{c_format_g, highs_log_user};
 use crate::lp_data::h_const::HighsLogType;
-use crate::mip::highs_mip_worker::ActiveWorker;
+use crate::mip::highs_cut_pool::HighsCutPool;
+use crate::mip::highs_mip_worker::{ActiveWorker, MipView};
 use crate::mip::highs_node_queue::OpenNode;
 use crate::mip::highs_pseudocost::HighsPseudocost;
 use crate::presolve::highs_symmetry::{StabilizerOrbitWorkspace, StabilizerOrbits};
@@ -61,7 +61,7 @@ pub struct NodeData {
     pub branching_point: f64,
     pub lp_objective: f64,
     pub other_child_lb: f64,
-    pub node_basis: Option<Arc<HighsBasis>>,
+    pub node_basis: Option<Arc<StoredBasis>>,
     pub stabilizer_orbits: Option<Arc<StabilizerOrbits>>,
     pub branchingdecision: HighsDomainChange,
     pub domgchg_stack_pos: HighsInt,
@@ -72,7 +72,7 @@ pub struct NodeData {
 impl NodeData {
     /// `NodeData(parentlb = -kHighsInf, parentestimate = -kHighsInf,
     /// parentBasis = nullptr, stabilizerOrbits = nullptr)`.
-    pub fn new(parentlb: f64, parentestimate: f64, parent_basis: Option<Arc<HighsBasis>>, stabilizer_orbits: Option<Arc<StabilizerOrbits>>) -> Self {
+    pub fn new(parentlb: f64, parentestimate: f64, parent_basis: Option<Arc<StoredBasis>>, stabilizer_orbits: Option<Arc<StabilizerOrbits>>) -> Self {
         NodeData {
             lower_bound: parentlb,
             estimate: parentestimate,
@@ -380,8 +380,8 @@ impl HighsSearch {
         }
     }
 
-    pub fn reset_local_domain(&mut self, global: &HighsDomain, lp: &mut HighsLpRelaxation) {
-        lp.reset_to_global_domain(global);
+    pub(super) fn reset_local_domain(&mut self, ms: MipView<'_>, local: &HighsCutPool, global: &HighsDomain, lp: &mut HighsLpRelaxation) {
+        lp.reset_to_global_domain(ms, local, global);
         self.localdom.assign_from(global, None);
     }
 
@@ -435,7 +435,7 @@ impl HighsSearch {
         }
 
         // get the basis of the node highest up in the tree
-        let mut basis: Option<Arc<HighsBasis>> = None;
+        let mut basis: Option<Arc<StoredBasis>> = None;
         for node_data in self.nodestack.iter_mut() {
             if node_data.node_basis.is_some() {
                 basis = node_data.node_basis.take();
@@ -516,7 +516,7 @@ impl HighsSearch {
     fn add_infeasible_conflict(&mut self, worker: &mut ActiveWorker<'_>, lp: &mut HighsLpRelaxation) {
         let mut rhs = 0.0;
         if *lp.get_lp_solver().get_model_status() == HighsModelStatus::kObjectiveBound {
-            lp.perform_aging(worker.context.view(&worker.context.inputs()), None);
+            lp.perform_aging(worker.context.view(&worker.context.inputs()), None, worker.global);
         }
         if lp.compute_dual_inf_proof(worker.global, &mut self.inds, &mut self.vals, &mut rhs) {
             if worker.global.infeasible() {
@@ -719,7 +719,7 @@ impl HighsSearch {
                 lp.store_basis();
                 let inputs = worker.context.inputs();
                 let solver = worker.context.view(&inputs);
-                lp.perform_aging(solver, None);
+                lp.perform_aging(solver, None, worker.global);
 
                 {
                     let estimate = lp.compute_best_estimate(solver, self.pc(worker));
@@ -1611,7 +1611,7 @@ impl HighsSearch {
         self.sblpiterations += numiters;
 
         if HighsLpRelaxation::scaled_optimal(status) {
-            lp.perform_aging(worker.context.view(&worker.context.inputs()), None);
+            lp.perform_aging(worker.context.view(&worker.context.inputs()), None, worker.global);
 
             let delta = if upbranch { upval - fracval } else { downval - fracval };
             let mut integerfeasible = false;
