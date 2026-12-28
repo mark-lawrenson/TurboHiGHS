@@ -214,6 +214,10 @@ pub struct HighsMipSolver {
     pub submip: bool,
     pub submip_level: HighsInt,
     pub max_submip_level: HighsInt,
+    /// Whether presolve keeps the matrix values that it would drop although their
+    /// columns lack a bound
+    // PORT-LATER: HighsSolve sets it for the solve that follows such a presolve
+    pub keeps_small_terms_: bool,
     pub(super) pscostinit: Option<HighsPseudocostInitialization>,
 
     /// Standalone presolve or a completed solve. Search owns its data locally.
@@ -257,6 +261,7 @@ impl HighsMipSolver {
             submip,
             submip_level,
             max_submip_level: 0,
+            keeps_small_terms_: false,
             pscostinit: None,
             mipdata: None,
             termination_status_: OnceLock::new(),
@@ -379,7 +384,11 @@ impl HighsMipSolver {
         data.init_with_tables(self, cliques, implications);
         self.profiling().unwrap().stop(kMipClockInit as HighsInt);
         self.profiling().unwrap().start(kMipClockRunPresolve as HighsInt, false);
-        self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit);
+        data.merge_columns = !self.submip && self.options().mip_merge_columns;
+        if !self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit) {
+            data = self.data_without_aggregator(&data);
+            self.presolve_with_data(Some(&mut data), self.options().presolve_reduction_limit);
+        }
         self.profiling().unwrap().stop(kMipClockRunPresolve as HighsInt);
         self.profiling().unwrap().stop(kPresolveTime as HighsInt);
         self.search(&mut data, basis);
@@ -1187,6 +1196,8 @@ impl HighsMipSolver {
     }
 
     pub fn run_mip_presolve(&mut self, presolve_reduction_limit: HighsInt) {
+        // No second solve follows that could put the values back
+        self.keeps_small_terms_ = true;
         let mut data = HighsMipSolverData::new(self);
         data.init_with_tables(self, None, None);
         self.set_mipdata(Some(data));
@@ -1194,10 +1205,41 @@ impl HighsMipSolver {
     }
 
     pub fn presolve_initialized_model(&mut self, presolve_reduction_limit: HighsInt) {
-        self.presolve_with_data(None, presolve_reduction_limit);
+        if !self.presolve_with_data(None, presolve_reduction_limit) {
+            let old = self.mipdata.take().unwrap();
+            let data = self.data_without_aggregator(&old);
+            self.set_mipdata(Some(data));
+            self.presolve_with_data(None, presolve_reduction_limit);
+        }
     }
 
-    pub(super) fn presolve_with_data(&mut self, active: Option<&mut HighsMipSolverData>, presolve_reduction_limit: HighsInt) {
+    /// The second half of `presolveKeepingSymmetry`: new data for a presolve that
+    /// starts again from the original model, with the aggregator off.
+    fn data_without_aggregator(&mut self, old: &HighsMipSolverData) -> Box<HighsMipSolverData> {
+        highs_log_user(
+            &self.options().log_options,
+            HighsLogType::kInfo,
+            "Aggregator loses the symmetry of the model: presolving again without it\n",
+        );
+        // Presolve changes the model, clique table, implications and domain, so
+        // start from the original model with new data. A sub-MIP, which has tables
+        // to start from, never gets here
+        debug_assert!(!self.submip);
+        self.model = self.original.take().expect("presolve keeps the original model");
+        let mut data = HighsMipSolverData::new(self);
+        data.init_with_tables(self, None, None);
+        data.aggregator_loses_symmetry = true;
+        data.merge_columns = old.merge_columns;
+        data
+    }
+
+    /// `HighsMipSolverData::runMipPresolve`: returns false if presolve has to
+    /// start again from the original model with `aggregator_loses_symmetry` set
+    pub(super) fn presolve_with_data(
+        &mut self,
+        active: Option<&mut HighsMipSolverData>,
+        presolve_reduction_limit: HighsInt,
+    ) -> bool {
         use crate::lp_data::highs_lp_utils::report_presolve_reductions;
         use crate::presolve::h_presolve::HPresolve;
 
@@ -1208,12 +1250,17 @@ impl HighsMipSolver {
         presolve.set_mip(mip, presolve_reduction_limit);
         let status = presolve.run_mip();
         let failed = presolve.failed();
+        let lost_symmetry = presolve.aggregator_lost_symmetry();
         let presolve_status = presolve.get_presolve_status();
         self.modelstatus_.set(status);
         self.timer_.stop(self.timer_.presolve_clock);
+        if lost_symmetry {
+            return false;
+        }
         if !failed && self.options().presolve != kHighsOffString && first_run {
             report_presolve_reductions(&self.options().log_options, presolve_status, self.orig_model(), self.model());
         }
+        true
     }
 
     pub fn get_presolved_model(&self) -> &HighsLp {
@@ -1501,6 +1548,20 @@ impl PresolveMip<'_> {
 
     pub fn mipdata_mut(&mut self) -> &mut HighsMipSolverData {
         self.model_and_data_mut().1
+    }
+
+    /// Whether this model is a part of one, and was presolved with the rest of it
+    /// but not since
+    pub fn is_presolved_part(&self) -> bool {
+        // PORT-LATER: mipsolver.whole_ != nullptr && numRestarts == 0 (MIP solver)
+        false
+    }
+
+    /// Whether presolve has worked on the model before. Its numbers have the
+    /// rounding errors above then, and its rows may have lost small terms
+    pub fn presolved_before(&self) -> bool {
+        // PORT-LATER: or mipsolver.whole_ != nullptr (MIP solver)
+        self.mipdata().num_restarts != 0
     }
 
     pub fn model_and_data_mut(&mut self) -> (&mut HighsLp, &mut HighsMipSolverData) {

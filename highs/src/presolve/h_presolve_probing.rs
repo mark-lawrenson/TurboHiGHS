@@ -1,5 +1,6 @@
 //! Port of `highs/presolve/HPresolveProbing.cpp`.
 use super::h_presolve::{checked, HPresolve, Result};
+use super::h_presolve_errors::K_COEFFICIENT_ERROR;
 use super::highs_postsolve_stack::HighsPostsolveStack;
 use crate::ext::pdqsort::pdqsort::{pdqsort, pdqsort_by};
 use crate::mip::highs_clique_table::CliqueVar;
@@ -117,6 +118,7 @@ impl HPresolve<'_> {
             {
                 break;
             }
+            // PORT-LATER: mipsolver->reportEarlySolution() (MIP solver)
             let mut changes = 0;
             let before = table.num_cliques();
             let data = self.input.solver_mut().mipdata_mut();
@@ -203,6 +205,10 @@ impl HPresolve<'_> {
         // clique variables ordered by (col, val) with (coefficient, position)
         let mut coefficients: std::collections::BTreeMap<(HighsInt, HighsInt), (f64, HighsInt)> =
             std::collections::BTreeMap::new();
+        // propagation uses the cut rows that the model has after a restart, so a
+        // row of the model may be redundant only because of them
+        let has_cut_rows =
+            self.input.solver().mipdata().num_restarts > 0 && !stack.get_cut_rows().is_empty();
         for (&row, htree) in &opportunities {
             let r = row as usize;
             if self.row_deleted[r] {
@@ -226,6 +232,10 @@ impl HPresolve<'_> {
             }
             // remove redundant rows
             if isredundant {
+                if has_cut_rows && !stack.is_cut_row(row) {
+                    coefficients.clear();
+                    continue;
+                }
                 stack.redundant_row(row);
                 self.remove_row(r);
                 coefficients.clear();
@@ -317,7 +327,7 @@ impl HPresolve<'_> {
             // update matrix
             let mut update = HighsCDouble::from(0.0);
             for &(cliquevar, coeff) in bestclique {
-                self.add_to_matrix(*row, cliquevar.col(), coeff);
+                self.add_to_matrix(*row, cliquevar.col(), coeff, K_COEFFICIENT_ERROR * coeff.abs());
                 if cliquevar.val() == 0 {
                     update += coeff;
                 }

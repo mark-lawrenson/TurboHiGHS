@@ -99,7 +99,7 @@ impl HPresolve<'_> {
 
         // Interchangeable columns are merged once, in the main MIP solve. The
         // presolve data structures are not needed any more after that
-        let has_data = !self.col_deleted.is_empty() || self.model().num_col_ == 0 && !self.a_error_is_unset();
+        let has_data = !self.col_deleted.is_empty();
         let allow_merge = mip
             && self.input.solver().mipdata().merge_columns
             && !self.input.solver().presolved_before()
@@ -684,7 +684,7 @@ impl HPresolve<'_> {
             // structure may contain substitutions which we apply directly before
             // running the aggregator as they might lose validity otherwise
             if mip {
-                checked!(self.apply_conflict_graph_substitutions(stack, false));
+                checked!(self.apply_conflict_graph_substitutions(stack, &mut 0, false));
             }
             if try_fm && self.allow_rule_[kPresolveRuleFourierMotzkin as usize] {
                 checked!(self.fourier_motzkin(stack));

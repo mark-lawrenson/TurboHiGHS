@@ -1,5 +1,6 @@
 //! Port of `highs/presolve/HPresolveProbingUtil.cpp`.
 use super::h_presolve::{checked, HPresolve, Result};
+use super::h_presolve_errors::K_COEFFICIENT_ERROR;
 use super::highs_postsolve_stack::{HighsPostsolveStack, RowType};
 use crate::ext::pdqsort::pdqsort::pdqsort_by;
 use crate::lp_data::h_const::*;
@@ -24,10 +25,19 @@ impl HPresolve<'_> {
         let huge = self.primal_feastol / kHighsTiny;
         for c in 0..self.colsize.len() {
             if self.impl_col_lower[c].abs() <= huge && self.impl_col_lower[c] > self.model().col_lower_[c] {
-                checked!(self.change_col_bound(c, self.impl_col_lower[c], true));
+                let value_error = self.implied_bound_error(self.col_lower_source[c], c as HighsInt);
+                checked!(self.change_col_lower(c, self.impl_col_lower[c], 0.0, value_error));
             }
             if self.impl_col_upper[c].abs() <= huge && self.impl_col_upper[c] < self.model().col_upper_[c] {
-                checked!(self.change_col_bound(c, self.impl_col_upper[c], false));
+                let value_error = self.implied_bound_error(self.col_upper_source[c], c as HighsInt);
+                checked!(self.change_col_upper(c, self.impl_col_upper[c], 0.0, value_error));
+            }
+        }
+        // prepare for domain propagation
+        self.pass_on_row_errors();
+        for p in 0..self.a_value.len() {
+            if self.a_value[p] != 0.0 {
+                self.pass_on_bound_error(self.a_row[p] as usize, self.a_col[p] as usize, self.a_value[p]);
             }
         }
         let offset = self.model().offset_;
@@ -87,6 +97,15 @@ impl HPresolve<'_> {
         if data.domains[0].infeasible() {
             return Result::kPrimalInfeasible;
         }
+        // Fix both columns of a substitution before editing the model. These
+        // fixings propagate through the domain's original matrix; clique lifting
+        // below changes row sides before that matrix is rebuilt.
+        let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
+        data.cliquetable.fix_substituted_cols(state, &mut data.domains[0]);
+        if data.domains[0].infeasible() {
+            return Result::kPrimalInfeasible;
+        }
+        let table = &mut data.cliquetable;
         for row in std::mem::take(table.get_deleted_rows()) {
             if !self.row_deleted[row as usize] {
                 self.remove_row(row as usize);
@@ -103,11 +122,9 @@ impl HPresolve<'_> {
                 self.add_to_row_lower(r, HighsCDouble::from(-1.0));
                 self.add_to_row_upper(r, HighsCDouble::from(-1.0));
             }
-            self.add_to_matrix(row, var.col(), if var.val() == 0 { -1. } else { 1. });
+            self.add_to_matrix(row, var.col(), if var.val() == 0 { -1. } else { 1. }, K_COEFFICIENT_ERROR);
         }
-        let before = self.num_deleted_cols;
-        checked!(self.apply_conflict_graph_substitutions(stack, true));
-        *substituted += self.num_deleted_cols - before;
+        checked!(self.apply_conflict_graph_substitutions(stack, substituted, true));
         // Finish every fixing before checking limits: removed rows rely on them.
         for c in 0..self.colsize.len() {
             if self.col_deleted[c] {
@@ -124,7 +141,7 @@ impl HPresolve<'_> {
             if self.input.solver().mipdata().get_domain().is_fixed(c as HighsInt) {
                 let val = self.model().col_lower_[c];
                 stack.removed_fixed_col(c as HighsInt, val, 0., []);
-                checked!(self.remove_fixed_col(c, val));
+                checked!(self.remove_col_with_equal_bounds(c));
             }
         }
         self.aggregate_var_bounds();
@@ -134,22 +151,21 @@ impl HPresolve<'_> {
     pub(super) fn apply_conflict_graph_substitutions(
         &mut self,
         stack: &mut HighsPostsolveStack,
+        num_del_col: &mut HighsInt,
         with_domain: bool,
     ) -> Result {
         // Copy substitutions before editing columns, which can update the clique table.
         let data = self.input.solver_mut().mipdata_mut();
-        if with_domain {
-            let state = data.implications.state(data.progress.upper_limit, data.parallel_lock_active());
-            data.cliquetable.fix_substituted_cols(state, &mut data.domains[0]);
-            if data.domains[0].infeasible() {
-                return Result::kPrimalInfeasible;
-            }
-        }
-        let mut apply = |this: &mut Self, col: HighsInt, stay: HighsInt, offset: f64, scale: f64| {
+        let mut apply = |this: &mut Self, col: HighsInt, stay: HighsInt, offset: f64, scale: f64, check: bool| {
             let c = col as usize;
             if this.col_deleted[c] || this.col_deleted[stay as usize] || with_domain && this.input.solver().mipdata().get_domain().is_fixed(col) {
                 return Result::kOk;
             }
+            // the rows that imply a substitution of the implications stay in the model
+            if check && !this.substitution_is_accurate(c, stay as usize, offset, scale, None) {
+                return Result::kOk;
+            }
+            *num_del_col += 1;
             let lp = this.model();
             stack.doubleton_equation(
                 -1,
@@ -169,39 +185,36 @@ impl HPresolve<'_> {
             this.substitute(c, stay as usize, offset, scale, None)
         };
         for s in std::mem::take(&mut data.implications.substitutions) {
-            checked!(apply(self, s.substcol, s.staycol, s.offset, s.scale));
+            checked!(apply(self, s.substcol, s.staycol, s.offset, s.scale, true));
         }
         for s in self.input.solver().mipdata().cliquetable.get_substitutions().clone() {
             let (offset, scale) = if s.replace.val() == 0 { (1., -1.) } else { (0., 1.) };
-            checked!(apply(self, s.substcol, s.replace.col(), offset, scale));
+            checked!(apply(self, s.substcol, s.replace.col(), offset, scale, false));
         }
         self.input.solver_mut().mipdata_mut().cliquetable.clear_substitutions();
         Result::kOk
     }
 
     pub fn normalise_clique_rows(&mut self, stack: &mut HighsPostsolveStack) -> Result {
+        // maximum dynamism
+        const MAX_DYNAMISM: f64 = 1e5;
         let small = self.options.small_matrix_value;
         let mut coefs = Vec::new();
         let mut perm = Vec::new();
         'rows: for r in 0..self.rowsize.len() {
-            if self.row_deleted[r] || self.rowsize[r] <= 1 {
+            // skip deleted and non-all-integer rows
+            if self.row_deleted[r] || self.rowsize[r] <= 1 || self.rowsize_integer[r] != self.rowsize[r] {
                 continue;
             }
-            let row = r as HighsInt;
-            let lp = self.model();
-            let mut lhs = lp.row_lower_[r];
-            let mut rhs = lp.row_upper_[r];
-            if self.implied_row_bounds.get_sum_lower(row, 0.) >= lhs - self.primal_feastol {
-                lhs = -kHighsInf;
-            }
-            if self.implied_row_bounds.get_sum_upper(row, 0.) <= rhs + self.primal_feastol {
-                rhs = kHighsInf;
-            }
-            if lhs == -kHighsInf && rhs == kHighsInf {
+            // skip redundant rows
+            if self.is_redundant(r) {
                 continue;
             }
             let positions = self.get_row_positions(r);
+            let lp = self.model();
+            // skip rows that are not all-binary
             coefs.clear();
+            let mut is_set_ppc = true;
             let (mut min, mut max) = (kHighsInf, -kHighsInf);
             let mut complements = 0;
             for &p in &positions {
@@ -210,6 +223,7 @@ impl HPresolve<'_> {
                     continue 'rows;
                 }
                 let v = self.a_value[p];
+                is_set_ppc = is_set_ppc && v.abs() == 1.;
                 min = min.min(v.abs());
                 max = max.max(v.abs());
                 coefs.push(v);
@@ -217,20 +231,37 @@ impl HPresolve<'_> {
                     complements += 1;
                 }
             }
-            if min == 1. && max == 1. && lp.row_upper_[r] == 1. - complements as f64 {
+            // skip row if it is already setppc
+            if is_set_ppc && lp.row_upper_[r] == 1. - complements as f64 {
                 continue;
             }
-            if HighsCDouble::from(max) / HighsCDouble::from(min) > 1e5 {
+            // skip row if dynamism is too large
+            if HighsCDouble::from(max) / HighsCDouble::from(min) > MAX_DYNAMISM {
                 continue;
             }
-            let mut scale = HighsIntegers::integral_scale(&coefs, small, small);
-            if scale == 0. || scale > 1e3 {
+            // compute scaling factor that makes all coefficients integral
+            let int_scale = HighsIntegers::integral_scale(&coefs, small, small);
+            if int_scale == 0. || int_scale > 1e3 {
                 continue;
             }
-            if rhs == kHighsInf {
-                scale = -scale;
-                std::mem::swap(&mut lhs, &mut rhs);
+            // skip row if the scaled rounding error of its sides can be more than
+            // half a unit, since the integers that they stand for are unknown then
+            if self.side_error(r) * int_scale > 0.5 {
+                continue;
             }
+            // check if lhs / rhs are redundant
+            let row = r as HighsInt;
+            let mut lhs = -kHighsInf;
+            let mut rhs = kHighsInf;
+            if self.implied_row_bounds.get_sum_lower(row, 0.) < lp.row_lower_[r] - self.primal_feastol {
+                lhs = lp.row_lower_[r];
+            }
+            if self.implied_row_bounds.get_sum_upper(row, 0.) > lp.row_upper_[r] + self.primal_feastol {
+                rhs = lp.row_upper_[r];
+            }
+            // transform row
+            let direction = if rhs < kHighsInf { 1. } else { -1. };
+            let scale = direction * int_scale;
             let mut update = HighsCDouble::from(0.);
             for coef in &mut coefs {
                 *coef *= scale;
@@ -238,46 +269,62 @@ impl HPresolve<'_> {
                     update += HighsCDouble::from(*coef);
                 }
             }
-            if lhs.is_finite() {
-                lhs = (lhs * scale - update - self.primal_feastol).ceil().to_f64();
-            } else {
-                lhs = -kHighsInf;
+            // update lhs / rhs. the scale magnifies the rounding error of the sides
+            let tolerance = self.rounding_tolerance(r, int_scale);
+            lhs *= scale;
+            rhs *= scale;
+            if direction < 0. {
+                std::mem::swap(&mut lhs, &mut rhs);
             }
-            rhs = (rhs * scale - update + self.primal_feastol).floor().to_f64();
-            let equation = lhs == rhs;
-            if lhs > -kHighsInf && !equation {
+            if lhs > -kHighsInf {
+                lhs = (lhs - update - tolerance).ceil().to_f64();
+            }
+            if rhs < kHighsInf {
+                rhs = (rhs - update + tolerance).floor().to_f64();
+            }
+            let equation = rhs == lhs;
+            // after rounding, a ranged row may have become an equation; skip if
+            // still ranged and not an equation
+            if lhs > -kHighsInf && rhs < kHighsInf && !equation {
                 continue;
             }
+            // sort by descending coefficient value
+            let n = positions.len();
             perm.clear();
-            perm.extend(0..positions.len());
+            perm.extend(0..n);
             pdqsort_by(&mut perm, |&a, &b| coefs[a].abs() > coefs[b].abs());
+            // trivial fixings: variables with coefficient > rhs must be zero in the
+            // complemented space
             let mut start = 0;
             for &j in &perm {
                 if coefs[j].abs() <= rhs + self.primal_feastol {
                     break;
                 }
-                let result = self.fix_col_to_bound(stack, self.a_col[positions[j]] as usize, coefs[j] > 0.);
-                if result != Result::kOk {
-                    return result;
-                }
+                checked!(self.fix_col_to_bound(stack, self.a_col[positions[j]] as usize, coefs[j] > 0.));
                 start += 1;
             }
-            let n = perm.len();
+            // skip row if there are less than two remaining variables or two
+            // smallest remaining coefficients do not form a clique
             if n - start < 2 || coefs[perm[n - 2]].abs() + coefs[perm[n - 1]].abs() <= rhs + self.primal_feastol {
                 continue;
             }
+            // for equations, normalisation to x1 + ... + xn = 1 is only valid for
+            // set partitioning rows where all coefficients equal rhs
             if equation && (coefs[perm[start]].abs() != coefs[perm[n - 1]].abs() || coefs[perm[start]].abs() != rhs) {
                 continue;
             }
-            self.scale_stored_row(r, self.get_row_positions(r), scale, true);
+            // re-store row since trivial fixings may have removed nonzeros
+            let stored = self.get_row_positions(r);
+            // scale so that we have a <= inequality or equation
+            self.scale_stored_row(r, &stored, scale, true);
+            // normalize remaining coefficients to +-1
             complements = 0;
             for &j in &perm[start..] {
-                let p = positions[j];
-                let delta = coefs[j].signum() - self.a_value[p];
-                if delta != 0. {
-                    self.add_to_matrix(row, self.a_col[p], delta);
+                let val = if coefs[j] < 0. { -1. } else { 1. };
+                if self.a_value[positions[j]] != val {
+                    self.set_nonzero_value(positions[j], val);
                 }
-                if coefs[j] < 0. {
+                if val < 0. {
                     complements += 1;
                 }
             }

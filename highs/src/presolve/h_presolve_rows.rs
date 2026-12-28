@@ -139,7 +139,7 @@ impl HPresolve<'_> {
         // update implied bounds of all columns in given row
         checked!(self.update_col_implied_bounds(stack, row));
         // extract variable bound constraints
-        self.extract_var_bounds(r);
+        self.extract_var_bounds(stack, r);
         self.check_limits(stack)
     }
 

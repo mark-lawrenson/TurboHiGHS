@@ -18,7 +18,7 @@ pub(super) const K_COEFFICIENT_ERROR: f64 = 1e-14;
 /// bound, see `pass_on_bound_error`. it is that of a hundred values
 const K_MAX_RELATIVE_BOUND_ERROR: f64 = 100.0 * K_COEFFICIENT_ERROR;
 /// the size of a rounding, for each `K_COEFFICIENT_ERROR` in an error bound
-const K_ROUNDING_SHARE: f64 = 2.220446049250313e-16 / 1e-14;
+pub(super) const K_ROUNDING_SHARE: f64 = 2.220446049250313e-16 / 1e-14;
 /// 2^53
 const K_LARGEST_INTEGER: f64 = 9007199254740992.0;
 
@@ -108,7 +108,7 @@ pub(super) fn error_of_sum(val1: f64, error1: f64, val2: f64, error2: f64) -> f6
 }
 
 /// the integer that val misses only because it was stored, or else val
-fn without_storage_error(val: f64) -> f64 {
+pub(super) fn without_storage_error(val: f64) -> f64 {
     let integer = val.round();
     if HighsIntegers::is_storage_error(integer - val, integer) { integer } else { val }
 }
@@ -147,7 +147,7 @@ pub(super) fn stored_bound_error(bound: f64, error: f64) -> f64 {
 }
 
 /// rounds to the nearest double, or to the next one if that is smaller
-fn round_up(val: HighsCDouble) -> f64 {
+pub(super) fn round_up(val: HighsCDouble) -> f64 {
     let rounded = val.to_f64();
     // a difference that is much smaller than the spacing of doubles comes from
     // the extended precision itself
@@ -235,7 +235,7 @@ impl HPresolve<'_> {
         let lp = self.model();
         lp.col_lower_[c] >= lp.col_upper_[c]
     }
-    fn larger_bound_error(&self, c: usize) -> f64 {
+    pub(super) fn larger_bound_error(&self, c: usize) -> f64 {
         std_max(
             std_max(self.col_lower_error[c], self.col_lower_value_error[c]),
             std_max(self.col_upper_error[c], self.col_upper_value_error[c]),

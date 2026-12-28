@@ -1164,14 +1164,14 @@ impl<'a> HPresolve<'a> {
     }
 
     /// `isLowerStrictlyImplied(col, tolerance)`.
-    fn is_lower_strictly_implied(&self, col: HighsInt, tolerance: f64) -> bool {
+    pub(super) fn is_lower_strictly_implied(&self, col: HighsInt, tolerance: f64) -> bool {
         let c = col as usize;
         let lower = self.model().col_lower_[c];
         lower == -kHighsInf || self.impl_col_lower[c] > lower + tolerance
     }
 
     /// `isUpperStrictlyImplied(col, tolerance)`.
-    fn is_upper_strictly_implied(&self, col: HighsInt, tolerance: f64) -> bool {
+    pub(super) fn is_upper_strictly_implied(&self, col: HighsInt, tolerance: f64) -> bool {
         let c = col as usize;
         let upper = self.model().col_upper_[c];
         upper == kHighsInf || self.impl_col_upper[c] < upper - tolerance
@@ -1212,7 +1212,7 @@ impl<'a> HPresolve<'a> {
     }
 
     /// `isDualImpliedLeq(row)`.
-    fn is_dual_implied_leq(&self, row: HighsInt) -> bool {
+    pub(super) fn is_dual_implied_leq(&self, row: HighsInt) -> bool {
         self.is_dual_implied_leq_by(row, self.impl_row_dual_upper[row as usize])
     }
 
@@ -1389,7 +1389,7 @@ impl<'a> HPresolve<'a> {
 
     /// `updateColImpliedBounds(row, col, val, errors)`: errors are those of the
     /// row, or not known yet.
-    fn update_col_implied_bounds_nz(
+    pub(super) fn update_col_implied_bounds_nz(
         &mut self,
         stack: &HighsPostsolveStack,
         row: HighsInt,
