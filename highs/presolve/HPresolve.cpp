@@ -1905,6 +1905,9 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
     const double term = std::max(std::abs(model->col_lower_[col]),
                                  std::abs(model->col_upper_[col])) *
                         (std::abs(val) + 0.05 * error);
+    // most coefficients that cancel to zero are zero. one that counts for less
+    // than the rounding error of a side doesn't mark the row as rounded
+    if (val == 0.0 && term <= sideError(row)) return;
     rowMagnitude[row] = std::max(1.0, sideMagnitude(row)) + term / kHighsTiny;
     rowRounded[row] = true;
     return;
