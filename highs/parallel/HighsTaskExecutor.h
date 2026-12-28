@@ -94,14 +94,22 @@ class HighsTaskExecutor {
       HighsSplitDeque* localDeque = ptr->workerDeques[workerId].get();
       threadLocalWorkerDeque() = localDeque;
 
-      HighsTask* currentTask = ptr->workerBunk->waitForNewTask(localDeque);
+      using Clock = std::chrono::steady_clock;
+      auto idleSince = Clock::now();
+      HighsTask* currentTask =
+          ptr->workerBunk->waitForNewTask(localDeque, idleSince);
       while (currentTask != nullptr) {
         localDeque->runStolenTask(currentTask);
+        // Help doesn't keep a worker awake for longer than it would have been
+        // without it: there can be many short calls for it, far apart
+        const bool onlyHelped = localDeque->hasOnlyHelped();
+        if (!onlyHelped) idleSince = Clock::now();
 
         currentTask = ptr->random_steal_loop(localDeque);
         if (currentTask != nullptr) continue;
 
-        currentTask = ptr->workerBunk->waitForNewTask(localDeque);
+        currentTask = ptr->workerBunk->waitForNewTask(
+            localDeque, onlyHelped ? idleSince : Clock::now());
       }
     }
 

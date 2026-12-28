@@ -48,10 +48,11 @@ class HighsBinarySemaphore {
         expected, 0, std::memory_order_acquire, std::memory_order_relaxed);
   }
 
-  void acquire() {
+  // Spins until some time after tStart, and then sleeps
+  void acquire(std::chrono::steady_clock::time_point tStart =
+                   std::chrono::steady_clock::now()) {
     if (try_acquire()) return;
 
-    auto tStart = std::chrono::steady_clock::now();
     int spinIters = HighsSchedulerConstants::kNumSpinTries;
     while (true) {
       for (int i = 0; i < spinIters; ++i) {

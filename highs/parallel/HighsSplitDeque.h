@@ -65,6 +65,7 @@ class HighsSplitDeque {
     int ownerId = -1;
     HighsTask* rootTask = nullptr;
     bool allStolenCopy = true;
+    bool onlyHelped = false;
   };
 
   struct StealerData {
@@ -203,7 +204,8 @@ class HighsSplitDeque {
                                                   std::memory_order_relaxed);
     }
 
-    HighsTask* waitForNewTask(HighsSplitDeque* localDeque) {
+    HighsTask* waitForNewTask(HighsSplitDeque* localDeque,
+                              std::chrono::steady_clock::time_point idleSince) {
       // publishWork hands tasks only to registered sleepers, so a task that
       // became stealable before this worker registered would wait for the
       // owner's sync(), and an owner that waits on the task's progress
@@ -238,7 +240,7 @@ class HighsSplitDeque {
         }
         std::this_thread::yield();
       }
-      localDeque->stealerData.semaphore.acquire();
+      localDeque->stealerData.semaphore.acquire(idleSince);
       return takeInjectedTask(localDeque);
     }
 
@@ -564,6 +566,7 @@ class HighsSplitDeque {
   void runStolenTask(HighsTask* task) {
     HighsTask* prevRootTask = ownerData.rootTask;
     ownerData.rootTask = task;
+    ownerData.onlyHelped = false;
     uint32_t currentHead = ownerData.head;
     bool threw = false;
     try {
@@ -586,8 +589,15 @@ class HighsSplitDeque {
     if (owner) owner->notify();
 
     ownerData.rootTask = prevRootTask;
+    if (prevRootTask) ownerData.onlyHelped = false;
     checkInterrupt();
   }
+
+  // The task that this worker runs is help that its owner can do without
+  void onlyHelps() { ownerData.onlyHelped = true; }
+
+  // Whether the last task was such help, and not part of another one
+  bool hasOnlyHelped() const { return ownerData.onlyHelped; }
 
   // Cancels all tasks above head and removes them without running them,
   // waiting for the stolen ones. Their exceptions are dropped: the caller
