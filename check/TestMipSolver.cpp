@@ -20294,6 +20294,8 @@ TEST_CASE("mip-merged-columns-of-huge-range", "[highs_test_mip_solver]") {
   lp.a_matrix_.index_ = {4, 6, 1, 2, 4, 2, 5, 0, 1, 0, 3};
   lp.a_matrix_.value_ = {-1, 1, -1, -1, 1, 1, -7e-14, 5.9e-15, 1, 7.4e-14, -1};
 
+  // An earlier case can have left its threads running
+  Highs::resetThreadScheduler(true);
   for (const HighsInt threads : {1, 4}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
