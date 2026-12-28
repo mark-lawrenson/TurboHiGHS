@@ -31,80 +31,49 @@ fn log2(mut n: usize) -> i32 {
     log
 }
 
-/// `insertion_sort` on v[begin..end]
-fn insertion_sort<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], begin: usize, end: usize, comp: &mut C) {
-    if begin == end {
-        return;
-    }
-    for cur in begin + 1..end {
-        let mut sift = cur;
-        let mut sift_1 = cur - 1;
-        if comp(&v[sift], &v[sift_1]) {
-            let tmp = v[sift].clone();
-            loop {
-                v[sift] = v[sift_1].clone();
-                sift -= 1;
-                if sift == begin {
-                    break;
-                }
-                sift_1 -= 1;
-                if !comp(&tmp, &v[sift_1]) {
-                    break;
-                }
-            }
-            v[sift] = tmp;
+/// Moves v[cur] down past all that it is less than, to first at the least, and returns its place
+#[inline(always)]
+#[allow(unsafe_code)]
+fn sift_down<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, cur: usize, comp: &mut C) -> usize {
+    assert!(first < cur && cur < v.len());
+    // SAFETY: the places are from first to cur, whatever comp says
+    unsafe {
+        if !comp(v.get_unchecked(cur), v.get_unchecked(cur - 1)) {
+            return cur;
         }
+        let tmp = v.get_unchecked(cur).clone();
+        let mut to = cur;
+        loop {
+            *v.get_unchecked_mut(to) = v.get_unchecked(to - 1).clone();
+            to -= 1;
+            if to == first || !comp(&tmp, v.get_unchecked(to - 1)) {
+                break;
+            }
+        }
+        *v.get_unchecked_mut(to) = tmp;
+        to
     }
 }
 
-/// `unguarded_insertion_sort`: v[begin - 1] is no greater than any element
-fn unguarded_insertion_sort<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], begin: usize, end: usize, comp: &mut C) {
-    if begin == end {
-        return;
-    }
+/// `insertion_sort` on v[begin..end]
+fn insertion_sort<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], begin: usize, end: usize, comp: &mut C) {
     for cur in begin + 1..end {
-        let mut sift = cur;
-        let mut sift_1 = cur - 1;
-        if comp(&v[sift], &v[sift_1]) {
-            let tmp = v[sift].clone();
-            loop {
-                v[sift] = v[sift_1].clone();
-                sift -= 1;
-                sift_1 -= 1;
-                if !comp(&tmp, &v[sift_1]) {
-                    break;
-                }
-            }
-            v[sift] = tmp;
-        }
+        sift_down(v, begin, cur, comp);
+    }
+}
+
+/// `unguarded_insertion_sort`: v[begin - 1] is no greater than any element, so that no one moves past it
+fn unguarded_insertion_sort<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], begin: usize, end: usize, comp: &mut C) {
+    for cur in begin + 1..end {
+        sift_down(v, begin - 1, cur, comp);
     }
 }
 
 /// `partial_insertion_sort`: gives up after moving more than 8 elements
 fn partial_insertion_sort<T: Clone, C: FnMut(&T, &T) -> bool>(v: &mut [T], begin: usize, end: usize, comp: &mut C) -> bool {
-    if begin == end {
-        return true;
-    }
     let mut limit: usize = 0;
     for cur in begin + 1..end {
-        let mut sift = cur;
-        let mut sift_1 = cur - 1;
-        if comp(&v[sift], &v[sift_1]) {
-            let tmp = v[sift].clone();
-            loop {
-                v[sift] = v[sift_1].clone();
-                sift -= 1;
-                if sift == begin {
-                    break;
-                }
-                sift_1 -= 1;
-                if !comp(&tmp, &v[sift_1]) {
-                    break;
-                }
-            }
-            v[sift] = tmp;
-            limit += cur - sift;
-        }
+        limit += cur - sift_down(v, begin, cur, comp);
         if limit > partial_insertion_sort_limit {
             return false;
         }

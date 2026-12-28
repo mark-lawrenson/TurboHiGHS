@@ -96,7 +96,18 @@ struct ScreenStore {
     touched: Vec<HighsInt>,
     positions: Vec<HighsInt>,
     fractions: Vec<(f64, f64)>,
+    /// work space of rounding_fits()
+    parts: Vec<Part>,
+    raised: Vec<Part>,
 }
+
+/// Part of the range of the random number of rounding_fits()
+#[derive(Clone, Copy, Debug, Default)]
+struct Part {
+    activity: f64,
+    size: f64,
+}
+const kMaxParts: usize = 100;
 
 /// What the rows of a path subtract from their right hand sides for a column,
 /// per unit of its coefficient. Stored on first use by bound_path_rhs()
@@ -1405,7 +1416,7 @@ impl ScreenStore {
             }
         }
 
-        let ScreenStore { terms, sums, touched, positions, fractions, .. } = self;
+        let ScreenStore { terms, sums, touched, positions, fractions, parts, raised, .. } = self;
         if !row.open {
             for &position in &positions[..num_integers] {
                 let col = inds[position as usize];
@@ -1462,7 +1473,7 @@ impl ScreenStore {
             return Screen::kOpen;
         }
 
-        if !rounding_fits(&mut fractions[..num_fractions], b - activity, sigma, min_unit) {
+        if !rounding_fits(&mut fractions[..num_fractions], b - activity, sigma, min_unit, parts, raised) {
             return Screen::kOpen;
         }
         if draws { Screen::kNoCutDraw } else { Screen::kNoCut }
@@ -1488,7 +1499,9 @@ impl ScreenStore {
 /// rounding_fits() does this for terms given by coefficient and fraction, and
 /// returns whether the row, whose activity is by `slack` below its right hand
 /// side at the LP solution, is exceeded by no more than sigma on average.
-fn rounding_fits(terms: &mut [(f64, f64)], slack: f64, sigma: f64, max_abs: f64) -> bool {
+fn rounding_fits(
+    terms: &mut [(f64, f64)], slack: f64, sigma: f64, max_abs: f64, parts: &mut Vec<Part>, raised: &mut Vec<Part>,
+) -> bool {
     // From here on, activity counts from where all terms are rounded down
     let mut limit = slack;
     let mut max_coef = 0.0;
@@ -1517,14 +1530,9 @@ fn rounding_fits(terms: &mut [(f64, f64)], slack: f64, sigma: f64, max_abs: f64)
 
     // Parts of the range of U by decreasing activity, so that those which change
     // are at the end
-    #[derive(Clone, Copy)]
-    struct Part {
-        activity: f64,
-        size: f64,
-    }
-    const kMaxParts: usize = 100;
-    let mut parts = [Part { activity: 0.0, size: 0.0 }; kMaxParts + 1];
-    let mut raised = parts;
+    parts.resize(kMaxParts + 1, Part::default());
+    raised.resize(kMaxParts + 1, Part::default());
+    let (parts, raised) = (&mut parts[..kMaxParts + 1], &mut raised[..kMaxParts + 1]);
     parts[0] = Part { activity: 0.0, size: 1.0 };
     let mut num_parts = 1;
 

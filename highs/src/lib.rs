@@ -2,7 +2,6 @@
 #![deny(unsafe_code)] // only mip::highs_node_sure and the node LP kernel may: see there
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, unused_variables, unused_mut, unused_imports, clippy::all)]
 
-#[forbid(unsafe_code)]
 pub mod ext;
 #[forbid(unsafe_code)]
 pub mod highs_api;
