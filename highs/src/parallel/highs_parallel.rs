@@ -35,7 +35,7 @@ pub fn thread_num() -> HighsInt {
 }
 
 /// The tasks of a group that no worker has taken, the oldest first
-type Pending<'a> = Arc<std::sync::Mutex<VecDeque<Arc<HighsTask<'a>>>>>;
+pub(super) type Pending<'a> = Arc<std::sync::Mutex<VecDeque<Arc<HighsTask<'a>>>>>;
 
 /// Every exit from the scope of a TaskGroup, other than by a panic, must sync
 /// all its tasks, with `sync` or `task_wait`; `TaskGroup::scope` does so itself.
@@ -68,7 +68,7 @@ impl<'a> ScopedTaskGroup<'_, 'a> {
         if self.group.push(f)
             && let Some(scope) = self.scope
             && let Some(executor) = self.worker_deque.executor.upgrade()
-            && let Some(permit) = executor.reserve_worker()
+            && let Some(permit) = executor.workers().reserve()
         {
             let pending = self.group.pending.clone();
             scope.spawn_fifo(move |_| run_pending(&pending, permit));
@@ -125,7 +125,7 @@ impl TaskGroup<'static> {
         if self.push(f)
             && let Some(executor) = self.worker_deque.executor.upgrade()
             && let Some(pool) = &executor.pool
-            && let Some(permit) = executor.reserve_worker()
+            && let Some(permit) = executor.workers().reserve_or_wait(&self.pending)
         {
             let pending = self.pending.clone();
             pool.spawn_fifo(move || run_pending(&pending, permit));
@@ -136,22 +136,31 @@ impl TaskGroup<'static> {
 /// A worker's job for a group: run the group's tasks that nobody has taken, the
 /// oldest first, until none is left. An owner that waits for its tasks to start,
 /// rather than in `sync`, relies on a worker looking for more. So a worker that
-/// has given up its permit looks once more: a task pushed before then found no
-/// free worker, and one pushed after finds this one.
+/// has given up its permit looks once more, at this group and then at the owned
+/// groups that found no free worker: a task pushed before then is found here,
+/// and one pushed after finds this worker free. A scoped group can't outlive its
+/// scope on that list, so without a free worker its owner runs its tasks.
 fn run_pending(pending: &Pending<'_>, mut permit: WorkerPermit) {
     let next = || pending.lock().unwrap().pop_front();
     loop {
         while let Some(task) = next() {
             task.run_stolen();
         }
-        let released = permit.release();
-        if pending.lock().unwrap().is_empty() {
-            return;
+        let workers = permit.release();
+        if !pending.lock().unwrap().is_empty()
+            && let Some(again) = workers.reserve()
+        {
+            permit = again;
+            continue;
         }
-        match WorkerPermit::reserve(&released) {
-            Some(again) => permit = again,
-            None => return,
+        // Another group gets a job of its own: the scope that joins this one
+        // must not wait for it
+        if let Some(waiting) = workers.next_waiting()
+            && let Some(permit) = workers.reserve()
+        {
+            rayon_core::spawn_fifo(move || run_pending(&waiting, permit));
         }
+        return;
     }
 }
 

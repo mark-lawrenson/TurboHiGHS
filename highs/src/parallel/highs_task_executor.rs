@@ -4,38 +4,70 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use super::highs_parallel::Pending;
 use super::highs_split_deque::HighsSplitDeque;
 
 pub struct HighsTaskExecutor {
     worker_deques: Vec<Arc<HighsSplitDeque>>,
     pub(super) pool: Option<rayon_core::ThreadPool>,
     threads: Vec<JoinHandle<()>>,
-    available: Arc<AtomicUsize>,
+    workers: Arc<Workers>,
 }
 
-pub(super) struct WorkerPermit(Arc<AtomicUsize>);
+/// The workers of a scheduler that have no job
+pub(super) struct Workers {
+    available: AtomicUsize,
+    /// Owned groups with a task that found no free worker
+    waiting: Mutex<Vec<Pending<'static>>>,
+}
 
-impl WorkerPermit {
+impl Workers {
     // Rayon must join even an empty dispatch after the owner ran its job.
     // Never queue one behind a parent waiting for this scope's result.
-    pub(super) fn reserve(available: &Arc<AtomicUsize>) -> Option<Self> {
-        available.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .ok().map(|_| WorkerPermit(available.clone()))
+    pub(super) fn reserve(self: &Arc<Self>) -> Option<WorkerPermit> {
+        self.available.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .ok().map(|_| WorkerPermit(self.clone()))
     }
 
-    /// Give the permit back; the count of free workers it belongs to
-    pub(super) fn release(self) -> Arc<AtomicUsize> {
+    /// A permit for a group with a new task. Without a free worker the group
+    /// waits for one. The second look is for a worker that gave up its permit
+    /// after the first and read the list before the group was on it.
+    pub(super) fn reserve_or_wait(self: &Arc<Self>, pending: &Pending<'static>) -> Option<WorkerPermit> {
+        self.reserve().or_else(|| {
+            let mut waiting = self.waiting.lock().unwrap();
+            if !waiting.iter().any(|group| Arc::ptr_eq(group, pending)) {
+                waiting.push(pending.clone());
+            }
+            drop(waiting);
+            self.reserve()
+        })
+    }
+
+    /// The group that has waited longest and still has a task nobody has taken.
+    /// It stays on the list, so that other workers find it too.
+    pub(super) fn next_waiting(&self) -> Option<Pending<'static>> {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.retain(|group| !group.lock().unwrap().is_empty());
+        waiting.first().cloned()
+    }
+}
+
+pub(super) struct WorkerPermit(Arc<Workers>);
+
+impl WorkerPermit {
+    /// Give the permit back; the workers it belongs to
+    pub(super) fn release(self) -> Arc<Workers> {
         self.0.clone()
     }
 }
 
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.0.available.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -45,8 +77,8 @@ thread_local! {
 }
 
 impl HighsTaskExecutor {
-    pub(super) fn reserve_worker(&self) -> Option<WorkerPermit> {
-        WorkerPermit::reserve(&self.available)
+    pub(super) fn workers(&self) -> &Arc<Workers> {
+        &self.workers
     }
 
     pub(super) fn worker(&self, id: i32) -> Arc<HighsSplitDeque> {
@@ -88,8 +120,8 @@ impl HighsTaskExecutor {
                     .build()
                     .expect("cannot start scheduler workers")
             });
-            let available = Arc::new(AtomicUsize::new(threads.len()));
-            Self { worker_deques, pool, threads, available }
+            let workers = Arc::new(Workers { available: AtomicUsize::new(threads.len()), waiting: Mutex::default() });
+            Self { worker_deques, pool, threads, workers }
         });
         WORKER.set(Some(executor.worker(0)));
         OWNER.set(Some(executor));
