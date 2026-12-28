@@ -104,7 +104,7 @@ impl<'a> Input<'a> {
 /// `numLiftOpps`.
 #[derive(Default)]
 pub(super) struct LiftingOpportunities {
-    pub rows: std::collections::BTreeMap<HighsInt, crate::util::highs_hash_tree::HighsHashTree<(HighsInt, HighsInt), f64>>,
+    pub rows: crate::util::std_algo::UnorderedMap<HighsInt, crate::util::highs_hash_tree::HighsHashTree<(HighsInt, HighsInt), f64>>,
     pub num: usize,
 }
 
@@ -219,8 +219,8 @@ pub struct HPresolve<'a> {
     pub(super) implied_dual_row_bounds: HighsLinearSumBounds,
     pub(super) substitution_opportunities: Vec<(HighsInt, HighsInt)>,
     /// `liftingOpportunities` with the count `numLiftOpps` of
-    /// `runProbing`, shared with the closure that probing calls. The C++
-    /// iterates a `std::unordered_map`; this iterates rows in index order.
+    /// `runProbing`, shared with the closure that probing calls. The order of
+    /// the map decides the order in which lifting removes redundant rows.
     pub(super) lifting_opportunities: std::sync::Arc<std::sync::Mutex<LiftingOpportunities>>,
     pub presolve_status_: HighsPresolveStatus,
     /// `silentLog()`: a restart presolves without log
@@ -437,6 +437,10 @@ impl<'a> HPresolve<'a> {
         self.analysis_.reset_num_deleted();
         self.changed_row_flag.resize(m, true);
         self.changed_col_flag.resize(n, true);
+        let opportunities = &mut self.lifting_opportunities.lock().unwrap().rows;
+        if !crate::util::highs_memory_allocation::ok_reserve_map(opportunities, m as HighsInt) {
+            return false;
+        }
         self.single_equation_checked.resize(m, false);
         self.col_in_checked_equation.resize(n, false);
         self.row_deleted.resize(m, false);
