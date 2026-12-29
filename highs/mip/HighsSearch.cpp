@@ -154,12 +154,15 @@ void HighsSearch::setMinReliable(HighsInt minreliable) {
   pseudocost.setMinReliable(minreliable);
 }
 
+// How often strong branching closes one side of a column at one node, if nothing
+// is wrong. More than that can be a walk through the values of a wide column
+static constexpr int64_t kUsualClosed = 100;
+
 bool HighsSearch::stripEmpty() {
-  // closing one side now and then is usual, so look only at long runs. Large
-  // coefficients would magnify the rounding errors of the right hand side
-  constexpr int64_t kMinClosed = 100;
+  // look only at long runs. Large coefficients would magnify the rounding
+  // errors of the right hand side
   constexpr double kMaxCoef = 1000;
-  if (++strip.numClosed <= kMinClosed) return false;
+  if (++strip.numClosed <= kUsualClosed) return false;
 
   double rhs;
   if (!lp->computeDualInfProof(getDomain(), inds, vals, rhs)) return false;
@@ -646,7 +649,7 @@ HighsInt HighsSearch::selectBranchingCandidate(int64_t maxSbIters,
 
   while (true) {
     bool mustStop =
-        getStrongBranchingLpIterations() >= maxSbIters || checkLimits();
+        getStrongBranchingLpIterations() >= maxSbIters || checkLimits(nnodes);
 
     if (bestFirst && !mustStop) settleHopeless();
     HighsInt candidate = selectBestScore(mustStop);
@@ -1925,6 +1928,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
   HighsInt ownMinrel = minrel;
   double childLb = getCurrentLowerBound();
   NodeResult result = NodeResult::kOpen;
+  int64_t num_closed = 0;
   while (nodestack.back().opensubtrees == 2 &&
          lp->scaledOptimal(lp->getStatus()) &&
          !lp->getFractionalIntegers().empty()) {
@@ -2167,6 +2171,9 @@ HighsSearch::NodeResult HighsSearch::branch() {
     assert(!localdom.getChangedCols().empty());
     result = evaluateNode();
     if (result == NodeResult::kSubOptimal) break;
+    // Each step of such a walk goes to one side of a split, so it counts as a
+    // node. Otherwise no node limit would end the walk
+    if (++num_closed > kUsualClosed) ++nnodes;
   }
   inbranching = false;
   NodeData& currnode = nodestack.back();

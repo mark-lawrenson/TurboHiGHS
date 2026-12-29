@@ -21014,3 +21014,36 @@ TEST_CASE("closed-gap-opened-by-offset", "[highs_test_mip_solver]") {
   REQUIRE(h.getInfo().mip_dual_bound >= objective - 1.1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("node-limit-ends-walk-of-strong-branching",
+          "[highs_test_mip_solver]") {
+  // Strong branching closes one side of an integer column after the other at
+  // one node, and the ranges are 3e9 and more. These steps were not counted as
+  // nodes, so only the time limit ended them
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0, 1, -2};
+  lp.col_lower_ = {-21806450174.0, -1744516022.0, 0, 0};
+  lp.col_upper_ = {21806450174.0, 1744516022.0, 10, 10};
+  lp.integrality_.assign(4, HighsVarType::kInteger);
+  lp.row_lower_ = {-529.8504526024, 4508.915343018};
+  lp.row_upper_ = {-529.8504526024, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7};
+  lp.a_matrix_.index_ = {0, 1, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {-71.3573642,    891.9670524996, -3, 642.528367,
+                         -8031.604587497, -3,             0.96};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_max_nodes", 2000);
+  h.setOptionValue("time_limit", 20.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kWarning);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+  REQUIRE(h.getInfo().mip_node_count <= 2001);
+  h.resetThreadScheduler(true);
+}
