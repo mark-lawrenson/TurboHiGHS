@@ -1058,14 +1058,6 @@ void HighsMipSolver::cleanupSolve() {
   const bool optimal =
       feasible && (modelstatus_ == HighsModelStatus::kNotset ||
                    modelstatus_ == HighsModelStatus::kInfeasible);
-  // The lower bound leaves out the part of the reduced model in which a
-  // solution was dropped, but the model may have solutions there. They are no
-  // better than the dropped one. If that makes it doubtful whether the
-  // incumbent is optimal, then solveMip looks for a better one
-  if (!submip && options_mip_->presolve != kHighsOffString &&
-      !((optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
-        droppedBetterSolution()))
-    dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   primal_bound_ = mipdata_->upper_bound + model_->offset_;
   // A solution that is repaired uses the tolerances of the model, and can be
   // better there than in the reduced model. The bounds must not contradict it.
@@ -1079,7 +1071,30 @@ void HighsMipSolver::cleanupSolve() {
     if (objective < primal_bound_ ||
         (!submip && options_mip_->presolve != kHighsOffString))
       primal_bound_ = objective;
+    // The search can end with a bound that is below the incumbent by exactly
+    // the gap that counts as closed. Both have no offset there, and adding it
+    // rounds the bound. That must not open the gap. If the rounding error is
+    // larger than the tolerance, then the bound says too little to close it
+    if (optimal || modelstatus_ == HighsModelStatus::kOptimal) {
+      const double least_bound = objective - mipdata_->closedGap(objective);
+      double rounding_error = 0.0;
+      for (const double value : {mipdata_->lower_bound, mipdata_->upper_bound,
+                                 model_->offset_, dual_bound_, objective})
+        rounding_error +=
+            0.5 * std::numeric_limits<double>::epsilon() * std::fabs(value);
+      if (rounding_error <= mipdata_->feastol && dual_bound_ < least_bound &&
+          dual_bound_ >= least_bound - rounding_error)
+        dual_bound_ = least_bound;
+    }
   }
+  // The lower bound leaves out the part of the reduced model in which a
+  // solution was dropped, but the model may have solutions there. They are no
+  // better than the dropped one. If that makes it doubtful whether the
+  // incumbent is optimal, then solveMip looks for a better one
+  if (!submip && options_mip_->presolve != kHighsOffString &&
+      !((optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
+        droppedBetterSolution()))
+    dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   node_count_ = mipdata_->num_nodes;
   total_lp_iterations_ = mipdata_->total_lp_iterations;
   discarded_nodes_ = mipdata_->discarded_nodes;

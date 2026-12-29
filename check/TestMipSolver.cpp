@@ -20861,3 +20861,40 @@ TEST_CASE("dual-bound-with-rounded-upper-bound", "[highs_test_mip_solver]") {
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("closed-gap-opened-by-offset", "[highs_test_mip_solver]") {
+  // The search ends at a bound that is 1e-6 below the incumbent, which counts
+  // as a closed gap. The offset rounded the bound, so that the gap was larger
+  // by 1.4e-16, and the result was unknown
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.offset_ = -5;
+  lp.col_cost_ = {-2, 2, 0, -1};
+  lp.col_lower_ = {-kHighsInf, 3, 0, 0};
+  lp.col_upper_ = {0, 3, 1, 1};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                     HighsVarType::kInteger, HighsVarType::kInteger};
+  lp.row_lower_ = {-0.875, -0.625, 1};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 1};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 2, 0, 2};
+  lp.a_matrix_.value_ = {-1, -1, 1, 1};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  const double optimum = 0.25;
+  const double objective = h.getInfo().objective_function_value;
+  REQUIRE(std::fabs(objective - optimum) < 1.1e-6);
+  REQUIRE(h.getInfo().mip_dual_bound <= objective);
+  REQUIRE(h.getInfo().mip_dual_bound >= objective - 1.1e-6);
+  h.resetThreadScheduler(true);
+}

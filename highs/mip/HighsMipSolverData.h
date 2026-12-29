@@ -337,6 +337,9 @@ struct HighsMipSolverData {
   }
   bool clearlyBetter(const double objective, const double other,
                      const double other_in_model) const;
+  // The largest gap to an objective value of the whole model that counts as
+  // closed
+  double closedGap(const double objective_in_model) const;
   // What a solution of the original model can gain because it meets a row only
   // with the room that the check leaves for the rounding errors of large terms.
   // Zero if it does not need the room, or if the gain is within the gap that

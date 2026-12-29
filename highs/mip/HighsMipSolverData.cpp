@@ -2357,11 +2357,14 @@ bool HighsMipSolverData::clearlyBetter(const double objective,
                                        const double other,
                                        const double other_in_model) const {
   if (other == kHighsInf) return objective < kHighsInf;
-  const double size = std::fabs(other_in_model);
-  return objective <
-         other - std::max({mipsolver.options_mip_->mip_abs_gap,
-                           mipsolver.options_mip_->mip_rel_gap * size,
-                           feastol * std::max(size, 1.0)});
+  return objective < other - closedGap(other_in_model);
+}
+
+double HighsMipSolverData::closedGap(const double objective_in_model) const {
+  const double size = std::fabs(objective_in_model);
+  return std::max({mipsolver.options_mip_->mip_abs_gap,
+                   mipsolver.options_mip_->mip_rel_gap * size,
+                   feastol * std::max(size, 1.0)});
 }
 
 double HighsMipSolverData::transformNewIntegerFeasibleSolution(
