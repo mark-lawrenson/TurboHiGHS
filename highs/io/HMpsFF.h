@@ -109,6 +109,8 @@ class HMpsFF {
   bool has_rounded_integer_ = false;
   bool has_rounded_numbers_ = false;
   std::vector<HighsLp::ReadingRemainder> reading_remainders_;
+  HighsInt reading_decimals_ = 0;
+  bool has_rounded_bounds_ = false;
   // Of the sides of the rows, and of the last number that was read
   std::vector<double> row_lower_remainder_;
   std::vector<double> row_upper_remainder_;

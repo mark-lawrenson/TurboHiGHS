@@ -144,6 +144,8 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
     }
     lp.has_reading_remainders_ = true;
     lp.reading_remainders_ = std::move(reading_remainders_);
+    lp.reading_decimals_ = reading_decimals_;
+    lp.has_rounded_bounds_ = has_rounded_bounds_;
   }
 
   return FreeFormatParserReturnCode::kSuccess;
@@ -156,6 +158,7 @@ HighsInt HMpsFF::readNumber(const std::string& word, double& value) {
   if (!isExactNumber(word, value)) {
     has_rounded_numbers_ = true;
     remainder_ = numberRemainder(word, value);
+    reading_decimals_ = std::max(reading_decimals_, numDecimals(word));
   }
   return status;
 }
@@ -1573,6 +1576,7 @@ HMpsFF::Parsekey HMpsFF::parseBounds(std::istream& file) {
                    word.c_str(), marker.c_str());
       return HMpsFF::Parsekey::kFail;
     }
+    if (remainder_ != 0.0) has_rounded_bounds_ = true;
     if (is_integral) {
       assert(is_lb || is_ub || is_semi);
       // Must be LI, UI or SI, and value should be integer
@@ -1653,6 +1657,10 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
           HighsCDouble(row_lower[rowidx]) - row_upper[rowidx] + range +
           row_lower_remainder_[rowidx]);
     }
+    // This side is a sum of two numbers of the file
+    if (row_lower_remainder_[rowidx] != 0.0 ||
+        row_upper_remainder_[rowidx] != 0.0 || remainder_ != 0.0)
+      reading_decimals_ = kHighsIInf;
     // The sum of two numbers can be rounded to an integer too
     const bool lower_is_integer =
         row_lower.at(rowidx) == std::floor(row_lower.at(rowidx));

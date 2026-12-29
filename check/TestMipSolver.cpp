@@ -22161,3 +22161,52 @@ TEST_CASE("mip-merged-columns-of-file", "[highs_test_mip_solver]") {
     REQUIRE(std::fabs(h.getInfo().objective_function_value - 7.0) < 1e-6);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-ray-of-file-without-point", "[highs_test_mip_solver]") {
+  // min 4 x - 6 y,  8.8000000000000007 x = 13.199999999999999 y,
+  // 0.2 w - u = side,  -7 <= u <= -4,  x and y >= 0, w free, all integer
+  // The doubles have no ray, but the numbers of the file do. With a side of 3.2
+  // the file has the point u = w = -4, so it is unbounded. With a digit more it
+  // has no point at all, and it ended "Unbounded" too
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".";
+  auto check = [&](const std::string& side, const bool unbounded,
+                   const bool continuous = false) {
+    const std::string mps =
+        std::string("NAME m\nROWS\n N obj\n E R0\n E C\nCOLUMNS\n") +
+        (continuous ? " z obj 1\n z R0 1\n" : "") +
+        " A 'MARKER' 'INTORG'\n"
+        " x obj 4\n x R0 8.8000000000000007\n y obj -6\n"
+        " y R0 -13.199999999999999\n u C -1\n w C 0.2\n"
+        " B 'MARKER' 'INTEND'\nRHS\n RHS C " +
+        side +
+        "\nBOUNDS\n PL BND x\n PL BND y\n LO BND u -7\n UP BND u -4\n"
+        " FR BND w\nENDATA\n";
+    const std::string lp =
+        std::string("min\n 4 x - 6 y") + (continuous ? " + z" : "") +
+        "\nst\n R0: 8.8000000000000007 x "
+        "- 13.199999999999999 y" +
+        std::string(continuous ? " + z" : "") + " = 0\n C: - u + 0.2 w = " +
+        side + "\nbounds\n -7 <= u <= -4\n w free\ngeneral\n x y u w\nend\n";
+    for (const std::string extension : {"mps", "lp"}) {
+      for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+        FILE* file = fopen((filename + extension).c_str(), "w");
+        fprintf(file, "%s", (extension == "mps" ? mps : lp).c_str());
+        fclose(file);
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        REQUIRE(h.readModel(filename + extension) == HighsStatus::kOk);
+        std::remove((filename + extension).c_str());
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE((h.getModelStatus() == HighsModelStatus::kUnbounded) ==
+                unbounded);
+        h.resetThreadScheduler(true);
+      }
+    }
+  };
+  check("3.2", true);
+  check("3.20000000000000000001", false);
+  // A continuous column in the row of the ray
+  check("3.20000000000000000001", false, true);
+}

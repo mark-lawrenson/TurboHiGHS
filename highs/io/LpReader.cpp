@@ -332,6 +332,7 @@ class Lexer {
   // As in HighsLp
   bool hasRoundedInteger() const { return has_rounded_integer_; }
   bool hasRoundedNumbers() const { return has_rounded_numbers_; }
+  HighsInt readingDecimals() const { return reading_decimals_; }
 
  private:
   // The byte at `pos`, or -1 at the end of the file
@@ -367,6 +368,7 @@ class Lexer {
   size_t num_tokens_ = 0;
   bool has_rounded_integer_ = false;
   bool has_rounded_numbers_ = false;
+  HighsInt reading_decimals_ = 0;
 };
 
 // Read the file until it contains `pos`, discarding bytes that are no longer
@@ -508,6 +510,7 @@ void Lexer::lexNumber(Token& token) {
   if (!isExactNumber(number, token.value)) {
     has_rounded_numbers_ = true;
     token.remainder = numberRemainder(number, token.value);
+    reading_decimals_ = std::max(reading_decimals_, numDecimals(number));
   }
 }
 
@@ -659,6 +662,8 @@ class Parser {
   std::vector<RowEntry> row_entries_;
   // What was rounded away from the cost of each column
   std::vector<double> cost_remainder_;
+  // Of the last number that parseNumber() has read
+  double number_remainder_ = 0;
   bool row_has_constant_ = false;
   // For each column, its position in row_entries_, or -1
   std::vector<HighsInt> col_slot_;
@@ -867,6 +872,7 @@ double Parser::parseNumber(const std::string& label) {
   while (isSign(lexer_.peek()))
     if (lexer_.next().kind == TokenKind::kMinus) sign = -sign;
   const Token token = lexer_.peek();
+  number_remainder_ = sign * token.remainder;
   if (token.kind == TokenKind::kNumber) {
     lexer_.next();
     return sign * token.value;
@@ -1022,6 +1028,8 @@ void Parser::addVariableTerm(HighsInt col, const Token& var, double coef,
       entry.value += coef;
       if (sum - entry.value != 0.0) lp_.has_rounded_numbers_ = true;
       entry.remainder += remainder + static_cast<double>(sum - entry.value);
+      if (entry.remainder != 0.0 || remainder != 0.0)
+        lp_.reading_decimals_ = kHighsIInf;
       // The sum of two numbers can be rounded to an integer too
       if (!integers && entry.value == std::floor(entry.value))
         lp_.has_rounded_integer_ = true;
@@ -1153,6 +1161,7 @@ void Parser::parseConstraint() {
   }
   lexer_.next();
   const double rhs = parseNumber("expected the right-hand side");
+  const double remainder = number_remainder_;
   const Token& after = lexer_.peek();
   if (after.kind == TokenKind::kIdentifier && !after.line_start)
     error(after, "expected a new line, found " + describe(after),
@@ -1165,6 +1174,13 @@ void Parser::parseConstraint() {
   double upper = kHighsInf;
   if (comparison.kind != TokenKind::kLess) lower = rhs;
   if (comparison.kind != TokenKind::kGreater) upper = rhs;
+  const HighsInt row = static_cast<HighsInt>(lp_.row_lower_.size());
+  if (remainder != 0.0 && lower != -kHighsInf)
+    lp_.reading_remainders_.push_back(
+        {row, HighsLp::kLowerSide, lower, remainder});
+  if (remainder != 0.0 && upper != kHighsInf)
+    lp_.reading_remainders_.push_back(
+        {row, HighsLp::kUpperSide, upper, remainder});
   finishRow(name, lower, upper);
 }
 
@@ -1214,6 +1230,7 @@ void Parser::parseBound() {
     } else if (isComparison(op)) {
       lexer_.next();
       const double value = parseNumber("expected the value of the bound");
+      if (number_remainder_ != 0.0) lp_.has_rounded_bounds_ = true;
       if (op.kind != TokenKind::kLess) lp_.col_lower_[col] = value;
       if (op.kind != TokenKind::kGreater) lp_.col_upper_[col] = value;
     } else {
@@ -1226,6 +1243,7 @@ void Parser::parseBound() {
       error(token, "expected a bound, found " + describe(token),
             "expected a variable or a number");
     const double value = parseNumber("expected a number");
+    if (number_remainder_ != 0.0) lp_.has_rounded_bounds_ = true;
     const Token op = lexer_.peek();
     if (!isComparison(op))
       error(op, "expected a comparison, found " + describe(op),
@@ -1245,6 +1263,7 @@ void Parser::parseBound() {
               op.kind == TokenKind::kLess ? "expected `<=`" : "expected `>=`");
       lexer_.next();
       const double value2 = parseNumber("expected the value of the bound");
+      if (number_remainder_ != 0.0) lp_.has_rounded_bounds_ = true;
       lp_.col_lower_[col] = op.kind == TokenKind::kLess ? value : value2;
       lp_.col_upper_[col] = op.kind == TokenKind::kLess ? value2 : value;
     } else {
@@ -1284,8 +1303,8 @@ void Parser::finish(const HighsLogOptions& log_options) {
   if (!has_integrality_) lp_.integrality_.clear();
   if (lexer_.hasRoundedInteger()) lp_.has_rounded_integer_ = true;
   if (lexer_.hasRoundedNumbers()) lp_.has_rounded_numbers_ = true;
-  // The remainders of the sides aren't known, so has_reading_remainders_ stays
-  // false
+  lp_.reading_decimals_ =
+      std::max(lp_.reading_decimals_, lexer_.readingDecimals());
   for (size_t col = 0; col != cost_remainder_.size(); ++col)
     if (cost_remainder_[col] != 0.0)
       lp_.reading_remainders_.push_back(

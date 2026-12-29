@@ -996,12 +996,13 @@ void HighsMipSolver::cleanupSolve() {
   }
   // The search has taken the doubles for the model. If a column without a bound
   // has a coefficient that was rounded, then the file can have a ray that they
-  // don't have
+  // don't have. It leads to infinity only from a point that the file has too
   if (!submip &&
       (modelstatus_ == HighsModelStatus::kNotset ||
        modelstatus_ == HighsModelStatus::kOptimal) &&
-      haveFeasibleSolution() && mipdata_->fileHasRay()) {
-    modelstatus_ = statusWithRay();
+      haveFeasibleSolution() && mipdata_->meetsFile(solution_) &&
+      mipdata_->fileHasRay()) {
+    modelstatus_ = HighsModelStatus::kUnbounded;
     mipdata_->lower_bound = -kHighsInf;
   }
 

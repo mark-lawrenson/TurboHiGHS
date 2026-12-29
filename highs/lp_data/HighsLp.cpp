@@ -241,6 +241,8 @@ void HighsLp::forgetReading() {
   this->has_rounded_numbers_ = false;
   this->has_reading_remainders_ = false;
   this->reading_remainders_.clear();
+  this->reading_decimals_ = 0;
+  this->has_rounded_bounds_ = false;
 }
 
 void HighsLp::copyReading(const HighsLp& other) {
@@ -248,6 +250,8 @@ void HighsLp::copyReading(const HighsLp& other) {
   this->has_rounded_numbers_ = other.has_rounded_numbers_;
   this->has_reading_remainders_ = other.has_reading_remainders_;
   this->reading_remainders_ = other.reading_remainders_;
+  this->reading_decimals_ = other.reading_decimals_;
+  this->has_rounded_bounds_ = other.has_rounded_bounds_;
 }
 
 void HighsLp::clearScale() {

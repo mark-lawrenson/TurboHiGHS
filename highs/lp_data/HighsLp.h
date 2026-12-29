@@ -67,8 +67,9 @@ class HighsLp {
   // model to a double. The doubles that a model is passed with are the model
   // itself
   bool has_rounded_numbers_ = false;
-  // What the reader of a file has rounded away from the coefficients and the
-  // costs. The flag tells that the sides of the rows are there too
+  // What the reader of a file has rounded away from the coefficients, the costs
+  // and the sides of the rows. With the flag, the checks of a solution and the
+  // proofs measure the rows with it
   struct ReadingRemainder {
     HighsInt row;
     // The column of a coefficient, or which side of the row it is
@@ -84,6 +85,11 @@ class HighsLp {
   static constexpr HighsInt kObjectiveRow = -1;
   bool has_reading_remainders_ = false;
   std::vector<ReadingRemainder> reading_remainders_;
+  // The most digits after the decimal point that such a number has in the file.
+  // It is kHighsIInf if a remainder is a sum that was rounded
+  HighsInt reading_decimals_ = 0;
+  // Whether the reader has rounded a bound of a column
+  bool has_rounded_bounds_ = false;
   // The doubles are the model itself from now on, whatever a reader has rounded
   void forgetReading();
   // This model is made from the numbers of the other one

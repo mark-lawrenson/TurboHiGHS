@@ -358,4 +358,8 @@ bool isExactNumber(const std::string& word, const double value);
 // What the number in word is more than value, the double nearest to it
 double numberRemainder(const std::string& word, const double value);
 
+// How many digits the number in word has after the decimal point, without zeros
+// at its end
+HighsInt numDecimals(const std::string& word);
+
 #endif  // UTIL_HIGHSUTILS_H_

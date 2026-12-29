@@ -1364,3 +1364,16 @@ double numberRemainder(const std::string& word, const double value) {
   const double remainder = static_cast<double>(number - std::fabs(value));
   return std::signbit(value) ? -remainder : remainder;
 }
+
+HighsInt numDecimals(const std::string& word) {
+  const size_t end = std::min(word.find_first_of("eEdD"), word.size());
+  const size_t last = word.substr(0, end).find_last_of("123456789");
+  if (last == std::string::npos) return 0;
+  const size_t point = std::min(word.find('.'), end);
+  const double exponent =
+      end < word.size() ? strtol(word.c_str() + end + 1, nullptr, 10) : 0;
+  const double num = static_cast<double>(last) - static_cast<double>(point) +
+                     (last < point) - exponent;
+  return static_cast<HighsInt>(
+      std::min(std::max(num, 0.0), static_cast<double>(kHighsIInf)));
+}

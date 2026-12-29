@@ -409,6 +409,9 @@ struct HighsMipSolverData {
   // Whether that direction is the one that this basis of the LP stands for
   bool isRayOfFile(const HighsBasis& basis,
                    const std::vector<double>& lp_value) const;
+  // Whether it is proven that this solution, with its integers rounded, meets
+  // the numbers of the file exactly, without any tolerance
+  bool meetsFile(const std::vector<double>& solution) const;
   bool knowsRemainders() const { return !rowLowerRemainder.empty(); }
 
   // The reading errors of the rows that the checks of a solution don't know

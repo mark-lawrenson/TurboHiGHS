@@ -2357,6 +2357,92 @@ void HighsMipSolverData::takeReadingRemainders() {
 // as a part of their size. The remainders of a file have errors like that too
 static const double kFilePrecision = 64 * kHighsMacheps * kHighsMacheps;
 
+// How many digits a double has after the decimal point: as many as binary ones
+static double numDecimals(const double value) {
+  if (value == 0.0) return 0.0;
+  int exponent;
+  const double mantissa = std::ldexp(std::frexp(value, &exponent), 53);
+  int zeros = 0;
+  for (uint64_t digits = static_cast<uint64_t>(std::fabs(mantissa));
+       digits % 2 == 0; digits /= 2)
+    ++zeros;
+  return std::max(53 - exponent - zeros, 0);
+}
+
+bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
+  if (unlimitedRemainder.empty()) return false;
+  const HighsLp& lp = *mipsolver.orig_model_;
+  // If no number has more than n digits after the decimal point, then a row of
+  // integer columns misses its side by a multiple of 10^-n. So the miss is zero
+  // if it is less than that, and extended precision can prove it. The value of
+  // any other column is rounded, and nothing is proven for its rows
+  const double file_decimals = lp.reading_decimals_;
+  auto unit = [](const double decimals) { return std::pow(10.0, -decimals); };
+  if (unit(file_decimals) == 0.0) return false;
+
+  std::vector<double> lower_remainder(lp.num_row_, 0.0);
+  std::vector<double> upper_remainder(lp.num_row_, 0.0);
+  for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_) {
+    if (entry.col == HighsLp::kLowerSide)
+      lower_remainder[entry.row] = entry.remainder;
+    else if (entry.col == HighsLp::kUpperSide)
+      upper_remainder[entry.row] = entry.remainder;
+  }
+
+  std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+  std::vector<double> size(lp.num_row_, 0.0);
+  std::vector<double> num(lp.num_row_, 0.0);
+  std::vector<double> row_decimals(lp.num_row_, file_decimals);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    const HighsVarType type = lp.integrality_[i];
+    const bool is_integer =
+        type == HighsVarType::kInteger || type == HighsVarType::kSemiInteger;
+    const double value = is_integer ? std::round(solution[i]) : solution[i];
+    const bool is_off = value == 0.0 && (type == HighsVarType::kSemiInteger ||
+                                         type == HighsVarType::kSemiContinuous);
+    if (!is_off) {
+      if (value < lp.col_lower_[i] || value > lp.col_upper_[i]) return false;
+      if (lp.has_rounded_bounds_ && value != 0.0 &&
+          (value == lp.col_lower_[i] || value == lp.col_upper_[i]))
+        return false;
+    }
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      const HighsInt row = lp.a_matrix_.index_[el];
+      const double coefficient = lp.a_matrix_.value_[el];
+      if (coefficient == 0.0) continue;
+      if (!is_integer) return false;
+      activity[row] += HighsCDouble::product(coefficient, value);
+      activity[row] += HighsCDouble::product(unlimitedRemainder[el], value);
+      size[row] += std::fabs(coefficient * value);
+      ++num[row];
+      if (unlimitedRemainder[el] == 0.0)
+        row_decimals[row] =
+            std::max(row_decimals[row], numDecimals(coefficient));
+    }
+  }
+  // Whether value - side >= 0 for a sign of 1, and <= 0 for a sign of -1
+  auto keeps = [&](const HighsInt row, const double side,
+                   const double remainder, const double sign) {
+    if (std::fabs(side) == kHighsInf) return true;
+    const double miss =
+        sign * static_cast<double>(side - activity[row] + remainder);
+    // The remainders are doubles, and so rounded as well: that is in here
+    const double error =
+        kFilePrecision * (num[row] + 2.0) * (size[row] + std::fabs(side));
+    if (miss + error < 0.0) return true;
+    double decimals = row_decimals[row];
+    if (remainder == 0.0) decimals = std::max(decimals, numDecimals(side));
+    // Half of it, for the rounding of these numbers
+    return std::fabs(miss) + error < 0.5 * unit(decimals);
+  };
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (!keeps(i, lp.row_lower_[i], lower_remainder[i], 1.0) ||
+        !keeps(i, lp.row_upper_[i], upper_remainder[i], -1.0))
+      return false;
+  return true;
+}
+
 bool HighsMipSolverData::fileHasRay() const {
   if (unlimitedRemainder.empty()) return false;
   const HighsLp& lp = *mipsolver.orig_model_;
