@@ -354,10 +354,13 @@ struct HighsMipSolverData {
   // What a solution of the original model can gain because it meets a row only
   // with the room that the check leaves for the rounding errors of large terms.
   // Zero if it does not need the room, or if the gain is within the gap that
-  // counts as closed. Infinite if it is not known. A solution also needs the
-  // room if it only meets a row because an integer is off by the tolerance, or
-  // because a double can't tell
+  // counts as closed. Infinite if it is not known
   double roomPrice(const std::vector<double>& solution);
+
+  // Whether a solution of the original model needs that room. It also does if
+  // it only meets a row because an integer is off by the tolerance, or because
+  // a double can't tell
+  bool needsRoom(const std::vector<double>& solution) const;
 
   // Whether the original model has this point, with its integers rounded and
   // its other columns moved: it misses no row and no bound by more than the

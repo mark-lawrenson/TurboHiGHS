@@ -2291,25 +2291,27 @@ bool HighsMipSolverData::pointExists(
   return true;
 }
 
-double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
   const HighsLp& lp = *mipsolver.orig_model_;
-  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   std::vector<double> row_value;
   calculateRowValuesQuad(lp, solution, row_value);
-  bool needs_room = false;
-  for (HighsInt i = 0; i != lp.num_row_ && !needs_room; ++i)
-    needs_room = !mipRowFeasible(lp.row_lower_[i], row_value[i],
-                                 lp.row_upper_[i], tolerance);
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (!mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
+                        mipsolver.options_mip_->mip_feasibility_tolerance))
+      return true;
   // The value of a row is a double, which can't tell a miss from zero if the
   // side is large, and an integer that is off by the tolerance can hide one.
   // But a solution that meets the decimals of the model misses the doubles by
   // their reading errors
-  const std::vector<double> all_reading_errors = rowReadingErrors(lp, solution);
-  if (!needs_room)
-    needs_room = !pointExists(solution, std::vector<double>(lp.num_col_, 0.0),
-                              all_reading_errors);
-  if (!needs_room) return 0;
+  return !pointExists(solution, std::vector<double>(lp.num_col_, 0.0),
+                      rowReadingErrors(lp, solution));
+}
 
+double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+  if (!needsRoom(solution)) return 0;
+
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   double objective = lp.offset_;
   double size = std::fabs(lp.offset_);
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
@@ -2326,7 +2328,7 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   // count the errors, they can close the node of a better solution that meets
   // the decimals. This one must not become the optimum then
   const std::vector<double> counted_errors =
-      proofsCountReadingErrors() ? all_reading_errors
+      proofsCountReadingErrors() ? rowReadingErrors(lp, solution)
                                  : std::vector<double>(lp.num_row_, 0.0);
   std::vector<double> reading_error = counted_errors;
   for (HighsInt i = 0; i != lp.num_col_; ++i)

@@ -118,11 +118,7 @@ std::pair<bool, double> HighsMipWorker::transformNewIntegerFeasibleSolution(
 
   // The price of a solution that needs the room for rounding errors is only
   // known once it is no longer the worker that holds it
-  const HighsLp& lp = *mipsolver_.orig_model_;
-  for (HighsInt i = 0; feasible && i != lp.num_row_; ++i)
-    feasible = mipRowFeasible(
-        lp.row_lower_[i], solution.row_value[i], lp.row_upper_[i],
-        mipsolver_.options_mip_->mip_feasibility_tolerance);
+  feasible = feasible && !mipdata_.needsRoom(solution.col_value);
 
   return std::make_pair(feasible, transformed_solobj);
 }

@@ -10096,6 +10096,51 @@ TEST_CASE("mip-repair-infinite-value", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-worker-solution-that-no-real-point-has",
+          "[highs_test_mip_solver]") {
+  // The optimum is -25. The search finds a solution with -23.00000224 that is
+  // only integral within the tolerance: with its integers, a row misses its
+  // side by 8e-6. The solver refuses it, but the worker that found it had taken
+  // -23.00000224 as its cutoff and closed the nodes of the optimum. So HiGHS
+  // returned -29.000008
+  HighsLp lp;
+  lp.num_col_ = 8;
+  lp.num_row_ = 6;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {3, 9, 1, 7, 9, 0, -1, 2};
+  lp.col_lower_ = {-3, -2, -3, -2, -2, -9, 0, -9};
+  lp.col_upper_ = {0, 0, 0, 0, 0, 0, 9, 0};
+  lp.integrality_.assign(8, HighsVarType::kInteger);
+  for (HighsInt i = 5; i < 8; i++)
+    lp.integrality_[i] = HighsVarType::kContinuous;
+  lp.row_lower_ = {45.000008,  -kHighsInf, 29.000008,
+                   -kHighsInf, 38.000008,  -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 10, kHighsInf, 9, kHighsInf, 9};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 6, 12, 18, 20, 26, 31};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+                         4, 6, 1, 6, 0, 1, 2, 3, 4, 7, 0, 2, 3, 4, 7};
+  lp.a_matrix_.value_ = {-9, -9, -1, -9, -8, -1, -2, -2, -2, -1, -1,
+                         -1, -8, -5, -6, -4, -2, 1,  -1, 1,  -8, -9,
+                         -7, -7, -5, -1, -1, -2, -3, -3, -1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.resetThreadScheduler(true);
+  h.setOptionValue("threads", 2);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  for (const std::string presolve : {"on", "off"})
+    for (HighsInt seed = 0; seed < 4; seed++) {
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value + 25) < 1e-4);
+    }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
   // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
