@@ -404,6 +404,8 @@ double HighsNodeQueue::pruneNode(int64_t nodeId) {
                           ? std::ldexp(1.0, 1 - nodes[nodeId].depth)
                           : 0.0;
   unlink(nodeId);
+  // The slot can stay empty for long, and would keep the node's lists and basis
+  nodes[nodeId] = OpenNode();
   return treeweight;
 }
 
@@ -442,7 +444,7 @@ double HighsNodeQueue::performBounding(double upper_limit) {
     while (maxLbNode != -1) {
       if (nodes[maxLbNode].lower_bound < upper_limit) break;
       int64_t next = suboptimalTree.predecessor(maxLbNode);
-      unlink(maxLbNode);
+      treeweight += pruneNode(maxLbNode);
       maxLbNode = next;
     }
   }

@@ -6898,6 +6898,33 @@ TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-node-queue-frees-pruned-nodes", "[highs_test_mip_solver]") {
+  // A node that is pruned gives its memory back at once. It used to keep it
+  // until another node took its slot, and after a better solution thousands of
+  // slots can stay empty
+  typedef decltype(HighsNodeQueue::OpenNode::warmBasis) BasisPointer;
+  typedef std::remove_const<BasisPointer::element_type>::type Basis;
+  for (const bool suboptimal : {false, true}) {
+    HighsNodeQueue queue;
+    queue.setNumCol(1);
+    if (suboptimal) queue.setOptimalityLimit(1.5);
+    std::vector<std::weak_ptr<const Basis>> bases;
+    for (const double lower_bound : {1.0, 2.0, 3.0}) {
+      BasisPointer basis = std::make_shared<Basis>();
+      bases.push_back(basis);
+      queue.emplaceNode({{1.0, 0, HighsBoundType::kLower}}, {0}, lower_bound,
+                        lower_bound, 2, std::move(basis));
+    }
+    // A suboptimal node has given its weight when it was added
+    REQUIRE(queue.performBounding(2.0) == (suboptimal ? 0.0 : 1.0));
+    REQUIRE(queue.numNodes() == 1);
+    REQUIRE(queue.numNodesUp(0) == 1);
+    REQUIRE(!bases[0].expired());
+    REQUIRE(bases[1].expired());
+    REQUIRE(bases[2].expired());
+  }
+}
+
 TEST_CASE("mip-conflict-length-limit", "[highs_test_mip_solver]") {
   // The limit on the pool counts conflicts. On models with many integer columns
   // thousands of conflicts of thousands of bounds took gigabytes, so that a
