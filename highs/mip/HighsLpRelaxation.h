@@ -138,8 +138,8 @@ class HighsLpRelaxation {
   HighsMipWorker* worker_;
   // What ~Playground() could not throw
   std::exception_ptr restore_exception;
-  // The kernel for warm re-solves (mip_node_lp_kernel), the version of the rows
-  // that it must hold, and whether it solved the last LP
+  // The kernel for warm re-solves, the version of the rows that it must
+  // hold, and whether it solved the last LP
   std::shared_ptr<NodeLpHook> nodeLp;
   int64_t nodeLpVersion = 0;
   bool nodeLpSolved = false;
@@ -259,40 +259,37 @@ class HighsLpRelaxation {
   class Playground {
     friend class HighsLpRelaxation;
     HighsLpRelaxation* lp;
-    bool iterateStored;
-    bool useNodeLpKernel = false;
+    bool basisStored;
     HighsBasis basis;
 
-    Playground(HighsLpRelaxation* lp) : lp(lp), iterateStored(false) {}
-    void putIterate();
-    void getIterate();
+    Playground(HighsLpRelaxation* lp) : lp(lp), basisStored(false) {}
+    // The node LP kernel also goes back to its snapshot of the basis
+    void restoreBasis() {
+      lp->lpsolver.setBasis(basis, "HighsLpRelaxation::Playground");
+    }
 
    public:
     Playground(Playground&& other)
-        : lp(other.lp),
-          iterateStored(other.iterateStored),
-          useNodeLpKernel(other.useNodeLpKernel),
-          basis(other.basis) {
-      other.iterateStored = false;
+        : lp(other.lp), basisStored(other.basisStored), basis(other.basis) {
+      other.basisStored = false;
     }
 
     Playground& operator=(Playground&& other) {
       std::swap(lp, other.lp);
-      std::swap(iterateStored, other.iterateStored);
-      std::swap(useNodeLpKernel, other.useNodeLpKernel);
+      std::swap(basisStored, other.basisStored);
       std::swap(basis, other.basis);
       return *this;
     }
 
     HighsLpRelaxation::Status solveLp(HighsDomain& localdom) {
-      if (iterateStored) {
+      if (basisStored) {
         lp->flushDomain(localdom);
-        getIterate();
+        restoreBasis();
       } else {
         assert(lp->getLpSolver().getInfo().valid);
-        putIterate();
+        basis = lp->lpsolver.getBasis();
         lp->flushDomain(localdom);
-        iterateStored = true;
+        basisStored = true;
       }
 
       lp->inStrongBranching = true;
@@ -306,21 +303,20 @@ class HighsLpRelaxation {
     Playground(const Playground& other) = delete;
     Playground& operator=(const Playground& other) = delete;
 
-    // Restoring the iterate can run out of memory. Whether an exception is
+    // Restoring the basis can run out of memory. Whether an exception is
     // already on its way doesn't say whether this one may be dropped: the task
     // may have been stolen by a thread that waits while its own exception
     // passes. So keep it for rethrowRestoreException()
     ~Playground() {
-      if (!iterateStored) return;
+      if (!basisStored) return;
       try {
-        getIterate();
+        restoreBasis();
         lp->fixedNodeLpStart = true;
         lp->run();
         lp->fixedNodeLpStart = false;
         // The node LP kernel can end at other duals than before
         if (lp->nodeLpSolved)
           lp->objective_bound = lp->computeObjectiveBound(lp->objective);
-        // If desired, here is the place to clear the stored iterate
       } catch (...) {
         lp->restore_exception = std::current_exception();
       }
@@ -593,8 +589,8 @@ class HighsLpRelaxation {
   // a kept row takes its stored status, a new row enters basic, and a
   // removed row drops out. Returns true when the result is a basis: every
   // removed row was basic and as many variables are basic as there are rows
-  bool mapBasis(const HighsBasis& stored, const std::vector<uint64_t>& storedIds,
-                HighsBasis& out) const;
+  bool mapBasis(const HighsBasis& stored,
+                const std::vector<uint64_t>& storedIds, HighsBasis& out) const;
 
   // How warmInstall started the LP
   enum class WarmStart { kCold, kPartial, kFull };

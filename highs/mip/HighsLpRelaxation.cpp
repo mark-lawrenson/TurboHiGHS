@@ -262,26 +262,8 @@ HighsLpRelaxation::HighsLpRelaxation(const HighsLpRelaxation& other)
 NodeLpStats gNodeLpStats;
 #endif
 
-// Strong branching: the kernel goes back to its snapshot of the node's basis,
-// HiGHS to its stored iterate
-void HighsLpRelaxation::Playground::putIterate() {
-  useNodeLpKernel = lp->mipsolver.options_mip_->mip_node_lp_kernel;
-  if (useNodeLpKernel)
-    basis = lp->lpsolver.getBasis();
-  else
-    lp->lpsolver.putIterate();
-}
-
-void HighsLpRelaxation::Playground::getIterate() {
-  if (useNodeLpKernel)
-    lp->lpsolver.setBasis(basis, "HighsLpRelaxation::Playground");
-  else
-    lp->lpsolver.getIterate();
-}
-
 bool HighsLpRelaxation::solveNodeLp() {
   nodeLpSolved = false;
-  if (!mipsolver.options_mip_->mip_node_lp_kernel) return false;
   if (lpsolver.getOptions().presolve == kHighsOnString ||
       lpsolver.getOptions().simplex_strategy == kSimplexStrategyPrimal ||
       !lpsolver.getBasis().valid)

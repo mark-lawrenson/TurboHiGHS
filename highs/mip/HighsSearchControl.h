@@ -25,9 +25,8 @@
 // What the calls of one part of the search have cost and brought so far.
 //
 // Work is that of HighsWorkClock, so two runs of one search count the same. Its
-// prices were fitted with the node LP kernel on (mip_node_lp_kernel), and it is
-// off by default. So a policy that weighs LP work against other work has to say
-// on which build it was tuned.
+// prices were fitted with the node LP kernel. So a policy that weighs LP work
+// against other work has to say on which build it was tuned.
 struct HighsPayoff {
   int64_t calls = 0;
   int64_t paid = 0;    // calls that brought anything

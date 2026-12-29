@@ -545,7 +545,6 @@ struct HighsOptionsStruct {
   HighsInt mip_lifting_for_probing;
   bool mip_search_simulate_concurrency;
   bool mip_warm_install;
-  bool mip_node_lp_kernel;
   bool mip_node_lp_second_try;
   bool mip_best_first_strong_branching;
   bool mip_opportunistic_search;
@@ -752,7 +751,6 @@ struct HighsOptionsStruct {
         mip_lifting_for_probing(-1),
         mip_search_simulate_concurrency(false),
         mip_warm_install(true),
-        mip_node_lp_kernel(true),
         mip_node_lp_second_try(true),
         mip_best_first_strong_branching(true),
         mip_opportunistic_search(false),
@@ -1589,13 +1587,6 @@ class HighsOptions : public HighsOptionsStruct {
         "Start the LP of a node taken from the queue from the basis of its "
         "parent, with the parent's cut rows the basis needs",
         advanced, &mip_warm_install, true);
-    records.push_back(record_bool);
-
-    record_bool = new OptionRecordBool(
-        "mip_node_lp_kernel",
-        "Whether warm LPs of the MIP search are solved by the node LP kernel, "
-        "with every result certified and HiGHS as the fallback",
-        advanced, &mip_node_lp_kernel, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

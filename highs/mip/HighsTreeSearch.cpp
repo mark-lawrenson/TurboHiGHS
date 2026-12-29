@@ -744,8 +744,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   // that have one, also while it has a lane. A simulated round has no such
   // threads, but counts the work that they could have done
   HighsTrialHelpers* helpers = nullptr;
-  if ((ownThreads || simulated) && max_num_workers > 1 &&
-      options_mip_->mip_node_lp_kernel) {
+  if ((ownThreads || simulated) && max_num_workers > 1) {
     if (!mipdata_->trialHelpers)
       mipdata_->trialHelpers = std::make_shared<HighsTrialHelpers>(
           highs::parallel::num_threads(),
