@@ -281,6 +281,7 @@ _srcs = [
     'mip/HighsNodeQueue.cpp',
     'mip/HighsObjectiveFunction.cpp',
     'mip/HighsPathSeparator.cpp',
+    'mip/HighsPlugins.cpp',
     'mip/HighsPrimalHeuristics.cpp',
     'mip/HighsPseudocost.cpp',
     'mip/HighsRedcostFixing.cpp',

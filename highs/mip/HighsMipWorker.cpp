@@ -31,7 +31,8 @@ HighsMipWorker::HighsMipWorker(const HighsMipSolver& mipsolver,
   early_termination_clock = 0;
   search_ptr_ =
       std::unique_ptr<HighsSearch>(new HighsSearch(*this, getPseudocost()));
-  sepa_ptr_ = std::unique_ptr<HighsSeparation>(new HighsSeparation(*this));
+  sepa_ptr_ =
+      std::unique_ptr<HighsSeparation>(new HighsSeparation(*this, true));
   search_ptr_->setLpRelaxation(lp_);
   sepa_ptr_->setLpRelaxation(lp_);
 }
@@ -58,7 +59,8 @@ void HighsMipWorker::resetSearch() {
 
 void HighsMipWorker::resetSepa() {
   sepa_ptr_.reset();
-  sepa_ptr_ = std::unique_ptr<HighsSeparation>(new HighsSeparation(*this));
+  sepa_ptr_ =
+      std::unique_ptr<HighsSeparation>(new HighsSeparation(*this, true));
   sepa_ptr_->setLpRelaxation(lp_);
 }
 

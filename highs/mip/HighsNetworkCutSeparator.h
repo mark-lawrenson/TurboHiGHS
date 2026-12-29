@@ -27,10 +27,10 @@ const std::string kNetworkSepaString = "Separation: Network cut-set";
 /// solution. Each cut's node set gives an aggregated row from which the
 /// inequality sum_y min(cap_y, D) / D y >= 1 is derived exactly, so a cut is
 /// valid whatever rows the detector missed. Does nothing when no network is
-/// found, at nodes, and in sub-MIPs, and stops for the rest of the root after
-/// a round that finds no violated cut. The first round adds its cuts only if
-/// they can close most of the gap (see worthwhile); otherwise the separator
-/// stops there without having changed anything.
+/// found, and stops for the rest of the root after a round that finds no
+/// violated cut. The first round adds its cuts only if they can close most of
+/// the gap (see worthwhile); otherwise the separator stops there without having
+/// changed anything.
 class HighsNetworkCutSeparator : public HighsSeparator {
  public:
   HighsNetworkCutSeparator(const HighsMipSolver& mipsolver)

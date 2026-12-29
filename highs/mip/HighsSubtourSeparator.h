@@ -14,11 +14,7 @@
 
 #include <vector>
 
-#include "util/HighsInt.h"
-
-class HighsCutPool;
-class HighsLpRelaxation;
-class HighsMipSolver;
+#include "mip/HighsSeparator.h"
 
 /// Models of tours and vehicle routes often order the places by times: a
 /// binary y switches on t_j >= t_i + w, w > 0, through a big-M (Miller, Tucker
@@ -33,14 +29,16 @@ class HighsMipSolver;
 /// set it is part of, and by the other side of an equation that balances such
 /// a set (what comes in goes out).
 ///
-/// The structure is looked for once, on the presolved model, and used at the
-/// root only. The sets come from minimum cuts. Nothing happens in sub-MIPs, or
-/// if no strong component of the arcs has three places.
-class HighsSubtourSeparator {
+/// The structure is looked for once, on the presolved model. The sets come from
+/// minimum cuts. Nothing happens if no strong component of the arcs has three
+/// places.
+class HighsSubtourSeparator : public HighsSeparator {
  public:
-  /// Adds rows that the LP solution violates to the pool. False if there is
-  /// none
-  bool separate(const HighsLpRelaxation& lpRelaxation, HighsCutPool& cutpool);
+  HighsSubtourSeparator(const HighsMipSolver& mipsolver)
+      : HighsSeparator(mipsolver, kSubtourSepaString) {}
+
+  bool separateFirst(const HighsLpRelaxation& lpRelaxation,
+                     HighsCutPool& cutpool) override;
 
  private:
   // y = 1 puts one place before another. At most one arc with y = 1 enters a

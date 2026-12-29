@@ -380,18 +380,7 @@ void HighsNetworkCutSeparator::separateLpSolution(
     HighsLpRelaxation& lpRelaxation, HighsLpAggregator& lpAggregator,
     HighsTransformedLp& transLp, HighsCutPool& cutpool) {
   const HighsMipSolver& mipsolver = lpRelaxation.getMipSolver();
-  // Root only, and not in sub-MIPs. The root separates with its own
-  // HighsSeparation, whose first call comes before the root LP solution is
-  // stored; an instance first called later belongs to a node search and stays
-  // off.
-  if (!detected) {
-    if (mipsolver.submip || !mipsolver.mipdata_->rootlpsol.empty()) {
-      detected = true;
-      found = false;
-      return;
-    }
-    detect(mipsolver);
-  }
+  if (!detected) detect(mipsolver);
   if (!found) return;
 
   const HighsDomain& dom = mipsolver.mipdata_->getDomain();

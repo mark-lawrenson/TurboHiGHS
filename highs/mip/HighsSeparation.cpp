@@ -16,17 +16,13 @@
 #include "mip/HighsImplications.h"
 #include "mip/HighsLpAggregator.h"
 #include "mip/HighsLpRelaxation.h"
-#include "mip/HighsMachineSchedSeparator.h"
 #include "mip/HighsMipSolverData.h"
-#include "mip/HighsModkSeparator.h"
-#include "mip/HighsNetworkCutSeparator.h"
-#include "mip/HighsPathSeparator.h"
+#include "mip/HighsPlugins.h"
 #include "mip/HighsRoundEnd.h"
-#include "mip/HighsTableauSeparator.h"
 #include "mip/HighsTransformedLp.h"
 #include "mip/HighsWorkClock.h"
 
-HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
+HighsSeparation::HighsSeparation(HighsMipWorker& mipworker, bool atNodes)
     : mipworker_(mipworker) {
   /*
   if (mipworker.mipsolver_.profiling_->mip_) {
@@ -38,13 +34,11 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker)
   */
   implBoundClock = 990;
   cliqueClock = 991;
-  const HighsMipSolver& mipsolver = mipworker.getMipSolver();
-  separators.emplace_back(new HighsTableauSeparator(mipsolver));
-  separators.emplace_back(new HighsPathSeparator(mipsolver));
-  separators.emplace_back(new HighsModkSeparator(mipsolver));
-  modkSeparator = separators.back().get();
-  separators.emplace_back(new HighsMachineSchedSeparator(mipsolver));
-  separators.emplace_back(new HighsNetworkCutSeparator(mipsolver));
+  for (const HighsSeparatorInfo& info : highsPlugins().separators) {
+    std::unique_ptr<HighsSeparator> separator =
+        info.make(mipworker.getMipSolver(), atNodes);
+    if (separator) separators.push_back(std::move(separator));
+  }
 }
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
@@ -169,18 +163,19 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     return true;
   };
 
-  // Subtour rows say things about the whole tour that no row of the LP does,
-  // and one LP solution shows few of them. So all of them come first, and the
-  // other separators work on an LP that has them
-  const HighsInt maxSubtourRounds = 100;
-  for (HighsInt round = 0; round < maxSubtourRounds; ++round) {
-    if (!subtourSeparator.separate(*lp, mipworker_.getCutPool())) break;
-    HighsRoundEnd::publishWorkClock();
-    const HighsInt before = ncuts;
-    if (!addPoolCuts()) return 0;
-    if (!lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
-      return ncuts;
-    if (ncuts == before) break;
+  // One LP solution shows few of the rows that say something about the whole
+  // model, so each of these separators gets rounds of its own
+  const HighsInt maxFirstRounds = 100;
+  for (const std::unique_ptr<HighsSeparator>& separator : separators) {
+    for (HighsInt round = 0; round < maxFirstRounds; ++round) {
+      if (!separator->separateFirst(*lp, mipworker_.getCutPool())) break;
+      HighsRoundEnd::publishWorkClock();
+      const HighsInt before = ncuts;
+      if (!addPoolCuts()) return 0;
+      if (!lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
+        return ncuts;
+      if (ncuts == before) break;
+    }
   }
 
   if (&propdomain != &mipworker_.getGlobalDomain())
@@ -198,13 +193,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   HighsWorkClock::add(HighsWorkClock::kSeparationEntry,
                       lp->getLp().a_matrix_.numNz());
 
-  // Mod-k cuts change the bound of a node round almost never once the node
-  // has branching bounds, so at nodes the separator is skipped.
-  const bool atNode = &propdomain != &mipdata.getDomain();
-  const bool skipModkAtNode =
-      atNode && lp->getMipSolver().options_mip_->mip_separation_by_yield;
   for (const std::unique_ptr<HighsSeparator>& separator : separators) {
-    if (skipModkAtNode && separator.get() == modkSeparator) continue;
     separator->run(*lp, lpAggregator, transLp, mipworker_.getCutPool());
     HighsRoundEnd::publishWorkClock();
     if (mipworker_.getGlobalDomain().infeasible()) {

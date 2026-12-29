@@ -14,7 +14,6 @@
 #include "mip/HighsCutPool.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsSeparator.h"
-#include "mip/HighsSubtourSeparator.h"
 
 class HighsMipSolver;
 class HighsMipWorker;
@@ -30,15 +29,14 @@ class HighsSeparation {
 
   void setLpRelaxation(HighsLpRelaxation* lp) { this->lp = lp; }
 
-  HighsSeparation(HighsMipWorker& mipworker);
+  // For a root node, or for the nodes that the worker takes from the queue
+  HighsSeparation(HighsMipWorker& mipworker, bool atNodes);
 
  private:
   HighsMipWorker& mipworker_;
   HighsInt implBoundClock;
   HighsInt cliqueClock;
   std::vector<std::unique_ptr<HighsSeparator>> separators;
-  HighsSeparator* modkSeparator = nullptr;
-  HighsSubtourSeparator subtourSeparator;
   HighsCutSet cutset;
   HighsLpRelaxation* lp;
 };

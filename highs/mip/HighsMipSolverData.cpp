@@ -4617,7 +4617,7 @@ restart:
   HighsInt stall = 0;
   double smoothprogress = 0.0;
   HighsInt nseparounds = 0;
-  HighsSeparation sepa(worker);
+  HighsSeparation sepa(worker, false);
   sepa.setLpRelaxation(&getLp());
 
   // The rounds measure progress from the first root LP solution, which a failed

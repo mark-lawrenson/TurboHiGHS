@@ -24,6 +24,7 @@ const std::string kPathAggrSepaString = "Separation: Path aggregation";
 const std::string kModKSepaString = "Separation: Mod-k";
 const std::string kMachineSchedSepaString =
     "Separation: Single Machine Scheduling";
+const std::string kSubtourSepaString = "Separation: Subtour";
 
 class HighsLpRelaxation;
 class HighsTransformedLp;
@@ -31,8 +32,14 @@ class HighsCutPool;
 class HighsLpAggregator;
 class HighsMipSolver;
 
-/// Helper class to compute single-row relaxations from the current LP
-/// relaxation by substituting bounds and aggregating rows
+/// Finds cuts: rows that hold for every solution better than the incumbent and
+/// that the LP solution violates. It adds them to the pool, which chooses those
+/// that go into the LP.
+///
+/// HighsPlugins.cpp lists all separators. An object serves one root node, or
+/// the nodes that one worker takes from the queue, so it can keep what it
+/// learns about the model. A round calls separateFirst and then
+/// separateLpSolution, and a separator overrides the one that it needs.
 class HighsSeparator {
  private:
   HighsInt numCutsFound;
@@ -42,10 +49,20 @@ class HighsSeparator {
  public:
   HighsSeparator(const HighsMipSolver& mipsolver, const std::string& name);
 
+  /// For rows that say something about the whole model, which no row of the LP
+  /// does. Called again after each solve of the LP with the new rows, up to 100
+  /// times, until it returns false because it found no violated row. All other
+  /// separators then work on an LP that has these rows
+  virtual bool separateFirst(const HighsLpRelaxation& lpRelaxation,
+                             HighsCutPool& cutpool) {
+    return false;
+  }
+
+  /// For rows that follow from those of the LP. Called once a round
   virtual void separateLpSolution(HighsLpRelaxation& lpRelaxation,
                                   HighsLpAggregator& lpAggregator,
                                   HighsTransformedLp& transLp,
-                                  HighsCutPool& cutpool) = 0;
+                                  HighsCutPool& cutpool) {}
 
   void run(HighsLpRelaxation& lpRelaxation, HighsLpAggregator& lpAggregator,
            HighsTransformedLp& transLp, HighsCutPool& cutpool);

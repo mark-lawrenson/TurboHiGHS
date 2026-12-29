@@ -350,19 +350,10 @@ void HighsSubtourSeparator::detect(const HighsMipSolver& mipsolver) {
               (int)numPlaces, (int)arcs.size());
 }
 
-bool HighsSubtourSeparator::separate(const HighsLpRelaxation& lpRelaxation,
-                                     HighsCutPool& cutpool) {
+bool HighsSubtourSeparator::separateFirst(const HighsLpRelaxation& lpRelaxation,
+                                          HighsCutPool& cutpool) {
   const HighsMipSolver& mipsolver = lpRelaxation.getMipSolver();
-  // Root only, and not in sub-MIPs. The root separates with its own
-  // HighsSeparation, whose first call comes before the root LP solution is
-  // stored; an instance first called later belongs to a node search and stays
-  // off.
-  if (!detected) {
-    detected = true;
-    if (mipsolver.submip || !mipsolver.mipdata_->rootlpsol.empty())
-      return false;
-    detect(mipsolver);
-  }
+  if (!detected) detect(mipsolver);
   if (numPlaces == 0) return false;
   const std::vector<double>& x = lpRelaxation.getSolution().col_value;
   if ((HighsInt)x.size() < mipsolver.model_->num_col_) return false;
