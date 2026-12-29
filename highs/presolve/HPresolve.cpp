@@ -4454,7 +4454,11 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                      HighsInt{1}, tolerance, roundingTol);
           // the coefficients may be integral but for the error of storing
           // decimals as doubles. a side that this error alone rounds to the
-          // next integer would cut off points with large activities
+          // next integer would cut off points with large activities. a
+          // coefficient that presolve computed can be an integer by rounding
+          // alone, and then only its recorded error tells
+          storageError += kRoundingShare * computedTerms(row) *
+                          std::abs(static_cast<double>(scale));
           if ((lhsFinite &&
                ceil(lhs - roundingTol - storageError) != roundedLhs) ||
               (rhsFinite &&

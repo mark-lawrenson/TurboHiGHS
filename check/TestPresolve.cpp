@@ -4849,6 +4849,47 @@ TEST_CASE("mip-infeasible-with-exact-numbers", "[highs_test_presolve]") {
           start) != HighsModelStatus::kOptimal);
 }
 
+TEST_CASE("mip-inequality-side-rounded-past-a-point", "[highs_test_presolve]") {
+  // Substituting x0, x1 and x2 gives an inequality with coefficients that are
+  // no doubles, and that are stored as integers. Nothing in the row shows their
+  // roundings, so the sides were rounded to the next integers. That left no
+  // feasible point, and the optimum is 786430
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          "NAME m\nROWS\n N obj\n E d0\n E d2\n L r0\n G r1\n E d1\n"
+          "COLUMNS\n M 'MARKER' 'INTORG'\n z obj -2\n z r0 4\n"
+          " M 'MARKER' 'INTEND'\n x2 d2 1\n"
+          " x2 r0 -13849.038421630859375\n M 'MARKER' 'INTORG'\n"
+          " w r0 -122587807\n w r1 -43087548\n M 'MARKER' 'INTEND'\n"
+          " M 'MARKER' 'INTORG'\n y1 obj 2\n"
+          " y1 d1 -17291.659210205078125\n M 'MARKER' 'INTEND'\n"
+          " x1 r0 2491.8110504150390625\n x1 r1 2491.8110504150390625\n"
+          " x1 d1 1\n M 'MARKER' 'INTORG'\n y0 obj 2\n"
+          " y0 d0 -15620.64166259765625\n M 'MARKER' 'INTEND'\n"
+          " M 'MARKER' 'INTORG'\n y2 obj -1\n"
+          " y2 d2 -5856.05877685546875\n M 'MARKER' 'INTEND'\n x0 d0 1\n"
+          " x0 r0 5089.436126708984375\nRHS\n RHS r0 -21260199692192\n"
+          " RHS r1 129131571.0001220703125\nBOUNDS\n LO BND z 0\n"
+          " UP BND z 5\n LO BND x2 0\n UP BND x2 1099511627776\n"
+          " LO BND w 262143\n UP BND w 262146\n LO BND y1 262144\n"
+          " UP BND y1 262146\n LO BND x1 0\n UP BND x1 1099511627776\n"
+          " LO BND y0 262144\n UP BND y0 262147\n LO BND y2 262144\n"
+          " UP BND y2 262148\n LO BND x0 0\n UP BND x0 1099511627776\n"
+          "ENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 786430) < 1e-3);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("cancelled-coefficient-of-free-column", "[highs_test_presolve]") {
   // The coefficients of f_1 are a multiple of those of f_0 up to their last
   // digits. Combining two rows cancels f_1 down to these digits. Presolve
