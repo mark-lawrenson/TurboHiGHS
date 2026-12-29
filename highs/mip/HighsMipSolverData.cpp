@@ -2303,8 +2303,28 @@ bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
   // side is large, and an integer that is off by the tolerance can hide one.
   // But a solution that meets the decimals of the model misses the doubles by
   // their reading errors
-  return !pointExists(solution, std::vector<double>(lp.num_col_, 0.0),
-                      rowReadingErrors(lp, solution));
+  std::vector<double> room = rowReadingErrors(lp, solution);
+  if (!lp.has_rounded_numbers_) {
+    // The numbers have no reading errors, but a solver that keeps the tolerance
+    // in doubles can miss it by their rounding, as mipRowFeasible() allows. In
+    // a row where that is as large as the tolerance, it could hide any miss
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      for (const double side : {lp.row_lower_[i], lp.row_upper_[i]})
+        if (std::fabs(side) != kHighsInf)
+          room[i] = std::max(room[i], std::fabs(side));
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el)
+        room[lp.a_matrix_.index_[el]] =
+            std::max(room[lp.a_matrix_.index_[el]],
+                     std::fabs(lp.a_matrix_.value_[el] * solution[i]));
+    for (double& row_room : room) {
+      row_room = 1e-13 * std::max(row_room, 1.0);
+      if (row_room >= mipsolver.options_mip_->mip_feasibility_tolerance)
+        row_room = 0.0;
+    }
+  }
+  return !pointExists(solution, std::vector<double>(lp.num_col_, 0.0), room);
 }
 
 double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
