@@ -226,6 +226,8 @@ class HighsBox {
   void extract(HighsLp& box, HighsBasis& basis, std::vector<HighsInt>& cols) {
     box.clear();
     box.has_rounded_integer_ = model_.has_rounded_integer_;
+    // The sides are computed below
+    box.has_rounded_numbers_ = true;
     const bool withBasis = data_.basis.valid;
     basis.col_status.clear();
     basis.row_status.clear();

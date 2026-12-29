@@ -290,7 +290,7 @@ std::vector<double> rowRoundingErrors(const HighsLp& lp,
                                       const std::vector<double>& col_value);
 // Errors of the rows from reading decimals as doubles: a double can be off by
 // half a unit in its last place. An integer below 2^53 is exact unless the
-// reader has rounded a number to one
+// reader has rounded a number to one. There are none if no number was rounded
 std::vector<double> rowReadingErrors(const HighsLp& lp,
                                      const std::vector<double>& col_value);
 

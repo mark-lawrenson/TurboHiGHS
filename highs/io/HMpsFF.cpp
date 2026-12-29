@@ -9,6 +9,7 @@
 #include "io/HMpsFF.h"
 
 #include "lp_data/HighsModelUtils.h"
+#include "util/HighsCDouble.h"
 
 #ifdef ZLIB_FOUND
 #include "../extern/zstr/zstr.hpp"
@@ -128,6 +129,7 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
   lp.objective_name_ = findModelObjectiveName(&lp, &hessian);
   lp.cost_row_location_ = cost_row_location;
   lp.has_rounded_integer_ = has_rounded_integer_;
+  lp.has_rounded_numbers_ = has_rounded_numbers_;
 
   return FreeFormatParserReturnCode::kSuccess;
 }
@@ -135,6 +137,7 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
 HighsInt HMpsFF::readNumber(const std::string& word, double& value) {
   const HighsInt status = wordIsFiniteDouble(word, value);
   if (isRoundedInteger(word, value)) has_rounded_integer_ = true;
+  if (!isExactNumber(word, value)) has_rounded_numbers_ = true;
   return status;
 }
 
@@ -1614,6 +1617,9 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
     if (lower_is_integer != upper_is_integer ||
         (lower_is_integer && val != std::floor(val)))
       has_rounded_integer_ = true;
+    if (HighsCDouble(row_upper.at(rowidx)) - row_lower.at(rowidx) - fabs(val) !=
+        0.0)
+      has_rounded_numbers_ = true;
     has_row_entry_[rowidx] = true;
   };
 

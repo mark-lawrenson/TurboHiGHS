@@ -107,6 +107,7 @@ class HMpsFF {
   bool has_duplicate_row_name_;
   // As in HighsLp
   bool has_rounded_integer_ = false;
+  bool has_rounded_numbers_ = false;
   bool has_duplicate_col_name_;
   std::string duplicate_row_name_;
   HighsInt duplicate_row_name_index0_;

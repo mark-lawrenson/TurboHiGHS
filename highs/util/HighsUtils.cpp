@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "util/HighsAvailableMemory.h"
@@ -1279,4 +1281,52 @@ bool handleExceptionIsOom(const HighsLogOptions& log_options,
                planned ? HighsLogType::kWarning : HighsLogType::kError,
                "Exception %s in %s\n", exception.what(), source);
   return dynamic_cast<const std::bad_alloc*>(&exception);
+}
+
+bool isExactNumber(const std::string& word, const double value) {
+  if (!std::isfinite(value)) return true;
+  const size_t end = std::min(word.find_first_of("eEdD"), word.size());
+  // The digits of the number without its zeros at both ends, and how many of
+  // them come after the decimal point
+  std::string digits;
+  long digits_after = 0;
+  bool after_point = false;
+  for (size_t i = 0; i != end; ++i) {
+    if (word[i] == '.') {
+      after_point = true;
+    } else if (word[i] >= '0' && word[i] <= '9') {
+      if (word[i] != '0' || !digits.empty()) digits += word[i];
+      if (after_point) ++digits_after;
+    }
+  }
+  if (digits.empty()) return true;
+  if (end < word.size())
+    digits_after -= strtol(word.c_str() + end + 1, nullptr, 10);
+  while (digits.back() == '0') {
+    digits.pop_back();
+    --digits_after;
+  }
+  // A double has a finite number of binary digits. So the last decimal digit
+  // after the point is a five
+  if (digits_after > 0 && digits.back() != '5') return false;
+  // The integer after this one is rounded to it
+  constexpr double kMaxExactInteger = 9007199254740992.0;
+  if (digits_after <= 0 && std::fabs(value) < kMaxExactInteger) return true;
+  if (digits_after > 0 && digits.size() <= 19) {
+    // An integer over a power of ten has to be one over that power of two
+    uint64_t numerator = std::strtoull(digits.c_str(), nullptr, 10);
+    for (long i = 0; i != digits_after; ++i) {
+      if (numerator % 5 != 0) return false;
+      numerator /= 5;
+    }
+    if (static_cast<double>(numerator) < kMaxExactInteger) return true;
+  }
+  // No double has more than 767 digits, so all of them are printed
+  char printed[800];
+  std::snprintf(printed, sizeof(printed), "%.766e", std::fabs(value));
+  std::string exact;
+  for (const char* c = printed; *c != '\0' && *c != 'e'; ++c)
+    if (*c >= '0' && *c <= '9') exact += *c;
+  exact.erase(exact.find_last_not_of('0') + 1);
+  return exact == digits;
 }

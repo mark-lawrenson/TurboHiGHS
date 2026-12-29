@@ -3203,6 +3203,7 @@ std::vector<double> rowReadingErrors(const HighsLp& lp,
                : 0.5 * (std::nextafter(size, kHighsInf) - size);
   };
   std::vector<double> errors(lp.num_row_);
+  if (!lp.has_rounded_numbers_) return errors;
   for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
     const double lower = lp.row_lower_[iRow];
     const double upper = lp.row_upper_[iRow];

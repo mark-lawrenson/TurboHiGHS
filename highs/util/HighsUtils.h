@@ -351,4 +351,8 @@ inline bool isRoundedInteger(const std::string& word, const double value) {
       static_cast<long>(last) - static_cast<long>(point) + (last < point);
   return digits_after > exponent;
 }
+
+// Whether value, the double nearest to the number in word, is equal to it
+bool isExactNumber(const std::string& word, const double value);
+
 #endif  // UTIL_HIGHSUTILS_H_

@@ -111,6 +111,8 @@ void HPresolve::setInput(HighsMipSolver& mipsolver,
 
   if (mipsolver.model_ != &mipsolver.mipdata_->presolvedModel) {
     mipsolver.mipdata_->presolvedModel = *mipsolver.model_;
+    // Presolve rounds the numbers that it computes
+    mipsolver.mipdata_->presolvedModel.has_rounded_numbers_ = true;
     mipsolver.model_ = &mipsolver.mipdata_->presolvedModel;
   } else {
     mipsolver.mipdata_->presolvedModel.col_lower_ =

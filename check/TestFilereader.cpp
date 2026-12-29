@@ -1161,6 +1161,58 @@ TEST_CASE("rounded-integers", "[highs_filereader]") {
   REQUIRE(!testLp("3 x + 4 x"));
 }
 
+TEST_CASE("exact-numbers", "[highs_filereader]") {
+  const std::string test_name = Catch::getResultCapture().getCurrentTestName();
+  // Whether the reader says that each number of the file is a double
+  auto testFile = [&](const std::string& extension, const std::string& text) {
+    const std::string filename = test_name + extension;
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    // Some of the numbers are too large for a coefficient otherwise
+    h.setOptionValue("large_matrix_value", kHighsInf);
+    REQUIRE(h.readModel(filename) != HighsStatus::kError);
+    std::remove(filename.c_str());
+    return !h.getLp().has_rounded_numbers_;
+  };
+  auto testMps = [&](const std::string& number, const std::string& range) {
+    return testFile(
+        ".mps", "NAME\nROWS\n N OBJ\n G R1\nCOLUMNS\n C1 OBJ 1 R1 " + number +
+                    "\nRHS\n RHS R1 999.75\nRANGES\n RNG R1 " + range +
+                    "\nENDATA\n");
+  };
+  auto testLp = [&](const std::string& terms) {
+    return testFile(".lp", "min\n x\nst\n " + terms + " >= 1\nend\n");
+  };
+  for (const std::string& number :
+       {"1000", "-1000.", "0", "1.50", "625e-4", "0.0009765625", "1e22",
+        "9007199254740992", "9007199254740994", "4503599627370495.5",
+        "113582254.02352918684482574462890625"}) {
+    REQUIRE(testMps(number, "1000"));
+    REQUIRE(testLp(number + " x"));
+  }
+  for (const std::string& number :
+       {"0.1", "-1000.3", "0.15", "1e23", "9007199254740993",
+        "4503599627370496.5", "2251799813685248.25",
+        "113582254.02352918684482574462890635",
+        "7747795316403.999988555908203125"}) {
+    REQUIRE(!testMps(number, "1000"));
+    REQUIRE(!testLp(number + " x"));
+  }
+  // The sum of two numbers can be rounded too
+  REQUIRE(testMps("1", "1099511627776"));
+  REQUIRE(!testMps("1", "9007199254740992"));
+  REQUIRE(testLp("0.5 x + 0.25 x"));
+  REQUIRE(!testLp("9007199254740992 x + 0.5 x"));
+  // The doubles that a model is passed with are the model itself
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.addVar(0.1, 0.3);
+  REQUIRE(!h.getLp().has_rounded_numbers_);
+}
+
 TEST_CASE("issue-3657", "[highs_filereader]") {
   const std::string test_name = Catch::getResultCapture().getCurrentTestName();
   std::string filename = test_name + ".mps";

@@ -63,6 +63,10 @@ class HighsLp {
   // rounded to one, as 1000.00000000000005 is. Otherwise the integers of the
   // model are exact
   bool has_rounded_integer_ = false;
+  // Whether the reader of a file, or presolve, has rounded a number of the
+  // model to a double. The doubles that a model is passed with are the model
+  // itself
+  bool has_rounded_numbers_ = false;
   HighsLpMods mods_;
 
   bool operator==(const HighsLp& lp) const;

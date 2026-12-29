@@ -71,6 +71,7 @@ HighsLp HighsIndependentParts::extract(
   const HighsSparseMatrix& matrix = lp_.a_matrix_;
   HighsLp lp;
   lp.sense_ = ObjSense::kMinimize;
+  lp.has_rounded_numbers_ = lp_.has_rounded_numbers_;
   lp.a_matrix_.format_ = MatrixFormat::kColwise;
   lp.a_matrix_.start_.assign(1, 0);
   for (HighsInt k = start_[part]; k != start_[part + 1]; ++k) {
