@@ -85,8 +85,8 @@ inline bool sidesExclude(const double lower, const double upper,
 
 // The bounds of the columns that a proof can use, and how far a solution of the
 // MIP can miss each of them. The errors of the coefficients of a column count
-// over its range, and that is not known for a column that lacks a bound. Then
-// `size` is that of its value in the LP, and zero for any other column
+// over its range. The moves of the rows cover them if the MIP bounds it, and
+// then `size` is zero. For any other column it is that of proofSize()
 struct HighsLpProofColumns {
   const double* lower;
   const double* upper;
@@ -94,6 +94,15 @@ struct HighsLpProofColumns {
   const double* upper_move;
   const double* size;
 };
+
+// How far from zero a column can be that the moves of the rows leave out. Its
+// bounds here say so, such as those of a node. If it lacks one, then that isn't
+// known, and its value in the LP stands in
+inline double proofSize(const double lower, const double upper,
+                        const double value) {
+  const double size = std::max(std::fabs(lower), std::fabs(upper));
+  return size < kHighsInf ? size : std::fabs(value);
+}
 
 // The terms of the bound and the charge
 class HighsLpProofSum {
@@ -250,13 +259,15 @@ class HighsLpProofSum {
 // is lost only to the rounding errors of the multipliers. The part of them that
 // a double doesn't hold can be passed as rest, and an activity that stands in
 // for an infinite side of a row in row_values. That is infinite for a row
-// without one. All reduced costs go to col_dual, if it is given
+// without one. value_rest is what the coefficients of the LP lack of those that
+// the proof is about. All reduced costs go to col_dual, if it is given
 template <typename Real>
 HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
                      const double* cost, const double* row_move,
                      const HighsLpProofColumns& columns,
                      std::vector<double> rest = {},
                      const std::vector<double>& row_values = {},
+                     const std::vector<double>& value_rest = {},
                      double* col_dual = nullptr) {
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -295,6 +306,10 @@ HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
               static_cast<Real>(matrix.value_[el]) * rest[matrix.index_[el]];
         size += std::fabs(static_cast<double>(term));
       }
+      if (!value_rest.empty())
+        for (HighsInt el = matrix.start_[j]; el != matrix.start_[j + 1]; ++el)
+          reduced_cost -=
+              static_cast<Real>(value_rest[el]) * y[matrix.index_[el]];
       d[k] = reduced_cost;
       spread[k] = size;
       if (col_dual) col_dual[j] = static_cast<double>(reduced_cost);

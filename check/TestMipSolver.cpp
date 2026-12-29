@@ -14878,11 +14878,11 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   solve(lp, kHighsInf);
 
   // (282869192542, 40409884648) meets all rows in decimals, but misses the
-  // doubles. The search closes its node, because it counts the reading errors
-  // of a column without a bound at the size of the LP's value only. The one
-  // solution that is left needs the room and has other integers. That none has
-  // those doesn't make the model infeasible. With more threads the search goes
-  // on without end, as it did before
+  // doubles. A ray that left out the reading errors of the columns without a
+  // bound closed its node. The one solution that was left needs the room and
+  // has other integers. That none has those doesn't make the model infeasible.
+  // Now the node stays open, and the search goes through its integers without
+  // end. The wrong proofs ended it in 11003 nodes
   lp = HighsLp();
   lp.has_rounded_numbers_ = true;
   lp.num_col_ = 2;
@@ -14905,15 +14905,16 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 12000);
   h.setOptionValue("threads", 1);
   REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   h.run();
   REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
   h.resetThreadScheduler(true);
 
-  // (-742430384131, 742430384124) meets all rows in decimals, and its node is
-  // closed as well. The solution at -742355456542 meets the doubles only with
-  // room for the reading errors, so it is no optimum
+  // (-742430384131, 742430384124) meets all rows in decimals. The solution at
+  // -742355456542 meets the doubles only with room for the reading errors, so
+  // it is no optimum
   lp.col_cost_ = {1, 0};
   lp.row_lower_ = {5403019.941917116, -kHighsInf, -6776732.569672372,
                    4904254.112512884};
@@ -21996,4 +21997,93 @@ TEST_CASE("mip-refused-solution-is-no-primal-bound",
     REQUIRE(h.getInfo().mip_gap == kHighsInf);
     h.resetThreadScheduler(true);
   }
+}
+
+TEST_CASE("mip-far-solution-of-file", "[highs_test_mip_solver]") {
+  // f = -208332602524, g = -83333041012 and b = 0 meet every row exactly. The
+  // rows of the doubles miss that point by up to 0.013, and no point meets them.
+  // A proof that charged the reading errors at the size of the LP solution,
+  // which is much smaller, closed the half of the range that has this one, and
+  // the result was "Infeasible". Without bounds of f and g the errors have no
+  // limit, so there the proof needs the numbers of the file
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  const std::string rows =
+      "NAME m\nROWS\n N obj\n E r0\n E r1\n L r2\n E r3\nCOLUMNS\n"
+      " f r0 315.0350042919\n f r1 -41.03572274625\n"
+      " f r2 -666.1506967088\n f r3 34.75325020053\n"
+      " M 'MARKER' 'INTORG'\n"
+      " g r0 -787.58751072975002\n g r1 102.58930686562503\n"
+      " g r2 1665.3767417719991\n g r3 -86.883125501324993\n"
+      " b obj 1\n b r0 1\n b r1 2\n b r2 0.96\n"
+      " M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 1890.21169241222024\n RHS r1 -246.21683646873036\n"
+      " RHS r2 -3996.8291805158892\n RHS r3 208.518917871892916\nBOUNDS\n"
+      " UP BND b 3\n";
+  const std::string box =
+      " LO BND f -416665205058\n UP BND f 416665205058\n"
+      " LO BND g -166666082034\n UP BND g 166666082034\n";
+  const std::string free = " FR BND f\n FR BND g\n";
+  for (const std::string& bounds : {box, free}) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s%sENDATA\n", rows.c_str(), bounds.c_str());
+    fclose(file);
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+      REQUIRE(h.run() != HighsStatus::kError);
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+      h.resetThreadScheduler(true);
+    }
+  }
+  std::remove(filename.c_str());
+}
+
+TEST_CASE("mip-far-solution-beyond-range", "[highs_test_mip_solver]") {
+  // The moves of the rows leave out a column that has no range. So its errors
+  // have to count in a proof even if the node bounds it. In the first model the
+  // point f0 = 82152384000 and f1 = 164304767998 is exact, and the dual bound
+  // was above its objective. The second one has f0 = 6987842238085 and
+  // f1 = -2329280746030, and a ray closed the node that has it
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  const std::string bounded =
+      "NAME m\nROWS\n N obj\n E r0\n E r1\n L r2\nCOLUMNS\n"
+      " MK 'MARKER' 'INTORG'\n f0 obj 0\n f0 r0 709986923.758\n"
+      " f0 r1 -466332.567860\n f0 r2 -653564220.749\n MK 'MARKER' 'INTEND'\n"
+      " MK 'MARKER' 'INTORG'\n f1 obj 1\n f1 r0 -354993461.8790000\n"
+      " f1 r1 233166.2839299991\n f1 r2 326782110.3744997\n"
+      " MK 'MARKER' 'INTEND'\nRHS\n RHS r0 709986923.7580000\n"
+      " RHS r1 -466480.4421511982\n RHS r2 -653613511.1793994\nBOUNDS\n"
+      " FR BND f0\n FR BND f1\nENDATA\n";
+  const std::string unbounded =
+      "NAME m\nROWS\n N obj\n G r0\n L r1\n E r2\nCOLUMNS\n"
+      " MK 'MARKER' 'INTORG'\n f0 obj 0\n f0 r0 767.9554364874\n"
+      " f0 r1 -0.7570789696333\n f0 r2 -85.13901363422\n"
+      " MK 'MARKER' 'INTEND'\n MK 'MARKER' 'INTORG'\n f1 obj 0\n"
+      " f1 r0 2303.8663094621996\n f1 r1 -2.2712369088998999\n"
+      " f1 r2 -255.41704090265996\n MK 'MARKER' 'INTEND'\n b0 obj 1\n"
+      " b0 r0 1\n b0 r1 2\n b0 r2 2\n b1 obj 1\n b1 r1 2\n b1 r2 0.96\nRHS\n"
+      " RHS r0 -3838.8454701385880\n RHS r1 3.7851619200918970\n"
+      " RHS r2 425.60189694125880\nBOUNDS\n FR BND f0\n FR BND f1\n"
+      " LO BND b0 0\n UP BND b0 10\n LO BND b1 0\n UP BND b1 3\nENDATA\n";
+  const std::vector<std::pair<std::string, double>> models = {
+      {bounded, 164304767998.0}, {unbounded, 0.0}};
+  for (const auto& model : models) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", model.first.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_max_nodes", 2000);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    REQUIRE(h.run() != HighsStatus::kError);
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    REQUIRE(h.getInfo().mip_dual_bound <= model.second * (1 + 1e-9) + 1e-6);
+    h.resetThreadScheduler(true);
+  }
+  std::remove(filename.c_str());
 }

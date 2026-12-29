@@ -278,7 +278,14 @@ bool HighsLpRelaxation::solveNodeLp() {
   kernel->mip_offset = mipsolver.model_->offset_;
   kernel->integral_objective =
       mipsolver.mipdata_->objectiveFunction.isIntegral();
-  if (kernel->version != nodeLpVersion) kernel->moves = proofMoves();
+  kernel->ray_value = rayValue();
+  if (kernel->version != nodeLpVersion) {
+    kernel->moves = proofMoves();
+    kernel->left_out = columnsWithoutRange(
+        worker_ && mipsolver.mipdata_->parallelLockActive()
+            ? worker_->getGlobalDomain()
+            : mipsolver.mipdata_->getDomain());
+  }
   kernel->inner_duals = &mipsolver.mipdata_->innerDuals;
   try {
     nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
@@ -309,6 +316,30 @@ std::vector<double> HighsLpRelaxation::proofMoves() const {
     moves[num_col + i] = lprows[i].integral ? error : std::max(least, error);
   }
   return moves;
+}
+
+double HighsLpRelaxation::rayValue() const {
+  // The errors of the coefficients can count without a limit in such a column.
+  // While there is no solution, rays that leave that out can end a feasible
+  // model as infeasible. So a ray that needs the column proves nothing then, if
+  // the search has a proof with the numbers of the file that decides instead.
+  // Any finite value does that, if it is large enough, and a column that the
+  // ray doesn't have stays free
+  const bool file_decides =
+      !mipsolver.submip &&
+      mipsolver.options_mip_->presolve == kHighsOffString &&
+      !mipsolver.mipdata_->unlimitedRemainder.empty() &&
+      mipsolver.mipdata_->upper_bound == kHighsInf;
+  return file_decides ? std::numeric_limits<double>::max() : 0.0;
+}
+
+std::vector<uint8_t> HighsLpRelaxation::columnsWithoutRange(
+    const HighsDomain& globaldomain) const {
+  std::vector<uint8_t> without(lpsolver.getNumCol());
+  for (size_t i = 0; i != without.size(); ++i)
+    without[i] = globaldomain.col_lower_[i] == -kHighsInf ||
+                 globaldomain.col_upper_[i] == kHighsInf;
+  return without;
 }
 
 // Simplex ends with values from a fresh factor, where an integer column is
@@ -1751,6 +1782,8 @@ HighsLpProof HighsLpRelaxation::prove(
     proof_row_moves.resize(lp.num_row_);
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       proof_row_moves[i] = rowRoundingError(i, globaldomain);
+    // The global domain can get their bounds before the rows change
+    proof_left_out = columnsWithoutRange(globaldomain);
     // No bound is equal to this, so the first proof sets them all
     const double unset = std::numeric_limits<double>::quiet_NaN();
     proof_col_lower.assign(lp.num_col_, unset);
@@ -1768,6 +1801,7 @@ HighsLpProof HighsLpRelaxation::prove(
   std::vector<double>& upper = proof_col_upper;
   if (rest.empty()) {
     const HighsSolution& solution = lpsolver.getSolution();
+    const double ray_value = ray ? rayValue() : 0.0;
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
       double bound = lp.col_lower_[i];
       if (bound == -kHighsInf) bound = globaldomain.col_lower_[i];
@@ -1781,9 +1815,11 @@ HighsLpProof HighsLpRelaxation::prove(
         upper[i] = bound;
         proof_upper_moves[i] = upperRoundingError(i, bound);
       }
-      const bool lacks_bound = lower[i] == -kHighsInf || upper[i] == kHighsInf;
-      proof_sizes[i] = lacks_bound && solution.value_valid
-                           ? std::fabs(solution.col_value[i])
+      const double value =
+          solution.value_valid ? std::fabs(solution.col_value[i]) : 0.0;
+      proof_sizes[i] = proof_left_out[i]
+                           ? proofSize(lower[i], upper[i],
+                                       std::max(value, ray_value))
                            : 0.0;
     }
   }
@@ -2114,7 +2150,8 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
     std::vector<double>& multipliers, std::vector<double>& row_values,
-    const std::vector<double>& cost_errors, const InnerDuals& inner_duals) {
+    const std::vector<double>& cost_errors,
+    const std::vector<double>& value_rest, const InnerDuals& inner_duals) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -2155,7 +2192,8 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
              rest[var - lp.num_col_];
     HighsCDouble d = ray ? 0.0 : lp.col_cost_[var];
     for (HighsInt el = matrix.start_[var]; el != matrix.start_[var + 1]; ++el) {
-      const HighsCDouble coefficient = matrix.value_[el];
+      HighsCDouble coefficient = matrix.value_[el];
+      if (!value_rest.empty()) coefficient += value_rest[el];
       const HighsInt row = matrix.index_[el];
       d -= coefficient * multipliers[row];
       if (has_rest) d -= coefficient * rest[row];
@@ -2566,7 +2604,7 @@ HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
     std::vector<double> rest =
         repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
                           std::numeric_limits<double>::max(), ray, multipliers,
-                          row_values, cost_errors, inner_duals);
+                          row_values, cost_errors, {}, inner_duals);
     return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
   };
   // The point is one for the costs of the model. A ray has none, and an LP of

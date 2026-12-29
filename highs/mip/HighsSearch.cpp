@@ -1618,6 +1618,9 @@ double HighsSearch::boundOfOwnModel() {
       std::ilogb(smallMatrixValue(*mipsolver.options_mip_, true)) + 1;
   const int max_exponent = 20;
   std::vector<double> col_scale(node_lp.num_col_, 1.0);
+  std::vector<double> value_rest = mipdata.knowsRemainders()
+                                       ? mipdata.valueRemainder
+                                       : mipdata.unlimitedRemainder;
   for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
     if (isIntegral(i)) continue;
     const HighsInt start = node_lp.a_matrix_.start_[i];
@@ -1637,6 +1640,8 @@ double HighsSearch::boundOfOwnModel() {
     col_scale[i] = std::ldexp(1.0, shift);
     for (HighsInt el = start; el != end; ++el)
       node_lp.a_matrix_.value_[el] *= col_scale[i];
+    if (!value_rest.empty())
+      for (HighsInt el = start; el != end; ++el) value_rest[el] *= col_scale[i];
     node_lp.col_cost_[i] *= col_scale[i];
     for (double* bound :
          {&node_lp.col_lower_[i], &node_lp.col_upper_[i], &lower[i], &upper[i]})
@@ -1712,6 +1717,23 @@ double HighsSearch::boundOfOwnModel() {
     }
   };
 
+  // A proof is about every solution of the node, and one far from the point can
+  // have much larger errors. So a proof is about the coefficients of the file if
+  // they are known. Else their errors count at the largest size that the bounds
+  // allow. Without a bound that is infinite, and the row proves nothing. If no
+  // reader has rounded a number, then the doubles are the model itself, and any
+  // charge will do. So row_moves stays, for a caller who has rounded them
+  std::vector<double> size(lp.num_col_, 0.0);
+  if (value_rest.empty())
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      size[i] =
+          std::max(std::fabs(lower[i]), std::fabs(upper[i])) * col_scale[i];
+  std::vector<double> proof_moves = mipdata.unknownReadingErrors(size);
+  if (mipdata.knowsRemainders())
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      proof_moves[i] = std::max(std::fabs(mipdata.rowLowerRemainder[i]),
+                                std::fabs(mipdata.rowUpperRemainder[i]));
+
   // What the multipliers of an LP prove as they are is sometimes better. The
   // columns of that LP have the bounds col_lower and col_upper
   const std::vector<double> zeros(lp.num_col_);
@@ -1720,13 +1742,17 @@ double HighsSearch::boundOfOwnModel() {
   auto prove = [&](Highs& solver, std::vector<double> col_lower,
                    std::vector<double> col_upper,
                    std::vector<double> multipliers, const double* cost) {
+    const std::vector<double>& moves =
+        mipsolver.orig_model_->has_rounded_numbers_ ? proof_moves : row_moves;
     const HighsLpProof proof =
-        proveLp<HighsCDouble>(lp, multipliers, cost, row_moves.data(), columns);
+        proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns, {},
+                              {}, value_rest);
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
     std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
         mipsolver, solver, col_lower, col_upper, 0.0, cost == nullptr,
-        multipliers, row_values);
+        multipliers, row_values, {},
+        has_all_terms ? value_rest : std::vector<double>());
     // A value stands in for an infinite bound if nothing in the LP stops the
     // variable. That says nothing about the model if the LP is not the model
     // itself. Scaled up, a side can be infinite for the solver
@@ -1736,8 +1762,8 @@ double HighsSearch::boundOfOwnModel() {
                                           zeros.data(), zeros.data(),
                                           zeros.data()};
     const HighsLpProof repaired = proveLp<HighsCDouble>(
-        lp, multipliers, cost, row_moves.data(),
-        is_model ? new_columns : columns, std::move(rest), row_values);
+        lp, multipliers, cost, moves.data(), is_model ? new_columns : columns,
+        std::move(rest), row_values, value_rest);
     return repaired.bound - repaired.charge > proof.bound - proof.charge
                ? repaired
                : proof;

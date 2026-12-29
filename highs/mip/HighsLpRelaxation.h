@@ -177,6 +177,11 @@ class HighsLpRelaxation {
   // For HighsLpProof: how far a solution of the MIP can miss the bounds of the
   // columns and then the sides of the rows of the LP
   std::vector<double> proofMoves() const;
+  // The value that a ray counts for a column without a range, see proofSize()
+  double rayValue() const;
+  // The columns that rowRoundingError() leaves out, since they lack a bound
+  std::vector<uint8_t> columnsWithoutRange(
+      const HighsDomain& globaldomain) const;
   // Tightens the coefficients of a proof and returns its new side. That has
   // room for the rounding of the coefficients and the side to doubles, here and
   // by the caller
@@ -215,6 +220,7 @@ class HighsLpRelaxation {
   // rows and the first full one
   void coverRowMoves() const;
   mutable std::vector<double> proof_row_moves;  // for the current rows
+  mutable std::vector<uint8_t> proof_left_out;  // by proof_row_moves
   mutable int64_t proof_rows_version = -1;
   mutable std::vector<double> proof_col_lower;
   mutable std::vector<double> proof_col_upper;
@@ -500,6 +506,8 @@ class HighsLpRelaxation {
   // of these at once, after the other exchanges. inner_duals is asked for that
   // point when it is first needed, and returns null if there is none
   //
+  // value_rest is what the coefficients of the LP lack of those of the model
+  //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
   using InnerDuals = std::function<const HighsInnerDuals*()>;
@@ -508,6 +516,7 @@ class HighsLpRelaxation {
       std::vector<double>& col_upper, double max_loss, bool ray,
       std::vector<double>& multipliers, std::vector<double>& row_values,
       const std::vector<double>& cost_errors = {},
+      const std::vector<double>& value_rest = {},
       const InnerDuals& inner_duals = {});
 
   // The part of an objective of this size that doesn't matter

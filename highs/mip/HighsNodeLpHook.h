@@ -63,6 +63,10 @@ struct NodeLpHook {
   std::vector<double> moves;
   // Where a proof can step to if columns that lack a bound tie
   const HighsInnerDuals* inner_duals = nullptr;
+  // The columns that the moves of the rows leave out, by default none
+  std::vector<uint8_t> left_out;
+  // What a ray counts for one of them that lacks a bound here
+  double ray_value = 0;
 
   // Updates between refactorisations, and snapshots kept
   static constexpr int kMaxUpdate = 48;
@@ -171,6 +175,7 @@ inline void NodeLpHook::load(const HighsLp& lp) {
   const size_t num_tot = static_cast<size_t>(lp.num_col_) + lp.num_row_;
   if (moves.size() != num_tot)
     moves.assign(num_tot, kInfeasibilityProofMargin * mip_tolerance);
+  left_out.resize(lp.num_col_);
   live = false;
 }
 
@@ -392,16 +397,16 @@ inline HighsLpProof NodeLpHook::refinedProof(const HighsLp& lp,
     }
   }
   std::vector<double> size(n, 0.0);
-  if (!infeasible)
-    for (HighsInt j = 0; j < n; j++)
-      if (lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf)
-        size[j] = std::fabs(K.ox[j]);
+  for (HighsInt j = 0; j < n; j++)
+    if (left_out[j])
+      size[j] = proofSize(lp.col_lower_[j], lp.col_upper_[j],
+                          infeasible ? ray_value : K.ox[j]);
   auto prove = [&](double* d) {
     return proveLp<HighsCDouble>(
         lp, y, infeasible ? nullptr : lp.col_cost_.data(), moves.data() + n,
         {lp.col_lower_.data(), lp.col_upper_.data(), moves.data(), moves.data(),
          size.data()},
-        rest, {}, d);
+        rest, {}, {}, d);
   };
   const HighsLpProof proof = prove(nullptr);
   if (proof.bound != -kHighsInf || infeasible || !inner_duals ||
@@ -523,18 +528,18 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   double primal = 0;
   double dual = 0;
   double finite = 0;  // stays zero unless a value is infinite or NaN
-  // The moves of the rows cover the errors of their coefficients. Those of a
-  // column without a bound count with its value in the LP. A ray has none
+  // The moves of the rows cover the errors of their coefficients, but not those
+  // of the columns that they leave out. A ray has no values of its own
   double size[kBlock] = {};
   for (HighsInt first = 0; first < n; first += kBlock) {
     const HighsInt num = std::min(n - first, HighsInt{kBlock});
     const double* lower = col_lower + first;
     const double* upper = col_upper + first;
-    if (!infeasible)
-      for (HighsInt k = 0; k < num; k++)
-        size[k] = lower[k] <= -kHighsInf || upper[k] >= kHighsInf
-                      ? std::fabs(x[first + k])
-                      : 0.0;
+    for (HighsInt k = 0; k < num; k++)
+      size[k] = left_out[first + k]
+                    ? proofSize(lower[k], upper[k],
+                                infeasible ? ray_value : x[first + k])
+                    : 0.0;
     terms.addColumns(num, start + first, d + first, spread + first,
                      {lower, upper, col_move + first, col_move + first, size},
                      0);
