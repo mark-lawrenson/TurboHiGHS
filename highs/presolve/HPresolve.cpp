@@ -1816,9 +1816,15 @@ void HPresolve::rebuildMipData(const HighsPostsolveStack& postsolve_stack,
   mipsolver->mipdata_->rowMatrixSet = false;
   mipsolver->mipdata_->objectiveFunction = HighsObjectiveFunction(*mipsolver);
   mipsolver->mipdata_->getDomain() = HighsDomain(*mipsolver);
-  mipsolver->mipdata_->cliquetable.rebuild(model->num_col_, postsolve_stack,
-                                           mipsolver->mipdata_->getDomain(),
-                                           newColIndex, newRowIndex);
+  // The solve ends at the time limit without a look at the cliques, and
+  // rebuilding a large table takes seconds. The model doesn't need them, so an
+  // empty table is valid
+  if (mipsolver->mipdata_->getDomain().timeLimitReached())
+    mipsolver->mipdata_->cliquetable = HighsCliqueTable(model->num_col_);
+  else
+    mipsolver->mipdata_->cliquetable.rebuild(model->num_col_, postsolve_stack,
+                                             mipsolver->mipdata_->getDomain(),
+                                             newColIndex, newRowIndex);
   presolveCliqueTable.rebuild(mipsolver->mipdata_->cliquetable);
   mipsolver->mipdata_->implications.rebuild(model->num_col_, newColIndex,
                                             newRowIndex);

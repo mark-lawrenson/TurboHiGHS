@@ -298,6 +298,9 @@ HPresolve::Result HPresolve::finaliseProbing(
   if (!firstCall) cliquetable.extractCliques(*mipsolver, false);
   cliquetable.runCliqueMerging(domain);
   if (domain.infeasible()) return Result::kPrimalInfeasible;
+  // the clique merging stops at the time limit. the model is unchanged so far,
+  // and applying the results to a large one takes seconds
+  HPRESOLVE_CHECKED_CALL(checkTimeLimit());
 
   // Fix both columns of a substitution before editing the model. These
   // fixings propagate through the domain's original matrix; clique lifting
@@ -366,8 +369,6 @@ HPresolve::Result HPresolve::finaliseProbing(
   // aggregate variable bounds now that the clique table is populated
   aggregateVarBounds();
 
-  // the clique merging above can stop at the time limit
-  HPRESOLVE_CHECKED_CALL(checkTimeLimit());
   return checkLimits(postsolve_stack);
 }
 
