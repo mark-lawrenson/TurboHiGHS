@@ -4704,6 +4704,24 @@ TEST_CASE("mip-solution-within-the-reading-errors", "[highs_test_presolve]") {
       " LO BND y 0\n UP BND y 362362\n LO BND x0 0\n UP BND x0 32612583\n"
       " LO BND w0 0\n UP BND w0 362367\nENDATA\n",
       1449448);
+  // The point that meets the numbers of the file has x0 at -1.4e-7, and its
+  // bound is 0
+  solve(
+      "NAME m\nROWS\n N obj\n L k\n G r2\n E l\n E d1\n L r1\n E d0\n E r0\n"
+      "COLUMNS\n M 'MARKER' 'INTORG'\n y obj 1\n y k 1\n"
+      " y r2 64119981.853299997746944427490234375\n y l 1\n y d1 48\n"
+      " y r1 14601701.97476099990308284759521484375\n y d0 -3.8071\n"
+      " y r0 3674906.534412099979817867279052734375\n M 'MARKER' 'INTEND'\n"
+      " x0 r2 77\n x0 r1 406.09\n x0 d0 1\n x0 r0 22.449\n x1 r2 -49\n"
+      " x1 d1 -1\n M 'MARKER' 'INTORG'\n w0 obj 3\n w0 k 1\n w0 r2 -64117923\n"
+      " w0 l -1\n w0 r1 47117647\n w0 r0 -3674992\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS k 939152\n RHS r2 -40032281696742.00035462644100189208984375\n"
+      " RHS l -624354\n RHS r1 39132836806247.9999847454340457916259765625\n"
+      " RHS r0 -2294495955168.00000317662732601165771484375\nBOUNDS\n"
+      " LO BND y 0\n UP BND y 157448\n LO BND x0 0\n UP BND x0 1198460.8516\n"
+      " LO BND x1 0\n UP BND x1 15110209\n LO BND w0 0\n UP BND w0 881757\n"
+      "ENDATA\n",
+      1873062);
 }
 
 TEST_CASE("mip-infeasible-with-exact-numbers", "[highs_test_presolve]") {

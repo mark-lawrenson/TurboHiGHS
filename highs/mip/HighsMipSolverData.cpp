@@ -2482,6 +2482,15 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
       move_lp.row_lower_[i] -= room;
       move_lp.row_upper_[i] += room;
     }
+    // A bound can be missed by the tolerance as well
+    const double col_room = tolerance - lp_tolerance;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (lp.integrality_[i] == HighsVarType::kInteger) continue;
+      move_lp.col_lower_[i] =
+          std::min(lp.col_lower_[i] - col_room - solution[i], 0.0);
+      move_lp.col_upper_[i] =
+          std::max(lp.col_upper_[i] + col_room - solution[i], 0.0);
+    }
     // The first solve can leave an iteration limit and other options
     solver.clear();
     total_repair_lp_iterations += solveLpOfModel(move_lp, solver, lp_tolerance);
