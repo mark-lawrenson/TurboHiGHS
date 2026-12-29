@@ -1179,6 +1179,12 @@ class HPresolve {
 
   Result detectParallelRowsAndCols(HighsPostsolveStack& postsolve_stack);
 
+  // Integer columns whose costs and coefficients are equal, or equal but for
+  // the sign, become one column. No number is rounded. Without that the search
+  // can go through the values of one column after the other while their sum
+  // stays the same, and never end if they have no bounds
+  Result mergeEqualIntegerColumns(HighsPostsolveStack& postsolve_stack);
+
   template <typename RowStorageFormat>
   Result equalityRowAddition(HighsPostsolveStack& postsolve_stack,
                              HighsInt stayrow, HighsInt removerow, double scale,

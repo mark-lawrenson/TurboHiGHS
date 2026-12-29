@@ -5,6 +5,8 @@
 /*    Available as open-source under the MIT License                     */
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+#include <map>
+
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsMipSolverData.h"
 #include "presolve/HPresolve.h"
@@ -807,6 +809,68 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
   if (logging_on)
     analysis_.stopPresolveRuleLog(kPresolveRuleParallelRowsAndCols);
 
+  return Result::kOk;
+}
+
+HPresolve::Result HPresolve::mergeEqualIntegerColumns(
+    HighsPostsolveStack& postsolve_stack) {
+  // the cost, and then the coefficients in the order of their rows, with the
+  // sign that makes the first coefficient positive
+  using Column = std::vector<std::pair<HighsInt, double>>;
+  std::map<Column, std::pair<HighsInt, double>> merged;
+  for (HighsInt duplicate = 0; duplicate != model->num_col_; ++duplicate) {
+    if (colDeleted[duplicate] || colsize[duplicate] == 0 ||
+        model->integrality_[duplicate] != HighsVarType::kInteger)
+      continue;
+    Column column;
+    for (const HighsSliceNonzero& nonzero : getColumnVector(duplicate))
+      column.emplace_back(nonzero.index(), nonzero.value());
+    pdqsort(column.begin(), column.end());
+    const double sign = std::copysign(1.0, column.front().second);
+    column.emplace_back(-1, model->col_cost_[duplicate]);
+    // adding zero makes a negative zero positive
+    for (auto& entry : column) entry.second = sign * entry.second + 0.0;
+
+    const auto inserted =
+        merged.emplace(std::move(column), std::make_pair(duplicate, sign));
+    if (inserted.second) continue;
+    const HighsInt col = inserted.first->second.first;
+    const double scale = sign * inserted.first->second.second;
+
+    double add_lower = model->col_lower_[duplicate];
+    double add_upper = model->col_upper_[duplicate];
+    if (scale < 0) {
+      std::swap(add_lower, add_upper);
+      add_lower = -add_lower;
+      add_upper = -add_upper;
+    }
+    const double lower = model->col_lower_[col] + add_lower;
+    const double upper = model->col_upper_[col] + add_upper;
+    // a sum of large integers can be rounded
+    auto isExact = [](double sum, double a, double b) {
+      return std::isinf(sum) || HighsCDouble(a) + b - sum == 0.0;
+    };
+    if (!isExact(lower, model->col_lower_[col], add_lower) ||
+        !isExact(upper, model->col_upper_[col], add_upper) ||
+        !postsolve_stack.duplicateColumn(
+            scale, model->col_lower_[col], model->col_upper_[col],
+            model->col_lower_[duplicate], model->col_upper_[duplicate], col,
+            duplicate, true, true, options->mip_feasibility_tolerance))
+      continue;
+
+    presolveCliqueTable.eliminateCol(col);
+    HPRESOLVE_CHECKED_CALL(changeColBounds(col, lower, upper));
+    resetColImpliedBounds(col);
+    markColDeleted(duplicate);
+    for (HighsInt pos = colhead[duplicate]; pos != -1;) {
+      const HighsInt next = Anext[pos];
+      const HighsInt row = Arow[pos];
+      unlink(pos);
+      reinsertEquation(row);
+      pos = next;
+    }
+    model->col_cost_[duplicate] = 0;
+  }
   return Result::kOk;
 }
 

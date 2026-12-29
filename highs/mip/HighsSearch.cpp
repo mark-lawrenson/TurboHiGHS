@@ -1530,13 +1530,25 @@ HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
 double HighsSearch::boundOfOwnModel() {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   HighsLp node_lp = *mipsolver.orig_model_;
-  assert(node_lp.num_col_ == mipsolver.numCol());
   node_lp.integrality_.clear();
   if (node_lp.sense_ == ObjSense::kMaximize) {
     node_lp.sense_ = ObjSense::kMinimize;
     node_lp.offset_ = -node_lp.offset_;
     for (double& cost : node_lp.col_cost_) cost = -cost;
   }
+  // An integer column that another one has been merged into, see
+  // HPresolve::mergeEqualIntegerColumns(), stands for both of them, and the
+  // other one is not needed: it is zero here. The other columns are all there
+  std::vector<HighsInt> reduced_col(node_lp.num_col_, -1);
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+    reduced_col[mipdata.postSolveStack.getOrigColIndex(i)] = i;
+  assert(
+      mipsolver.numCol() +
+          static_cast<HighsInt>(mipdata.postSolveStack.numDuplicateColumns()) ==
+      node_lp.num_col_);
+  auto isIntegral = [&](const HighsInt col) {
+    return reduced_col[col] == -1 || mipsolver.isColIntegral(reduced_col[col]);
+  };
   // Domain propagation can have a bound of a continuous column where the model
   // has none, and the proof can use it. It is in the units of the scaled model,
   // and domain propagation moves such a bound by up to epsilon if that makes no
@@ -1545,7 +1557,14 @@ double HighsSearch::boundOfOwnModel() {
     HighsSolution solution;
     solution.value_valid = true;
     solution.col_value = bounds;
-    for (double& value : solution.col_value) value += room;
+    // Any value of an integer column will do, but one of a merged column has to
+    // be finite to be split
+    for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+      solution.col_value[i] =
+          mipsolver.isColIntegral(i)
+              ? std::min(std::max(0.0, localdom.col_lower_[i]),
+                         localdom.col_upper_[i])
+              : bounds[i] + room;
     mipsolver.mipdata_->postSolveStack.undoPrimal(*mipsolver.options_mip_,
                                                   solution, -1, true);
     return std::move(solution.col_value);
@@ -1554,10 +1573,13 @@ double HighsSearch::boundOfOwnModel() {
   std::vector<double> upper = propagated(localdom.col_upper_, mipdata.epsilon);
   bool is_leaf = true;
   for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
-    if (mipsolver.isColIntegral(i)) {
-      lower[i] = node_lp.col_lower_[i] = localdom.col_lower_[i];
-      upper[i] = node_lp.col_upper_[i] = localdom.col_upper_[i];
-      is_leaf = is_leaf && (lower[i] == upper[i] || !canMatter(i));
+    if (isIntegral(i)) {
+      const HighsInt col = reduced_col[i];
+      lower[i] = node_lp.col_lower_[i] =
+          col == -1 ? 0.0 : localdom.col_lower_[col];
+      upper[i] = node_lp.col_upper_[i] =
+          col == -1 ? 0.0 : localdom.col_upper_[col];
+      is_leaf = is_leaf && (lower[i] == upper[i] || !canMatter(col));
       continue;
     }
     // A scale can be negative
@@ -1575,7 +1597,7 @@ double HighsSearch::boundOfOwnModel() {
   const int max_exponent = 20;
   std::vector<double> col_scale(node_lp.num_col_, 1.0);
   for (HighsInt i = 0; i != node_lp.num_col_; ++i) {
-    if (mipsolver.isColIntegral(i)) continue;
+    if (isIntegral(i)) continue;
     const HighsInt start = node_lp.a_matrix_.start_[i];
     const HighsInt end = node_lp.a_matrix_.start_[i + 1];
     int smallest = min_exponent;
@@ -1783,7 +1805,7 @@ double HighsSearch::boundOfOwnModel() {
     std::vector<double> solution = point;
     for (HighsInt i = 0; i != lp.num_col_; ++i) solution[i] *= col_scale[i];
     for (HighsInt i = 0; i != lp.num_col_; ++i) {
-      if (!mipsolver.isColIntegral(i)) continue;
+      if (!isIntegral(i)) continue;
       if (fractionality(solution[i]) > tolerance) return attained;
       solution[i] = std::round(solution[i]);
     }

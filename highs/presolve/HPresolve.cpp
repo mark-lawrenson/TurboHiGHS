@@ -5823,6 +5823,10 @@ HPresolve::Result HPresolve::presolve(HighsPostsolveStack& postsolve_stack) {
   } else {
     highsLogUser(options->log_options, HighsLogType::kInfo,
                  "\nPresolve is switched off\n");
+    // the solve before had this from its presolve
+    if (mipsolver != nullptr && mipsolver->solves_again_ &&
+        !mipsolver->mipdata_->presolvedBefore())
+      HPRESOLVE_CHECKED_CALL(mergeEqualIntegerColumns(postsolve_stack));
   }
 
   return presolveReturn();

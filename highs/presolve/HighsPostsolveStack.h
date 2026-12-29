@@ -1401,6 +1401,14 @@ class HighsPostsolveStack {
   }
 
   size_t numReductions() const { return reductions.size(); }
+
+  size_t numDuplicateColumns() const {
+    return std::count_if(reductions.begin(), reductions.end(),
+                         [](const std::pair<ReductionType, size_t>& reduction) {
+                           return reduction.first ==
+                                  ReductionType::kDuplicateColumn;
+                         });
+  }
 };
 
 }  // namespace presolve

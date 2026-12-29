@@ -10190,6 +10190,40 @@ TEST_CASE("mip-solution-gives-back-its-gain", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-solve-again-merged-columns", "[highs_test_mip_solver]") {
+  // min -5 (y + z) + v - w,  (y + z) / 64 + 5696.864898681641 x - v <= side
+  // x = 12124.878021240234 w,  y and z in 0..53, w in 65536..65538, v = 65536
+  // The optimum is -75. Presolve can't settle this, and the second solve merges
+  // y and z. It gave up the proof from the model itself then, since that has
+  // more columns, and ended without a result
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 2;
+  // y, z, x, w, v
+  lp.col_cost_ = {-5, -5, 0, -1, 1};
+  lp.col_lower_ = {0, 0, 0, 65536, 65536};
+  lp.col_upper_ = {53, 53, 1099511627776, 65538, 65536};
+  lp.integrality_.assign(5, HighsVarType::kInteger);
+  lp.integrality_[2] = HighsVarType::kContinuous;
+  lp.row_lower_ = {-kHighsInf, 0};
+  lp.row_upper_ = {4526819966976.242, 0};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 4, 6};
+  lp.a_matrix_.index_ = {0, 1, 2, 4, 2, 3};
+  lp.a_matrix_.value_ = {0.015625, 0.015625, 5696.864898681641,
+                         -1,       1,        -12124.878021240234};
+  lp.has_rounded_numbers_ = true;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 75) < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
   // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
