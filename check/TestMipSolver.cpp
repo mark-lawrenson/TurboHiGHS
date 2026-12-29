@@ -10141,6 +10141,55 @@ TEST_CASE("mip-worker-solution-that-no-real-point-has",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-solution-gives-back-its-gain", "[highs_test_mip_solver]") {
+  // max -4 a - 3 x - 4 b - 45 y - 27 z,  a <= 1e7 x,  b <= 1e7 y,  c <= 1e7 z
+  // a + b + c >= 22,  a <= 42,  b <= 19,  c <= 1  and x, y, z binary
+  // The optimum is -91, with a = 22 and x = 1. With z = 1e-7, which is integral
+  // within the tolerance, c = 1 gives -87.0000027. The search counted that as
+  // -91 and closed there, but HiGHS returned the solution with -87.0000027 and
+  // took the gain for an open gap
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.sense_ = ObjSense::kMaximize;
+  // a, x, b, y, c, z
+  lp.col_cost_ = {-4, -3, -4, -45, 0, -27};
+  lp.col_lower_.assign(6, 0);
+  lp.col_upper_ = {42, 1, 19, 1, 1, 1};
+  for (HighsInt i = 0; i < 3; i++) {
+    lp.integrality_.push_back(HighsVarType::kContinuous);
+    lp.integrality_.push_back(HighsVarType::kInteger);
+  }
+  lp.row_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 22};
+  lp.row_upper_ = {0, 0, 0, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 9};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 4, 5, 0, 2, 4};
+  lp.a_matrix_.value_ = {1, -1e7, 1, -1e7, 1, -1e7, 1, 1, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  // A user doesn't see the gain either
+  double best_seen = -kHighsInf;
+  h.setCallback([&](int, const std::string&, const HighsCallbackOutput* out,
+                    HighsCallbackInput*, void*) {
+    best_seen = std::max(best_seen, out->objective_function_value);
+  });
+  REQUIRE(h.startCallback(kCallbackMipSolution) == HighsStatus::kOk);
+  for (const std::string presolve : {"off", "on"}) {
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value + 91) < 1e-6);
+    REQUIRE(h.getInfo().mip_gap == 0);
+    REQUIRE(std::fabs(best_seen + 91) < 1e-6);
+  }
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-solve-again-violated-row", "[highs_test_mip_solver]") {
   // min -x,  45 x - 150 z <= 29.99997,  45 x + 2250 z <= 1710
   // x <= 3 integer,  0.7 <= z <= 4  and y >= 0 integer in no row
@@ -14598,8 +14647,10 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   // The sides are up to 5e11, and those of the equation in decimals are up to
   // 4e-6 from their doubles. The search finds a solution within the tolerances.
   // With exact integers it is the optimum in decimals, but misses the equation
-  // of the doubles by 7.6e-6. HiGHS returned that point as an unknown result
+  // of the doubles by 7.6e-6. HiGHS returned that point as an unknown result.
+  // The reader of a file says that it has rounded the decimals
   HighsLp lp;
+  lp.has_rounded_numbers_ = true;
   lp.num_col_ = 8;
   lp.num_row_ = 5;
   lp.offset_ = -746.1;
@@ -14700,6 +14751,7 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   // those doesn't make the model infeasible. With more threads the search goes
   // on without end, as it did before
   lp = HighsLp();
+  lp.has_rounded_numbers_ = true;
   lp.num_col_ = 2;
   lp.num_row_ = 4;
   lp.col_cost_ = {0, 0};

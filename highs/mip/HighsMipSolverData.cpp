@@ -2307,7 +2307,8 @@ bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
                       rowReadingErrors(lp, solution));
 }
 
-double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
+double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
+                                     std::vector<double>* point) {
   if (!needsRoom(solution)) return 0;
 
   const HighsLp& lp = *mipsolver.orig_model_;
@@ -2381,7 +2382,15 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
                        kRowRoundingError * size;
   if (std::isnan(price)) return kHighsInf;
   objective = sense * objective - mipsolver.model_->offset_;
-  return clearlyBetter(objective, objective + price) ? price : 0;
+  if (!clearlyBetter(objective, objective + price)) return 0;
+  if (point) {
+    *point = solution;
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      (*point)[i] = lp.integrality_[i] == HighsVarType::kInteger
+                        ? std::round(solution[i])
+                        : solution[i] + move[i];
+  }
+  return price;
 }
 
 bool HighsMipSolverData::feasibleInOriginalSpace(
@@ -2470,6 +2479,36 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
   original_space_violation.copy(bound_violation_, row_violation_,
                                 integrality_violation_);
 
+  // A solution that needs the room for rounding errors must not cut off one
+  // that is only worse by what the first gains from them. Without a price it
+  // bounds nothing, but it is kept while there is no other. With a price there
+  // is a solution with its integers that does without the room, and that one
+  // takes its place: the gain is no better solution of the model, and would
+  // leave a gap that nothing can close. If presolve has solved the reduced
+  // model, then there is nothing to cut off, and cleanupSolve decides
+  if (feasible && possibly_store_as_new_incumbent && !sol.empty()) {
+    HighsSolution point;
+    const double price = roomPrice(solution.col_value, &point.col_value);
+    mipsolver_reduced_objective_value += price;
+    if (room_price) *room_price = price;
+    if (!point.col_value.empty() && !needsRoom(point.col_value)) {
+      const HighsLp& lp = *mipsolver.orig_model_;
+      calculateRowValuesQuad(lp, point.col_value, point.row_value);
+      MipViolation violation;
+      HighsCDouble objective;
+      if (mipsolver.solutionFeasible(&lp, point.col_value, &point.row_value,
+                                     violation, objective)) {
+        violation.copy(bound_violation_, row_violation_,
+                       integrality_violation_);
+        original_space_objective_value = static_cast<double>(objective);
+        mipsolver_reduced_objective_value =
+            static_cast<double>(static_cast<HighsInt>(lp.sense_) * objective -
+                                mipsolver.model_->offset_);
+        solution.col_value = std::move(point.col_value);
+      }
+    }
+  }
+
   // Possible MIP solution callback
   if (!mipsolver.submip && feasible && mipsolver.callback_->user_callback &&
       mipsolver.callback_->active[kCallbackMipSolution]) {
@@ -2481,16 +2520,6 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
     assert(!interrupt);
   }
 
-  // A solution that needs the room for rounding errors must not cut off one
-  // that is only worse by what the first gains from them. Without a price it
-  // bounds nothing, but it is kept while there is no other. If presolve has
-  // solved the reduced model, then there is nothing to cut off, and
-  // cleanupSolve decides
-  if (feasible && possibly_store_as_new_incumbent && !sol.empty()) {
-    const double price = roomPrice(solution.col_value);
-    mipsolver_reduced_objective_value += price;
-    if (room_price) *room_price = price;
-  }
   const bool keep = mipsolver_reduced_objective_value == kHighsInf &&
                     !mipsolver.haveFeasibleSolution();
 
