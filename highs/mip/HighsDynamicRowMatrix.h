@@ -8,10 +8,10 @@
 #ifndef HIGHS_DYNAMIC_ROW_MATRIX_H_
 #define HIGHS_DYNAMIC_ROW_MATRIX_H_
 
-#include <set>
 #include <utility>
 #include <vector>
 
+#include "mip/HighsFreeSpaces.h"
 #include "util/HighsType.h"
 
 class HighsDynamicRowMatrix {
@@ -59,9 +59,8 @@ class HighsDynamicRowMatrix {
 
   std::vector<HighsBool> colsLinked;
 
-  /// keep an ordered set of free spaces in the row arrays so that they can be
-  /// reused efficiently
-  std::set<std::pair<HighsInt, HighsInt>> freespaces_;
+  /// free spaces in the row arrays
+  HighsFreeSpaces freespaces_;
 
   /// vector of deleted rows so that their indices can be reused
   std::vector<HighsInt> deletedrows_;

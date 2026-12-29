@@ -15,26 +15,10 @@
 std::pair<HighsInt, HighsInt> HighsConflictPool::allocateConflict(
     HighsInt conflictLen) {
   HighsInt conflictIndex;
-  HighsInt start;
-  HighsInt end;
-  std::set<std::pair<HighsInt, HighsInt>>::iterator it;
-  if (freeSpaces_.empty() ||
-      (it = freeSpaces_.lower_bound(
-           std::make_pair(conflictLen, HighsInt{-1}))) == freeSpaces_.end()) {
-    start = conflictEntries_.size();
-    end = start + conflictLen;
-    conflictEntries_.resize(end);
-  } else {
-    std::pair<HighsInt, HighsInt> freeslot = *it;
-    freeSpaces_.erase(it);
-    start = freeslot.second;
-    end = start + conflictLen;
-    // if the space was not completely occupied, we register the remainder of
-    // it again in the priority queue
-    if (freeslot.first > conflictLen) {
-      freeSpaces_.emplace(freeslot.first - conflictLen, end);
-    }
-  }
+  const HighsInt size = static_cast<HighsInt>(conflictEntries_.size());
+  const HighsInt start = freeSpaces_.take(conflictLen, size);
+  const HighsInt end = start + conflictLen;
+  if (end > size) conflictEntries_.resize(end);
 
   // register the range of entries for this conflict with a reused or a new
   // index
@@ -152,7 +136,7 @@ void HighsConflictPool::removeConflict(HighsInt conflict) {
   // register the space of the deleted row and the index so that it can be
   // reused
   deletedConflicts_.push_back(conflict);
-  freeSpaces_.emplace(end - start, start);
+  freeSpaces_.give(start, end - start);
 
   // set the range to -1,-1 to indicate a deleted row
   conflictRanges_[conflict].first = -1;

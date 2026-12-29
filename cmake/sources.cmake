@@ -542,6 +542,7 @@ set(highs_headers
     mip/HighsDomainChange.h
     mip/HighsEarlySearch.h
     mip/HighsDynamicRowMatrix.h
+    mip/HighsFreeSpaces.h
     mip/HighsGFkSolve.h
     mip/HighsImplications.h
     mip/HighsIndependentParts.h

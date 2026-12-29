@@ -6812,6 +6812,41 @@ TEST_CASE("dynamic-row-matrix-columns", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-conflict-pool-reuses-space", "[highs_test_mip_solver]") {
+  // Conflicts of random lengths replace each other in a pool that always has
+  // 100 of them. The spaces that they leave used to get ever shorter, since
+  // those side by side weren't joined, so that the pool grew without end
+  std::mt19937_64 random(1);
+  const HighsInt num_conflict = 100;
+  const HighsInt max_length = 500;
+  HighsConflictPool pool(5, 1000);
+  std::vector<std::vector<HighsDomainChange>> conflicts(num_conflict);
+  const auto add = [&](HighsInt i) {
+    conflicts[i].clear();
+    for (HighsInt k = 1 + random() % max_length; k > 0; k--)
+      conflicts[i].push_back(
+          {static_cast<double>(random() % 1000), i, HighsBoundType::kLower});
+    pool.addConflictFromOtherPool(conflicts[i].data(), conflicts[i].size());
+  };
+  for (HighsInt i = 0; i < num_conflict; i++) add(i);
+  for (HighsInt step = 1; step <= 100000; step++) {
+    const HighsInt i = random() % num_conflict;
+    pool.removeConflict(i);
+    add(i);  // takes the index that has just become free
+    if (step % 1000) continue;
+    const std::vector<HighsDomainChange>& entries =
+        pool.getConflictEntryVector();
+    for (HighsInt j = 0; j < num_conflict; j++) {
+      const std::pair<HighsInt, HighsInt> range = pool.getConflictRanges()[j];
+      REQUIRE(range.second - range.first ==
+              static_cast<HighsInt>(conflicts[j].size()));
+      REQUIRE(std::equal(conflicts[j].begin(), conflicts[j].end(),
+                         entries.begin() + range.first));
+    }
+    REQUIRE(entries.size() < num_conflict * max_length);
+  }
+}
+
 TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
   // A bound change names the cut that it comes from by the slot of the cut in
   // its pool. The cut can age out while the bound change still stands, and the

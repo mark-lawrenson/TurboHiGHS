@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "mip/HighsDomain.h"
+#include "mip/HighsFreeSpaces.h"
 #include "util/HighsType.h"
 
 class HighsConflictPool {
@@ -31,9 +32,8 @@ class HighsConflictPool {
   std::vector<HighsDomainChange> conflictEntries_;
   std::vector<std::pair<HighsInt, HighsInt>> conflictRanges_;
 
-  /// keep an ordered set of free spaces in the row arrays so that they can be
-  /// reused efficiently
-  std::set<std::pair<HighsInt, HighsInt>> freeSpaces_;
+  /// free spaces in conflictEntries_
+  HighsFreeSpaces freeSpaces_;
 
   /// vector of deleted conflicts so that their indices can be reused
   std::vector<HighsInt> deletedConflicts_;

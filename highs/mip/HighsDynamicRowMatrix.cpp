@@ -62,31 +62,13 @@ void HighsDynamicRowMatrix::unlinkEntries(HighsInt rowindex) {
 HighsInt HighsDynamicRowMatrix::addRow(HighsInt* Rindex, double* Rvalue,
                                        HighsInt Rlen, bool linkCols) {
   HighsInt rowindex;
-  HighsInt start;
-  HighsInt end;
-
-  // insert the row in an existing empty space or append the values to the end
-  // if no space that is large enough exists
-  std::set<std::pair<HighsInt, HighsInt>>::iterator it;
-  if (freespaces_.empty() || (it = freespaces_.lower_bound(std::make_pair(
-                                  Rlen, HighsInt{-1}))) == freespaces_.end()) {
-    start = ARindex_.size();
-    end = start + Rlen;
-
+  const HighsInt size = static_cast<HighsInt>(ARindex_.size());
+  const HighsInt start = freespaces_.take(Rlen, size);
+  const HighsInt end = start + Rlen;
+  if (end > size) {
     ARindex_.resize(end);
     ARvalue_.resize(end);
     colSlot_.resize(end);
-  } else {
-    std::pair<HighsInt, HighsInt> freeslot = *it;
-    freespaces_.erase(it);
-
-    start = freeslot.second;
-    end = start + Rlen;
-    // if the space was not completely occupied, we register the remainder of
-    // it again in the priority queue
-    if (freeslot.first > Rlen) {
-      freespaces_.emplace(freeslot.first - Rlen, end);
-    }
   }
 
   // register the range of values for this row with a reused or a new index
@@ -134,7 +116,7 @@ void HighsDynamicRowMatrix::removeRow(HighsInt rowindex) {
   // register the space of the deleted row and the index so that it can be
   // reused
   deletedrows_.push_back(rowindex);
-  freespaces_.emplace(end - start, start);
+  freespaces_.give(start, end - start);
 
   // set the range to -1,-1 to indicate a deleted row
   ARrange_[rowindex].first = -1;
