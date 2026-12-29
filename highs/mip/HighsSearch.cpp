@@ -1480,7 +1480,7 @@ bool HighsSearch::rowsRefuted(const std::vector<HighsInt>& rows) const {
 }
 
 HighsInt HighsSearch::selectColOfViolatedRow(
-    std::vector<HighsInt>& orig_rows) const {
+    std::vector<HighsInt>& orig_rows, bool& within_room) const {
   const HighsLp& orig_model = *mipsolver.orig_model_;
   const HighsLp& model = *mipsolver.model_;
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
@@ -1496,7 +1496,8 @@ HighsInt HighsSearch::selectColOfViolatedRow(
                         mipsolver.options_mip_->mip_feasibility_tolerance,
                         rounding_errors))
       orig_rows.push_back(i);
-  if (orig_rows.empty()) mipdata.needsRoom(solution.col_value, &orig_rows);
+  within_room = orig_rows.empty();
+  if (within_room) mipdata.needsRoom(solution.col_value, &orig_rows);
   std::vector<HighsBool> missed(orig_model.num_row_, false);
   for (const HighsInt i : orig_rows) missed[i] = true;
   std::vector<HighsInt> rows;
@@ -2255,7 +2256,8 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // has to count it
     if (!lp->unscaledPrimalFeasible(lp->getStatus())) ++ndroppedsols;
     std::vector<HighsInt> rows;
-    const HighsInt col = selectColOfViolatedRow(rows);
+    bool within_room;
+    const HighsInt col = selectColOfViolatedRow(rows, within_room);
     never_met = !rows.empty() && col == -1;
     if (never_met && rowsRefuted(rows)) {
       currnode.opensubtrees = 0;
@@ -2272,7 +2274,16 @@ HighsSearch::NodeResult HighsSearch::branch() {
       const bool up = nearest == upper || (value < nearest && nearest > lower);
       currnode.branchingdecision = {
           nearest, col, up ? HighsBoundType::kLower : HighsBoundType::kUpper};
-      currnode.branching_point = nearest;
+      // The integers next to it need the room as well. If the range is 1e12,
+      // the search never gets to one that is far enough away. So halve the
+      // range, and take the half without the value first
+      const double middle = std::floor(0.5 * lower + 0.5 * upper);
+      if (within_room && std::fabs(middle) < kHighsInf && middle + 1 > middle)
+        currnode.branchingdecision =
+            value <= middle
+                ? HighsDomainChange{middle + 1, col, HighsBoundType::kLower}
+                : HighsDomainChange{middle, col, HighsBoundType::kUpper};
+      currnode.branching_point = currnode.branchingdecision.boundval;
     }
   }
 

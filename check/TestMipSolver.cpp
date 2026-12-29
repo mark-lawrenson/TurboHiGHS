@@ -21385,6 +21385,57 @@ TEST_CASE("mip-refused-solution-beside-free-binaries",
   }
 }
 
+TEST_CASE("mip-solution-far-from-refused-one", "[highs_test_mip_solver]") {
+  // The two coefficients of a row are not quite 2 to -1, so where x and y are
+  // near -7e11 and -1.4e12, the best objective is -8.99937. With y >= 0 it is
+  // -9. The LP can't tell, and gives a point of the first kind. The search
+  // tried the integers next to y one by one, and never got to the other kind
+  const std::string filename =
+      std::string(HIGHS_DIR) + "/check/mip-solution-far-from-refused-one.mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  REQUIRE(file);
+  fputs(
+      "NAME m\nROWS\n N obj\n L r0\n E r1\nCOLUMNS\n"
+      " x r0 8.020532706530\n"
+      " x r1 835.9637954668\n"
+      " M 'MARKER' 'INTORG'\n"
+      " y r0 -4.0102663532650005\n"
+      " y r1 -417.98189773339996\n"
+      " M 'MARKER' 'INTEND'\n"
+      " p obj -2\n"
+      " p r0 2\n"
+      " N 'MARKER' 'INTORG'\n"
+      " q obj -1\n"
+      " q r1 0.96\n"
+      " N 'MARKER' 'INTEND'\n"
+      "RHS\n"
+      " RHS r0 -66.184435959969817\n"
+      " RHS r1 -7520.8228311052146\n"
+      "BOUNDS\n"
+      " LO BND x -716797600394.0\n"
+      " UP BND x 716797600394.0\n"
+      " LO BND y -1433595200742\n"
+      " UP BND y 1433595200742\n"
+      " UP BND p 3\n"
+      " LO BND q 0\n"
+      " UP BND q 3\n"
+      "ENDATA\n",
+      file);
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 1000);
+  const HighsStatus read_status = h.readModel(filename);
+  std::remove(filename.c_str());
+  REQUIRE(read_status != HighsStatus::kError);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 9) < 1e-6);
+  REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 9) < 1e-6);
+}
+
 TEST_CASE("mip-limit-in-solve-without-small-terms", "[highs_test_mip_solver]") {
   // A cover, and a binary column w of cost 1e6 with w + 1e-10 z >= 1. The
   // integer column z has no upper bound, so z = 1e10 allows w = 0. The first

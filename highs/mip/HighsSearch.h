@@ -280,8 +280,9 @@ class HighsSearch {
   // their own, and those of the rows that share a continuous column with them.
   // Returns one that is not fixed, a column of a violated row first, or -1 if
   // there is none. Then rows are all of these rows, as rows of the original
-  // model
-  HighsInt selectColOfViolatedRow(std::vector<HighsInt>& rows) const;
+  // model. within_room says that the solution only needs the room
+  HighsInt selectColOfViolatedRow(std::vector<HighsInt>& rows,
+                                  bool& within_room) const;
 
   // Whether it is proven that no solution has the integers of these rows, which
   // are all fixed
