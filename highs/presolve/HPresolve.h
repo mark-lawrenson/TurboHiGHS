@@ -115,6 +115,8 @@ class HPresolve {
   // their origins
   std::vector<double> implColLower;
   std::vector<double> implColUpper;
+  // how often one of these two has changed
+  int64_t numImplColBoundChanges = 0;
   std::vector<HighsInt> colLowerSource;
   std::vector<HighsInt> colUpperSource;
   std::vector<double> rowDualLower;
@@ -760,8 +762,9 @@ class HPresolve {
 
   // how far a bound that the row implies for the column can be off as a value.
   // it has moved by the error of the row, to be valid, and the right one can be
-  // as far again
-  double impliedBoundError(HighsInt row, HighsInt col) const;
+  // as far again. errors has the term errors of the rows that are known
+  double impliedBoundError(HighsInt row, HighsInt col,
+                           HighsHashTable<HighsInt, TermErrors>& errors) const;
 
   // bounds on the rounding errors of the terms of a row: the error of a
   // coefficient counts over the bounds of its column, and that of a bound times

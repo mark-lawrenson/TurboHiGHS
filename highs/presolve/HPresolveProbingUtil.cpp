@@ -208,16 +208,42 @@ HPresolve::Result HPresolve::prepareProbing(
   // than their column bound before probing this is not done for continuous
   // columns since it may allow stronger dual presolve and more aggregations
   double hugeBound = primal_feastol / kHighsTiny;
+  // many columns can have their bounds from one long row, so keep the errors of
+  // a row until the largest value or an implied bound of one of its columns
+  // changes
+  HighsHashTable<HighsInt, TermErrors> errors;
+  int64_t numChanges = numImplColBoundChanges;
+  auto forgetErrors = [&](HighsInt col, double oldLargest) {
+    // a column that is now fixed can have fixed others by its cliques. a bound
+    // that is no longer implied can cost a row its implied equation, and so
+    // other columns the bounds that they had from it
+    if (model->col_lower_[col] == model->col_upper_[col] ||
+        numImplColBoundChanges != numChanges) {
+      errors.clear();
+      numChanges = numImplColBoundChanges;
+    }
+    if (largestValue(col) == oldLargest) return;
+    for (const HighsSliceNonzero& nonzero : getColumnVector(col))
+      errors.erase(nonzero.index());
+  };
   for (HighsInt i = 0; i != model->num_col_; ++i) {
     if (std::abs(implColLower[i]) <= hugeBound &&
-        implColLower[i] > model->col_lower_[i])
-      HPRESOLVE_CHECKED_CALL(changeColLower(
-          i, implColLower[i], 0.0, impliedBoundError(colLowerSource[i], i)));
+        implColLower[i] > model->col_lower_[i]) {
+      const double oldLargest = largestValue(i);
+      HPRESOLVE_CHECKED_CALL(
+          changeColLower(i, implColLower[i], 0.0,
+                         impliedBoundError(colLowerSource[i], i, errors)));
+      forgetErrors(i, oldLargest);
+    }
 
     if (std::abs(implColUpper[i]) <= hugeBound &&
-        implColUpper[i] < model->col_upper_[i])
-      HPRESOLVE_CHECKED_CALL(changeColUpper(
-          i, implColUpper[i], 0.0, impliedBoundError(colUpperSource[i], i)));
+        implColUpper[i] < model->col_upper_[i]) {
+      const double oldLargest = largestValue(i);
+      HPRESOLVE_CHECKED_CALL(
+          changeColUpper(i, implColUpper[i], 0.0,
+                         impliedBoundError(colUpperSource[i], i, errors)));
+      forgetErrors(i, oldLargest);
+    }
   }
 
   // prepare for domain propagation

@@ -1040,14 +1040,18 @@ double HPresolve::usedBoundError(HighsInt col) const {
       implColUpper[col] < model->col_upper_[col] ? 0.0 : colUpperError[col]);
 }
 
-double HPresolve::impliedBoundError(HighsInt row, HighsInt col) const {
+double HPresolve::impliedBoundError(
+    HighsInt row, HighsInt col,
+    HighsHashTable<HighsInt, TermErrors>& errors) const {
   if (row == -1 || model->integrality_[col] != HighsVarType::kContinuous)
     return 0.0;
   double val = 0.0;
   for (const HighsSliceNonzero& nonzero : getColumnVector(col))
     if (nonzero.index() == row) val = nonzero.value();
   if (val == 0.0) return 0.0;
-  const double rowTermError = termError(row, col);
+  TermErrors& rowErrors = errors[row];
+  if (rowErrors.coefficients < 0.0) rowErrors = termErrors(row);
+  const double rowTermError = rowErrors.without(col);
   const bool exactSides = rowMagnitude[row] == 0.0 ||
                           (!rowRounded[row] && rowTermError <= sideError(row));
   double error = std::max(sideError(row), rowTermError);
@@ -2384,6 +2388,7 @@ void HPresolve::changeImplColUpper(HighsInt col, double newUpper,
 
   // update implied bound
   implColUpper[col] = newUpper;
+  ++numImplColBoundChanges;
 
   // update the primal activities unless the old and the new implied bound are
   // not better than the upper bound
@@ -2433,6 +2438,7 @@ void HPresolve::changeImplColLower(HighsInt col, double newLower,
 
   // update implied bound
   implColLower[col] = newLower;
+  ++numImplColBoundChanges;
 
   // update the primal activities unless the old and the new implied bound are
   // not better than the lower bound
