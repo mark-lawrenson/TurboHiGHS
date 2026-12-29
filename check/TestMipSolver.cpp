@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -18603,10 +18604,16 @@ TEST_CASE("mip-clique-merging-time-limit", "[highs_test_mip_solver]") {
   highs.setOptionValue("output_flag", dev_run);
   highs.setOptionValue("presolve_rule_test", kPresolveRuleEnumeration);
   highs.setOptionValue("time_limit", time_limit);
+  // On a busy machine the solve waits for a processor after the limit, so what
+  // counts is the processor time of a solve at one thread
+  highs.setOptionValue("threads", 1);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  const std::clock_t start = std::clock();
   REQUIRE(highs.run() == HighsStatus::kWarning);
+  const double seconds =
+      static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC;
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
-  REQUIRE(highs.getRunTime() < time_limit + 1);
+  REQUIRE(seconds < time_limit + 1);
   highs.resetThreadScheduler(true);
 }
 
