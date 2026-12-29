@@ -18577,9 +18577,10 @@ TEST_CASE("mip-clique-merging-time-limit", "[highs_test_mip_solver]") {
   }
   SECTION("one long merge") {
     // A row for each pair of blocks of columns, so that the first row can be
-    // extended by all other columns, one at a time
-    const HighsInt num_block = 120;
-    const HighsInt block_size = 80;
+    // extended by all other columns, one at a time. Few large blocks make that
+    // take many times the limit, and reading the rows only a part of it
+    const HighsInt num_block = 40;
+    const HighsInt block_size = 1000;
     lp.num_col_ = num_block * block_size;
     for (HighsInt p = 0; p != num_block; ++p)
       for (HighsInt q = 0; q != p; ++q) {
