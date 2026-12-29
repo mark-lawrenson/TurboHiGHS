@@ -180,6 +180,11 @@ class HighsIntegers {
       if (fraction > deltadown) return 0.0;
     }
 
+    // a scaled value that does not fit has no gcd
+    auto fits = [](double scaled) {
+      return std::abs(scaled) < 9223372036854775808.0;
+    };
+    if (!fits(double(downval))) return 0.0;
     uint64_t currgcd = (uint64_t)std::abs(double(downval));
 
     for (HighsInt i = 1; i != numVals; ++i) {
@@ -197,6 +202,8 @@ class HighsIntegers {
 
         if (fraction > deltadown) return 0.0;
       }
+
+      if (!fits(double(downval))) return 0.0;
 
       if (currgcd != 1) {
         currgcd = gcd(currgcd, (int64_t) double(downval));

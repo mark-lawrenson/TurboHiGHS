@@ -40,3 +40,15 @@ TEST_CASE("HighsIntegers", "[util]") {
 
   if (dev_run) printf("integral scalar is %g\n", integralscalar);
 }
+
+TEST_CASE("HighsIntegers-integral-scale-large-value", "[util]") {
+  // the values are first multiplied by 75. for the first pair the larger
+  // product is just below 2^63, for the second one just above it, where it had
+  // no 64-bit integer to take the gcd of
+  REQUIRE(HighsIntegers::integralScale({3.0, 3 * std::ldexp(1.0, 55)}, 1e-9,
+                                       1e-9) == 1.0 / 3.0);
+  REQUIRE(HighsIntegers::integralScale({3.0, 3 * std::ldexp(1.0, 56)}, 1e-9,
+                                       1e-9) == 0.0);
+  REQUIRE(HighsIntegers::integralScale({3 * std::ldexp(1.0, 56), 3.0}, 1e-9,
+                                       1e-9) == 0.0);
+}
