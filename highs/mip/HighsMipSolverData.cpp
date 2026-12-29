@@ -1464,8 +1464,13 @@ void HighsMipSolverData::runSetup() {
       debugsolobj += static_cast<HighsCDouble>(mipsolver.colCost(i)) *
                      debugSolution.debugSolution[i];
     debugSolution.debugSolObjective = static_cast<double>(debugsolobj);
-    debugSolution.registerDomain(getDomain());
-    assert(checkSolution(debugSolution.debugSolution));
+    // A start solution or the incumbent of the last run may be as good, and then
+    // the search may cut off this one
+    debugSolution.newIncumbentFound();
+    if (debugSolution.debugSolActive) {
+      debugSolution.registerDomain(getDomain());
+      assert(checkSolution(debugSolution.debugSolution));
+    }
   }
 #endif
 
