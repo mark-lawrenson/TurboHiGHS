@@ -7882,6 +7882,9 @@ TEST_CASE("bound-from-stored-side", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4};
   lp.a_matrix_.index_ = {0, 1, 2, 3};
   lp.a_matrix_.value_ = {4.5147949e-6, -3937118400, -957714119.99999809, -12};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
+  lp.has_rounded_integer_ = true;
   checkOptimumOfPresolve(lp, 1128043317, false, 1e-4);
 
   // A continuous column. min x + 9 y,  1e7 x - 3e-9 y = 19999999.9999999997,
@@ -8703,6 +8706,8 @@ TEST_CASE("reduced-row-missed-by-rounding-of-large-terms",
   lp.a_matrix_.start_ = {0, 2};
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {602.9, 0.04};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   // No double meets the row, so nothing tells what the solution gains from that
   checkOptimumOfPresolve(lp, 0, false, 1e-6, true);
 }
@@ -8877,6 +8882,8 @@ TEST_CASE("node-closed-by-rounding-of-large-terms", "[highs_test_mip_solver]") {
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 2, 4};
   lp.a_matrix_.index_ = {0, 1, 0, 1};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   // The other side of each row is missed if its signs are changed
   for (const double sign : {1, -1}) {
     lp.a_matrix_.value_ = {sign * 72, sign * 0.00004, sign * -85, sign * 0.004};
@@ -10087,6 +10094,8 @@ TEST_CASE("mip-repair-infinite-value", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 1};
   lp.a_matrix_.index_ = {0};
   lp.a_matrix_.value_ = {1e-8};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -11622,6 +11631,8 @@ TEST_CASE("reduced-side-of-small-coefficient", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2};
   lp.a_matrix_.index_ = {0, 1};
   lp.a_matrix_.value_ = {72, 4e-5};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   checkOptimumOfPresolve(lp, -1);
 }
 
@@ -15036,6 +15047,8 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 4, 5};
   lp.a_matrix_.index_ = {0, 3, 1, 2, 3};
   lp.a_matrix_.value_ = {7450, 620, 0.000006, -99, -0.0004};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   REQUIRE(solve(lp, HighsModelStatus::kOptimal) == 31);
 
   // The equation is exact at (-1e7, 2999999999291308), where the LP is optimal.
@@ -18148,6 +18161,8 @@ TEST_CASE("large-bound-after-division", "[highs_test_mip_solver]") {
     lp.a_matrix_.start_ = {0, 3, 4};
     lp.a_matrix_.index_ = {0, 1, 2, 1};
     lp.a_matrix_.value_ = {-0.007, 0.009, -3038000000, 0.041};
+    // The numbers are decimals, as in a file
+    lp.has_rounded_numbers_ = true;
     check(1, -16870000000000);
   }
 
@@ -18215,6 +18230,8 @@ TEST_CASE("clique-of-row-with-large-term", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {548e5, -734, 17, 0.3, -9e5};
   lp.integrality_.assign(5, HighsVarType::kInteger);
   lp.integrality_[2] = HighsVarType::kContinuous;
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   // the solver used to end 158698 above the optimum
   checkOptimumOfPresolve(lp, -1938000000004.1, false, 1e3);
 }
@@ -18302,6 +18319,8 @@ TEST_CASE("clique-row-with-side-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4};
   lp.a_matrix_.index_ = {0, 1, 2, 3};
   lp.a_matrix_.value_ = {5820, 758, 0.061, -0.21};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   checkOptimumOfPresolve(lp, -7);
 }
 
@@ -18323,6 +18342,8 @@ TEST_CASE("integer-bound-with-side-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 3, 5};
   lp.a_matrix_.index_ = {0, 1, 2, 0, 2};
   lp.a_matrix_.value_ = {-0.063, -0.03, 0.429, 0.39, 1};
+  // The numbers are decimals, as in a file
+  lp.has_rounded_numbers_ = true;
   checkOptimumOfPresolve(lp, -14);
 }
 
@@ -18586,9 +18607,23 @@ TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 2, 5};
   lp.a_matrix_.index_ = {0, 1, 1, 2, 3};
   lp.a_matrix_.value_ = {-720000000, 1.8e-5, -10, -45, 0.02};
-  // With several threads -9 is returned: x0 = 2 + 1.2e-13 and x1 = 1 satisfy
-  // the first row, and x0 is integral within the tolerance
-  checkOptimumWithinTolerance(lp, -6, -9);
+  // x0 = 2 + 1.2e-13 and x1 = 1 satisfy the first row, and x0 is integral
+  // within the tolerance. That gives -9, but no real point has these integers.
+  // With several threads the first solve finds it, and another one follows
+  auto checkValue = [&](const double optimum) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("mip_rel_gap", 0.0);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-4);
+      h.resetThreadScheduler(true);
+    }
+  };
+  checkValue(-6);
 
   // Every column of this one can move, and all duals of the centre are zero.
   // If x0 and x1 are 1 and x1 may miss that by 1e-9, x3 can be 175630465. If
@@ -18602,7 +18637,7 @@ TEST_CASE("analytic-centre-next-to-a-bound", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 4};
   lp.a_matrix_.index_ = {0, 1, 2, 3};
   lp.a_matrix_.value_ = {-156518.49120768, -475723900, 4666417, -1};
-  checkOptimumWithinTolerance(lp, 175786987, 175629994);
+  checkValue(175786987);
 }
 
 TEST_CASE("reduced-costs-of-the-bound", "[highs_test_mip_solver]") {
