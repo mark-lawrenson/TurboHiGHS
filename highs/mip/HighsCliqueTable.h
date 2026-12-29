@@ -294,6 +294,11 @@ class HighsCliqueTable {
                           int64_t& numNeighbourhoodqueries, CliqueVar v,
                           CliqueVar* q, HighsInt N) const;
 
+  void queryNeighbourhood(std::vector<HighsInt>& neighbourhoodInds,
+                          int64_t& numNeighbourhoodqueries, CliqueVar v,
+                          const IndexedCliqueVars& vars, HighsInt start,
+                          HighsInt end) const;
+
   bool findNeighbourhoodByCliques(std::vector<HighsInt>& neighbourhoodInds,
                                   int64_t& numNeighbourhoodqueries, CliqueVar v,
                                   const IndexedCliqueVars& vars, HighsInt start,
@@ -431,6 +436,7 @@ class HighsCliqueTable {
                        std::vector<CliqueVar>& clqVars,
                        std::vector<HighsInt>& partitionStart);
 
+  // the cover is empty if no two of the variables share a clique
   void cliqueCover(std::vector<CliqueVar>& clqVars,
                    std::vector<std::vector<CliqueVar>>& cover);
 

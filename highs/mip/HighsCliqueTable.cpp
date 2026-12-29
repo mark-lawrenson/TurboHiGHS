@@ -930,6 +930,17 @@ void HighsCliqueTable::queryNeighbourhood(
   }
 }
 
+void HighsCliqueTable::queryNeighbourhood(
+    std::vector<HighsInt>& neighbourhoodInds, int64_t& numQueries, CliqueVar v,
+    const IndexedCliqueVars& vars, HighsInt start, HighsInt end) const {
+  // the positions of the candidates are known, so the neighbourhood may be
+  // found by enumerating the cliques of v instead of querying all candidates
+  if (!findNeighbourhoodByCliques(neighbourhoodInds, numQueries, v, vars, start,
+                                  end))
+    queryNeighbourhood(neighbourhoodInds, numQueries, v,
+                       vars.entries.data() + start, end - start);
+}
+
 bool HighsCliqueTable::findNeighbourhoodByCliques(
     std::vector<HighsInt>& neighbourhoodInds, int64_t& numQueries, CliqueVar v,
     const IndexedCliqueVars& vars, HighsInt start, HighsInt end) const {
@@ -986,12 +997,7 @@ HighsInt HighsCliqueTable::partitionNeighbourhood(
 HighsInt HighsCliqueTable::partitionNeighbourhood(
     std::vector<HighsInt>& neighbourhoodInds, int64_t& numQueries, CliqueVar v,
     IndexedCliqueVars& vars, HighsInt start, HighsInt end) const {
-  // the positions of the candidates are known, so the neighbourhood may be
-  // found by enumerating the cliques of v instead of querying all candidates
-  if (!findNeighbourhoodByCliques(neighbourhoodInds, numQueries, v, vars, start,
-                                  end))
-    queryNeighbourhood(neighbourhoodInds, numQueries, v,
-                       vars.entries.data() + start, end - start);
+  queryNeighbourhood(neighbourhoodInds, numQueries, v, vars, start, end);
 
   // move the neighbours to the front of the candidates (keeping their order),
   // so that the remaining candidates are [start, start + number of
@@ -1565,6 +1571,16 @@ void HighsCliqueTable::cliqueCover(std::vector<CliqueVar>& clqVars,
   HighsInt pos = 0;
 
   IndexedCliqueVars vars(clqVars, clqVarPos);
+
+  // the loop below sorts and walks all variables for each clique, which takes
+  // seconds if thousands of them are alone
+  if (std::all_of(clqVars.begin(), clqVars.end(), [&](const CliqueVar& v) {
+        queryNeighbourhood(neighbourhoodInds, numNeighbourhoodQueries, v, vars,
+                           0, numClqVars);
+        return neighbourhoodInds.empty();
+      }))
+    return;
+
   while (pos < numClqVars) {
     HighsInt cliqueEnd =
         extendClique(neighbourhoodInds, vars, pos, numClqVars, candidateOrder);
@@ -1572,8 +1588,10 @@ void HighsCliqueTable::cliqueCover(std::vector<CliqueVar>& clqVars,
     std::vector<CliqueVar> clique(clqVars.begin() + pos,
                                   clqVars.begin() + cliqueEnd);
 
-    for (HighsInt i = 0; i < pos; ++i) {
-      if (std::all_of(clique.begin(), clique.end(),
+    queryNeighbourhood(neighbourhoodInds, numNeighbourhoodQueries, clique[0],
+                       vars, 0, pos);
+    for (HighsInt i : neighbourhoodInds) {
+      if (std::all_of(clique.begin() + 1, clique.end(),
                       [&](const CliqueVar& clqvar) {
                         return haveCommonClique(clqVars[i], clqvar);
                       }))
