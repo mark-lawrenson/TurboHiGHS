@@ -6,6 +6,7 @@
 /*                                                                       */
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include <map>
+#include <tuple>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsMipSolverData.h"
@@ -823,9 +824,20 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
 
 HPresolve::Result HPresolve::mergeEqualIntegerColumns(
     HighsPostsolveStack& postsolve_stack) {
-  // the cost, and then the coefficients in the order of their rows, with the
-  // sign that makes the first coefficient positive
-  using Column = std::vector<std::pair<HighsInt, double>>;
+  // What the reader has rounded away counts too: two coefficients of the file
+  // can have the same double, and then the values of the columns matter, not
+  // only their sum. The rows and columns are still those of the file here
+  using Number = std::tuple<HighsInt, HighsInt, double, double>;
+  std::vector<std::vector<Number>> remainders(model->num_col_);
+  for (const HighsLp::ReadingRemainder& entry :
+       mipsolver->orig_model_->reading_remainders_)
+    if (entry.col >= 0 && entry.col < model->num_col_)
+      remainders[entry.col].emplace_back(entry.row, 1, entry.value,
+                                         entry.remainder);
+
+  // the coefficients in the order of their rows, the cost, and the remainders,
+  // with the sign that makes the first coefficient positive
+  using Column = std::vector<Number>;
   std::map<Column, std::pair<HighsInt, double>> merged;
   for (HighsInt duplicate = 0; duplicate != model->num_col_; ++duplicate) {
     if (colDeleted[duplicate] || colsize[duplicate] == 0 ||
@@ -833,12 +845,18 @@ HPresolve::Result HPresolve::mergeEqualIntegerColumns(
       continue;
     Column column;
     for (const HighsSliceNonzero& nonzero : getColumnVector(duplicate))
-      column.emplace_back(nonzero.index(), nonzero.value());
+      column.emplace_back(nonzero.index(), 0, nonzero.value(), 0.0);
     pdqsort(column.begin(), column.end());
-    const double sign = std::copysign(1.0, column.front().second);
-    column.emplace_back(-1, model->col_cost_[duplicate]);
+    const double sign = std::copysign(1.0, std::get<2>(column.front()));
+    column.emplace_back(-1, 0, model->col_cost_[duplicate], 0.0);
+    pdqsort(remainders[duplicate].begin(), remainders[duplicate].end());
+    column.insert(column.end(), remainders[duplicate].begin(),
+                  remainders[duplicate].end());
     // adding zero makes a negative zero positive
-    for (auto& entry : column) entry.second = sign * entry.second + 0.0;
+    for (Number& entry : column) {
+      std::get<2>(entry) = sign * std::get<2>(entry) + 0.0;
+      std::get<3>(entry) = sign * std::get<3>(entry) + 0.0;
+    }
 
     const auto inserted =
         merged.emplace(std::move(column), std::make_pair(duplicate, sign));

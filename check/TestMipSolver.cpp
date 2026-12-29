@@ -22128,3 +22128,36 @@ TEST_CASE("mip-sparsify-ratio-that-is-rounded", "[highs_test_mip_solver]") {
   std::remove(filename.c_str());
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-merged-columns-of-file", "[highs_test_mip_solver]") {
+  // x0 and x1 are integer and have no bounds. Their coefficients differ only in
+  // the sign as doubles, but not in the file. The second solve merged them, and
+  // then only their difference counted, which is -1 here. But both are large
+  // enough for the rest of a coefficient to matter in r0 and r1:
+  // (22166209735, 22166209736, 3, 0, 2) meets the file exactly with 7, and the
+  // second solve ended "Infeasible"
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+      "NAME m\nROWS\n N obj\n E r0\n E r1\n E r2\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n x0 obj 0\n x0 r0 8.9999999999999997732\n"
+      " x0 r1 -3\n x0 r2 -2\n x1 obj 0\n x1 r0 -9\n"
+      " x1 r1 3.0000000000000001104\n x1 r2 2\n x2 obj 7\n x2 r0 -7.5\n"
+      " x2 r1 7.3\n x2 r2 -1\n x3 obj -1\n x3 r0 0.7\n x3 r1 7.4\n"
+      " x3 r2 -7.2\n x4 obj -7\n x4 r0 4.2\n x4 r1 1.2\n x4 r2 2.5\n"
+      " M 'MARKER' 'INTEND'\nRHS\n RHS r0 -23.100005027296367898\n"
+      " RHS r1 27.3000024471495548544\n RHS r2 4\nBOUNDS\n FR BND x0\n"
+      " FR BND x1\n UP BND x2 3\n UP BND x3 3\n UP BND x4 3\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_max_nodes", 10000);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  if (h.getModelStatus() == HighsModelStatus::kOptimal)
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 7.0) < 1e-6);
+  h.resetThreadScheduler(true);
+}
