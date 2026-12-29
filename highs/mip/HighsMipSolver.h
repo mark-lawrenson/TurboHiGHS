@@ -318,6 +318,10 @@ class HighsMipSolver {
   }
 };
 
+// Whether the bounds that the rows imply leave no point, even if each row, each
+// bound and each integer value may be missed by the tolerance
+bool propagationProvesInfeasible(const HighsLp& lp, double tolerance);
+
 std::array<char, 128> getGapString(const double gap_,
                                    const double primal_bound_,
                                    const HighsOptions* options_mip_);

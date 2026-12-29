@@ -725,11 +725,12 @@ bool HighsMipSolver::resultInDoubt() const {
           droppedBetterSolution());
 }
 
-// Whether the bounds that the rows imply leave no point, even if each row, each
-// bound and each integer value may be missed by the tolerance
-static bool propagationProvesInfeasible(const HighsLp& lp,
-                                        const double tolerance) {
+bool propagationProvesInfeasible(const HighsLp& lp, const double tolerance) {
   const HighsInt max_passes = 20;
+  auto isInteger = [&](const HighsInt col) {
+    return !lp.integrality_.empty() &&
+           lp.integrality_[col] == HighsVarType::kInteger;
+  };
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
   // The tolerance, and the rounding errors of values of this size. The default
@@ -738,12 +739,12 @@ static bool propagationProvesInfeasible(const HighsLp& lp,
   // The bound of a column that values from `value` on allow. A value of an
   // integer column is within the tolerance of an integer
   auto widestLower = [&](HighsInt col, double value) {
-    if (lp.integrality_[col] == HighsVarType::kInteger)
+    if (isInteger(col))
       value = std::ceil(value - room(std::fabs(value)));
     return value - room(std::fabs(value));
   };
   auto widestUpper = [&](HighsInt col, double value) {
-    if (lp.integrality_[col] == HighsVarType::kInteger)
+    if (isInteger(col))
       value = std::floor(value + room(std::fabs(value)));
     return value + room(std::fabs(value));
   };

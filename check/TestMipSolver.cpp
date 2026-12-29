@@ -8655,16 +8655,23 @@ TEST_CASE("mip-row-missed-by-rounding-of-large-terms",
   lp.a_matrix_.index_ = {1, 2, 0, 2, 2, 3, 2};
   lp.a_matrix_.value_ = {0.0000004, -2, -72, 42, 1.1, 0.000002, -622.999994};
   // Only the room makes the LP with these integers feasible. So nothing tells
-  // what the solution gains from it, and it does not prove the optimum
+  // what the solution gains from it, and it does not prove the optimum. In
+  // doubles all integers miss a row by 3.2e-5 or more, so the search can also
+  // prove that there is no solution. That depends on the number of threads
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs solver;
     solver.setOptionValue("output_flag", dev_run);
     REQUIRE(solver.setOptionValue("presolve", presolve) == HighsStatus::kOk);
     REQUIRE(solver.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(solver.passModel(lp) == HighsStatus::kOk);
-    REQUIRE(solver.run() == HighsStatus::kWarning);
-    REQUIRE(solver.getModelStatus() == HighsModelStatus::kUnknown);
-    REQUIRE(solver.getInfo().objective_function_value == -1337848507);
+    const HighsStatus status = solver.run();
+    if (solver.getModelStatus() == HighsModelStatus::kInfeasible) {
+      REQUIRE(status == HighsStatus::kOk);
+    } else {
+      REQUIRE(status == HighsStatus::kWarning);
+      REQUIRE(solver.getModelStatus() == HighsModelStatus::kUnknown);
+      REQUIRE(solver.getInfo().objective_function_value == -1337848507);
+    }
     solver.resetThreadScheduler(true);
   }
 }
@@ -18376,9 +18383,20 @@ TEST_CASE("fourier-motzkin-sides-that-cancel", "[highs_test_mip_solver]") {
   lp.row_lower_ = {-kHighsInf, -kHighsInf};
   lp.row_upper_ = {-52194699989.213, 318772999455.496};
   lp.a_matrix_.value_ = {-0.004, 0.063, 0.149, 0.016, -479, -0.91};
-  // In doubles the solution misses the last row by 4e-5, and x can't repair
-  // that
-  checkOptimumOfPresolve(lp, 3, false, 1e-6, true);
+  // In doubles the rows miss each other by 4e-5 there, and x can't repair that,
+  // so a passed model has no solution
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    h.resetThreadScheduler(true);
+  }
+  // The decimals of a file meet it
+  lp.has_rounded_numbers_ = true;
+  checkOptimumOfPresolve(lp, 3);
 }
 
 TEST_CASE("clique-row-with-side-error", "[highs_test_mip_solver]") {
@@ -21307,6 +21325,63 @@ TEST_CASE("mip-merged-columns-of-huge-range", "[highs_test_mip_solver]") {
     REQUIRE(std::fabs(h.getInfo().objective_function_value - 0.8387567565) <
             1e-6);
     h.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("mip-refused-solution-beside-free-binaries",
+          "[highs_test_mip_solver]") {
+  // With y = 65537, w = 65536 and z = 1 the second and third row miss each other
+  // by 1.8e-4, and other integers miss by more, so the model is infeasible. Beside
+  // sides of 4e12 that is within the rounding errors, so presolve can't tell,
+  // and the search without presolve gets that point from the LP and refuses it.
+  // It went on to split the binary columns of the last row, which have no part
+  // in it, and never ended
+  //
+  // The columns are y, x, w, z, v, t and the binary ones
+  const HighsInt num_binary = 40;
+  HighsLp lp;
+  lp.num_col_ = 6 + num_binary;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {-2, 0, -1, -1, 0, 0};
+  lp.col_lower_ = {65536, 0, 65534, 0, -kHighsInf, 0};
+  lp.col_upper_ = {kHighsInf, 1099511627776, 65536, 1, kHighsInf, 8};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  for (HighsInt col : {1, 4, 5})
+    lp.integrality_[col] = HighsVarType::kContinuous;
+  lp.row_lower_ = {
+      0, 4477504027633, 68320240.00018310546875, -kHighsInf, 0, -kHighsInf};
+  lp.row_upper_ = {0, 4477504027633, kHighsInf, 65538, 0, 50};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 5, 7, 9, 11, 11 + num_binary};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 3, 1, 2, 0, 4, 4, 5};
+  lp.a_matrix_.value_ = {-21216.287322998046875,
+                         1,
+                         3220.178863525390625,
+                         7,
+                         1,
+                         3220.178863525390625,
+                         -68320240,
+                         1,
+                         3,
+                         1,
+                         -0.125};
+  for (HighsInt i = 0; i != num_binary; ++i) {
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(1);
+    lp.a_matrix_.index_.push_back(6 + i);
+    lp.a_matrix_.value_.push_back(2 + i % 3);
+  }
+
+  // Splitting columns with a cost raises the bound, but that has no end either
+  for (const double cost : {0.0, 1.0}) {
+    lp.col_cost_.resize(6);
+    lp.col_cost_.resize(lp.num_col_, cost);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_max_nodes", 1000);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
   }
 }
 

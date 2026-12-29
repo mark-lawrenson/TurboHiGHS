@@ -1460,13 +1460,9 @@ bool HighsSearch::onlyPointRefuted() const {
   return mipdata.integersRefuted(solution.col_value);
 }
 
-HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
-  const HighsLp& orig_model = *mipsolver.orig_model_;
-  const HighsLp& model = *mipsolver.model_;
+HighsSolution HighsSearch::roundedLpSolution() const {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   const std::vector<double>& lp_value = lp->getSolution().col_value;
-  // Presolve scales the rows even if it is off, so that they can be within the
-  // tolerance where those of the model are not
   HighsSolution solution;
   solution.col_value.assign(lp_value.begin(),
                             lp_value.begin() + mipsolver.numCol());
@@ -1475,18 +1471,39 @@ HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
   solution.value_valid = true;
   mipsolver.mipdata_->postSolveStack.undoPrimal(*mipsolver.options_mip_,
                                                 solution, -1, true);
+  return solution;
+}
+
+bool HighsSearch::rowsRefuted(const std::vector<HighsInt>& rows) const {
+  return mipsolver.mipdata_->integersRefuted(roundedLpSolution().col_value,
+                                             &rows);
+}
+
+HighsInt HighsSearch::selectColOfViolatedRow(
+    std::vector<HighsInt>& orig_rows) const {
+  const HighsLp& orig_model = *mipsolver.orig_model_;
+  const HighsLp& model = *mipsolver.model_;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const std::vector<double>& lp_value = lp->getSolution().col_value;
+  // Presolve scales the rows even if it is off, so that they can be within the
+  // tolerance where those of the model are not
+  HighsSolution solution = roundedLpSolution();
   calculateRowValuesQuad(orig_model, solution);
   std::vector<double> rounding_errors;
+  for (HighsInt i = 0; i != orig_model.num_row_; ++i)
+    if (!mipRowFeasible(orig_model, solution.col_value, i,
+                        solution.row_value[i],
+                        mipsolver.options_mip_->mip_feasibility_tolerance,
+                        rounding_errors))
+      orig_rows.push_back(i);
+  if (orig_rows.empty()) mipdata.needsRoom(solution.col_value, &orig_rows);
+  std::vector<HighsBool> missed(orig_model.num_row_, false);
+  for (const HighsInt i : orig_rows) missed[i] = true;
   std::vector<HighsInt> rows;
   std::vector<HighsBool> found(model.num_row_, false);
   for (HighsInt i = 0; i != model.num_row_; ++i) {
     const HighsInt orig_row = mipdata.postSolveStack.getOrigRowIndex(i);
-    if (orig_row >= orig_model.num_row_ ||
-        mipRowFeasible(orig_model, solution.col_value, orig_row,
-                       solution.row_value[orig_row],
-                       mipsolver.options_mip_->mip_feasibility_tolerance,
-                       rounding_errors))
-      continue;
+    if (orig_row >= orig_model.num_row_ || !missed[orig_row]) continue;
     rows.push_back(i);
     found[i] = true;
   }
@@ -1496,7 +1513,6 @@ HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
   HighsInt col = -1;
   double max_change = -1.0;
   const size_t num_violated = rows.size();
-  violated = num_violated != 0;
   for (size_t k = 0; k != rows.size(); ++k) {
     if (k >= num_violated && col != -1) break;
     const HighsInt* inds;
@@ -1523,6 +1539,11 @@ HighsInt HighsSearch::selectColOfViolatedRow(bool& violated) const {
         rows.push_back(row);
       }
     }
+  }
+  orig_rows.clear();
+  for (const HighsInt i : rows) {
+    const HighsInt orig_row = mipdata.postSolveStack.getOrigRowIndex(i);
+    if (orig_row < orig_model.num_row_) orig_rows.push_back(orig_row);
   }
   return col;
 }
@@ -2233,9 +2254,13 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // Such a solution was not even tried, but the limit of the dropped solutions
     // has to count it
     if (!lp->unscaledPrimalFeasible(lp->getStatus())) ++ndroppedsols;
-    bool violated;
-    const HighsInt col = selectColOfViolatedRow(violated);
-    never_met = violated && col == -1;
+    std::vector<HighsInt> rows;
+    const HighsInt col = selectColOfViolatedRow(rows);
+    never_met = !rows.empty() && col == -1;
+    if (never_met && rowsRefuted(rows)) {
+      currnode.opensubtrees = 0;
+      return NodeResult::kLpInfeasible;
+    }
     if (col != -1) {
       // Split next to the value of the column in the LP. Its nearest integer
       // goes first, and two such splits fix the column there

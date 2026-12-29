@@ -2135,9 +2135,20 @@ HighsLp HighsMipSolverData::moveLp(const std::vector<double>& solution) const {
 }
 
 bool HighsMipSolverData::integersRefuted(
-    const std::vector<double>& solution) const {
+    const std::vector<double>& solution,
+    const std::vector<HighsInt>* rows) const {
   const HighsLp& lp = *mipsolver.orig_model_;
-  const HighsLp move_lp = moveLp(solution);
+  HighsLp move_lp = moveLp(solution);
+  if (rows) {
+    std::vector<double> lower(lp.num_row_, -kHighsInf);
+    std::vector<double> upper(lp.num_row_, kHighsInf);
+    for (const HighsInt i : *rows) {
+      lower[i] = move_lp.row_lower_[i];
+      upper[i] = move_lp.row_upper_[i];
+    }
+    move_lp.row_lower_ = std::move(lower);
+    move_lp.row_upper_ = std::move(upper);
+  }
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   auto rounding = [](const double value) {
     const double size = std::fabs(value);
@@ -2195,6 +2206,20 @@ bool HighsMipSolverData::integersRefuted(
                    rounding(move_lp.row_upper_[i]);
   }
   if (all_integers) return false;
+
+  // The changes are small, so the bounds that the rows imply for them are much
+  // more accurate than those for the values. If the rows miss by little more
+  // than the tolerance, then the LP solver often has no result
+  HighsLp room_lp = move_lp;
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    room_lp.row_lower_[i] -= row_room[i];
+    room_lp.row_upper_[i] += row_room[i];
+  }
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    room_lp.col_lower_[i] -= col_room[i];
+    room_lp.col_upper_[i] += col_room[i];
+  }
+  if (propagationProvesInfeasible(room_lp, 0.0)) return true;
 
   // The status of the LP solver proves nothing. Its ray does, if it still
   // excludes every solution after paying for all errors
@@ -2322,7 +2347,8 @@ std::vector<double> HighsMipSolverData::unknownReadingErrors(
 
 bool HighsMipSolverData::pointExists(
     const std::vector<double>& solution, const std::vector<double>& move,
-    const std::vector<double>& row_room) const {
+    const std::vector<double>& row_room,
+    std::vector<HighsInt>* missed_rows) const {
   const HighsLp& lp = *mipsolver.orig_model_;
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   // The sum of num products in extended precision is off by at most
@@ -2376,16 +2402,22 @@ bool HighsMipSolverData::pointExists(
       }
     }
   }
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!between(lp.row_lower_[i], activity[i], lp.row_upper_[i], num[i],
-                 size[i], row_room[i],
-                 knowsRemainders() ? rowLowerRemainder[i] : 0.0,
-                 knowsRemainders() ? rowUpperRemainder[i] : 0.0))
-      return false;
-  return true;
+  bool exists = true;
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    if (between(lp.row_lower_[i], activity[i], lp.row_upper_[i], num[i],
+                size[i], row_room[i],
+                knowsRemainders() ? rowLowerRemainder[i] : 0.0,
+                knowsRemainders() ? rowUpperRemainder[i] : 0.0))
+      continue;
+    exists = false;
+    if (!missed_rows) break;
+    missed_rows->push_back(i);
+  }
+  return exists;
 }
 
-bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
+bool HighsMipSolverData::needsRoom(const std::vector<double>& solution,
+                                   std::vector<HighsInt>* rows) const {
   const HighsLp& lp = *mipsolver.orig_model_;
   // The doubles of the model don't count if the numbers of its file are known
   if (!knowsRemainders()) {
@@ -2393,8 +2425,11 @@ bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
     calculateRowValuesQuad(lp, solution, row_value);
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       if (!mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
-                          mipsolver.options_mip_->mip_feasibility_tolerance))
-        return true;
+                          mipsolver.options_mip_->mip_feasibility_tolerance)) {
+        if (!rows) return true;
+        rows->push_back(i);
+      }
+    if (rows && !rows->empty()) return true;
   }
   // The value of a row is a double, which can't tell a miss from zero if the
   // side is large, and an integer that is off by the tolerance can hide one.
@@ -2421,7 +2456,8 @@ bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
         row_room = 0.0;
     }
   }
-  return !pointExists(solution, std::vector<double>(lp.num_col_, 0.0), room);
+  return !pointExists(solution, std::vector<double>(lp.num_col_, 0.0), room,
+                      rows);
 }
 
 double HighsMipSolverData::roomPrice(const std::vector<double>& solution,

@@ -270,12 +270,22 @@ class HighsSearch {
   HighsInt selectBranchingCandidate(int64_t maxSbIters, double& downNodeLb,
                                     double& upNodeLb);
 
-  // For an integral solution of the LP that violates rows of the model: only
-  // the integer columns that these rows depend on can change that. These are
+  // The solution of the LP with its integers rounded, as one of the original
+  // model
+  HighsSolution roundedLpSolution() const;
+
+  // For an integral solution of the LP that violates rows of the model, or that
+  // only meets them with the room for rounding errors: only the integer columns
+  // that these rows depend on can change that. These are
   // their own, and those of the rows that share a continuous column with them.
   // Returns one that is not fixed, a column of a violated row first, or -1 if
-  // there is none
-  HighsInt selectColOfViolatedRow(bool& violated) const;
+  // there is none. Then rows are all of these rows, as rows of the original
+  // model
+  HighsInt selectColOfViolatedRow(std::vector<HighsInt>& rows) const;
+
+  // Whether it is proven that no solution has the integers of these rows, which
+  // are all fixed
+  bool rowsRefuted(const std::vector<HighsInt>& rows) const;
 
   // Whether all columns are integers and fixed, and that point misses a row for
   // certain

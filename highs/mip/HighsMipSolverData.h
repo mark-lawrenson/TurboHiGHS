@@ -362,16 +362,18 @@ struct HighsMipSolverData {
 
   // Whether a solution of the original model needs that room. It also does if
   // it only meets a row because an integer is off by the tolerance, or because
-  // a double can't tell
-  bool needsRoom(const std::vector<double>& solution) const;
+  // a double can't tell. If rows are asked for, they are those that need it
+  bool needsRoom(const std::vector<double>& solution,
+                 std::vector<HighsInt>* rows = nullptr) const;
 
   // Whether the original model has this point, with its integers rounded and
   // its other columns moved: it misses no row and no bound by more than the
   // tolerance and the room of the row, whatever the rounding errors of this
-  // test are
+  // test are. If rows are asked for, those that it misses are added to them
   bool pointExists(const std::vector<double>& solution,
                    const std::vector<double>& move,
-                   const std::vector<double>& row_room) const;
+                   const std::vector<double>& row_room,
+                   std::vector<HighsInt>* missed_rows = nullptr) const;
 
   // The LP of the changes of a solution that meet all rows of the original
   // model with the same integers
@@ -379,8 +381,10 @@ struct HighsMipSolverData {
 
   // Whether it is proven that no solution of the original model has the
   // integers of this one, not even one that misses each row by the tolerance
-  // and by the errors of reading its decimals as doubles
-  bool integersRefuted(const std::vector<double>& solution) const;
+  // and by the errors of reading its decimals as doubles. If rows are given,
+  // then these rows prove it alone, so only the integers in them count
+  bool integersRefuted(const std::vector<double>& solution,
+                       const std::vector<HighsInt>* rows = nullptr) const;
 
   // Whether the proofs of the search count the reading errors of the original
   // model in full. For a column without a bound they only know the size of its
