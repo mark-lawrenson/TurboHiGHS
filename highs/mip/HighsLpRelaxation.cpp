@@ -1420,6 +1420,9 @@ void HighsLpRelaxation::storeDualInfProof() {
           ? worker_->getGlobalDomain()
           : mipsolver.mipdata_->getDomain();
 
+  // The row that the ray adds up to counts for the whole model. If a ray that
+  // needs a column without a range proves nothing, then neither does its row
+  const bool needs_range = rayValue() != 0.0;
   double roundingError = 0.0;
 
   for (HighsInt i = 0; i < row_ep.count; ++i) {
@@ -1441,8 +1444,14 @@ void HighsLpRelaxation::storeDualInfProof() {
     const double* vals;
     getRow(iRow, len, inds, vals);
 
-    for (HighsInt j = 0; j < len; ++j)
+    for (HighsInt j = 0; j < len; ++j) {
+      if (needs_range && (globaldomain.col_lower_[inds[j]] == -kHighsInf ||
+                          globaldomain.col_upper_[inds[j]] == kHighsInf)) {
+        hasdualproof = false;
+        return;
+      }
       row_ap.add(inds[j], HighsCDouble::product(weight, vals[j]));
+    }
     roundingError += std::fabs(weight) * rowRoundingError(iRow, globaldomain);
   }
 

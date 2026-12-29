@@ -22210,3 +22210,31 @@ TEST_CASE("mip-ray-of-file-without-point", "[highs_test_mip_solver]") {
   // A continuous column in the row of the ray
   check("3.20000000000000000001", false, true);
 }
+
+TEST_CASE("mip-row-of-ray-that-needs-range", "[highs_test_mip_solver]") {
+  // min 4 x2,  x0 and x1 >= 0,  0 <= x2 <= 3, all integer
+  // (540542980112, 777030533913, 0) meets the file exactly. The rows differ by
+  // 5.9 x2 = 0.00104 if the digits of 79.999999999999998656 are lost, so x1
+  // cancels and x2 can't be 0. An infeasible LP of a heuristic gave that row to
+  // the whole model, and it ended "Infeasible"
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          "NAME m\nROWS\n N obj\n E r0\n E r1\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n x0 obj 0\n x0 r0 -115\n x0 r1 -115\n"
+          " x1 obj 0\n x1 r0 79.999999999999998656\n x1 r1 80\n x2 obj 4\n"
+          " x2 r0 -0.9\n x2 r1 5\n M 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r0 159.998955670962420928\n RHS r1 160\nBOUNDS\n PL BND x0\n"
+          " PL BND x1\n UP BND x2 3\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  h.resetThreadScheduler(true);
+}
