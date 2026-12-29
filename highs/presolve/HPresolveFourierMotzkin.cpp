@@ -763,7 +763,9 @@ HPresolve::Result HPresolve::fourierMotzkin(
         for (const auto& e : newRowEntries) newRowMark[e.col] = -1;
 
         // remove zero entries. in a MIP the terms that the row loses count as
-        // an error of its side, and add up, see relaxRowForTerm
+        // an error of its side, and add up, see relaxRowForTerm. one that a row
+        // can't lose keeps the column in the model, but not in a sub-MIP: the
+        // MIP checks each point it gets from there
         double lostTerms = 0.0;
         newRowEntries.erase(
             std::remove_if(newRowEntries.begin(), newRowEntries.end(),
@@ -775,7 +777,8 @@ HPresolve::Result HPresolve::fourierMotzkin(
                              if (mipsolver == nullptr) return true;
                              if (canLose(e.col, val, e.error))
                                lostTerms += largestTerm(e.col, val, e.error);
-                             else if (!isAccurate(e.col, val, e.error))
+                             else if (!mipsolver->submip &&
+                                      !isAccurate(e.col, val, e.error))
                                losesTerm = true;
                              return true;
                            }),

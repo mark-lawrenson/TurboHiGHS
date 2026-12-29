@@ -4724,6 +4724,41 @@ TEST_CASE("mip-solution-within-the-reading-errors", "[highs_test_presolve]") {
       1873062);
 }
 
+TEST_CASE("sub-mip-cancelled-coefficient-of-free-column",
+          "[highs_test_presolve]") {
+  // Fourier-Motzkin on f0 leaves a rounding error of f1, which has no bounds. A
+  // sub-MIP can drop that, since the MIP checks its solutions. When it didn't,
+  // no solution was found within 5,000 nodes
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+      "NAME m\nROWS\n N obj\n L r0\n G r1\n L r2\n G r3\nCOLUMNS\n f0 obj 0\n"
+      " f0 r0 5.413682438\n f0 r1 -3.663040727\n f0 r2 0.2990204951\n"
+      " f0 r3 0.7304388062\n MK 'MARKER' 'INTORG'\n f1 obj 0\n"
+      " f1 r0 -16.241047314006\n f1 r1 10.989122180997\n"
+      " f1 r2 -0.89706148530006\n f1 r3 -2.1913164185994\n"
+      " MK 'MARKER' 'INTEND'\n MK 'MARKER' 'INTORG'\n b0 obj -1\n b0 r0 1\n"
+      " b0 r3 0.96\n MK 'MARKER' 'INTEND'\n MK 'MARKER' 'INTORG'\n b1 obj -1\n"
+      " b1 r0 2\n b1 r1 1\n b1 r2 0.96\n b1 r3 2\n MK 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 23.869475094168\n RHS r1 5.049855601084\n"
+      " RHS r2 10.87347842166168\n RHS r3 21.9358595405832\nBOUNDS\n"
+      " FR BND f0\n FR BND f1\n LO BND b0 0\n UP BND b0 1\n LO BND b1 0\n"
+      " UP BND b1 10\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 11) < 1e-6);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-infeasible-with-exact-numbers", "[highs_test_presolve]") {
   // Each number of these models is a double, so a miss is no reading error
   const std::string filename =
