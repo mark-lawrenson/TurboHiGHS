@@ -22951,3 +22951,62 @@ TEST_CASE("mip-bound-at-limit-with-rounded-coefficients",
   }
   std::remove(filename.c_str());
 }
+
+TEST_CASE("mip-substitution-error-times-cost", "[highs_test_mip_solver]") {
+  // The restart leaves an equation whose side is the difference of two sides
+  // near 39158, so its rounding error is 4e-11. Presolve replaced a column of
+  // cost 7e7 by it, which was off by 2e-11 then. The model ended at -234.2184
+  HighsLp lp;
+  lp.num_col_ = 10;
+  lp.num_row_ = 9;
+  lp.offset_ = 5;
+  lp.col_cost_ = {-2, 0, 1, 0, 0, 0, 0, 0, 0, 4};
+  lp.col_lower_ = {-kHighsInf, -5000,      -44,        0,          -kHighsInf,
+                   -kHighsInf, -kHighsInf, -kHighsInf, -kHighsInf, -50};
+  lp.col_upper_ = {kHighsInf, 0, 0, 5000, kHighsInf, 0, 5000, kHighsInf, 0, 0};
+  lp.integrality_.assign(10, HighsVarType::kContinuous);
+  lp.integrality_[5] = HighsVarType::kInteger;
+  lp.row_lower_ = {-39.45, 7.96,  22.20999999986, -kHighsInf,       358,
+                   -35.54, 37.86, -2.38999999955, 9.350000000004268};
+  lp.row_upper_ = {-39.45, 7.96,           22.20999999986,
+                   789,    kHighsInf,      -35.54,
+                   37.86,  -2.38999999955, 9.350000000004268};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 9, 11, 13, 15, 18, 21};
+  lp.a_matrix_.index_ = {1, 8, 7, 8, 3, 4, 9, 0, 5, 3, 5,
+                         0, 6, 1, 6, 0, 3, 9, 2, 4, 7};
+  lp.a_matrix_.value_ = {-1, 1, -1, -1, -1, 1, 2.8e-12, 2,        -8, -6, -5,
+                         -1, 1, 1,  -1, 1,  1, -9e-12,  -9.7e-14, -1, 1};
+  checkOptimumOfPresolve(lp, -234.22);
+}
+
+TEST_CASE("mip-substitution-with-large-side", "[highs_test_mip_solver]") {
+  // The last row gives x3 its value. The error bound of the side times the cost
+  // of x3 is 5e-6, but its rounding is far smaller. Without that substitution
+  // x4 has no lower bound, and nothing proves that row 1 is infeasible
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, -6, 0, -8, -6};
+  lp.col_lower_ = {0, 0, -kHighsInf, 0, -kHighsInf};
+  lp.col_upper_ = {1, 1, kHighsInf, kHighsInf, 5260000};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[0] = lp.integrality_[1] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, 15, -kHighsInf, -15.006720954, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {0, 15, 38533469.59999411, -15.006720954,
+                   0, 286398409.999995784};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 2, 4, 8, 11, 12, 15};
+  lp.a_matrix_.index_ = {0, 1, 1, 2, 0, 1, 3, 4, 1, 2, 4, 1, 1, 3, 4};
+  lp.a_matrix_.value_ = {-7.0000000000045, 7,  -3,       83e-24, 9,
+                         -6,               -95e-15, 8.6, 0.3,    -3,
+                         -15e-10,          -1, -6.99999999999933,
+                         4.799999999999932, -2.5};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  h.resetThreadScheduler(true);
+}

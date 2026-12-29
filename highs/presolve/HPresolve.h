@@ -974,8 +974,12 @@ class HPresolve {
       return std::abs(model->col_cost_[col]) * rounding <= primal_feastol;
     }
     const double error = sideError(row) / std::abs(val);
-    if (mipsolver != nullptr && error > primal_feastol &&
-        std::abs(model->col_cost_[col]) * error > primal_feastol)
+    // against the cost, an error within the tolerance counts as the size of a
+    // rounding. the bound itself would also refuse rows with large sides, which
+    // a proof of infeasibility can need
+    const double share = error > primal_feastol ? 1.0 : kRoundingShare;
+    if (mipsolver != nullptr &&
+        std::abs(model->col_cost_[col]) * share * error > primal_feastol)
       return false;
     for (const HighsSliceNonzero& nonzero : getColumnVector(col))
       if (nonzero.index() != row &&
