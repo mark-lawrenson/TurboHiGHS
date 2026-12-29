@@ -139,6 +139,7 @@ TEST_CASE("mip-parallel-search-out-of-memory", "[highs_test_mip_solver]") {
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("threads", 4);
   h.setOptionValue("mip_rel_gap", 0);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(knapsackMip()) == HighsStatus::kOk);
   // This callback comes between the rounds of the parallel search
   bool in_search = false;
@@ -173,6 +174,7 @@ TEST_CASE("mip-strong-branching-out-of-memory", "[highs_test_mip_solver]") {
     h.setOptionValue("output_flag", dev_run);
     h.setOptionValue("threads", 1);
     h.setOptionValue("mip_rel_gap", 0);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.passModel(knapsackMip()) == HighsStatus::kOk);
     bool in_search = false;
     h.setCallback([&](int, const std::string&, const HighsCallbackOutput* out,

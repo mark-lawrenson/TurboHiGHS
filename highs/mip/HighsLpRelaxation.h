@@ -230,9 +230,6 @@ class HighsLpRelaxation {
   mutable std::vector<double> proof_upper_moves;
   mutable std::vector<double> proof_sizes;
 
-  // The charge of a proof that doesn't matter for an objective of this size
-  double negligibleCharge(double obj) const;
-
   // Whether the duals of the last LP prove that its objective exceeds the limit
   // of setObjectiveLimit, and whether its ray proves that it has no point
   bool limitProven();
@@ -523,6 +520,8 @@ class HighsLpRelaxation {
 
   // The part of an objective of this size that doesn't matter
   double objectiveTolerance(double obj) const;
+  // The charge of a proof that doesn't matter for an objective of this size
+  double negligibleCharge(double obj) const;
 
   // Whether the duals prove the objective of the last LP, up to that tolerance
   bool objectiveProven() const {

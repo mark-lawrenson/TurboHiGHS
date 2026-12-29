@@ -356,6 +356,11 @@ struct HighsMipSolverData {
                                HighsSolution& original_space_solution,
                                double& mipsolver_objective_value,
                                MipViolation& violation);
+  // Whether a solution of the reduced model with this objective is as good in
+  // the model before presolve, and meets it there within the tolerances without
+  // the room for rounding errors
+  bool meetsOriginalModel(const std::vector<double>& reduced_col_value,
+                          const double objective);
   // Whether an objective value (as used by the MIP solver in the reduced space)
   // is better than another one by more than the gap
   bool clearlyBetter(const double objective, const double other) const {

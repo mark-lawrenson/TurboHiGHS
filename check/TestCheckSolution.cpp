@@ -100,6 +100,7 @@ TEST_CASE("check-set-mip-solution", "[highs_check_solution]") {
   const HighsInfo& info = highs.getInfo();
   if (dev_run) highsPrintStringAsHeading("Solving from scratch");
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.readModel(model_file);
   HighsLp lp = highs.getLp();
 
@@ -117,6 +118,7 @@ TEST_CASE("check-set-mip-solution", "[highs_check_solution]") {
 
   highs.clear();
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
 
   auto headerAndPassModel = [&](const std::string& title) {
     if (dev_run) highsPrintStringAsHeading(title);

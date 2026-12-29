@@ -287,6 +287,7 @@ _srcs = [
     'mip/HighsSearch.cpp',
     'mip/HighsSeparation.cpp',
     'mip/HighsSeparator.cpp',
+    'mip/HighsSmallTree.cpp',
     'mip/HighsSubtourSeparator.cpp',
     'mip/HighsTableauSeparator.cpp',
     'mip/HighsTransformedLp.cpp',

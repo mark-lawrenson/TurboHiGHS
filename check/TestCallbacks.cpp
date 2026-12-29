@@ -810,6 +810,7 @@ TEST_CASE("highs-callback-mip-heuristic-limits", "[highs_callback]") {
       Highs highs;
       highs.setOptionValue("output_flag", dev_run);
       highs.setOptionValue("mip_rel_gap", 0.0);
+      highs.setOptionValue("mip_small_tree", false);
       if (pump)
         for (const std::string& option : earlier_heuristics)
           highs.setOptionValue(option, false);
@@ -902,6 +903,7 @@ static void runMipUserSolutionTest(
   assert(model.size() == require_origin.size());
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   HighsInt from_model = 0;
   HighsInt to_model = HighsInt(model.size());
@@ -1108,6 +1110,7 @@ TEST_CASE("issue-3340", "[highs_callback]") {
   lower[n] = 1;
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_heuristic_effort", 0.0);
   highs.setOptionValue("mip_heuristic_run_feasibility_jump", false);
   highs.addCols(n + 1, cost.data(), lower.data(), upper.data(), 0, nullptr,

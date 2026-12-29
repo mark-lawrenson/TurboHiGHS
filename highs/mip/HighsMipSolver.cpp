@@ -17,6 +17,7 @@
 #include "mip/HighsIndependentParts.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
+#include "mip/HighsSmallTree.h"
 #include "mip/HighsTreeSearch.h"
 #include "mip/MipTimer.h"
 #include "presolve/HPresolve.h"
@@ -240,6 +241,11 @@ void HighsMipSolver::run(const bool again) {
     cleanupSolve();
     return;
   }
+  if (!submip && !again && !solves_again_ &&
+      modelstatus_ == HighsModelStatus::kNotset && solveSmallTree()) {
+    cleanupSolve();
+    return;
+  }
   if (!submip && !solves_again_ && modelstatus_ == HighsModelStatus::kNotset) {
     const double lower_bound = mipdata_->lower_bound;
     const double global_lower_bound = global_lower_bound_;
@@ -397,19 +403,53 @@ bool HighsMipSolver::isTimeToPause() const {
   return mipdata_->total_lp_iterations >= pause_at_;
 }
 
+bool HighsMipSolver::limitsWholeModel() const {
+  const HighsOptions& options = *options_mip_;
+  return options.mip_max_nodes != kHighsIInf ||
+         options.mip_max_stall_nodes != kHighsIInf ||
+         options.mip_max_leaves != kHighsIInf ||
+         options.mip_max_improving_sols != kHighsIInf ||
+         options.objective_target > -kHighsInf ||
+         (callback_->user_callback &&
+          (callback_->active[kCallbackMipGetCutPool] ||
+           callback_->active[kCallbackMipDefineLazyConstraints] ||
+           callback_->active[kCallbackMipUserSolution]));
+}
+
+bool HighsMipSolver::solveSmallTree() {
+  // The tree starts without a solution
+  if (!options_mip_->mip_small_tree || limitsWholeModel() ||
+      mipdata_->upper_limit != kHighsInf)
+    return false;
+  // Without presolve no other solve follows an infeasible one. If the reading
+  // errors can count without a limit, then only the search has the proofs with
+  // the numbers of the file
+  if (options_mip_->presolve == kHighsOffString &&
+      !mipdata_->unlimitedRemainder.empty())
+    return false;
+  HighsSmallTree tree(*this);
+  const HighsSmallTree::Outcome outcome = tree.solve();
+  if (outcome == HighsSmallTree::Outcome::kGaveUp) return false;
+  if (outcome == HighsSmallTree::Outcome::kInfeasible) {
+    modelstatus_ = HighsModelStatus::kInfeasible;
+  } else {
+    // Only the search has rules for a solution that the model before presolve
+    // makes worse, or that needs the room for rounding errors there
+    if (!mipdata_->meetsOriginalModel(tree.solution(), tree.objective()))
+      return false;
+    mipdata_->addIncumbent(tree.solution(), tree.objective(),
+                           kSolutionSourceEvaluateNode);
+  }
+  mipdata_->num_nodes += tree.numNodes();
+  mipdata_->total_lp_iterations += tree.numPivots();
+  mipdata_->pruned_treeweight = 1.0;
+  mipdata_->updateLowerBound(std::min(tree.bound(), mipdata_->upper_bound));
+  return true;
+}
+
 bool HighsMipSolver::solveParts() {
   const HighsOptions& options = *options_mip_;
-  // These limits and callbacks are about the model as a whole
-  if (!options.mip_solve_parts || options.mip_max_nodes != kHighsIInf ||
-      options.mip_max_stall_nodes != kHighsIInf ||
-      options.mip_max_leaves != kHighsIInf ||
-      options.mip_max_improving_sols != kHighsIInf ||
-      options.objective_target > -kHighsInf ||
-      (callback_->user_callback &&
-       (callback_->active[kCallbackMipGetCutPool] ||
-        callback_->active[kCallbackMipDefineLazyConstraints] ||
-        callback_->active[kCallbackMipUserSolution])))
-    return false;
+  if (!options.mip_solve_parts || limitsWholeModel()) return false;
   const HighsIndependentParts parts(*model_);
   const HighsInt num_parts = parts.numParts();
   // Many small parts take longer alone than together

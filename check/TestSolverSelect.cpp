@@ -305,6 +305,7 @@ TEST_CASE("solver-select-mip-tree", "[solver_select]") {
         std::string(HIGHS_DIR) + "/check/instances/" + mip.first + ".mps";
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     REQUIRE(highs.readModel(model_file) == HighsStatus::kOk);
     highs.setOptionValue("solver_select_strategy", 5);
     REQUIRE(highs.run() == HighsStatus::kOk);

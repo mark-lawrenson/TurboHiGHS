@@ -3155,6 +3155,7 @@ TEST_CASE("repair-lp-fresh-factor", "[highs_test_presolve]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // This heuristic finds a point that is 3.5e-7 worse than the optimum. Then
   // the search only looks for one that is better by more than the tolerance
   h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -3259,6 +3260,7 @@ TEST_CASE("repair-lp-without-presolve", "[highs_test_presolve]") {
   // presolve spoils the LP that repairs it. Both used to end as infeasible.
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // MIP presolve would solve them before a repair LP is needed
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   auto solve = [&](HighsLp& lp, const double optimum) {

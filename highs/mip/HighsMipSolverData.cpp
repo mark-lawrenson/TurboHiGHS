@@ -3393,6 +3393,20 @@ try_again:
   return feasible;
 }
 
+bool HighsMipSolverData::meetsOriginalModel(
+    const std::vector<double>& reduced_col_value, const double objective) {
+  HighsSolution solution;
+  MipViolation violation;
+  double reduced_objective;
+  double original_objective;
+  return feasibleInOriginalSpace(reduced_col_value, reduced_objective, solution,
+                                 original_objective, violation) &&
+         !clearlyBetter(objective, reduced_objective) &&
+         largestRowMiss(*mipsolver.orig_model_, solution.col_value) <=
+             mipsolver.options_mip_->mip_feasibility_tolerance &&
+         roomPrice(solution.col_value) == 0;
+}
+
 bool HighsMipSolverData::clearlyBetter(const double objective,
                                        const double other,
                                        const double other_in_model) const {

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -163,6 +164,7 @@ TEST_CASE("MIP-integrality", "[highs_test_mip_solver]") {
     highs.setOptionValue("output_flag", false);
   }
   if (dev_run) highs.writeModel("");
+  highs.setOptionValue("mip_small_tree", false);
   highs.run();
   if (dev_run) highs.writeSolution("", kSolutionStylePretty);
   double optimal_objective = info.objective_function_value;
@@ -594,6 +596,7 @@ TEST_CASE("MIP-bounds", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1, 1, 1, 1, 1};
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.passModel(lp);
   highs.run();
   const double obj0 = highs.getObjectiveValue();
@@ -662,6 +665,7 @@ TEST_CASE("MIP-max-offset-test", "[highs_test_mip_solver]") {
   const double offset = 100;
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.readModel(filename);
   highs.run();
   const double og_optimal_objective = highs.getInfo().objective_function_value;
@@ -789,6 +793,7 @@ TEST_CASE("IP-infeasible-unbounded", "[highs_test_mip_solver]") {
 TEST_CASE("IP-with-fract-bounds-no-presolve", "[highs_test_mip_solver]") {
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   // No presolve
   highs.setOptionValue("presolve", kHighsOffString);
 
@@ -1033,6 +1038,7 @@ TEST_CASE("issue-2171", "[highs_test_mip_solver]") {
   std::string filename = std::string(HIGHS_DIR) + "/check/instances/2171.mps";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   highs.setOptionValue("mip_abs_gap", 0);
   highs.readModel(filename);
@@ -1046,6 +1052,7 @@ TEST_CASE("issue-2204", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/issue-2204.mps";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   highs.setOptionValue("mip_abs_gap", 0);
   highs.readModel(filename);
@@ -1088,6 +1095,7 @@ TEST_CASE("analytic-centre-error", "[highs_test_mip_solver]") {
     for (HighsInt seed = 0; seed < 20; ++seed) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       h.setOptionValue("random_seed", seed);
       h.setOptionValue("mip_rel_gap", 0);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -1258,6 +1266,7 @@ TEST_CASE("issue-2409", "[highs_test_mip_solver]") {
   const double optimal_objective = 0.1;
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   if (dev_run) printf("Testing that presolve reduces the problem to empty\n");
   REQUIRE(highs.presolve() == HighsStatus::kOk);
@@ -1271,6 +1280,7 @@ TEST_CASE("issue-2409", "[highs_test_mip_solver]") {
   solve(highs, kHighsOnString, require_model_status, optimal_objective);
   highs.clearSolver();
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   if (dev_run)
     printf(
         "\nTesting that without presolve the correct optimal objective is "
@@ -1296,6 +1306,7 @@ TEST_CASE("issue-2432", "[highs_test_mip_solver]") {
   const double optimal_objective = -3777.57124352;
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   if (dev_run) printf("Testing that presolve reduces the problem\n");
   REQUIRE(highs.presolve() == HighsStatus::kOk);
@@ -1308,6 +1319,7 @@ TEST_CASE("issue-2432", "[highs_test_mip_solver]") {
   solve(highs, kHighsOnString, require_model_status, optimal_objective);
   highs.clearSolver();
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   if (dev_run)
     printf(
         "\nTesting that without presolve the correct optimal objective is "
@@ -1364,6 +1376,7 @@ TEST_CASE("mip-lp-solver", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/flugpl.mps";
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   const bool just_hipo_test = false;
   if (!just_hipo_test) {
     REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
@@ -1461,6 +1474,7 @@ TEST_CASE("get-fixed-lp", "[highs_test_mip_solver]") {
   HighsLp fixed_lp;
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   REQUIRE(h.getFixedLp(fixed_lp) == HighsStatus::kError);
 
@@ -1580,6 +1594,7 @@ TEST_CASE("get-presolved-mip", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1, 1, 1, -1, 2, 1, 3, -1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // Code coverage of highsVarTypeToString for all cases
   HighsLogOptions log_options = h.getOptions().log_options;
   for (HighsInt iVarType = -1;
@@ -1615,6 +1630,7 @@ TEST_CASE("get-fixed-lp-semi", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1, 1, 2, 1, 3, 1, 4, 5, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue(kPresolveString, kHighsOffString);
   // Code coverage of highsVarTypeToString for four main types
   for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
@@ -1641,6 +1657,7 @@ TEST_CASE("row-fixed-lp", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/" + model + ".mps";
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   double mip_optimal_objective = h.getInfo().objective_function_value;
@@ -1722,6 +1739,7 @@ TEST_CASE("issue-2957", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1};
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   highs.setOptionValue("mip_abs_gap", 0);
   highs.passModel(lp);
@@ -2043,6 +2061,7 @@ TEST_CASE("issue-3170", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/issue-3170.mps";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   highs.setOptionValue("mip_abs_gap", 0);
   highs.readModel(filename);
@@ -2050,6 +2069,7 @@ TEST_CASE("issue-3170", "[highs_test_mip_solver]") {
   const double optimal_objective = -21446579.3647;
   solve(highs, kHighsOffString, require_model_status, optimal_objective);
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   solve(highs, kHighsOnString, require_model_status, optimal_objective);
 }
 
@@ -2067,6 +2087,7 @@ TEST_CASE("issue-3171", "[highs_test_mip_solver]") {
 TEST_CASE("issue-3262", "[highs_test_mip_solver]") {
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
 
   HighsLp lp;
   lp.sense_ = ObjSense::kMinimize;
@@ -2096,11 +2117,13 @@ TEST_CASE("issue-2900", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/issue-2900.mps";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.readModel(filename);
   const HighsModelStatus require_model_status = HighsModelStatus::kOptimal;
   const double optimal_objective = 294856559.369;
   solve(highs, kHighsOffString, require_model_status, optimal_objective);
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   solve(highs, kHighsOnString, require_model_status, optimal_objective);
 }
 
@@ -2200,6 +2223,7 @@ TEST_CASE("pr-3261", "[highs_test_mip_solver]") {
   lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kSemiContinuous};
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   const HighsModelStatus require_model_status = HighsModelStatus::kOptimal;
   const double optimal_objective = 7.0;
@@ -2538,6 +2562,7 @@ TEST_CASE("issue-3274-1", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     solve(highs, presolve, HighsModelStatus::kOptimal, 0.0);
   }
@@ -2561,6 +2586,7 @@ TEST_CASE("issue-3274-2", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     solve(highs, presolve, HighsModelStatus::kOptimal, 1.0);
   }
@@ -2636,13 +2662,16 @@ TEST_CASE("issue-3273", "[highs_test_mip_solver]") {
                      HighsVarType::kContinuous, HighsVarType::kInteger};
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   const HighsModelStatus require_model_status = HighsModelStatus::kOptimal;
   std::vector<double> optimal_solution = {1, 11, 1, 1};
   solve(highs, kHighsOffString, require_model_status, optimal_solution);
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   solve(highs, kHighsOnString, require_model_status, optimal_solution);
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
 
   // "Ultimate" optimal solution is
   //
@@ -2688,9 +2717,11 @@ TEST_CASE("dominated-column-double-fixing", "[highs_test_mip_solver]") {
 
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   solve(highs, kHighsOffString, HighsModelStatus::kInfeasible);
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   solve(highs, kHighsOnString, HighsModelStatus::kInfeasible);
 }
 
@@ -2719,6 +2750,7 @@ TEST_CASE("implied-integer-bound-rounding", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     solve(highs, presolve, HighsModelStatus::kOptimal, optimal_objective);
   }
@@ -2744,6 +2776,7 @@ TEST_CASE("implied-row-dual-bound-invalidation", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     solve(highs, presolve, HighsModelStatus::kOptimal, -4.0);
   }
@@ -2980,6 +3013,7 @@ TEST_CASE("issue-3478", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/issue-3478.lp";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("mip_rel_gap", 0);
   REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
   const HighsModelStatus require_model_status = HighsModelStatus::kOptimal;
@@ -3105,6 +3139,7 @@ TEST_CASE("issue-3510", "[highs_test_mip_solver]") {
 TEST_CASE("issue-3573", "[highs_test_mip_solver]") {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue(kPresolveString, kHighsOffString);
   double epsilon = 0.5 * h.getOptions().mip_feasibility_tolerance;
   HighsLp lp;
@@ -3185,6 +3220,7 @@ TEST_CASE("issue-3726-mip", "[highs_test_mip_solver]") {
   };
 
   h.setOptionValue("output_flag", logging);
+  h.setOptionValue("mip_small_tree", false);
   const double default_objective_bound = h.getOptions().objective_bound;
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   // objective_bound is designed for LPs, but (see #3726) solving a
@@ -3284,6 +3320,7 @@ TEST_CASE("issue-3768", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/" + model + ".mps";
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -3343,6 +3380,7 @@ TEST_CASE("implied-bound-cut-infinite-bound", "[highs_test_mip_solver]") {
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   for (HighsInt seed : {0, 1, 3, 4, 7, 8}) {
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", kHighsOffString);
     h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
     h.setOptionValue("mip_rel_gap", 0);
@@ -3390,6 +3428,7 @@ TEST_CASE("feasibility-jump-crossed-bounds", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
@@ -3424,6 +3463,7 @@ TEST_CASE("propagation-snap-to-opposite-bound", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -3548,6 +3588,7 @@ TEST_CASE("mip-scaling-keeps-small-coefficients", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -3585,6 +3626,7 @@ TEST_CASE("domination-small-coefficient-difference",
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
@@ -3692,6 +3734,7 @@ TEST_CASE("rounded-coefficient-over-large-range", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -3760,6 +3803,7 @@ TEST_CASE("domination-difference-over-large-range", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -3935,6 +3979,7 @@ TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", presolve);
     h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
     h.setOptionValue("mip_rel_gap", 0.0);
@@ -4033,6 +4078,7 @@ void checkOptimum(const HighsLp& lp, const std::string& presolve,
                   const bool may_lack_proof = false) {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
@@ -4067,6 +4113,7 @@ void checkOptimumWithinTolerance(const HighsLp& lp, const double optimum,
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -4253,6 +4300,7 @@ TEST_CASE("scale-row-to-integers", "[highs_test_mip_solver]") {
       }
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
       REQUIRE(h.presolve() == HighsStatus::kOk);
       const std::vector<double>& upper = h.getPresolvedLp().row_upper_;
@@ -4382,6 +4430,7 @@ TEST_CASE("dual-fixing-worst-case-bound-rounding", "[highs_test_mip_solver]") {
   auto checkRange = [&](const double lower, const double upper) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -4468,6 +4517,7 @@ TEST_CASE("mip-cut-drops-small-coefficient", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.resetThreadScheduler(true);
   h.setOptionValue("threads", 1);
   h.setOptionValue("presolve", kHighsOffString);
@@ -4495,6 +4545,7 @@ TEST_CASE("strengthen-keeps-side-of-row", "[highs_test_mip_solver]") {
     lp.a_matrix_.format_ = MatrixFormat::kRowwise;
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -4566,6 +4617,7 @@ TEST_CASE("small-coefficient-magnifies-side-error", "[highs_test_mip_solver]") {
     lp.a_matrix_.format_ = MatrixFormat::kRowwise;
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", kHighsOnString) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -5908,6 +5960,7 @@ TEST_CASE("clique-of-row-within-tolerance", "[highs_test_mip_solver]") {
     for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
       REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -5931,6 +5984,7 @@ TEST_CASE("clique-through-continuous-column", "[highs_test_mip_solver]") {
     for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
       REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -6009,6 +6063,7 @@ TEST_CASE("clique-outlives-scaled-row", "[highs_test_mip_solver]") {
                    const double optimum) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("random_seed", random_seed) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -6119,6 +6174,7 @@ TEST_CASE("merge-nearly-parallel", "[highs_test_mip_solver]") {
     for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
       REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -6196,6 +6252,7 @@ TEST_CASE("mip-aggregated-row-drops-small-coefficient",
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.resetThreadScheduler(true);
   h.setOptionValue("threads", 1);
   h.setOptionValue("presolve", kHighsOffString);
@@ -7091,6 +7148,7 @@ TEST_CASE("variable-bound-cut-removes-optimum", "[highs_test_mip_solver]") {
                          -1, 1,   -1, 1,   -1, 1, -1, 1,  -1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("presolve_rule_off", 1 << kPresolveRuleProbing) ==
           HighsStatus::kOk);
@@ -8119,6 +8177,7 @@ TEST_CASE("bound-from-rounded-integer", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", presolve);
     REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
     highs.run();
@@ -8145,6 +8204,7 @@ TEST_CASE("doubleton-equation-error-of-other-column",
   for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", presolve);
     REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
     highs.run();
@@ -8197,6 +8257,7 @@ TEST_CASE("doubleton-equation-rounded-integer", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", presolve);
     REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
     highs.run();
@@ -8232,6 +8293,7 @@ TEST_CASE("singleton-row-at-other-bound", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", presolve);
     REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
     highs.run();
@@ -8352,6 +8414,7 @@ TEST_CASE("bound-of-continuous-column-rounding", "[highs_test_mip_solver]") {
   // could find the optimum before a wrong bound cut it off
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0);
   h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -8385,6 +8448,7 @@ TEST_CASE("cut-nearly-fixed-column", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {7, 4, -10000, -5, 6};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -8537,6 +8601,7 @@ TEST_CASE("mip-objective-with-large-terms", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kWarning);
@@ -8698,6 +8763,7 @@ TEST_CASE("mip-solution-that-gains-from-rounding", "[highs_test_mip_solver]") {
     for (HighsInt seed = 0; seed < 10; seed++) {
       Highs h;
       h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", false);
       h.setOptionValue("random_seed", seed);
       h.setOptionValue("presolve", presolve);
       REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -8728,6 +8794,7 @@ TEST_CASE("mip-solution-that-gains-from-rounding", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", presolve);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     h.run();
@@ -8762,6 +8829,7 @@ TEST_CASE("mip-solution-that-gains-from-rounding", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", presolve);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     h.run();
@@ -8825,6 +8893,7 @@ TEST_CASE("coefficient-error-of-column-at-zero", "[highs_test_mip_solver]") {
                          1,     0.918, 0.408,  -0.973, 1,     1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.presolve() == HighsStatus::kOk);
   const std::vector<HighsVarType>& integrality =
@@ -9125,6 +9194,7 @@ TEST_CASE("integral-objective-with-large-steps", "[highs_test_mip_solver]") {
   auto solve = [&](const HighsInt max_nodes) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_max_nodes", max_nodes) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -9198,6 +9268,7 @@ TEST_CASE("integral-objective-step-after-restart", "[highs_test_mip_solver]") {
     lp.col_lower_.assign(lp.num_col_, 0);
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     // With more threads, the search takes another path and avoids the errors
     h.resetThreadScheduler(true);
     REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
@@ -9283,6 +9354,7 @@ TEST_CASE("integral-objective-lp-bound-error", "[highs_test_mip_solver]") {
   lp.row_upper_ = {1e5, 100001, 100001, 100002, 1e5};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -9319,6 +9391,7 @@ TEST_CASE("small-reduced-costs-of-lp-bound", "[highs_test_mip_solver]") {
   lp.row_upper_ = {2e6, 1e6};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
@@ -9366,6 +9439,7 @@ TEST_CASE("lp-proof-rounding-error", "[highs_test_mip_solver]") {
   lp.row_upper_ = {31.999999995, 64.0000014916, 192.0000044768};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0.0) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -9402,6 +9476,7 @@ TEST_CASE("lp-proof-rounding-error-small-coefficient",
   lp.row_upper_ = {-3810463.775, -19052318.8757, -26673239.1013105};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   for (HighsInt seed = 0; seed < 10; seed++) {
@@ -9496,6 +9571,7 @@ TEST_CASE("root-lp-infeasible-in-presolve", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {7, 14, 3, 7, 13.9999999999, 3.000001};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // The root LP has a presolve of its own
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -9559,6 +9635,7 @@ TEST_CASE("root-lp-infeasible-after-presolve", "[highs_test_mip_solver]") {
                          -15.750002, 12.75,     -9.6, 16.5,  -15.75};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // The root LP has a presolve of its own
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -10032,6 +10109,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_small_tree", false) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -10926,6 +11004,7 @@ TEST_CASE("mip-infeasible-root-lp-is-solved-once", "[highs_test_mip_solver]") {
   auto check = [&](const HighsModelStatus status) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == status);
@@ -10966,6 +11045,7 @@ TEST_CASE("infeasible-with-rows-but-no-columns-after-presolve",
   for (HighsInt limit = 0; limit != 20; ++limit) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve_reduction_limit", limit) ==
             HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -11069,6 +11149,7 @@ TEST_CASE("mip-warns-of-better-dropped-solution", "[highs_test_mip_solver]") {
   h.setOptionValue("log_to_console", dev_run);
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("mip_small_tree", false) == HighsStatus::kOk);
   HighsInt num_warning = 0;
   h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
                     HighsCallbackInput*, void*) {
@@ -11237,6 +11318,7 @@ TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, 1000, 1, 3e-4, 1, 1, -9e-4, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   // Several workers explore more nodes before the solve gives up
   REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -11540,6 +11622,7 @@ TEST_CASE("term-within-rounding-error", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, -a, 1, c, 1};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -11680,6 +11763,7 @@ TEST_CASE("integral-row-large-side", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1, -2e7, 3e7};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -11921,6 +12005,7 @@ TEST_CASE("mip-repair-lp-violated-after-unscaling", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -12059,6 +12144,7 @@ TEST_CASE("cmir-large-side", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/cmir-large-side.mps";
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
@@ -12664,6 +12750,7 @@ TEST_CASE("node-lp-kernel-no-bound-to-pay-with", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {100, 1, 1, 1, 100, 1, -2e8};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.setOptionValue("presolve", kHighsOffString) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_heuristic_effort", 0.0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_heuristic_run_feasibility_jump", false) ==
@@ -12796,6 +12883,7 @@ TEST_CASE("node-lp-kernel-big-m-integers", "[highs_test_mip_solver]") {
   const HighsInt num_pair = 10;
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
   for (HighsInt i = 0; i < num_pair; i++)
@@ -14030,6 +14118,7 @@ TEST_CASE("mip-final-solution-without-tolerance", "[highs_test_mip_solver]") {
                   const HighsInt seed, const double optimum) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", presolve);
     highs.setOptionValue("random_seed", seed);
     highs.setOptionValue("mip_rel_gap", 0.0);
@@ -14094,6 +14183,7 @@ TEST_CASE("mip-closes-nodes-by-proof", "[highs_test_mip_solver]") {
                   const double tolerance = 1e-6) {
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("mip_feasibility_tolerance", tolerance);
     highs.setOptionValue("presolve", presolve);
     highs.setOptionValue("random_seed", seed);
@@ -14339,6 +14429,7 @@ TEST_CASE("mip-solution-of-lp-of-model", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {-0.00003, 2, 4.95e-11, -0.05};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0.0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -14420,6 +14511,7 @@ TEST_CASE("mip-unbounded-by-proven-ray", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {0.001, 1, 0.3, -1, -0.299999999998};
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   highs.setOptionValue("presolve", kHighsOffString);
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   REQUIRE(highs.run() != HighsStatus::kError);
@@ -14608,6 +14700,7 @@ TEST_CASE("mip-restart-bound-near-objective-step", "[highs_test_mip_solver]") {
   for (int seed = 0; seed < 20; seed++) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("random_seed", seed) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
@@ -15007,6 +15100,7 @@ TEST_CASE("mip-start-over-with-late-solution", "[highs_test_mip_solver]") {
     Highs h;
     h.setOptionValue("log_to_console", dev_run);
     h.setOptionValue("threads", threads);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("mip_heuristic_effort", 0);
     for (const std::string& heuristic :
          {"feasibility_jump", "rins", "rens", "root_reduced_cost", "zi_round",
@@ -15266,6 +15360,7 @@ TEST_CASE("mip-proof-with-other-lp-solvers", "[highs_test_mip_solver]") {
     lp.integrality_.resize(lp.num_col_, HighsVarType::kContinuous);
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("presolve", kHighsOffString);
     highs.setOptionValue("mip_lp_solver", mip_lp_solver);
     highs.setOptionValue("mip_rel_gap", 0.0);
@@ -16953,6 +17048,7 @@ TEST_CASE("network-cut-dropped-term", "[highs_test_mip_solver]") {
       std::string(HIGHS_DIR) + "/check/instances/network-cut-dropped-term.mps";
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
   h.setOptionValue("presolve", kHighsOffString);
   h.setOptionValue("mip_rel_gap", 0);
@@ -17249,6 +17345,7 @@ TEST_CASE("doubleton-equation-ratio", "[highs_test_mip_solver]") {
     // allow no other rule that can be switched off
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     HighsInt rule_off = 0;
     for (HighsInt rule = 0; rule <= kPresolveRuleLastAllowOff; rule++)
       if (rule != kPresolveRuleDoubletonEquation) rule_off += 1 << rule;
@@ -17588,6 +17685,7 @@ TEST_CASE("solve-again-denies-solution", "[highs_test_mip_solver]") {
     Highs h;
     // The logging callback is only called when output_flag is true
     h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", presolve);
     h.setCallback(log_callback, &num_denied);
     h.startCallback(kCallbackLogging);
@@ -17628,6 +17726,7 @@ TEST_CASE("solve-again-keeps-solution-without-room",
   for (HighsInt seed = 0; seed < 5; ++seed) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("threads", 1);
     h.setOptionValue("presolve", kHighsOffString);
     h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -17720,6 +17819,7 @@ TEST_CASE("solve-again-has-no-cutoff", "[highs_test_mip_solver]") {
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.setOptionValue("mip_abs_gap", 0) == HighsStatus::kOk);
@@ -19241,6 +19341,7 @@ TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
   h.setOptionValue("parallel", kHighsOnString);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_small_tree", false);
   for (HighsInt i = 0; i < num_col; i++) {
     h.addVar(0, 1);
     h.changeColIntegrality(i, HighsVarType::kInteger);
@@ -19330,6 +19431,7 @@ TEST_CASE("mip-trivial-point-outside-implied-integer-bounds",
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
@@ -19373,6 +19475,7 @@ TEST_CASE("mip-conflict-needed-reason-near-global-bound",
         for (HighsInt seed = 0; seed < 10; ++seed) {
           Highs h;
           h.setOptionValue("output_flag", dev_run);
+          h.setOptionValue("mip_small_tree", false);
           h.setOptionValue("presolve", presolve);
           h.setOptionValue("mip_heuristic_run_feasibility_jump", jump);
           h.setOptionValue("random_seed", seed);
@@ -19671,6 +19774,7 @@ TEST_CASE("mip-lp-stand-in-keeps-tiny-steps", "[highs_test_mip_solver]") {
     }
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("mip_small_tree", false);
     highs.setOptionValue("threads", 1);
     highs.setOptionValue("presolve", kHighsOffString);
     highs.setOptionValue("mip_rel_gap", 0.0);
@@ -19710,6 +19814,7 @@ TEST_CASE("mip-second-run-has-dual-bound", "[highs_test_mip_solver]") {
 
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setOptionValue("mip_rel_gap", 0);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
   for (HighsInt run = 0; run < 2; run++) {
@@ -19734,6 +19839,7 @@ TEST_CASE("mip-dual-bound-is-a-number", "[highs_test_mip_solver]") {
   for (int seed = 0; seed < 4; seed++) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("threads", 1);
     h.setOptionValue("presolve", kHighsOffString);
     h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
@@ -20159,6 +20265,7 @@ TEST_CASE("mip-early-solution", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {1};
   HighsOptions options;
   options.output_flag = false;
+  options.mip_small_tree = false;
   HighsCallback callback(nullptr);
   highs::parallel::initialize_scheduler(1);
   auto early = [&](const double x) {
@@ -20368,6 +20475,7 @@ PolicyRun solveWithPolicy(const std::string& model, HighsInt threads,
                           const HighsSearchPolicy* policy) {
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
   REQUIRE(highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" + model +
                           ".mps") == HighsStatus::kOk);
   highs.setOptionValue("threads", threads);
@@ -20551,6 +20659,7 @@ TEST_CASE("mip-conflict-explained-bound-not-relaxed",
       for (HighsInt seed = 0; seed < 10; ++seed) {
         Highs h;
         h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("mip_small_tree", false);
         h.setOptionValue("presolve", presolve);
         h.setOptionValue("mip_heuristic_run_feasibility_jump", jump);
         h.setOptionValue("random_seed", seed);
@@ -20673,6 +20782,7 @@ TEST_CASE("mip-ray-of-rounded-costs", "[highs_test_mip_solver]") {
       for (HighsInt seed = 0; seed < 10; ++seed) {
         Highs h;
         h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("mip_small_tree", false);
         h.setOptionValue("presolve", presolve);
         h.setOptionValue("random_seed", seed);
         REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -20715,6 +20825,7 @@ TEST_CASE("mip-implied-integer-misses-row", "[highs_test_mip_solver]") {
   for (HighsInt seed = 0; seed < 10; ++seed) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("random_seed", seed);
     h.setOptionValue("mip_rel_gap", 0.0);
     h.setOptionValue("mip_abs_gap", 0.0);
@@ -20897,6 +21008,7 @@ TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {
     Highs h;
     // The logging callback is only called when output_flag is true
     h.setOptionValue("log_to_console", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("presolve", presolve);
     h.setOptionValue("random_seed", seed);
     h.setOptionValue("time_limit", time_limit);
@@ -21167,6 +21279,7 @@ struct ModelOfParts {
                       const HighsCallbackOutput*, HighsCallbackInput*,
                       void*) { log += message; });
     h.startCallback(kCallbackLogging);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("mip_solve_parts", solve_parts);
     h.setOptionValue("mip_rel_gap", rel_gap);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -21218,6 +21331,7 @@ TEST_CASE("MIP-independent-parts", "[highs_test_mip_solver]") {
   for (const bool interrupt : {false, true}) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     int64_t num_nodes = 0;
     h.setCallback([&](int, const std::string&,
                       const HighsCallbackOutput* output,
@@ -21309,6 +21423,7 @@ TEST_CASE("MIP-independent-parts-again", "[highs_test_mip_solver]") {
   Highs h;
   std::string log;
   h.setOptionValue("log_to_console", dev_run);
+  h.setOptionValue("mip_small_tree", false);
   h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
                     HighsCallbackInput*, void*) { log += message; });
   h.startCallback(kCallbackLogging);
@@ -21569,6 +21684,7 @@ struct OrderedPlaces {
   }
   void solve(Highs& h, HighsInt max_nodes) const {
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("mip_max_nodes", max_nodes);
     h.setOptionValue("mip_rel_gap", 0);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -22475,4 +22591,80 @@ TEST_CASE("mip-loose-gap-ends-after-root-cuts", "[highs_test_mip_solver]") {
     return count;
   };
   REQUIRE(iterations(loose_gap) < 0.8 * iterations(0.0));
+}
+
+TEST_CASE("small-tree-agrees-with-search", "[highs_test_mip_solver]") {
+  // A small model is solved in a tree of its own before the root node. The
+  // search has to give the same answer without it
+  std::mt19937 rng(1);
+  auto draw = [&](const int from, const int to) {
+    return from + int(rng() % (to - from));
+  };
+  std::map<HighsModelStatus, int> num_status;
+  for (int k = 0; k != 120; ++k) {
+    HighsLp lp;
+    lp.num_col_ = 12;
+    lp.num_row_ = 7;
+    lp.sense_ = k % 2 == 0 ? ObjSense::kMinimize : ObjSense::kMaximize;
+    lp.offset_ = draw(-100, 100);
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_.assign(1, 0);
+    // The rows hold near a point, or not at all
+    std::vector<double> activity(lp.num_row_, 0.0);
+    for (HighsInt col = 0; col != lp.num_col_; ++col) {
+      const bool integer = col < 8;
+      const double lower = draw(0, 4) == 0 ? -kHighsInf : draw(-3, 1);
+      const double upper = draw(0, 4) == 0 ? kHighsInf : draw(1, 6);
+      const double value = integer ? draw(0, 2) : draw(0, 100) / 100.0;
+      lp.col_lower_.push_back(lower);
+      lp.col_upper_.push_back(upper);
+      lp.integrality_.push_back(integer ? HighsVarType::kInteger
+                                        : HighsVarType::kContinuous);
+      lp.col_cost_.push_back(draw(0, 3) == 0 ? 0 : draw(-40, 40) / 4.0);
+      for (HighsInt row = 0; row != lp.num_row_; ++row) {
+        if (draw(0, 2) == 0) continue;
+        const double entry = draw(1, 30) * (draw(0, 3) == 0 ? -0.5 : 1.0);
+        lp.a_matrix_.index_.push_back(row);
+        lp.a_matrix_.value_.push_back(entry);
+        activity[row] += entry * value;
+      }
+      lp.a_matrix_.start_.push_back(HighsInt(lp.a_matrix_.index_.size()));
+    }
+    for (HighsInt row = 0; row != lp.num_row_; ++row) {
+      const double side = activity[row] + (k % 5 == 0 ? 0.25 : 0.0);
+      const bool equation = row == 0 || k % 5 == 0;
+      lp.row_lower_.push_back(equation ? side : side - draw(0, 30));
+      lp.row_upper_.push_back(equation       ? side
+                              : row % 2 == 0 ? kHighsInf
+                                             : side + draw(0, 10));
+    }
+
+    HighsModelStatus status[2];
+    double objective[2];
+    for (const bool small_tree : {false, true}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("mip_small_tree", small_tree);
+      h.setOptionValue("presolve", k % 3 == 0 ? "off" : "choose");
+      h.setOptionValue("mip_rel_gap", 0.0);
+      h.setOptionValue("mip_abs_gap", 0.0);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() != HighsStatus::kError);
+      status[small_tree] = h.getModelStatus();
+      objective[small_tree] = h.getInfo().objective_function_value;
+      if (status[small_tree] != HighsModelStatus::kOptimal) continue;
+      REQUIRE(h.getInfo().primal_solution_status == kSolutionStatusFeasible);
+      REQUIRE(std::fabs(h.getInfo().mip_dual_bound - objective[small_tree]) <
+              1e-5);
+    }
+    REQUIRE(status[true] == status[false]);
+    ++num_status[status[true]];
+    if (status[true] == HighsModelStatus::kOptimal)
+      REQUIRE(std::fabs(objective[true] - objective[false]) < 1e-5);
+  }
+  if (dev_run)
+    for (const auto& status : num_status)
+      printf("%d models with status %d\n", status.second, int(status.first));
+  REQUIRE(num_status[HighsModelStatus::kOptimal] > 20);
+  REQUIRE(num_status[HighsModelStatus::kInfeasible] > 5);
 }
