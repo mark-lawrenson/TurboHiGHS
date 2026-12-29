@@ -794,7 +794,8 @@ std::function<void(int, const std::string&, const HighsCallbackOutput*,
 
 TEST_CASE("highs-callback-mip-heuristic-limits", "[highs_callback]") {
   // The pump runs only while there is no incumbent, so the heuristics that
-  // would find one on flugpl are off for it
+  // would find one on flugpl are off for it. With a gap, a sub-MIP can solve
+  // egout before the rounding
   const std::vector<std::string> earlier_heuristics = {
       "mip_heuristic_run_feasibility_jump", "mip_heuristic_run_rens",
       "mip_heuristic_run_rins",             "mip_heuristic_run_root_reduced_cost",
@@ -808,6 +809,7 @@ TEST_CASE("highs-callback-mip-heuristic-limits", "[highs_callback]") {
     for (bool interrupt : {true, false}) {
       Highs highs;
       highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("mip_rel_gap", 0.0);
       if (pump)
         for (const std::string& option : earlier_heuristics)
           highs.setOptionValue(option, false);

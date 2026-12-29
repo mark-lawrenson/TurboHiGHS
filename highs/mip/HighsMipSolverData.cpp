@@ -70,6 +70,7 @@ HighsMipSolverData::HighsMipSolverData(HighsMipSolver& mipsolver)
       heuristic_lp_iterations_before_run(0),
       sepa_lp_iterations_before_run(0),
       sb_lp_iterations_before_run(0),
+      proven_sub_mip_lp_iterations(0),
       discarded_nodes(0),
       discarded_lp_iterations(0),
       discarded_heuristic_lp_iterations(0),
@@ -879,6 +880,35 @@ double HighsMipSolverData::computeNewUpperLimit(double ub, double mip_abs_gap,
   return new_upper_limit;
 }
 
+double HighsMipSolverData::roomOfGaps() const {
+  const double rel_gap = mipsolver.options_mip_->mip_rel_gap;
+  if (rel_gap >= 1.0) return kHighsInf;
+  // The relative gap is a share of the objective, not of the bound
+  const double bound = lower_bound + mipsolver.model_->offset_;
+  return std::max(rel_gap * std::fabs(bound) /
+                      (bound > 0.0 ? 1.0 - rel_gap : 1.0 + rel_gap),
+                  mipsolver.options_mip_->mip_abs_gap);
+}
+
+bool HighsMipSolverData::gapIsLoose() const {
+  if (lower_bound == -kHighsInf) return false;
+  const double size =
+      std::max(1.0, std::fabs(lower_bound + mipsolver.model_->offset_));
+  return 0.1 * roomOfGaps() >= feastol * size;
+}
+
+double HighsMipSolverData::provenObjective() const {
+  const double objective = lower_bound + roomOfGaps();
+  if (!objectiveFunction.isIntegral()) return objective;
+  // The first multiple above the bound is proven at any gap: see
+  // computeNewUpperLimit
+  const double scale = objectiveFunction.integralScale();
+  const double tolerance = integralObjectiveTolerance();
+  return std::max(objective,
+                  std::ceil((lower_bound - tolerance) * scale) / scale +
+                      tolerance);
+}
+
 bool HighsMipSolverData::moreHeuristicsAllowed(
     const HighsMipWorker& worker) const {
   const bool allowed = heuristicsWithinEffort();
@@ -1047,6 +1077,7 @@ void HighsMipSolverData::init() {
   heuristic_lp_iterations_before_run = 0;
   sepa_lp_iterations_before_run = 0;
   sb_lp_iterations_before_run = 0;
+  proven_sub_mip_lp_iterations = 0;
   discarded_nodes = 0;
   discarded_lp_iterations = 0;
   discarded_heuristic_lp_iterations = 0;
@@ -1092,6 +1123,7 @@ void HighsMipSolverData::continueCounts(const HighsMipSolverData& last_run) {
   sepa_lp_iterations_before_run = sepa_lp_iterations;
   sb_lp_iterations = last_run.sb_lp_iterations;
   sb_lp_iterations_before_run = sb_lp_iterations;
+  proven_sub_mip_lp_iterations = last_run.proven_sub_mip_lp_iterations;
   discarded_nodes = last_run.discarded_nodes;
   discarded_lp_iterations = last_run.discarded_lp_iterations;
   discarded_heuristic_lp_iterations =
@@ -4369,6 +4401,13 @@ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
     }
     return lanes->beside(numIdle(), work);
   };
+  // At a loose gap the bound after the cuts often proves a good solution, and a
+  // small sub-MIP can find one, a RENS with more columns fixed. The root only
+  // waits for the analytic centre if that has failed
+  const auto triesProvenSubMip = [&]() {
+    return mipsolver.options_mip_->mip_heuristic_run_rens &&
+           !mipsolver.submip && gapIsLoose();
+  };
   const HighsSearchPolicy* const policy = mipsolver.search_policy;
   // Asked where the search would start the root again
   const auto restartAllowed = [&](double fixingRate) {
@@ -4620,7 +4659,7 @@ restart:
       return leaveRootNode();
     }
     if (nseparounds >= 5 && !mipsolver.submip && !analyticCenterComputed &&
-        compute_analytic_centre) {
+        compute_analytic_centre && !triesProvenSubMip()) {
       if (checkLimits()) {
         profiling->stop(kMipClockRootSeparation);
         return leaveRootNode();
@@ -4733,6 +4772,27 @@ restart:
   if (mipsolver.options_mip_->mip_heuristic_run_shifting) {
     heuristics.shifting(worker, rootlpsol);
     heuristics.flushStatistics(mipsolver, worker);
+  }
+
+  if (triesProvenSubMip() && getLp().scaledOptimal(status) &&
+      total_lp_iterations - heuristic_lp_iterations >=
+          proven_sub_mip_lp_iterations) {
+    if (checkLimits()) return leaveRootNode();
+    const int64_t previous_heuristic_lp_iterations = heuristic_lp_iterations;
+    profiling->start(kMipClockRootHeuristicsRens);
+    beside([&]() { heuristics.rootProvenSubMip(worker); });
+    profiling->stop(kMipClockRootHeuristicsRens);
+    heuristics.flushStatistics(mipsolver, worker);
+    // If this fails, the root tries again after a restart, but only once it has
+    // done as much work of its own as the attempt has cost
+    proven_sub_mip_lp_iterations =
+        total_lp_iterations - previous_heuristic_lp_iterations;
+    if (lower_bound > optimality_limit) {
+      pruned_treeweight = 1.0;
+      num_nodes += 1;
+      num_leaves += 1;
+      return leaveRootNode();
+    }
   }
 
   if (!analyticCenterComputed && compute_analytic_centre) {

@@ -22410,3 +22410,31 @@ TEST_CASE("mip-infeasible-only-if-file-is", "[highs_test_mip_solver]") {
     REQUIRE(solve(equations("0"), presolve) != HighsModelStatus::kInfeasible);
   }
 }
+
+TEST_CASE("mip-loose-gap-ends-after-root-cuts", "[highs_test_mip_solver]") {
+  // The bound after the root cuts proves a solution within 0.1%, and the search
+  // for one used to take as long as with gaps of zero
+  const std::string filename =
+      std::string(HIGHS_DIR) + "/check/instances/gesa2.mps";
+  const double optimum = 25779856.3717;
+  const double loose_gap = 1e-3;
+  const auto iterations = [&](const double gap) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("mip_rel_gap", gap);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const HighsInfo& info = h.getInfo();
+    REQUIRE(info.objective_function_value >= optimum * (1 - 1e-6));
+    REQUIRE(info.objective_function_value <= optimum * (1 + gap + 1e-6));
+    REQUIRE(info.mip_dual_bound <= optimum * (1 + 1e-6));
+    REQUIRE(info.mip_gap <= gap + 1e-9);
+    const HighsInt count = info.simplex_iteration_count;
+    h.resetThreadScheduler(true);
+    return count;
+  };
+  REQUIRE(iterations(loose_gap) < 0.8 * iterations(0.0));
+}

@@ -213,6 +213,9 @@ struct HighsMipSolverData {
   int64_t heuristic_lp_iterations_before_run;
   int64_t sepa_lp_iterations_before_run;
   int64_t sb_lp_iterations_before_run;
+  // How many LP iterations outside the heuristics there must be before the root
+  // looks for a proven solution in a sub-MIP again
+  int64_t proven_sub_mip_lp_iterations;
   // Work cleared from the other workers when one ends the search early. It is
   // in none of the totals above, and no search decision may read it.
   int64_t discarded_nodes;
@@ -301,6 +304,19 @@ struct HighsMipSolverData {
   double leastGain() const;
   double computeNewUpperLimit(double upper_bound, double mip_abs_gap,
                               double mip_rel_gap) const;
+  // How far above the lower bound an objective can be that the bound proves
+  // within the user's gaps
+  double roomOfGaps() const;
+
+  // Whether that leaves room to look for such a solution in a sub-MIP. That
+  // closes its own gap to a tenth of the room, which must not be less than the
+  // tolerances. So never with gaps of zero
+  bool gapIsLoose() const;
+
+  // The largest objective of a solution that the lower bound proves within the
+  // user's gaps
+  double provenObjective() const;
+
   // Whether the heuristics have effort left, and whether they run: the same,
   // unless a policy decides otherwise
   bool heuristicsWithinEffort() const;

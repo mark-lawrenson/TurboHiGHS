@@ -120,7 +120,7 @@ bool HighsPrimalHeuristics::solveSubMip(
     HighsMipWorker& worker, const HighsLp& lp, const HighsBasis& basis,
     double fixingRate, std::vector<double> colLower,
     std::vector<double> colUpper, HighsInt maxleaves, HighsInt maxnodes,
-    HighsInt stallnodes) {
+    HighsInt stallnodes, double provenObjective) {
   const int64_t clock = HighsWorkClock::read();
   HighsOptions submipoptions = *mipsolver.options_mip_;
   HighsLp submip = lp;
@@ -152,6 +152,7 @@ bool HighsPrimalHeuristics::solveSubMip(
   submipoptions.mip_pscost_minreliable = 0;
   submipoptions.time_limit -= mipsolver.timer_.read();
   submipoptions.objective_bound = worker.upper_limit;
+  submipoptions.mip_heuristic_effort = 0.8;
 
   if (!mipsolver.submip) {
     double curr_abs_gap = worker.upper_limit - mipsolver.mipdata_->lower_bound;
@@ -165,6 +166,17 @@ bool HighsPrimalHeuristics::solveSubMip(
     submipoptions.mip_abs_gap =
         mipsolver.mipdata_->feastol * std::max(curr_abs_gap, 1000.0);
   }
+  if (provenObjective != kHighsInf) {
+    // Only a solution that ends the search counts, so the sub-MIP is over once
+    // its bound shows that it has none
+    submipoptions.objective_bound =
+        std::min(worker.upper_limit, provenObjective);
+    submipoptions.mip_abs_gap =
+        std::max(submipoptions.mip_abs_gap,
+                 0.1 * (provenObjective - mipsolver.mipdata_->lower_bound));
+    // Heuristics of its own would cost more than such a small search
+    submipoptions.mip_heuristic_effort = 0.0;
+  }
 
   // check if only root presolve is allowed
   if (submipoptions.mip_root_presolve_only)
@@ -172,7 +184,6 @@ bool HighsPrimalHeuristics::solveSubMip(
   else
     submipoptions.presolve = kHighsOnString;
   submipoptions.mip_detect_symmetry = false;
-  submipoptions.mip_heuristic_effort = 0.8;
   // setup solver and run it
 
   HighsSolution solution;
@@ -273,7 +284,10 @@ bool HighsPrimalHeuristics::solveSubMip(
           int64_t{1}, int64_t(adjustmentfactor * submipsolver.node_count_));
   }
 
-  if (submipsolver.modelstatus_ == HighsModelStatus::kInfeasible) {
+  // With a cutoff that asks for a proven solution, this says nothing about how
+  // many columns the other heuristics can fix
+  if (submipsolver.modelstatus_ == HighsModelStatus::kInfeasible &&
+      provenObjective == kHighsInf) {
     worker.updateHeurStatsInfeasObservations(fixingRate);
   }
   double oldUpperLimit = worker.upper_limit;
@@ -434,6 +448,37 @@ void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
                     // (mipsolver.mipdata_->num_leaves))),
               200 + static_cast<HighsInt>(mipsolver.mipdata_->num_nodes / 20),
               12);
+}
+
+void HighsPrimalHeuristics::rootProvenSubMip(HighsMipWorker& worker) {
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  const Highs& lpsolver = worker.getLpRelaxation().getLpSolver();
+  const std::vector<double>& point = lpsolver.getSolution().col_value;
+  if (mipdata.integer_cols.empty() || !lpsolver.getBasis().valid ||
+      static_cast<HighsInt>(point.size()) != mipsolver.numCol())
+    return;
+
+  std::vector<double> colLower = worker.getGlobalDomain().col_lower_;
+  std::vector<double> colUpper = worker.getGlobalDomain().col_upper_;
+  HighsInt numFixed = 0;
+  for (const HighsInt col : mipdata.integer_cols) {
+    const double value = std::round(point[col]);
+    if (std::fabs(point[col] - value) > mipdata.feastol ||
+        value < colLower[col] || value > colUpper[col])
+      continue;
+    colLower[col] = value;
+    colUpper[col] = value;
+    ++numFixed;
+  }
+  const double fixingRate = static_cast<double>(numFixed) /
+                            static_cast<double>(mipdata.integer_cols.size());
+  // As for root reduced cost, a sub-MIP with less than half of them fixed is
+  // too large
+  if (fixingRate < 0.5) return;
+
+  solveSubMip(worker, lpsolver.getLp(), lpsolver.getBasis(), fixingRate,
+              std::move(colLower), std::move(colUpper), 500, 200, 12,
+              mipdata.provenObjective());
 }
 
 static double calcFixVal(const HighsMipSolver& mipsolver, HighsInt col,

@@ -47,11 +47,17 @@ class HighsPrimalHeuristics {
   bool solveSubMip(HighsMipWorker& worker, const HighsLp& lp,
                    const HighsBasis& basis, double fixingRate,
                    std::vector<double> colLower, std::vector<double> colUpper,
-                   HighsInt maxleaves, HighsInt maxnodes, HighsInt stallnodes);
+                   HighsInt maxleaves, HighsInt maxnodes, HighsInt stallnodes,
+                   double provenObjective = kHighsInf);
 
   double determineTargetFixingRate(HighsMipWorker& worker);
 
   void rootReducedCost(HighsMipWorker& worker);
+
+  // Fixes the integer columns that are whole at the root LP solution, and looks
+  // in what is left for a solution that the lower bound proves within the gaps
+  // of the user
+  void rootProvenSubMip(HighsMipWorker& worker);
 
   void RENS(HighsMipWorker& worker, const std::vector<double>& relaxationsol);
 
