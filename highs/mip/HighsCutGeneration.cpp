@@ -504,8 +504,6 @@ bool HighsCutGeneration::separateLiftedMixedIntegerCover() {
   return true;
 }
 
-static double fast_floor(double x) { return (int64_t)x - (x < (int64_t)x); }
-
 // A build for any x86-64 processor asks at run time for AVX2, which adds up
 // four cuts at a time instead of two. It has no fused operations, so that the
 // sums have the same bits. Not on Windows, where GCC can misplace values of 32
@@ -578,7 +576,7 @@ HIGHS_CMIR_INLINE void HighsCutGeneration::addCmirColumns(
         } else {
           double values[kWidth];
           std::memcpy(values, &raised, kSize);
-          for (double& value : values) value = fast_floor(value);
+          for (double& value : values) value = HighsIntegers::fastFloor(value);
           std::memcpy(&down, values, kSize);
         }
         frac = scaled - down;
@@ -680,7 +678,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
 
     if (intScale != 0.0 && intScale <= 1e4) {
       double scalrhs = double(rhs) * intScale;
-      double downrhs = fast_floor(scalrhs);
+      double downrhs = HighsIntegers::fastFloor(scalrhs);
 
       double f0 = scalrhs - downrhs;
       if (f0 >= f0min && f0 <= f0max) deltas.push_back(1.0 / intScale);
@@ -709,7 +707,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   // rounded coefficient is nonnegative, and updateViolationAndNorm skips the
   // norm of a positive coefficient at zero. Nothing below flips such a column,
   // so it is left out of the sums. The bound on the scaled coefficient keeps
-  // fast_floor exact; no scale below exceeds 1 / deltas[0].
+  // the floor exact; no scale below exceeds 1 / deltas[0].
   bool isSmall = true;
   {
     const double maxscale = 1.0 / deltas[0];
@@ -740,7 +738,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   auto addCut = [&](double delta, double cutrhs) {
     double scale = 1.0 / delta;
     double scalrhs = cutrhs * scale;
-    double downrhs = fast_floor(scalrhs);
+    double downrhs = HighsIntegers::fastFloor(scalrhs);
 
     double f0 = scalrhs - downrhs;
     if (f0 < f0min || f0 > f0max) return false;
@@ -810,7 +808,7 @@ bool HighsCutGeneration::cmirCutGenerationHeuristic(double minEfficacy,
   const double bestscale = 1.0 / bestdelta;
   auto scaleCoef = [&](HighsInt j, double& down, double& frac) {
     double scalaj = vals[j] * bestscale;
-    down = fast_floor(scalaj + kHighsTiny);
+    down = HighsIntegers::fastFloor(scalaj + kHighsTiny);
     frac = scalaj - down;
   };
   for (size_t p = 0; p != numIntegers; ++p)

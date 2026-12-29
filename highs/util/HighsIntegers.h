@@ -36,6 +36,13 @@ class HighsIntegers {
            x == static_cast<double>(static_cast<int64_t>(x));
   }
 
+  // the same as std::floor(x), but without a call of the library. a value that
+  // does not fit in 64 bits is an integer already
+  static double fastFloor(double x) {
+    if (!(std::abs(x) < 9223372036854775808.0)) return x;
+    return (int64_t)x - (x < (int64_t)x);
+  }
+
   static bool isIntegral(double x, double eps) {
     double y = std::fabs(x - std::trunc(x));
     return std::min(y, 1.0 - y) <= eps;

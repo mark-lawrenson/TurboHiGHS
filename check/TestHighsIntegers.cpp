@@ -52,3 +52,11 @@ TEST_CASE("HighsIntegers-integral-scale-large-value", "[util]") {
   REQUIRE(HighsIntegers::integralScale({3 * std::ldexp(1.0, 56), 3.0}, 1e-9,
                                        1e-9) == 0.0);
 }
+
+TEST_CASE("HighsIntegers-fast-floor", "[util]") {
+  const double two63 = std::ldexp(1.0, 63);
+  // 2^63 and more do not fit in 64 bits
+  for (double x : {0.0, 2.5, -2.5, -3.0, two63 - 1024, 1024 - two63, two63,
+                   -two63, 2.5 * two63, -2.5 * two63})
+    REQUIRE(HighsIntegers::fastFloor(x) == std::floor(x));
+}
