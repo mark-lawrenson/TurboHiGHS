@@ -22087,3 +22087,44 @@ TEST_CASE("mip-far-solution-beyond-range", "[highs_test_mip_solver]") {
   }
   std::remove(filename.c_str());
 }
+
+TEST_CASE("mip-sparsify-ratio-that-is-rounded", "[highs_test_mip_solver]") {
+  // All numbers are exact, and the columns without a bound that a row step
+  // cancels are gone in exact arithmetic. Presolve declined the step, since the
+  // ratio of the two rows isn't exact as a double. Then the search had no end
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+      "NAME m\nROWS\n N obj\n E r3\n L r5\n L r6\n L r1\n L r4\n L r2\n"
+      " L r7\n L r8\n E r0\nCOLUMNS\n MARKER 'MARKER' 'INTORG'\n x4 obj 6.0\n"
+      " x4 r2 1.5\n x4 r7 -3.0\n x4 r8 1.0\n MARKER 'MARKER' 'INTEND'\n"
+      " MARKER 'MARKER' 'INTORG'\n x3 obj 6.0\n x3 r3 11.5\n x3 r5 -2.0\n"
+      " x3 r1 10.5\n x3 r4 3.0\n x3 r2 4.0\n x3 r7 -1.0\n x3 r8 6.0\n"
+      " x3 r0 10.5\n MARKER 'MARKER' 'INTEND'\n x5 obj 4.0\n x5 r7 -1.0\n"
+      " x6 obj 3.0\n x6 r8 -1.0\n MARKER 'MARKER' 'INTORG'\n x2 obj 21.0\n"
+      " x2 r3 23.5\n x2 r5 -4.0\n x2 r6 1.0\n x2 r1 20.5\n x2 r4 6.0\n"
+      " x2 r2 8.5\n x2 r7 -2.0\n x2 r8 11.0\n x2 r0 19.0\n"
+      " MARKER 'MARKER' 'INTEND'\n MARKER 'MARKER' 'INTORG'\n x1 obj -33.0\n"
+      " x1 r3 -3.5\n x1 r5 1.0\n x1 r6 -3.0\n x1 r1 -1.5\n x1 r2 -3.5\n"
+      " x1 r7 -1.0\n x1 r0 6.0\n MARKER 'MARKER' 'INTEND'\n"
+      " MARKER 'MARKER' 'INTORG'\n x0 obj -2.0\n x0 r3 2.5\n x0 r1 1.5\n"
+      " x0 r4 1.0\n x0 r7 -1.0\n x0 r0 3.5\n MARKER 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r3 -7.0\n RHS r5 0.0\n RHS r6 -2.0\n RHS r1 4.0\n RHS r4 -1.0\n"
+      " RHS r2 0.0\n RHS r7 5.0\n RHS r8 -4.0\n RHS r0 -4.5\nRANGES\n"
+      " RNG r5 1.0\n RNG r6 1.0\n RNG r1 4.5\n RNG r4 2.0\n RNG r2 5.5\n"
+      "BOUNDS\n LO BND x4 -3\n UP BND x4 -2\n LO BND x3 -1\n PL BND x3\n"
+      " LO BND x5 0\n PL BND x5\n LO BND x6 0\n PL BND x6\n MI BND x2\n"
+      " UP BND x2 -1\n MI BND x1\n UP BND x1 -3\n LO BND x0 -3\n PL BND x0\n"
+      "ENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 17.0) < 1e-6);
+  std::remove(filename.c_str());
+  h.resetThreadScheduler(true);
+}

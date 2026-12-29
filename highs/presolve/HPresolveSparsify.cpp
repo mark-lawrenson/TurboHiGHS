@@ -86,16 +86,41 @@ HPresolve::Result HPresolve::sparsify(HighsPostsolveStack& postsolve_stack) {
     return false;
   };
 
+  // whether adding scale times the equation leaves a coefficient that isn't
+  // accurate. the scale is a ratio of coefficients that cancel, and as a double
+  // it is rounded: 49 times the double next to 1 / 49 isn't 1. the row step is
+  // the one with the ratio itself. so a column cancels without an error if its
+  // coefficients are exact and have exactly the same ratio. all others count
+  // the rounding of the scale
   auto losesAccuracy = [&](HighsInt row, double scale) {
+    if (mipsolver == nullptr) return false;
     scale *= rowUnit[row];
-    return mipsolver != nullptr &&
-           std::any_of(
-               rowpositions.begin(), rowpositions.end(), [&](HighsInt eqPos) {
-                 const double error = errorOfMultiple(eqPos, scale);
-                 return !staysAccurate(
-                     row, Acol[eqPos],
-                     unroundedMultiple(scale, Avalue[eqPos], error), error);
-               });
+    double rowPivot = 0.0;
+    double eqPivot = 0.0;
+    auto cancelsExactly = [&](HighsInt eqPos) {
+      const HighsInt pos = findNonzero(row, Acol[eqPos]);
+      if (pos == -1) return false;
+      const Coefficient old = getRestoredCoefficient(pos);
+      const double val = Avalue[eqPos];
+      if (!areExact(old.first, old.second, val, Aerror[eqPos]) ||
+          std::abs(old.first + scale * val) >
+              kCoefficientError * std::abs(old.first))
+        return false;
+      if (eqPivot == 0.0) {
+        rowPivot = old.first;
+        eqPivot = val;
+      }
+      return static_cast<double>(HighsCDouble(old.first) * eqPivot -
+                                 HighsCDouble(rowPivot) * val) == 0.0;
+    };
+    return std::any_of(
+        rowpositions.begin(), rowpositions.end(), [&](HighsInt eqPos) {
+          if (cancelsExactly(eqPos)) return false;
+          const double error = errorOfMultiple(eqPos, scale);
+          return !staysAccurate(
+              row, Acol[eqPos],
+              unroundedMultiple(scale, Avalue[eqPos], error), error);
+        });
   };
 
   for (const auto& eq : equations) tmpEquations.emplace_back(eq.second);
