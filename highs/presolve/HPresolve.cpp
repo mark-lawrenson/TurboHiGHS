@@ -4052,15 +4052,24 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
             if (model->col_lower_[nonz.index()] !=
                 model->col_upper_[nonz.index()])
               minCoef = std::min(minCoef, std::abs(nonz.value()));
-          miss = std::abs(impliedRowLower + impliedRowUpper - 2 * rowUpper) +
-                 std::abs(std::abs(binCoef) -
-                          std::abs(impliedRowUpper - rowUpper));
+          // what the equation misses its side by at either value of the binary
+          // column, and by what other equations have moved it. the activities
+          // can be so large that rounding them would hide it, so the side is
+          // taken off before
+          const HighsCDouble side = rowUpper;
+          miss = std::abs(impliedRowBounds.getSumLower(
+                     row, std::abs(binCoef) - side)) +
+                 std::abs(impliedRowBounds.getSumUpper(
+                     row, -side - std::abs(binCoef))) +
+                 rowLostTerms[row];
           if (isTinyInRow(row, minCoef) || miss > primal_feastol * minCoef)
             binCol = -1;
         }
 
         // the row is removed with the other columns, so either all are
         // substituted or none
+        double costMove = 0.0;
+        std::unordered_map<HighsInt, double> rowMove;
         if (binCol != -1 &&
             std::any_of(
                 rowpositions.begin(), rowpositions.end(), [&](HighsInt pos) {
@@ -4072,12 +4081,41 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
                       impliedRowBounds.getImplVarLower(row, col);
                   const double upper =
                       impliedRowBounds.getImplVarUpper(row, col);
+                  // the row only says at which of its bounds a column lies if
+                  // they are further apart than rounding errors. otherwise the
+                  // bound is right up to what the row can miss, and exactly
+                  // right for an integer column. taking the wrong values must
+                  // not move the objective, or another row together with what
+                  // it has lost already, by more than the feasibility tolerance
+                  const double range = std::max(0.0, upper - lower);
+                  double shift = range;
+                  if (range > primal_feastol)
+                    shift = model->integrality_[col] == HighsVarType::kInteger
+                                ? 0.0
+                                : std::min(range, miss / std::abs(Avalue[pos]));
+                  if (shift > 0.0) {
+                    costMove += shift * std::abs(model->col_cost_[col]);
+                    if (costMove > primal_feastol) return true;
+                    for (const auto& nz : getColumnVector(col)) {
+                      if (nz.index() == row) continue;
+                      const double unit = rowUnit[nz.index()];
+                      double& move =
+                          rowMove
+                              .emplace(nz.index(),
+                                       rowLostTerms[nz.index()] * unit)
+                              .first->second;
+                      move += shift * std::abs(nz.value()) * unit;
+                      if (move > primal_feastol) return true;
+                    }
+                  }
                   return !substitutionIsAccurate(col, binCol, lower,
                                                  upper - lower);
                 }))
           binCol = -1;
 
         if (binCol != -1) {
+          for (const auto& entry : rowMove)
+            rowLostTerms[entry.first] = entry.second / rowUnit[entry.first];
           // found binary column for substituting all other columns
           // printf("simple probing case on row of size %" HIGHSINT_FORMAT
           // "\n", rowsize[row]);

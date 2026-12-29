@@ -19146,6 +19146,126 @@ TEST_CASE("binary-moves-column-within-rounding", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, -8);
 }
 
+TEST_CASE("equation-fixes-column-within-rounding", "[highs_test_mip_solver]") {
+  // In 3 b + x + 2 y = 30.0000000005, b = 1 puts x and y at their lower bounds
+  // and b = 0 at their upper ones, up to rounding. Presolve replaced both
+  // columns by b. But x has a range of 5e-10 only, which is no more than the
+  // rounding error of the equation, and b = 1 needs it at its upper bound: the
+  // second row multiplies x by 30000. That row then forbade b = 1, and the
+  // optimum was -6. HiGHS 1.16.1 finds -6 as well
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  // b, z, w, x, y
+  lp.col_cost_ = {-8, 5, -1, 0, -1};
+  lp.col_lower_ = {0, 0, 0, 27, 0};
+  lp.col_upper_ = {1, 1, 3, 27.0000000005, 1.50000000025};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.integrality_.resize(5, HighsVarType::kContinuous);
+  lp.row_lower_ = {30.0000000005, 810000.000015, -kHighsInf};
+  lp.row_upper_ = {30.0000000005, kHighsInf, 29};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 9};
+  lp.a_matrix_.index_ = {0, 3, 4, 1, 3, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {3, 1, 2, 1, 30000, 2, 2, 0.5, -1};
+  checkOptimumOfPresolve(lp, -11);
+}
+
+TEST_CASE("equation-misses-bound-by-rounding", "[highs_test_mip_solver]") {
+  // As above, but x has a range of 1.1e-5, so 2 b + x + 2 y = 29.0000000002
+  // says at which bound it lies, up to 2e-10. b = 1 needs these 2e-10: the
+  // second row multiplies x by 30000 and misses its side by 6e-6 without them.
+  // The optimum was -6
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  // b, z, w, x, y
+  lp.col_cost_ = {-8, 5, -1, 0, -1};
+  lp.col_lower_ = {0, 0, 0, 27, 0};
+  lp.col_upper_ = {1, 1, 3, 27.000011, 0.9999945002};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.integrality_.resize(5, HighsVarType::kContinuous);
+  lp.row_lower_ = {29.0000000002, 810000.000006, -kHighsInf};
+  lp.row_upper_ = {29.0000000002, kHighsInf, 29};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 9};
+  lp.a_matrix_.index_ = {0, 3, 4, 1, 3, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {2, 1, 2, 1, 30000, 2, 2, 0.5, -1};
+  checkOptimumOfPresolve(lp, -11);
+}
+
+TEST_CASE("equation-hides-miss-by-rounding", "[highs_test_mip_solver]") {
+  // As above, but the activities of 3 b + x + y = 1000003 are so large that
+  // rounding them hid the miss of 5e-11. b = 1 needs y = 0, and not its lower
+  // bound of -5e-11. The optimum was -3
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  // b, z, w, x, y
+  lp.col_cost_ = {-8, 5, -1, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 1e6, -5e-11};
+  lp.col_upper_ = {1, 1, 3, 1000002, 1};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.integrality_.resize(5, HighsVarType::kContinuous);
+  lp.row_lower_ = {1000003, 0, -kHighsInf};
+  lp.row_upper_ = {1000003, kHighsInf, 500002};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 5, 9};
+  lp.a_matrix_.index_ = {0, 3, 4, 1, 4, 0, 2, 3, 4};
+  lp.a_matrix_.value_ = {3, 1, 1, 1, 30000, 2, 2, 0.5, -1};
+  checkOptimumOfPresolve(lp, -8);
+}
+
+TEST_CASE("equations-move-one-row-by-rounding", "[highs_test_mip_solver]") {
+  // Two equations 3 b + x + 2 y = 30.00000000003, each with a miss that moves
+  // the row z + 30000 (x0 + x1) >= 1620000.0000018 by 9e-7. That is within the
+  // tolerance for one of them, but not for both. The optimum was -14
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 5;
+  // b, w, x, y of each equation, then z
+  lp.col_cost_ = {-8, -1, 0, 0, -8, -1, 0, 0, 10};
+  lp.col_lower_ = {0, 0, 27, 0, 0, 0, 27, 0, 0};
+  lp.col_upper_ = {1, 3, 27.000011, 1.49999450003,
+                   1, 3, 27.000011, 1.49999450003, 1};
+  const HighsVarType integer = HighsVarType::kInteger;
+  const HighsVarType continuous = HighsVarType::kContinuous;
+  lp.integrality_ = {integer, integer, continuous, continuous, integer,
+                     integer, continuous, continuous, integer};
+  lp.row_lower_ = {30.00000000003, -kHighsInf, 30.00000000003, -kHighsInf,
+                   1620000.0000018};
+  lp.row_upper_ = {30.00000000003, 29, 30.00000000003, 29, kHighsInf};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 7, 10, 14, 17};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 1, 2, 3, 4, 6, 7, 4, 5, 6, 7, 2, 6, 8};
+  lp.a_matrix_.value_ = {3, 1,   2,  2, 2, 0.5, -1,    3,    1,
+                         2, 2,   2,  0.5, -1, 30000, 30000, 1};
+  checkOptimumOfPresolve(lp, -22);
+}
+
+TEST_CASE("equation-moves-equation-by-rounding", "[highs_test_mip_solver]") {
+  // 3 b + x + 2 y = 30.0000000009 moves x by 9e-10, and x + p + q = 28 passes
+  // that on to p. The row 30000 p - z <= 14999.999973 multiplies it. The second
+  // equation is exact in itself, so it took p to be at its bound. The optimum
+  // was -6
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  // b, z, w, x, y, p, q
+  lp.col_cost_ = {-8, 5, -1, 0, 0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 27, 0, 0, 0};
+  lp.col_upper_ = {1, 1, 3, 28, 1.0000000009, 0.5, 0.5};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.integrality_.resize(7, HighsVarType::kContinuous);
+  lp.row_lower_ = {30.0000000009, 28, -kHighsInf, -kHighsInf, -kHighsInf};
+  lp.row_upper_ = {30.0000000009, 28, 14999.999973, 29, 4};
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3, 6, 8, 12, 15};
+  lp.a_matrix_.index_ = {0, 3, 4, 3, 5, 6, 5, 1, 0, 2, 3, 4, 5, 6, 2};
+  lp.a_matrix_.value_ = {3, 1, 2, 1, 1, 1, 30000, -1, 2, 2, 0.5, -1, 1, -1, 1};
+  checkOptimumOfPresolve(lp, -11);
+}
+
 TEST_CASE("large-double-is-not-an-integer", "[highs_test_mip_solver]") {
   // Presolve scaled 30000 x1 + 9e-12 x2 = 30000.0000000000225 by 1 / 9e-12. Any
   // value of the size of 3.3e15 passed as an integer there, so x2 was taken for
