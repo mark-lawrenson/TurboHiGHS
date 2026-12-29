@@ -3372,6 +3372,11 @@ HighsDomainChange HighsDomain::flip(const HighsDomainChange& domchg) const {
           HighsBoundType::kLower};
 }
 
+bool HighsDomain::timeLimitReached() const {
+  const double timeLimit = mipsolver->options_mip_->time_limit;
+  return timeLimit < kHighsInf && mipsolver->timer_.read() >= timeLimit;
+}
+
 double HighsDomain::feastol() const { return mipsolver->mipdata_->feastol; }
 
 double HighsDomain::epsilon() const { return mipsolver->mipdata_->epsilon; }

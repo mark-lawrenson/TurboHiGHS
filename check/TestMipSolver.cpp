@@ -18552,6 +18552,63 @@ TEST_CASE("mip-enumeration-time-limit", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-clique-merging-time-limit", "[highs_test_mip_solver]") {
+  // Presolve merges the cliques of set packing rows, which takes much longer
+  // than the limit. The enumeration has no row to work on, and goes on to the
+  // merging at once
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  SECTION("many merges") {
+    // Rows of 40 random columns, each of which can be extended by many columns
+    lp.num_col_ = 1000;
+    lp.num_row_ = 3000;
+    std::vector<HighsInt> cols(lp.num_col_);
+    std::iota(cols.begin(), cols.end(), 0);
+    HighsRandom random(1);
+    for (HighsInt row = 0; row != lp.num_row_; ++row) {
+      random.shuffle(cols.data(), lp.num_col_);
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), cols.begin(),
+                                 cols.begin() + 40);
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+  }
+  SECTION("one long merge") {
+    // A row for each pair of blocks of columns, so that the first row can be
+    // extended by all other columns, one at a time
+    const HighsInt num_block = 120;
+    const HighsInt block_size = 80;
+    lp.num_col_ = num_block * block_size;
+    for (HighsInt p = 0; p != num_block; ++p)
+      for (HighsInt q = 0; q != p; ++q) {
+        for (HighsInt block : {q, p})
+          for (HighsInt i = 0; i != block_size; ++i)
+            lp.a_matrix_.index_.push_back(block * block_size + i);
+        lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+        ++lp.num_row_;
+      }
+  }
+  lp.a_matrix_.value_.assign(lp.a_matrix_.index_.size(), 1);
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_.assign(lp.num_col_, 1);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.row_lower_.assign(lp.num_row_, -kHighsInf);
+  lp.row_upper_.assign(lp.num_row_, 1);
+
+  const double time_limit = 1;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve_rule_test", kPresolveRuleEnumeration);
+  highs.setOptionValue("time_limit", time_limit);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kWarning);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
+  REQUIRE(highs.getRunTime() < time_limit + 1);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-path-separator-time-limit", "[highs_test_mip_solver]") {
   // Lot sizing with a stock after each period, and an equation of all stocks
   // and many other columns. A path of rows from almost any period reaches it,

@@ -2644,12 +2644,19 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
     clique.erase(clique.begin() + newSize, clique.end());
   }
 
+  bool stopped = false;
   if (static_cast<size_t>(initialCliqueSize) < clique.size()) {
     // todo, shuffle extension vars?
     randgen.shuffle(clique.data() + initialCliqueSize,
                     clique.size() - initialCliqueSize);
     HighsInt i = initialCliqueSize;
     while (i < static_cast<HighsInt>(clique.size())) {
+      // the members so far are a clique, but not a maximal one
+      if (globaldomain.timeLimitReached()) {
+        clique.erase(clique.begin() + i, clique.end());
+        stopped = true;
+        break;
+      }
       CliqueVar extvar = clique[i];
       i += 1;
 
@@ -2659,8 +2666,9 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
       clique.erase(clique.begin() + newSize, clique.end());
     }
   }
-  // the extension is maximal: a candidate it leaves out does not share a
-  // clique with one of its literals. nothing done below adds an edge
+  // the extension is maximal unless it was stopped: a candidate it leaves out
+  // does not share a clique with one of its literals. nothing done below adds
+  // an edge
   const int64_t mergeEpoch = ++edgeEpoch;
   const size_t mergedSize = clique.size();
 
@@ -2680,7 +2688,7 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain,
                                   }),
                    clique.end());
     }
-    maximal = clique.size() == mergedSize ? mergeEpoch : 0;
+    maximal = !stopped && clique.size() == mergedSize ? mergeEpoch : 0;
   }
 
   processInfeasibleVertices(globaldomain);
@@ -2706,6 +2714,8 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
     HighsInt numclqvars = cliques[k].end - cliques[k].start;
     assert(numclqvars != 0);
     if (numclqvars == 0) continue;
+    // the merges of a large table can take minutes
+    if (globaldomain.timeLimitReached()) return;
 
     CliqueVar* clqvars = &cliqueentries[cliques[k].start];
 
@@ -2779,6 +2789,9 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
                       static_cast<HighsInt>(extensionvars.size()));
       HighsInt i = 0;
       while (i < static_cast<HighsInt>(extensionvars.size())) {
+        // adding thousands of literals to one clique can take a minute.
+        // nothing is changed yet
+        if (globaldomain.timeLimitReached()) return;
         CliqueVar extvar = extensionvars[i];
         i += 1;
 
@@ -2907,6 +2920,7 @@ void HighsCliqueTable::runCliqueMerging(HighsDomain& globaldomain) {
     for (HighsInt k = 0; k != numcliqueslots; ++k) {
       if (cliques[k].start == -1) continue;
       if (cliques[k].origin != -1) continue;
+      if (globaldomain.timeLimitReached()) return;
       // if (cliques[k].end - cliques[k].start <= 1000) continue;
 
       // printf("numEntries before: %d\n", numEntries);

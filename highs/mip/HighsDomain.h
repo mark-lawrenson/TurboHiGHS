@@ -1109,6 +1109,8 @@ class HighsDomain {
 
   bool inSubmip() const { return mipsolver->submip; }
 
+  bool timeLimitReached() const;
+
   void clearRedundantRows() { redundantRows_.clear(); };
 
   const HighsHashTable<HighsInt>& getRedundantRows() const {

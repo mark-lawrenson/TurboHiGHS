@@ -366,6 +366,8 @@ HPresolve::Result HPresolve::finaliseProbing(
   // aggregate variable bounds now that the clique table is populated
   aggregateVarBounds();
 
+  // the clique merging above can stop at the time limit
+  HPRESOLVE_CHECKED_CALL(checkTimeLimit());
   return checkLimits(postsolve_stack);
 }
 
