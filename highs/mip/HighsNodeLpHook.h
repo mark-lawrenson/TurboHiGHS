@@ -357,10 +357,12 @@ inline HighsLpProof NodeLpHook::refinedProof(const HighsLp& lp,
       spread += std::fabs(a.value_[el] * y[i]);
     }
     const double value = static_cast<double>(dj);
-    if ((lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf) &&
-        !(std::fabs(value) <= HighsLpProofSum::kSecondOrder *
-                                  HighsLpProofSum::reducedCostError(
-                                      a.start_[j + 1] - a.start_[j], spread)))
+    // As in repairMultipliers()
+    if (std::fabs(value) <= HighsLpProofSum::kSecondOrder *
+                                HighsLpProofSum::reducedCostError(
+                                    a.start_[j + 1] - a.start_[j], spread))
+      return 0.0;
+    if (lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf)
       done = false;
     return value;
   };

@@ -2217,7 +2217,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   // The sign of a row variable's column in the basis is that of a column
   auto sign = [&](const HighsInt var) { return isCol(var) ? 1.0 : -1.0; };
   // Steps of iterative refinement, until the basic variables have reduced costs
-  // of zero up to an error of the second order
+  // of zero up to an error of the second order. One that has is not corrected.
+  // Its rounding error would spread to rows whose multiplier is zero, and then
+  // a column with no other rows has a reduced cost as large as its terms
   std::vector<double> rhs(num_row);
   std::vector<double> change(num_row);
   auto refine = [&]() {
@@ -2225,7 +2227,8 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       bool done = true;
       auto residual = [&](const HighsInt var, const double wanted) {
         const double d = static_cast<double>(reducedCost(var) - wanted);
-        if (std::fabs(d) > negligible(var)) done = false;
+        if (std::fabs(d) <= negligible(var)) return 0.0;
+        done = false;
         return d * sign(var);
       };
       for (HighsInt i = 0; i != num_row; ++i)

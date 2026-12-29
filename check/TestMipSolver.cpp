@@ -19453,6 +19453,88 @@ TEST_CASE("mip-dual-bound-is-a-number", "[highs_test_mip_solver]") {
   }
 }
 
+namespace {
+void addRow(HighsLp& lp, const std::vector<HighsInt>& index,
+            const std::vector<double>& value, const double lower,
+            const double upper = kHighsInf) {
+  HighsSparseMatrix& matrix = lp.a_matrix_;
+  matrix.index_.insert(matrix.index_.end(), index.begin(), index.end());
+  matrix.value_.insert(matrix.value_.end(), value.begin(), value.end());
+  matrix.start_.push_back(static_cast<HighsInt>(matrix.index_.size()));
+  lp.row_lower_.push_back(lower);
+  lp.row_upper_.push_back(upper);
+  ++lp.num_row_;
+}
+
+void addColumns(HighsLp& lp, const std::vector<double>& costs,
+                const double upper = kHighsInf,
+                const HighsVarType type = HighsVarType::kContinuous) {
+  lp.num_col_ += static_cast<HighsInt>(costs.size());
+  lp.col_cost_.insert(lp.col_cost_.end(), costs.begin(), costs.end());
+  lp.col_lower_.resize(lp.num_col_, 0);
+  lp.col_upper_.resize(lp.num_col_, upper);
+  lp.integrality_.resize(lp.num_col_, type);
+}
+
+// Each of these rows needs one of its binary columns. Three columns do for all,
+// and 7 / 3 in the LP. So a MIP that has them with other rows and columns needs
+// the dual bounds of its LPs
+HighsLp sevenRowsToCover() {
+  HighsLp lp;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  addColumns(lp, std::vector<double>(7, 1), 1, HighsVarType::kInteger);
+  for (const std::vector<HighsInt>& row :
+       std::vector<std::vector<HighsInt>>{{0, 1, 2},
+                                          {0, 3, 4},
+                                          {0, 5, 6},
+                                          {1, 3, 5},
+                                          {1, 4, 6},
+                                          {2, 3, 6},
+                                          {2, 4, 5}})
+    addRow(lp, row, {1, 1, 1}, 1);
+  return lp;
+}
+}  // namespace
+
+TEST_CASE("mip-refined-multipliers-of-zero", "[highs_test_mip_solver]") {
+  // Two goods with a price come from the activities one and two. The activity
+  // both does as much as these together, at their cost, and makes a third good
+  // besides. The price of that is zero, but only as a difference of terms that
+  // round. A fourth good can be made from it at no cost, and turned back, so
+  // these two activities need a reduced cost that counts as zero. In every
+  // other copy the yields are tenths, which don't add up in doubles. That makes
+  // the third price about 1e-13, and refinement takes a second step for it.
+  // That step, and each one after it, used to put rounding errors where the
+  // price is zero. So there was no dual bound, and the MIP ended as unknown
+  const HighsInt num_copy = 30;
+  HighsLp lp = sevenRowsToCover();
+  double optimum = 3;
+  for (HighsInt copy = 0; copy != num_copy; ++copy) {
+    const HighsInt one = lp.num_col_;
+    const HighsInt two = one + 1;
+    const HighsInt both = one + 2;
+    const HighsInt make = one + 3;
+    const HighsInt back = one + 4;
+    const double unit = copy % 2 == 0 ? 10 : 1;
+    const double cost_one = 1000 + 37 * copy;
+    const double cost_two = 2000 - 11 * copy;
+    addColumns(lp, {cost_one, cost_two, cost_one + cost_two, 0, 0});
+    for (const auto& yield : {std::make_pair(3 + copy % 5, 11 + copy % 7),
+                              std::make_pair(7 + copy % 3, 5 + copy % 4)}) {
+      const double needed = (5 * yield.first + 4 * yield.second) / unit;
+      addRow(lp, {one, two, both},
+             {yield.first / unit, yield.second / unit,
+              (yield.first + yield.second) / unit},
+             needed, needed);
+    }
+    addRow(lp, {both, make, back}, {1, -3, 3}, 0, 0);
+    addRow(lp, {make, back}, {7, -7}, 7, 7);
+    // Three of both, for one of the fourth good, and then two of one
+    optimum += 5 * cost_one + 4 * cost_two;
+  }
+  checkOptimum(lp, kHighsOffString, optimum);
+}
+
 TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
   // While a round has fewer workers than threads, the others solve trials of
   // strong branching ahead. The search has to take the same path without them.
