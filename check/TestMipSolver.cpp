@@ -1934,6 +1934,35 @@ TEST_CASE("MIP-equality-clique-fixing", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("MIP-inactive-integers-without-integers",
+          "[highs_test_mip_solver]") {
+  // A restart can leave a model without integer columns. The share of inactive
+  // ones was 0/0 then, and the search derived its restart vote from it.
+  HighsLp lp;
+  lp.num_col_ = 1;
+  lp.num_row_ = 0;
+  lp.col_cost_.assign(1, 1.0);
+  lp.col_lower_.assign(1, 0.0);
+  lp.col_upper_.assign(1, 1.0);
+  lp.integrality_.assign(1, HighsVarType::kContinuous);
+  lp.a_matrix_.start_.assign(2, 0);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+
+  REQUIRE(mipsolver.mipdata_->percentageInactiveIntegers() == 0.0);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("MIP-equality-clique-fixing-to-zero", "[highs_test_mip_solver]") {
   // Same as above but with val=0 clique entries: the active value is 0.
   // Fixing all but one variable to 1 (inactive) should fix the last to 0.

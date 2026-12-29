@@ -2491,6 +2491,8 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
 }
 
 double HighsMipSolverData::percentageInactiveIntegers() const {
+  // a restart can leave a model without integer columns
+  if (numintegercols == 0) return 0.0;
   return 100.0 *
          (1.0 - static_cast<double>(integer_cols.size() -
                                     cliquetable.getSubstitutions().size()) /
