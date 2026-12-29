@@ -3406,15 +3406,30 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     stayImplUpper += room;
   } else {
     // an LP uses the bounds as they are, but one that crosses the other bound
-    // of the column by no more than that error doesn't prove infeasibility.
-    // compare the difference, as checkColBounds does: next to a large bound, the
-    // sum of the bound and the tolerance is rounded
+    // of the column by no more than the errors of the two doesn't prove
+    // infeasibility. the one with the larger error then gives way. compare the
+    // difference, as checkColBounds does: next to a large bound, the sum of the
+    // bound and the tolerance is rounded
+    const double lowerError = colLowerError[staycol];
+    const double upperError = colUpperError[staycol];
     const double lowerCrossing = stayImplLower - oldStayUpper;
-    if (lowerCrossing > primal_feastol && lowerCrossing <= stayError)
-      stayImplLower = oldStayUpper;
+    if (lowerCrossing > primal_feastol &&
+        lowerCrossing <= stayError + upperError) {
+      if (upperError > stayError)
+        HPRESOLVE_CHECKED_CALL(
+            changeColUpper(staycol, stayImplLower, stayError));
+      else
+        stayImplLower = oldStayUpper;
+    }
     const double upperCrossing = oldStayLower - stayImplUpper;
-    if (upperCrossing > primal_feastol && upperCrossing <= stayError)
-      stayImplUpper = oldStayLower;
+    if (upperCrossing > primal_feastol &&
+        upperCrossing <= stayError + lowerError) {
+      if (lowerError > stayError)
+        HPRESOLVE_CHECKED_CALL(
+            changeColLower(staycol, stayImplUpper, stayError));
+      else
+        stayImplUpper = oldStayLower;
+    }
   }
 
   // in a MIP, a bound can count as infinite by now. pass it on as such, as when

@@ -5298,3 +5298,42 @@ TEST_CASE("doubleton-equation-crossing-next-to-large-bound",
     }
   }
 }
+
+TEST_CASE("doubleton-equation-crossing-of-inexact-bound",
+          "[highs_test_presolve]") {
+  // (0, 0, 1, 1, 1e10) is feasible. The substitution of column 4 gives row 0 a
+  // side of 1.00055 instead of 1, and with it a lower bound of column 1 or 2.
+  // Row 1 implies an upper bound of 1. The first bound is known to have an
+  // error of 0.1, but presolve called the LP infeasible. With all signs
+  // changed, the lower bound crosses the upper one
+  for (const double sign : {1.0, -1.0}) {
+    HighsLp lp;
+    lp.num_col_ = 5;
+    lp.num_row_ = 4;
+    lp.col_cost_.assign(5, 0);
+    lp.col_lower_.assign(5, 0);
+    lp.col_upper_ = {1, 1, 1, 1, 1e10};
+    lp.row_lower_ = {10000000000002, 1, 10000000000001, 1};
+    lp.row_upper_ = {kHighsInf, 1, 10000000000001, 1};
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 4, 7, 9, 12};
+    lp.a_matrix_.index_ = {1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2};
+    lp.a_matrix_.value_ = {1, 1, 1, 1000, 1, 1, 1, 1, 1000, 1, 1, 1};
+    if (sign < 0) {
+      std::swap(lp.col_lower_, lp.col_upper_);
+      for (double& bound : lp.col_lower_) bound = -bound;
+      for (double& bound : lp.col_upper_) bound = -bound;
+      for (double& value : lp.a_matrix_.value_) value = -value;
+    }
+
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const std::vector<double>& x = h.getSolution().col_value;
+    REQUIRE(std::fabs(sign * x[1] + sign * x[2] - 1) < 1e-6);
+    REQUIRE(std::fabs(sign * x[3] - 1) < 1e-6);
+    REQUIRE(std::fabs(sign * x[4] - 1e10) < 1e-4);
+  }
+}
