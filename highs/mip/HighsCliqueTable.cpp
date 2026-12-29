@@ -90,6 +90,20 @@ void HighsCliqueTable::markNewEdges(HighsInt cliqueid) {
 }
 
 void HighsCliqueTable::markChangedClique(HighsInt cliqueid) {
+  if (changedCliquePos[cliqueid] != -1) return;
+  changedCliquePos[cliqueid] = static_cast<HighsInt>(changedCliques.size());
+  changedCliques.push_back(cliqueid);
+}
+
+void HighsCliqueTable::markMembersOfChangedCliques() {
+  for (HighsInt cliqueid : changedCliques) {
+    markMember(cliqueid);
+    changedCliquePos[cliqueid] = -1;
+  }
+  changedCliques.clear();
+}
+
+void HighsCliqueTable::markMember(HighsInt cliqueid) {
   // a set holds no literal of a deleted column, so the clique is a subset of
   // a set only if the set holds each of its members whose column is not
   // deleted. mark one, in as few cliques as possible
@@ -159,6 +173,7 @@ bool HighsCliqueTable::subsumptionUnchanged(
     const std::vector<CliqueVar>& clique, bool& redundant,
     HighsInt& dominatingOrigin, HighsInt& identicalClique) {
   if (clique.empty()) return false;
+  markMembersOfChangedCliques();
   const HighsInt numVars = static_cast<HighsInt>(clique.size());
   const HighsInt* index =
       subsetFreeSetIndex.find(literalSetHash(clique.data(), numVars));
@@ -720,6 +735,7 @@ HighsInt HighsCliqueTable::doAddClique(const CliqueVar* cliquevars,
     cliques.emplace_back();
     sizeTwoLinks.push_back(SizeTwoLinks{-1, -1});
     cliqueMaximalEpoch.push_back(0);
+    changedCliquePos.push_back(-1);
   } else {
     cliqueid = freeslots.back();
     freeslots.pop_back();
@@ -1279,6 +1295,17 @@ void HighsCliqueTable::removeClique(HighsInt cliqueid, bool recordDeletedRow) {
   if (recordDeletedRow && cliques[cliqueid].origin != kHighsIInf &&
       cliques[cliqueid].origin != -1)
     deletedrows.push_back(cliques[cliqueid].origin);
+
+  // a clique with the same members can have been added without a mark, since
+  // this one was there (see doAddClique). it stays, so mark a member now
+  const HighsInt changedPos = changedCliquePos[cliqueid];
+  if (changedPos != -1) {
+    markMember(cliqueid);
+    changedCliques[changedPos] = changedCliques.back();
+    changedCliquePos[changedCliques[changedPos]] = changedPos;
+    changedCliques.pop_back();
+    changedCliquePos[cliqueid] = -1;
+  }
 
   HighsInt start = cliques[cliqueid].start;
   assert(start != -1);
@@ -2954,6 +2981,7 @@ void HighsCliqueTable::rebuild(
     const HighsDomain& globaldomain,
     const std::vector<HighsInt>& orig2reducedcol,
     const std::vector<HighsInt>& orig2reducedrow) {
+  markMembersOfChangedCliques();
   HighsCliqueTable newCliqueTable(ncols);
   newCliqueTable.setinPresolveProbingFlag(inPresolveProbing);
   // the new table has a subset of the edges of this one, so the literals keep

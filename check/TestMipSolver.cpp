@@ -2022,6 +2022,71 @@ TEST_CASE("MIP-equality-clique-fixing-to-zero", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("MIP-clique-merging-subset-of-removed-clique",
+          "[highs_test_mip_solver]") {
+  // Merging skips the search for subsets of a clique that had none, unless one
+  // that changed since could be a subset. Here x0 + x1 + x4 <= 1 becomes a
+  // subset of x0 + x1 + x2 + x3 <= 1, and so does a copy of it. Merging removes
+  // the first, and has to find the copy after that
+  const HighsInt ncols = 5;
+  HighsLp lp;
+  lp.num_col_ = ncols;
+  lp.num_row_ = 2;
+  lp.col_cost_.assign(ncols, 0.0);
+  lp.col_lower_.assign(ncols, 0.0);
+  lp.col_upper_.assign(ncols, 1.0);
+  lp.integrality_.assign(ncols, HighsVarType::kInteger);
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_.assign(2, 1.0);
+  lp.a_matrix_.num_col_ = ncols;
+  lp.a_matrix_.num_row_ = 2;
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 6, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 1, 1, 0};
+  lp.a_matrix_.value_.assign(7, 1.0);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = 1e-6;
+  mipsolver.mipdata_->setupDomainPropagation();
+
+  HighsCliqueTable& cliquetable = mipsolver.mipdata_->cliquetable;
+  HighsDomain& domain = mipsolver.mipdata_->getDomain();
+
+  // Neither clique is a subset of the other, and merging finds that out
+  HighsCliqueTable::CliqueVar small[] = {{0, 1}, {1, 1}, {4, 1}};
+  HighsCliqueTable::CliqueVar large[] = {{0, 1}, {1, 1}, {2, 1}, {3, 1}};
+  cliquetable.doAddClique(small, 3, false, 0);
+  cliquetable.doAddClique(large, 4, false, 1);
+  cliquetable.runCliqueMerging(domain);
+  REQUIRE(cliquetable.numCliques() == 2);
+
+  // x4 = x2 makes the first clique x0 + x1 + x2 <= 1
+  HighsCliqueTable::CliqueVar atMost[] = {{4, 1}, {2, 0}};
+  HighsCliqueTable::CliqueVar atLeast[] = {{4, 0}, {2, 1}};
+  cliquetable.addClique(mipsolver, atMost, 2);
+  cliquetable.addClique(mipsolver, atLeast, 2);
+  REQUIRE(cliquetable.getSubstitution(4) != nullptr);
+
+  // A copy of it that belongs to no row, so merging doesn't start from it
+  HighsCliqueTable::CliqueVar copy[] = {{0, 1}, {1, 1}, {2, 1}};
+  cliquetable.doAddClique(copy, 3);
+
+  // Both are subsets of the large clique now
+  cliquetable.runCliqueMerging(domain);
+  REQUIRE(cliquetable.numCliques({0, 1}) == 1);
+  REQUIRE(cliquetable.haveCommonClique(large[2], large[3]));
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("MIP-clique-table-duplicate-size-two-cliques",
           "[highs_test_mip_solver]") {
   // the clique table may contain several size-two cliques on the same edge;

@@ -194,8 +194,15 @@ class HighsCliqueTable {
   void recordSubsetFree(const std::vector<CliqueVar>& clique, int64_t epoch);
   // set while adding cliques whose changes are marked by the caller
   bool addingKnownSet;
-  // marks a clique that has new members or fewer unfixed ones
+  // the cliques that have new members or fewer unfixed ones and whose member
+  // is still to be marked, and the position of each clique in that list, -1 if
+  // it isn't there. finding the member walks the clique, so it is done once
+  // before the marks are read, and not each time a member is fixed
+  std::vector<HighsInt> changedCliques;
+  std::vector<HighsInt> changedCliquePos;
   void markChangedClique(HighsInt cliqueid);
+  void markMembersOfChangedCliques();
+  void markMember(HighsInt cliqueid);
   // whether another clique has the same members and none of them fixed
   bool hasIdenticalClique(HighsInt cliqueid);
   // the outcome of cliqueSubsumption for the given set if a recorded check
