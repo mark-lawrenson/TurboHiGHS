@@ -7099,6 +7099,74 @@ TEST_CASE("long-implication-chain", "[highs_test_mip_solver]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("backtrack-to-global-undoes-column-once", "[highs_test_mip_solver]") {
+  // A walk of strong branching tightens one column again and again. The way
+  // back to the global bounds used to undo each of these changes on its own
+  const HighsInt range = 10000;
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {0, 0};
+  lp.col_lower_ = {-3, 1};
+  lp.col_upper_ = {range, 7};
+  lp.integrality_.assign(2, HighsVarType::kInteger);
+  lp.row_lower_.assign(2, -kHighsInf);
+  lp.row_upper_ = {4 * range, 4 * range};
+  lp.a_matrix_.start_ = {0, 2, 4};
+  lp.a_matrix_.index_ = {0, 1, 0, 1};
+  lp.a_matrix_.value_ = {2, -1, 3, 1};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  const HighsOptions& options = highs.getOptions();
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, options, lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = 1e-6;
+  mipsolver.mipdata_->setupDomainPropagation();
+  HighsDomain domain = mipsolver.mipdata_->getDomain();
+
+  int64_t clock = HighsWorkClock::read();
+  domain.changeBound(HighsBoundType::kLower, 0, -2);
+  const int64_t one_change = HighsWorkClock::read() - clock;
+  REQUIRE(one_change > 0);
+  domain.backtrackToGlobal();
+
+  for (const bool infeasible : {false, true}) {
+    for (HighsInt i = 0; i != 1000; ++i) {
+      domain.changeBound(HighsBoundType::kLower, 0, i);
+      domain.changeBound(HighsBoundType::kUpper, 0, range - 1 - i);
+      if (i == 500) domain.changeBound(HighsBoundType::kLower, 1, 5);
+    }
+    if (infeasible) {
+      domain.changeBound(HighsBoundType::kUpper, 0, 0);
+      // These no longer reach the activities of the rows
+      domain.changeBound(HighsBoundType::kLower, 1, 6);
+      domain.changeBound(HighsBoundType::kUpper, 1, 6);
+    }
+    REQUIRE(domain.infeasible() == infeasible);
+
+    clock = HighsWorkClock::read();
+    domain.backtrackToGlobal();
+    // Three bounds were changed, by 2,001 changes that reached the rows
+    REQUIRE(HighsWorkClock::read() - clock == 3 * one_change);
+
+    REQUIRE(!domain.infeasible());
+    REQUIRE(domain.getDomainChangeStack().empty());
+    REQUIRE(domain.col_lower_ == lp.col_lower_);
+    REQUIRE(domain.col_upper_ == lp.col_upper_);
+    REQUIRE(domain.getMinActivity(0) == 2 * -3 + 3 * 1);
+    REQUIRE(domain.getMaxActivity(0) == 2 * range + 3 * 7);
+    REQUIRE(domain.getMinActivity(1) == -range + 1);
+    REQUIRE(domain.getMaxActivity(1) == 3 + 7);
+  }
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-start-with-integral-objective", "[highs_test_mip_solver]") {
   // Cover three rows with as few columns as possible. The LP needs 4.3, so a
   // start with 5 columns is optimal as soon as the LP is solved. HiGHS used to

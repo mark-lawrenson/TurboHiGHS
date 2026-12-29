@@ -154,15 +154,11 @@ void HighsSearch::setMinReliable(HighsInt minreliable) {
   pseudocost.setMinReliable(minreliable);
 }
 
-// How often strong branching closes one side of a column at one node, if nothing
-// is wrong. More than that can be a walk through the values of a wide column
-static constexpr int64_t kUsualClosed = 100;
-
 bool HighsSearch::stripEmpty() {
   // look only at long runs. Large coefficients would magnify the rounding
   // errors of the right hand side
   constexpr double kMaxCoef = 1000;
-  if (++strip.numClosed <= kUsualClosed) return false;
+  if (++strip.numClosed <= HighsDomain::kUsualClosed) return false;
 
   double rhs;
   if (!lp->computeDualInfProof(getDomain(), inds, vals, rhs)) return false;
@@ -2173,7 +2169,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
     if (result == NodeResult::kSubOptimal) break;
     // Each step of such a walk goes to one side of a split, so it counts as a
     // node. Otherwise no node limit would end the walk
-    if (++num_closed > kUsualClosed) ++nnodes;
+    if (++num_closed > HighsDomain::kUsualClosed) ++nnodes;
   }
   inbranching = false;
   NodeData& currnode = nodestack.back();

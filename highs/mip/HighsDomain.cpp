@@ -2723,25 +2723,33 @@ void HighsDomain::backtrackToGlobal() {
   }
 
   while (k >= 0) {
-    double prevbound = prevboundval_[k].first;
-    HighsInt prevpos = prevboundval_[k].second;
-    assert(prevpos < k);
+    const HighsDomainChange& domchg = domchgstack_[k];
+    mipsolver->mipdata_->debugSolution.boundChangeRemoved(*this, domchg);
 
-    mipsolver->mipdata_->debugSolution.boundChangeRemoved(*this,
-                                                          domchgstack_[k]);
-
-    if (domchgstack_[k].boundtype == HighsBoundType::kLower) {
-      assert(colLowerPos_[domchgstack_[k].column] == k);
-      colLowerPos_[domchgstack_[k].column] = prevpos;
-    } else {
-      assert(colUpperPos_[domchgstack_[k].column] == k);
-      colUpperPos_[domchgstack_[k].column] = prevpos;
-    }
-
-    if (prevbound != domchgstack_[k].boundval) {
-      // change back to global bound
-      doChangeBound(
-          {prevbound, domchgstack_[k].column, domchgstack_[k].boundtype});
+    std::vector<HighsInt>& boundPos =
+        domchg.boundtype == HighsBoundType::kLower ? colLowerPos_
+                                                   : colUpperPos_;
+    if (boundPos[domchg.column] == k) {
+      // Each step scans the rows, cuts and conflicts of the column. So a bound
+      // that a long walk of strong branching tightened goes back to its global
+      // value in one step, and its earlier changes have nothing left to undo.
+      // One step rounds the activities differently and counts less work, which
+      // can change the path of the search, so shorter runs are undone one by
+      // one. The changes since the domain became infeasible never reached the
+      // activities, and are undone on their own
+      HighsInt first = k;
+      if (!infeasible_) {
+        int64_t numChanges = 1;
+        while (prevboundval_[first].second != -1) {
+          first = prevboundval_[first].second;
+          ++numChanges;
+        }
+        if (numChanges <= kUsualClosed) first = k;
+      }
+      const double prevbound = prevboundval_[first].first;
+      boundPos[domchg.column] = prevboundval_[first].second;
+      if (prevbound != domchg.boundval)
+        doChangeBound({prevbound, domchg.column, domchg.boundtype});
     }
 
     if (infeasible_ && infeasible_pos == k) {

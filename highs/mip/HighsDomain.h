@@ -30,6 +30,11 @@ class HighsObjectiveFunction;
 
 class HighsDomain {
  public:
+  // How often strong branching closes one side of a column at one node, if
+  // nothing is wrong. More than that can be a walk through the values of a wide
+  // column, which leaves as many changes of its bounds
+  static constexpr int64_t kUsualClosed = 100;
+
   // The rounding error that presolve can have left in a model row: that of its
   // sides, and that of its coefficients, relative to the terms of the row
   struct RowError {
