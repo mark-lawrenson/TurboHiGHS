@@ -21966,3 +21966,34 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
         "bounds\n x0 free\n x2 free\n x3 free\ngeneral\n x1 x3\nend\n",
         HighsModelStatus::kUnbounded);
 }
+
+TEST_CASE("mip-refused-solution-is-no-primal-bound",
+          "[highs_test_mip_solver]") {
+  // 684.756076 x - 2020.4589907217 y + 2.7 z = -2.7000030675, all integer
+  // (0, 0, -1) misses the row by 3.1e-6, so the search doesn't count it. The
+  // node limit comes before another solution, and the report had a gap of zero
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {0, 0, 0};
+  lp.col_lower_ = {0, 0, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.row_lower_ = {-2.7000030675};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {684.756076, -2020.4589907217, 2.7};
+  for (const ObjSense sense : {ObjSense::kMinimize, ObjSense::kMaximize}) {
+    lp.sense_ = sense;
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_max_nodes", 100);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kWarning);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
+    REQUIRE(h.getInfo().mip_gap == kHighsInf);
+    h.resetThreadScheduler(true);
+  }
+}

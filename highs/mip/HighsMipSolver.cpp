@@ -1198,6 +1198,12 @@ void HighsMipSolver::cleanupSolve() {
     }
   }
 
+  // A solution without a price has bounded nothing in the search, because no
+  // real point with its integers is known. It is returned, but it is no bound
+  if (feasible && !submip && modelstatus_ != HighsModelStatus::kOptimal &&
+      mipdata_->roomPrice(solution_) == kHighsInf)
+    primal_bound_ = sense * kHighsInf;
+
   // A limit has stopped the first solve, so no other follows that has the
   // values it left out. Its bound may not hold for the model
   if (!submip && boundLacksTerms() && !droppedTermsCanCount())
@@ -1236,7 +1242,7 @@ void HighsMipSolver::computeGap() {
   gap_ = fabs(primal_bound_ - dual_bound_);
   if (primal_bound_ == 0.0)
     gap_ = dual_bound_ == 0.0 ? 0.0 : kHighsInf;
-  else if (primal_bound_ != kHighsInf)
+  else if (std::fabs(primal_bound_) != kHighsInf)
     gap_ = fabs(primal_bound_ - dual_bound_) / fabs(primal_bound_);
   else
     gap_ = kHighsInf;
