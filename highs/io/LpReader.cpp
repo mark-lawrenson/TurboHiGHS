@@ -122,8 +122,9 @@ struct Token {
   size_t line = 1;
   // Whether this is the first token on its line
   bool line_start = false;
-  // The value of a kNumber token
+  // The value of a kNumber token, and what was rounded away from it
   double value = 0;
+  double remainder = 0;
 };
 
 // An error or warning about a location in the file
@@ -504,7 +505,10 @@ void Lexer::lexNumber(Token& token) {
   const std::string number = text(token);
   token.value = std::strtod(number.c_str(), nullptr);
   if (isRoundedInteger(number, token.value)) has_rounded_integer_ = true;
-  if (!isExactNumber(number, token.value)) has_rounded_numbers_ = true;
+  if (!isExactNumber(number, token.value)) {
+    has_rounded_numbers_ = true;
+    token.remainder = numberRemainder(number, token.value);
+  }
 }
 
 enum class Section {
@@ -548,6 +552,7 @@ class Parser {
   struct RowEntry {
     HighsInt col;
     double value;
+    double remainder;
     bool repeated;
   };
 
@@ -596,7 +601,7 @@ class Parser {
     return parseVariable(label, var);
   }
   void addVariableTerm(HighsInt col, const Token& var, double coef,
-                       bool objective);
+                       double remainder, bool objective);
   void addHessianEntry(HighsInt col1, HighsInt col2, double coef);
   void finishRow(std::string& name, double lower, double upper);
   void checkNewLine(const std::string& label, const std::string& help);
@@ -652,6 +657,8 @@ class Parser {
 
   // The entries of the current row
   std::vector<RowEntry> row_entries_;
+  // What was rounded away from the cost of each column
+  std::vector<double> cost_remainder_;
   bool row_has_constant_ = false;
   // For each column, its position in row_entries_, or -1
   std::vector<HighsInt> col_slot_;
@@ -774,6 +781,7 @@ HighsInt Parser::getColumn(const Token& token) {
   lp_.col_names_.push_back(query_);
   col_index_.insert(col);
   lp_.col_cost_.push_back(0);
+  cost_remainder_.push_back(0);
   lp_.col_lower_.push_back(0);
   lp_.col_upper_.push_back(kHighsInf);
   lp_.integrality_.push_back(HighsVarType::kContinuous);
@@ -939,15 +947,16 @@ void Parser::parseTerm(double sign, bool objective, const Token& start) {
   if (token.kind == TokenKind::kNumber) {
     lexer_.next();
     const double coef = sign * token.value;
+    const double remainder = sign * token.remainder;
     const Token& next = lexer_.peek();
     if (next.kind == TokenKind::kTimes) {
       lexer_.next();
       Token var;
       const HighsInt col = parseVariable("expected a variable after `*`", var);
-      addVariableTerm(col, var, coef, objective);
+      addVariableTerm(col, var, coef, remainder, objective);
     } else if (next.kind == TokenKind::kIdentifier && !atKeyword()) {
       const Token var = lexer_.next();
-      addVariableTerm(getColumn(var), var, coef, objective);
+      addVariableTerm(getColumn(var), var, coef, remainder, objective);
     } else if (next.kind == TokenKind::kOpenBracket) {
       error(next, "expected `+` or `-`, found `[`",
             "expected `+` or `-` before this",
@@ -966,7 +975,7 @@ void Parser::parseTerm(double sign, bool objective, const Token& start) {
     }
   } else if (token.kind == TokenKind::kIdentifier && !atKeyword()) {
     const Token var = lexer_.next();
-    addVariableTerm(getColumn(var), var, sign, objective);
+    addVariableTerm(getColumn(var), var, sign, 0.0, objective);
   } else if (token.kind == TokenKind::kOpenBracket) {
     if (!objective)
       error(token, "quadratic constraints are not supported by HiGHS",
@@ -985,15 +994,18 @@ void Parser::parseTerm(double sign, bool objective, const Token& start) {
 }
 
 void Parser::addVariableTerm(HighsInt col, const Token& var, double coef,
-                             bool objective) {
+                             double remainder, bool objective) {
   if (objective) {
+    const HighsCDouble sum = HighsCDouble(lp_.col_cost_[col]) + coef;
     lp_.col_cost_[col] += coef;
+    cost_remainder_[col] +=
+        remainder + static_cast<double>(sum - lp_.col_cost_[col]);
   } else {
     // Sum repeated variables, warning once for each repeated variable
     HighsInt& slot = col_slot_[col];
     if (slot < 0) {
       slot = static_cast<HighsInt>(row_entries_.size());
-      row_entries_.push_back({col, coef, false});
+      row_entries_.push_back({col, coef, remainder, false});
     } else {
       RowEntry& entry = row_entries_[slot];
       if (!entry.repeated)
@@ -1009,6 +1021,7 @@ void Parser::addVariableTerm(HighsInt col, const Token& var, double coef,
       const HighsCDouble sum = HighsCDouble(entry.value) + coef;
       entry.value += coef;
       if (sum - entry.value != 0.0) lp_.has_rounded_numbers_ = true;
+      entry.remainder += remainder + static_cast<double>(sum - entry.value);
       // The sum of two numbers can be rounded to an integer too
       if (!integers && entry.value == std::floor(entry.value))
         lp_.has_rounded_integer_ = true;
@@ -1162,6 +1175,10 @@ void Parser::finishRow(std::string& name, double lower, double upper) {
     if (entry.value == 0) continue;
     matrix.index_.push_back(entry.col);
     matrix.value_.push_back(entry.value);
+    if (entry.remainder != 0.0)
+      lp_.reading_remainders_.push_back(
+          {static_cast<HighsInt>(lp_.row_lower_.size()), entry.col, entry.value,
+           entry.remainder});
   }
   row_entries_.clear();
   matrix.start_.push_back(static_cast<HighsInt>(matrix.index_.size()));
@@ -1267,6 +1284,19 @@ void Parser::finish(const HighsLogOptions& log_options) {
   if (!has_integrality_) lp_.integrality_.clear();
   if (lexer_.hasRoundedInteger()) lp_.has_rounded_integer_ = true;
   if (lexer_.hasRoundedNumbers()) lp_.has_rounded_numbers_ = true;
+  // The remainders of the sides aren't known, so has_reading_remainders_ stays
+  // false
+  for (size_t col = 0; col != cost_remainder_.size(); ++col)
+    if (cost_remainder_[col] != 0.0)
+      lp_.reading_remainders_.push_back(
+          {HighsLp::kObjectiveRow, static_cast<HighsInt>(col),
+           lp_.col_cost_[col], cost_remainder_[col]});
+  std::stable_sort(lp_.reading_remainders_.begin(),
+                   lp_.reading_remainders_.end(),
+                   [](const HighsLp::ReadingRemainder& a,
+                      const HighsLp::ReadingRemainder& b) {
+                     return a.col < b.col;
+                   });
 
   if (used_prefix_ && !prefix_ok_) {
     lp_.row_names_.clear();

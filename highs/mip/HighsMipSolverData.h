@@ -398,6 +398,17 @@ struct HighsMipSolverData {
   std::vector<double> rowUpperRemainder;
   std::vector<double> valueRemainder;
   void takeReadingRemainders();
+  // The remainders of the coefficients and costs if a column without a bound
+  // has one. Such a remainder can count without a limit, so the search doesn't
+  // know what it is worth, and valueRemainder is empty then
+  std::vector<double> unlimitedRemainder;
+  std::vector<double> costRemainder;
+  // Whether the objective gets better without end in a direction that exists
+  // for the numbers of the file, though not for their doubles. This is proven
+  bool fileHasRay() const;
+  // Whether that direction is the one that this basis of the LP stands for
+  bool isRayOfFile(const HighsBasis& basis,
+                   const std::vector<double>& lp_value) const;
   bool knowsRemainders() const { return !rowLowerRemainder.empty(); }
 
   // The reading errors of the rows that the checks of a solution don't know

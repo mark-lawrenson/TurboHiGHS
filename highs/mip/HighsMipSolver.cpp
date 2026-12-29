@@ -994,6 +994,16 @@ void HighsMipSolver::cleanupSolve() {
     modelstatus_ = statusWithRay();
     mipdata_->lower_bound = -kHighsInf;
   }
+  // The search has taken the doubles for the model. If a column without a bound
+  // has a coefficient that was rounded, then the file can have a ray that they
+  // don't have
+  if (!submip &&
+      (modelstatus_ == HighsModelStatus::kNotset ||
+       modelstatus_ == HighsModelStatus::kOptimal) &&
+      haveFeasibleSolution() && mipdata_->fileHasRay()) {
+    modelstatus_ = statusWithRay();
+    mipdata_->lower_bound = -kHighsInf;
+  }
 
   // A limit has stopped the search before it had a better solution. An unknown
   // result is no limit: after it the MIP is solved again, and must not start

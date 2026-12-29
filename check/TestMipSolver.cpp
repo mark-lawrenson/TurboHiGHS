@@ -21874,3 +21874,95 @@ TEST_CASE("mip-model-changed-after-reading", "[highs_test_mip_solver]") {
   // The decimals meet the row, and the doubles miss it by 3.9e-4
   check("3518437209082.8", 35184372090828, -54, 0);
 }
+
+TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
+  // A number of a file isn't always a double, and the ray of an unbounded MIP
+  // can exist for the numbers of the file alone. HiGHS solved the doubles, and
+  // ended "Optimal" with an objective of zero
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".";
+  auto check = [&](const std::string& extension, const std::string& text,
+                   const HighsModelStatus status) {
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      FILE* file = fopen((filename + extension).c_str(), "w");
+      fprintf(file, "%s", text.c_str());
+      fclose(file);
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      REQUIRE(h.readModel(filename + extension) == HighsStatus::kOk);
+      std::remove((filename + extension).c_str());
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == status);
+      if (status == HighsModelStatus::kOptimal)
+        REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+      h.resetThreadScheduler(true);
+    }
+  };
+
+  // min 64 x - 168 y,  (88 + e) x = 231 y,  x free,  y >= 0,  x and y integer
+  // The objective is -168 e x / 231. With a negative e it gets better for a
+  // negative x only, and y ends that. So does another row
+  auto two = [](const std::string& number) {
+    return "min\n 64 x - 168 y\nst\n c: - " + number +
+           " x + 231 y = 0\nbounds\n x free\ngeneral\n x y\nend\n";
+  };
+  auto two_mps = [](const std::string& number) {
+    return "NAME m\nROWS\n N obj\n E c\nCOLUMNS\n M 'MARKER' 'INTORG'\n x obj "
+           "64\n x c -" +
+           number +
+           "\n y obj -168\n y c 231\n M 'MARKER' 'INTEND'\nBOUNDS\n FR BND "
+           "x\n PL BND y\nENDATA\n";
+  };
+  const std::string above = "88.0000000000000000000004";
+  const std::string below = "87.9999999999999999999996";
+  check("lp", two(above), HighsModelStatus::kUnbounded);
+  check("mps", two_mps(above), HighsModelStatus::kUnbounded);
+  check("lp", two(below), HighsModelStatus::kOptimal);
+  check("mps", two_mps(below), HighsModelStatus::kOptimal);
+  check("lp",
+        "min\n 64 x - 168 y\nst\n c: - " + above +
+            " x + 231 y = 0\n d: x + y <= 100000\nbounds\n x free\ngeneral\n "
+            "x y\nend\n",
+        HighsModelStatus::kOptimal);
+
+  // y = 3 x and (21 + e) z = 7 y, so z - x is -e x / 21
+  check("lp",
+        "min\n z - x\nst\n c: 0.3 x - 0.1 y = 0\n"
+        " d: 7 y - 21.0000000000000000000002 z = 0\n"
+        "bounds\n x free\n y free\n z free\ngeneral\n x y z\nend\n",
+        HighsModelStatus::kUnbounded);
+
+  // The terms cancel in the file, though not in its doubles
+  check("lp",
+        "min\n 7 x - 4 y\nst\n c: 0.021 x - 0.012 y = 0\n"
+        "bounds\n x free\ngeneral\n x y\nend\n",
+        HighsModelStatus::kOptimal);
+
+  // The first two solves of the LP don't tell that x0 gets slack for x1
+  check("lp",
+        "max\n - 0.9 x0 + 2.7 x1\nst\n"
+        " c: 6 x0 - 17.99999999999999999999995 x1 >= 0\n"
+        "general\n x0 x1\nend\n",
+        HighsModelStatus::kUnbounded);
+
+  // Doubles have a ray without x0, and the numbers of the file need it too
+  check("lp",
+        "min\n - 8 x0 + 7 x1 + 8 x2 - 63 x3\nst\n"
+        " a: 0.5 x0 + 0.1 x1 + 0.8999999999999999999993 x2 - 6.4 x3 <= 7\n"
+        " b: - 0.3 x0 - 0.1 x1 + 0.3 x2 - 2 x3 >= 0\n"
+        " c: 0.3 x0 + 0.1 x1 + 0.1 x2 - 0.8 x3 = 0\n"
+        "bounds\n x0 free\ngeneral\n x1\nend\n",
+        HighsModelStatus::kUnbounded);
+
+  // The LP solution misses the first row by 4e-24, so it has to be refined too
+  check("lp",
+        "min\n 0.2 x0 + 0.4 x1 + 0.4 x2\nst\n"
+        " a: 0.001 x0 - 0.006 x1 + 0.001 x2 + 0.004 x3 >= 0\n"
+        " b: 0.006 x0 - 0.006 x1 - 0.000999999999999999998 x2 + 0.009 x3 = 0\n"
+        " c: 0.003 x0 + 0.01000000000000000000004 x1 - 0.001 x2 - 0.002 x3 "
+        "= 0\n"
+        " d: 0.008 x0 + 0.032 x1 - 0.008 x2 - 0.008 x3 <= 0\n"
+        "bounds\n x0 free\n x2 free\n x3 free\ngeneral\n x1 x3\nend\n",
+        HighsModelStatus::kUnbounded);
+}

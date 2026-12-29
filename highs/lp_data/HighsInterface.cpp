@@ -4006,6 +4006,9 @@ HighsStatus Highs::multiobjectiveSolve() {
     // Objectives are blended by weight and minimized
     lp.offset_ = 0;
     lp.col_cost_.assign(lp.num_col_, 0);
+    // No reader has rounded the blended costs
+    lp.has_reading_remainders_ = false;
+    lp.reading_remainders_.clear();
     for (HighsInt iObj = 0; iObj < num_linear_objective; iObj++) {
       HighsLinearObjective& multi_linear_objective =
           this->multi_linear_objective_[iObj];

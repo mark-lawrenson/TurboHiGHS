@@ -1003,6 +1003,9 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
             }
           } else {
             col_cost = value;
+            if (remainder_ != 0.0)
+              reading_remainders_.push_back(
+                  {HighsLp::kObjectiveRow, num_col - 1, value, remainder_});
           }
         }
       }
@@ -1093,6 +1096,9 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
             }
           } else {
             col_cost = value;
+            if (remainder_ != 0.0)
+              reading_remainders_.push_back(
+                  {HighsLp::kObjectiveRow, num_col - 1, value, remainder_});
           }
         }
       }
