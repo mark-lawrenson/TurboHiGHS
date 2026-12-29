@@ -1769,9 +1769,9 @@ TEST_CASE("issue-3118", "[highs_test_mip_solver]") {
   //          x, y binary
   //   Initial "solution" x = y = 1/M
   //
-  // This problem is found infeasible in presolve, but the point x = y
-  // = 1/M is integer feasible to within the tolerances, so is
-  // acccepted as an optimal solution to the problem
+  // This problem is infeasible. The point x = y = 1/M is integer to within
+  // the tolerances, but with x = y = 0 the rows are off by 1. So it isn't
+  // accepted as a solution
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
 
@@ -1798,9 +1798,7 @@ TEST_CASE("issue-3118", "[highs_test_mip_solver]") {
   // The reduced MIP has bounds [1, 0] on column 1, so the start
   // solution is trivially infeasible in the presolved space
   highs.run();
-  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
-  REQUIRE(std::abs(2 / M - highs.getInfo().objective_function_value) < 1e-9);
-  if (dev_run) highs.writeSolution("", 1);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
 
   highs.resetThreadScheduler(true);
 }
@@ -1817,16 +1815,12 @@ TEST_CASE("issue-3118a", "[highs_test_mip_solver]") {
   // With initial "solution" x = 0; y = 1/M
   //
   // For b = 0: (0, 1/M) with f = 0 is the only feasible solution of
-  // the relaxation, and it's also feasible for the MIP, so claiming
-  // it is optimal when presolve identifies infeasibility is clearly
-  // justified
+  // the relaxation. For b = 1: (1, 2/M) with f = 1 is its optimal
+  // solution
   //
-  // For b = 1: (1, 2/M) with f = 1 is the optimal solution of the
-  // relaxation, and it's also feasible for the MIP. However, claiming
-  // that the initial "solution" (0, 1/M) with f = 0 is optimal when
-  // presolve identifies infeasibility is still justified, because
-  // it's a point that is feasible for a MIP that is deemed infeasible
-  // by presolve
+  // The initial "solution" is integer to within the tolerances, but
+  // with y = 0 the first row is off by 1. So it isn't accepted as a
+  // solution of the MIP for either b
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
 
@@ -1863,8 +1857,7 @@ TEST_CASE("issue-3118a", "[highs_test_mip_solver]") {
     // The reduced MIP has bounds [1, 0] on column 1, so the start
     // solution is trivially infeasible in the presolved space
     highs.run();
-    if (dev_run) highs.writeSolution("", 1);
-    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
 
     // Solve as LP
     if (dev_run)

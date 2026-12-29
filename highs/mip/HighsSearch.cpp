@@ -1599,7 +1599,7 @@ double HighsSearch::boundOfOwnModel() {
       *bound /= col_scale[i];
   }
   Highs solver;
-  lpiterations += mipdata.solveLpOfModel(node_lp, solver);
+  lpiterations += mipdata.solveLpOfModel(node_lp, solver, mipdata.feastol);
 
   // It still drops such a coefficient of an integer column. So the proofs are
   // about the model with all of them
@@ -1829,7 +1829,8 @@ double HighsSearch::boundOfOwnModel() {
           scale;
   }
   Highs step_solver;
-  lpiterations += mipdata.solveLpOfModel(std::move(step_lp), step_solver);
+  lpiterations +=
+      mipdata.solveLpOfModel(std::move(step_lp), step_solver, mipdata.feastol);
   const HighsSolution& step = step_solver.getSolution();
   if (step.value_valid) {
     for (HighsInt i = 0; i != lp.num_col_; ++i)
@@ -1859,7 +1860,9 @@ double HighsSearch::boundOfOwnModel() {
       rest_lp.row_upper_[i] = kHighsInf;
       dropped = true;
     }
-    if (dropped) lpiterations += mipdata.solveLpOfModel(rest_lp, rest_solver);
+    if (dropped)
+      lpiterations +=
+          mipdata.solveLpOfModel(rest_lp, rest_solver, mipdata.feastol);
     return dropped;
   };
   if (dropRowsOfRay(solver)) {

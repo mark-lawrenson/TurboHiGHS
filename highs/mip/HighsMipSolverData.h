@@ -260,7 +260,8 @@ struct HighsMipSolverData {
   // Solves an LP that is made from the model itself, not from the reduced one.
   // If there is no feasible point, and presolve or scaling can be the reason,
   // solves it again without them. Returns the number of simplex iterations
-  int64_t solveLpOfModel(HighsLp lp, Highs& solver) const;
+  int64_t solveLpOfModel(HighsLp lp, Highs& solver,
+                         double primal_tolerance) const;
   void startAnalyticCenterComputation(
       const highs::parallel::TaskGroup& taskGroup);
   void finishAnalyticCenterComputation(
@@ -353,8 +354,18 @@ struct HighsMipSolverData {
   // What a solution of the original model can gain because it meets a row only
   // with the room that the check leaves for the rounding errors of large terms.
   // Zero if it does not need the room, or if the gain is within the gap that
-  // counts as closed. Infinite if it is not known
+  // counts as closed. Infinite if it is not known. A solution also needs the
+  // room if it only meets a row because an integer is off by the tolerance, or
+  // because a double can't tell
   double roomPrice(const std::vector<double>& solution);
+
+  // Whether the original model has this point, with its integers rounded and
+  // its other columns moved: it misses no row and no bound by more than the
+  // tolerance and the room of the row, whatever the rounding errors of this
+  // test are
+  bool pointExists(const std::vector<double>& solution,
+                   const std::vector<double>& move,
+                   const std::vector<double>& row_room) const;
 
   // The LP of the changes of a solution that meet all rows of the original
   // model with the same integers

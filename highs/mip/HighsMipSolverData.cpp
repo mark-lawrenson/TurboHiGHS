@@ -472,7 +472,8 @@ bool HighsMipSolverData::passLp(HighsLp lp, Highs& solver,
   return solver.passModel(std::move(lp)) != HighsStatus::kError;
 }
 
-int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
+int64_t HighsMipSolverData::solveLpOfModel(
+    HighsLp lp, Highs& solver, const double primal_tolerance) const {
   double time_available = std::max(
       mipsolver.options_mip_->time_limit - mipsolver.timer_.read(), 0.1);
   solver.setProfiling(mipsolver.profiling_);
@@ -486,14 +487,9 @@ int64_t HighsMipSolverData::solveLpOfModel(HighsLp lp, Highs& solver) const {
   // solver.setOptionValue("simplex_scale_strategy", 0);
   // solver.setOptionValue("presolve", kHighsOffString);
   solver.setOptionValue("time_limit", time_available);
-  // Set primal feasibility tolerance for LP solves according to
-  // mip_feasibility_tolerance. Interestingly, dual feasibility
-  // tolerance not set to smaller tolerance as in
-  // HighsLpRelaxationconstructor.
-  double mip_primal_feasibility_tolerance =
-      mipsolver.options_mip_->mip_feasibility_tolerance;
-  solver.setOptionValue("primal_feasibility_tolerance",
-                        mip_primal_feasibility_tolerance);
+  // Interestingly, the dual feasibility tolerance is not set to a smaller one
+  // as in the constructor of HighsLpRelaxation
+  solver.setOptionValue("primal_feasibility_tolerance", primal_tolerance);
   // check if only root presolve is allowed
   const bool use_presolve = !mipsolver.options_mip_->mip_root_presolve_only;
   const std::string presolve =
@@ -1932,7 +1928,8 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
     fixed_lp.integrality_.clear();
     fixed_lp.col_lower_ = col_lower;
     fixed_lp.col_upper_ = col_upper;
-    total_repair_lp_iterations += solveLpOfModel(std::move(fixed_lp), solver);
+    total_repair_lp_iterations +=
+        solveLpOfModel(std::move(fixed_lp), solver, feastol);
     const bool meets_rows =
         solver.getInfo().primal_solution_status == kSolutionStatusFeasible &&
         acceptIfFeasible(solver.getSolution().col_value);
@@ -2186,7 +2183,7 @@ bool HighsMipSolverData::integersRefuted(
   // The status of the LP solver proves nothing. Its ray does, if it still
   // excludes every solution after paying for all errors
   Highs solver;
-  solveLpOfModel(move_lp, solver);
+  solveLpOfModel(move_lp, solver, tolerance);
   if (solver.getModelStatus() != HighsModelStatus::kInfeasible) return false;
   bool has_ray = false;
   std::vector<double> ray(lp.num_row_);
@@ -2239,6 +2236,61 @@ bool HighsMipSolverData::proofsCountReadingErrors() const {
                      [](const double error) { return error < kHighsInf; });
 }
 
+bool HighsMipSolverData::pointExists(
+    const std::vector<double>& solution, const std::vector<double>& move,
+    const std::vector<double>& row_room) const {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  // The sum of num products in extended precision is off by at most
+  // 2 gamma^2 times the sum of their sizes, with gamma = num * u / (1 - num *
+  // u) and the unit roundoff u, and by the rounding of the result (after Ogita,
+  // Rump and Oishi, Accurate sum and dot product, 2005; here the errors of the
+  // products and of the sums add up one by one). The rest of this test takes
+  // less than four more roundings of the result
+  auto certain = [&](const HighsCDouble& miss, const double num,
+                     const double size, const double room) {
+    const double u = 0.5 * kHighsMacheps;
+    const double gamma = num * u / (1.0 - num * u);
+    const double value = static_cast<double>(miss);
+    return value + 4.0 * u * std::fabs(value) + 2.0 * gamma * gamma * size <=
+           tolerance + room;
+  };
+  auto between = [&](const double lower, const HighsCDouble& value,
+                     const double upper, const double num, const double size,
+                     const double room) {
+    return (lower == -kHighsInf ||
+            certain(lower - value, num + 1, size + std::fabs(lower), room)) &&
+           (upper == kHighsInf ||
+            certain(value - upper, num + 1, size + std::fabs(upper), room));
+  };
+  std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
+  std::vector<double> size(lp.num_row_, 0.0);
+  std::vector<double> num(lp.num_row_, 0.0);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    const bool integer = lp.integrality_[i] == HighsVarType::kInteger;
+    const double value = integer ? std::round(solution[i]) : solution[i];
+    const double change = integer ? 0.0 : move[i];
+    const double largest = std::fabs(value) + std::fabs(change);
+    if (!between(lp.col_lower_[i], HighsCDouble(value) + change,
+                 lp.col_upper_[i], 2, largest, 0.0))
+      return false;
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      const HighsInt row = lp.a_matrix_.index_[el];
+      const double coefficient = lp.a_matrix_.value_[el];
+      activity[row] += HighsCDouble::product(coefficient, value);
+      activity[row] += HighsCDouble::product(coefficient, change);
+      size[row] += std::fabs(coefficient) * largest;
+      num[row] += 2;
+    }
+  }
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (!between(lp.row_lower_[i], activity[i], lp.row_upper_[i], num[i],
+                 size[i], row_room[i]))
+      return false;
+  return true;
+}
+
 double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   const HighsLp& lp = *mipsolver.orig_model_;
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
@@ -2248,6 +2300,14 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   for (HighsInt i = 0; i != lp.num_row_ && !needs_room; ++i)
     needs_room = !mipRowFeasible(lp.row_lower_[i], row_value[i],
                                  lp.row_upper_[i], tolerance);
+  // The value of a row is a double, which can't tell a miss from zero if the
+  // side is large, and an integer that is off by the tolerance can hide one.
+  // But a solution that meets the decimals of the model misses the doubles by
+  // their reading errors
+  const std::vector<double> all_reading_errors = rowReadingErrors(lp, solution);
+  if (!needs_room)
+    needs_room = !pointExists(solution, std::vector<double>(lp.num_col_, 0.0),
+                              all_reading_errors);
   if (!needs_room) return 0;
 
   double objective = lp.offset_;
@@ -2265,9 +2325,10 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   // miss because of that can hide a gain. If the proofs of the search don't
   // count the errors, they can close the node of a better solution that meets
   // the decimals. This one must not become the optimum then
-  std::vector<double> reading_error(lp.num_row_, 0.0);
-  if (proofsCountReadingErrors())
-    reading_error = rowReadingErrors(lp, solution);
+  const std::vector<double> counted_errors =
+      proofsCountReadingErrors() ? all_reading_errors
+                                 : std::vector<double>(lp.num_row_, 0.0);
+  std::vector<double> reading_error = counted_errors;
   for (HighsInt i = 0; i != lp.num_col_; ++i)
     if (lp.integrality_[i] != HighsVarType::kInteger)
       for (HighsInt el = lp.a_matrix_.start_[i];
@@ -2279,18 +2340,35 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution) {
   }
   Highs solver;
   ++total_repair_lp;
-  total_repair_lp_iterations += solveLpOfModel(move_lp, solver);
-  if (solver.getModelStatus() != HighsModelStatus::kOptimal) return kHighsInf;
+  total_repair_lp_iterations += solveLpOfModel(move_lp, solver, tolerance);
+  if (solver.getNumCol() != lp.num_col_) return kHighsInf;
 
   // The LP solver drops tiny coefficients, so check the move with all of them.
   // A move can be large too, and gets no room for that: it would have no price
+  auto moveCounts = [&](const std::vector<double>& room) {
+    return solver.getModelStatus() == HighsModelStatus::kOptimal &&
+           pointExists(solution, solver.getSolution().col_value, room);
+  };
+  if (!moveCounts(reading_error)) {
+    // No point need meet the exact sides, although one meets them within the
+    // tolerance. So make that a part of the sides, but for what the LP solver
+    // may miss them by. The reading errors of each row are a part of them too,
+    // as far as the proofs count them
+    const double lp_tolerance =
+        std::max(1e-3 * tolerance, kMinimumKktTolerance);
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      const double room =
+          tolerance - lp_tolerance + counted_errors[i] - reading_error[i];
+      move_lp.row_lower_[i] -= room;
+      move_lp.row_upper_[i] += room;
+    }
+    // The first solve can leave an iteration limit and other options
+    solver.clear();
+    total_repair_lp_iterations += solveLpOfModel(move_lp, solver, lp_tolerance);
+    if (solver.getNumCol() != lp.num_col_) return kHighsInf;
+    if (!moveCounts(counted_errors)) return kHighsInf;
+  }
   const std::vector<double>& move = solver.getSolution().col_value;
-  std::vector<double> change;
-  calculateRowValuesQuad(move_lp, move, change);
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!mipRowFeasible(move_lp.row_lower_[i], change[i], move_lp.row_upper_[i],
-                        tolerance))
-      return kHighsInf;
 
   // The objective has the rounding errors of its own terms too
   const HighsInt sense = static_cast<HighsInt>(lp.sense_);

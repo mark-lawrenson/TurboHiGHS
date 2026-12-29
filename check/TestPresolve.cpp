@@ -4583,3 +4583,156 @@ TEST_CASE("mip-side-rounded-to-the-wrong-integer", "[highs_test_presolve]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-solution-that-no-real-point-has", "[highs_test_presolve]") {
+  // Without presolve too, a solution counts only if a real point with its
+  // integers meets the rows within the tolerance
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto optimum = [&](const std::string& text, const std::string& presolve) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const double objective = h.getInfo().objective_function_value;
+    h.resetThreadScheduler(true);
+    return objective;
+  };
+  // An integer that is off by 2e-8 moves the first two rows by more than one
+  // unit, and the objective seemed to be -261
+  const std::string fraction =
+      "NAME m\nROWS\n N obj\n L r0\n E r1\n E d0\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n w obj 1\n w r0 73411482\n w r1 -73411483\n"
+      " M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n z obj -2\n z r0 1\n"
+      " z r1 6\n M 'MARKER' 'INTEND'\n x0 r0 -3527.376800537109375\n"
+      " x0 r1 3527.376800537109375\n x0 d0 1\n M 'MARKER' 'INTORG'\n"
+      " y0 obj -2\n y0 d0 -20811.91949462890625\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 -146822963.500001430511474609375\n"
+      " RHS r1 146822710.000001430511474609375\nBOUNDS\n LO BND w 253\n"
+      " UP BND w 257\n LO BND z 0\n UP BND z 2\n LO BND x0 0\n"
+      " UP BND x0 1099511627776\n LO BND y0 256\n UP BND y0 259\nENDATA\n";
+  // The first row has terms of 7e13. A double can't tell its miss from zero,
+  // and the objective seemed to be -1049051
+  const std::string large =
+      "NAME m\nROWS\n N obj\n L r0\n E d0\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+      " z obj -2\n z r0 0.0009765625\n M 'MARKER' 'INTEND'\n"
+      " x0 r0 7146.751434326171875\n x0 d0 1\n M 'MARKER' 'INTORG'\n"
+      " y0 obj -2\n y0 d0 -9590.622344970703125\n M 'MARKER' 'INTEND'\n"
+      " M 'MARKER' 'INTORG'\n w obj 1\n w r0 -68541795\n"
+      " M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 136035011.0131836235523223876953125\nBOUNDS\n LO BND z 0\n"
+      " UP BND z 235\n LO BND x0 0\n UP BND x0 1099511627776\n"
+      " LO BND y0 1048576\n UP BND y0 1048579\n LO BND w 1048574\n"
+      " UP BND w 1048579\nENDATA\n";
+  for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+    REQUIRE(std::fabs(optimum(fraction, presolve) + 258) < 1e-3);
+    REQUIRE(std::fabs(optimum(large, presolve) + 1049050) < 1e-3);
+  }
+}
+
+TEST_CASE("mip-solution-within-the-reading-errors", "[highs_test_presolve]") {
+  // A solution that meets the decimals of the model can miss the doubles by
+  // more than the tolerance. HiGHS must not doubt it
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto solve = [&](const std::string& text, const double optimum) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    h.setOptionValue("mip_abs_gap", 0.0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-3);
+    h.resetThreadScheduler(true);
+  };
+  // The side of 7.7e12 is no double, and is off by 1.1e-5.
+  solve(
+      "NAME m\nROWS\n N obj\n E d0\n E r0\n E d1\n L k\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n w0 obj 3\n w0 r0 -21850402\n"
+      " w0 d1 4.00000286102294921875\n w0 k 1\n M 'MARKER' 'INTEND'\n"
+      " x0 d0 4\n x0 r0 -2.000011444091796875\n M 'MARKER' 'INTORG'\n"
+      " y d0 -32.046875\n y r0 113582254.02352918684482574462890625\n"
+      " y d1 -15.99969482421875\n y k 1\n M 'MARKER' 'INTEND'\n"
+      " M 'MARKER' 'INTORG'\n w1 obj 3\n w1 r0 12872126\n w1 k 1\n"
+      " M 'MARKER' 'INTEND'\n x1 obj -1\n x1 d1 1\nRHS\n RHS d0 4\n"
+      " RHS r0 7747795316403.999988555908203125\n RHS k 600951\nBOUNDS\n"
+      " LO BND w0 0\n UP BND w0 100014\n LO BND x0 0\n"
+      " UP BND x0 2037.9765625\n LO BND y 0\n UP BND y 100127\n LO BND w1 0\n"
+      " UP BND w1 600858\n LO BND x1 0\n UP BND x1 3952.922405242919921875\n"
+      "ENDATA\n",
+      1800490.0388);
+  // The first LP for a move of x0 ends without a point, and the second one must
+  // not take over the iteration limit that this leaves
+  solve(
+      "NAME m\nROWS\n N obj\n E r0\n E d0\n E l\n E r1\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n y obj 3\n y r0 25203386.5\n y d0 45\n y l 1\n"
+      " y r1 115862152\n M 'MARKER' 'INTEND'\n x0 r0 -8536.3\n x0 d0 -1\n"
+      " x0 r1 80\n M 'MARKER' 'INTORG'\n w0 obj 1\n w0 r0 -7542935\n"
+      " w0 l -1\n w0 r1 -57425940\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 6260281134579.7\n RHS d0 -1\n RHS r1 21176367156024\nBOUNDS\n"
+      " LO BND y 0\n UP BND y 362362\n LO BND x0 0\n UP BND x0 32612583\n"
+      " LO BND w0 0\n UP BND w0 362367\nENDATA\n",
+      1449448);
+}
+
+TEST_CASE("mip-infeasible-with-exact-numbers", "[highs_test_presolve]") {
+  // Each number of these models is a double, so a miss is no reading error
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto solve = [&](const std::string& text, const HighsSolution& start) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    if (!start.col_value.empty())
+      REQUIRE(h.setSolution(start) == HighsStatus::kOk);
+    h.run();
+    const HighsModelStatus status = h.getModelStatus();
+    h.resetThreadScheduler(true);
+    return status;
+  };
+  // The best of the integers misses the row by 9.8e-4
+  REQUIRE(solve("NAME m\nROWS\n N obj\n E r0\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+                " x0 obj 2\n x0 r0 -31694.9970703125\n x1 obj -1\n x1 r0 "
+                "1290489.125\n"
+                " x2 obj -2\n x2 r0 7749021.09375\n M 'MARKER' 'INTEND'\nRHS\n"
+                " RHS r0 9475858965467.419921875\nBOUNDS\n LO BND x0 87150\n"
+                " UP BND x0 87153\n LO BND x1 1048576\n UP BND x1 1048577\n"
+                " LO BND x2 1048576\n UP BND x2 1048579\nENDATA\n",
+                HighsSolution()) == HighsModelStatus::kInfeasible);
+  // The start solution misses the row r0 by 1.8e-4. Its value of 4.5e12 as a
+  // double doesn't tell that, and it must not overrule presolve
+  HighsSolution start;
+  start.col_value = {65537, 1390451822.287323, 65536, 1, 0, 0};
+  REQUIRE(
+      solve(
+          "NAME m\nROWS\n N obj\n E d0\n E r0\n G r1\n L b1\n E b2\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n y0 obj -2\n y0 d0 -21216.287322998046875\n"
+          " y0 b1 1\n M 'MARKER' 'INTEND'\n x0 d0 1\n"
+          " x0 r0 3220.178863525390625\n x0 r1 3220.178863525390625\n"
+          " M 'MARKER' 'INTORG'\n w obj -1\n w r0 7\n w r1 -68320240\n"
+          " M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n z obj -1\n z r0 1\n"
+          " M 'MARKER' 'INTEND'\n v b1 3\n v b2 1\n t b2 -0.125\nRHS\n"
+          " RHS r0 4477504027633\n RHS r1 68320240.00018310546875\n"
+          " RHS b1 65538\nBOUNDS\n LO BND y0 65536\n PL BND y0\n LO BND x0 0\n"
+          " UP BND x0 1099511627776\n LO BND w 65534\n UP BND w 65536\n"
+          " LO BND z 0\n UP BND z 1\n FR BND v\n LO BND t 0\n UP BND t 8\n"
+          "ENDATA\n",
+          start) != HighsModelStatus::kOptimal);
+}
