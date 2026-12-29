@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "util/HighsAvailableMemory.h"
+#include "util/HighsCDouble.h"
 #include "util/HighsSort.h"
 
 HighsInt create(HighsIndexCollection& index_collection, const HighsInt from_col,
@@ -1329,4 +1330,37 @@ bool isExactNumber(const std::string& word, const double value) {
     if (*c >= '0' && *c <= '9') exact += *c;
   exact.erase(exact.find_last_not_of('0') + 1);
   return exact == digits;
+}
+
+double numberRemainder(const std::string& word, const double value) {
+  const size_t end = std::min(word.find_first_of("eEdD"), word.size());
+  // The digits, in extended precision. That has room for about 32 of them, so
+  // those after the 45th can't change the result
+  constexpr HighsInt kMaxDigits = 45;
+  HighsCDouble number = 0.0;
+  HighsInt num_digits = 0;
+  long exponent = 0;
+  bool after_point = false;
+  for (size_t i = 0; i != end; ++i) {
+    if (word[i] == '.') {
+      after_point = true;
+    } else if (word[i] >= '0' && word[i] <= '9') {
+      if (after_point) --exponent;
+      if (num_digits == 0 && word[i] == '0') continue;
+      if (++num_digits > kMaxDigits)
+        ++exponent;
+      else
+        number = number * 10.0 + static_cast<double>(word[i] - '0');
+    }
+  }
+  if (end < word.size())
+    exponent += strtol(word.c_str() + end + 1, nullptr, 10);
+  // The largest power of ten that is a double exactly
+  constexpr long kMaxExactPower = 22;
+  for (; exponent > 0; exponent -= std::min(exponent, kMaxExactPower))
+    number *= std::pow(10.0, std::min(exponent, kMaxExactPower));
+  for (; exponent < 0; exponent += std::min(-exponent, kMaxExactPower))
+    number /= std::pow(10.0, std::min(-exponent, kMaxExactPower));
+  const double remainder = static_cast<double>(number - std::fabs(value));
+  return std::signbit(value) ? -remainder : remainder;
 }

@@ -130,6 +130,21 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
   lp.cost_row_location_ = cost_row_location;
   lp.has_rounded_integer_ = has_rounded_integer_;
   lp.has_rounded_numbers_ = has_rounded_numbers_;
+  // Only the MIP solver uses the remainders
+  if (is_mip && has_rounded_numbers_) {
+    for (HighsInt row = 0; row != num_row; ++row) {
+      if (row_lower_remainder_[row] != 0.0)
+        reading_remainders_.push_back({row, HighsLp::kLowerSide,
+                                       lp.row_lower_[row],
+                                       row_lower_remainder_[row]});
+      if (row_upper_remainder_[row] != 0.0)
+        reading_remainders_.push_back({row, HighsLp::kUpperSide,
+                                       lp.row_upper_[row],
+                                       row_upper_remainder_[row]});
+    }
+    lp.has_reading_remainders_ = true;
+    lp.reading_remainders_ = std::move(reading_remainders_);
+  }
 
   return FreeFormatParserReturnCode::kSuccess;
 }
@@ -137,7 +152,11 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
 HighsInt HMpsFF::readNumber(const std::string& word, double& value) {
   const HighsInt status = wordIsFiniteDouble(word, value);
   if (isRoundedInteger(word, value)) has_rounded_integer_ = true;
-  if (!isExactNumber(word, value)) has_rounded_numbers_ = true;
+  remainder_ = 0.0;
+  if (!isExactNumber(word, value)) {
+    has_rounded_numbers_ = true;
+    remainder_ = numberRemainder(word, value);
+  }
   return status;
 }
 
@@ -665,6 +684,9 @@ HMpsFF::Parsekey HMpsFF::parseRows(std::istream& file) {
       return HMpsFF::Parsekey::kFail;
     }
 
+    row_lower_remainder_.resize(row_lower.size(), 0.0);
+    row_upper_remainder_.resize(row_upper.size(), 0.0);
+
     std::string rowname = first_word(strline, start + 1);
     size_t rowname_end = first_word_end(strline, start + 1);
 
@@ -961,6 +983,9 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
             }
           } else {
             col_value[rowidx] = value;
+            if (remainder_ != 0.0)
+              reading_remainders_.push_back(
+                  {rowidx, num_col - 1, value, remainder_});
             col_index[col_count++] = rowidx;
           }
         } else if (rowidx == -1) {
@@ -1048,6 +1073,9 @@ typename HMpsFF::Parsekey HMpsFF::parseCols(std::istream& file) {
             }
           } else {
             col_value[rowidx] = value;
+            if (remainder_ != 0.0)
+              reading_remainders_.push_back(
+                  {rowidx, num_col - 1, value, remainder_});
             col_index[col_count++] = rowidx;
           }
         } else if (rowidx == -1) {
@@ -1099,11 +1127,13 @@ HMpsFF::Parsekey HMpsFF::parseRhs(std::istream& file) {
           row_type[rowidx] == Boundtype::kLe) {
         assert(size_t(rowidx) < row_upper.size());
         row_upper[rowidx] = val;
+        row_upper_remainder_[rowidx] = remainder_;
       }
       if (row_type[rowidx] == Boundtype::kEq ||
           row_type[rowidx] == Boundtype::kGe) {
         assert(size_t(rowidx) < row_lower.size());
         row_lower[rowidx] = val;
+        row_lower_remainder_[rowidx] = remainder_;
       }
       has_row_entry_[rowidx] = true;
     } else if (rowidx == -1) {
@@ -1600,14 +1630,22 @@ HMpsFF::Parsekey HMpsFF::parseRanges(std::istream& file) {
   };
 
   auto addRhs = [this](double val, HighsInt& rowidx) {
+    const HighsCDouble range =
+        HighsCDouble(fabs(val)) + (val < 0 ? -remainder_ : remainder_);
     if ((row_type[rowidx] == Boundtype::kEq && val < 0) ||
         row_type[rowidx] == Boundtype::kLe) {
       assert(row_upper.at(rowidx) < kHighsInf);
       row_lower.at(rowidx) = row_upper.at(rowidx) - fabs(val);
+      row_lower_remainder_[rowidx] = static_cast<double>(
+          HighsCDouble(row_upper[rowidx]) - row_lower[rowidx] - range +
+          row_upper_remainder_[rowidx]);
     } else if ((row_type[rowidx] == Boundtype::kEq && val > 0) ||
                row_type[rowidx] == Boundtype::kGe) {
       assert(row_lower.at(rowidx) > (-kHighsInf));
       row_upper.at(rowidx) = row_lower.at(rowidx) + fabs(val);
+      row_upper_remainder_[rowidx] = static_cast<double>(
+          HighsCDouble(row_lower[rowidx]) - row_upper[rowidx] + range +
+          row_lower_remainder_[rowidx]);
     }
     // The sum of two numbers can be rounded to an integer too
     const bool lower_is_integer =

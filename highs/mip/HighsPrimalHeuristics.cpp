@@ -130,6 +130,8 @@ bool HighsPrimalHeuristics::solveSubMip(
   submip.col_upper_ = std::move(colUpper);
   submip.integrality_ = mipsolver.model_->integrality_;
   submip.offset_ = 0;
+  // The LP solver takes its numbers as exact
+  submip.copyReading(*mipsolver.model_);
 
   // set limits
   submipoptions.mip_max_leaves = maxleaves;

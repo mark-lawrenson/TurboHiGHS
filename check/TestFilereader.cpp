@@ -1213,6 +1213,77 @@ TEST_CASE("exact-numbers", "[highs_filereader]") {
   REQUIRE(!h.getLp().has_rounded_numbers_);
 }
 
+TEST_CASE("reading-remainders", "[highs_filereader]") {
+  // The MPS reader keeps what it rounds away from the numbers of the rows. The
+  // expected values are from exact fractions
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto read = [&](const std::string& type, const std::string& number,
+                  const std::string& side, const std::string& range) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file,
+            "NAME\nROWS\n N OBJ\n G R0\n %s R1\nCOLUMNS\n"
+            " M 'MARKER' 'INTORG'\n C0 OBJ 1 R0 0.5\n C1 R0 3 R1 %s\n"
+            " M 'MARKER' 'INTEND'\nRHS\n RHS R1 %s\n",
+            type.c_str(), number.c_str(), side.c_str());
+    if (!range.empty())
+      fprintf(file, "RANGES\n RNG R1 %s\n", range.c_str());
+    fprintf(file, "ENDATA\n");
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("large_matrix_value", kHighsInf);
+    REQUIRE(h.readModel(filename) != HighsStatus::kError);
+    std::remove(filename.c_str());
+    return h.getLp();
+  };
+  // The remainder of one number of the second row
+  auto remainder = [&](const HighsLp& lp, const HighsInt col) {
+    REQUIRE(lp.has_reading_remainders_);
+    double found = 0.0;
+    for (const auto& entry : lp.reading_remainders_) {
+      REQUIRE(entry.row == 1);
+      if (entry.col == col) found = entry.remainder;
+    }
+    return found;
+  };
+  auto close = [](const double value, const double expected) {
+    return std::fabs(value - expected) <= 1e-12 * std::fabs(expected);
+  };
+  const std::vector<std::pair<std::string, double>> numbers = {
+      {"0.1", -5.551115123125783e-18},
+      {"-1000.3", -4.5474735088646414e-14},
+      {"-3.05e-7", -8.507869972765315e-24},
+      {"12345678901234567891", 723.0},
+      {"9007199254740993", 1.0},
+      {"4503599627370496.5", 0.5},
+      {"20082464675.00001", -1.444091796875e-06},
+  };
+  for (const auto& number : numbers) {
+    HighsLp lp = read("G", number.first, "0", "");
+    REQUIRE(close(remainder(lp, 1), number.second));
+    REQUIRE(remainder(lp, HighsLp::kLowerSide) == 0.0);
+    lp = read("E", "2", number.first, "");
+    REQUIRE(close(remainder(lp, HighsLp::kLowerSide), number.second));
+    REQUIRE(close(remainder(lp, HighsLp::kUpperSide), number.second));
+    REQUIRE(remainder(lp, 1) == 0.0);
+  }
+  // A side that a range gives has the remainders of two numbers and of their
+  // sum
+  HighsLp lp = read("G", "2", "0.1", "0.2");
+  REQUIRE(close(remainder(lp, HighsLp::kLowerSide), -5.551115123125783e-18));
+  REQUIRE(close(remainder(lp, HighsLp::kUpperSide), -4.4408920985006264e-17));
+  lp = read("L", "2", "0.7", "0.1");
+  REQUIRE(close(remainder(lp, HighsLp::kLowerSide), 2.2204460492503132e-17));
+  REQUIRE(close(remainder(lp, HighsLp::kUpperSide), 4.4408920985006264e-17));
+  lp = read("E", "2", "1.1", "-0.3");
+  REQUIRE(close(remainder(lp, HighsLp::kLowerSide), -4.4408920985006264e-17));
+  REQUIRE(close(remainder(lp, HighsLp::kUpperSide), -8.881784197001253e-17));
+  lp = read("E", "2", "1.1", "0.3");
+  REQUIRE(close(remainder(lp, HighsLp::kLowerSide), -8.881784197001253e-17));
+  REQUIRE(close(remainder(lp, HighsLp::kUpperSide), -1.3322676295501878e-16));
+}
+
 TEST_CASE("issue-3657", "[highs_filereader]") {
   const std::string test_name = Catch::getResultCapture().getCurrentTestName();
   std::string filename = test_name + ".mps";

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -3948,6 +3949,79 @@ TEST_CASE("mip-forcing-row-against-clique", "[highs_test_mip_solver]") {
 }
 
 namespace {
+// Passes the model. If it says that its numbers are rounded decimals, then it
+// is read from a file with these decimals, because the doubles of a passed
+// model are the model itself
+HighsStatus passOrRead(Highs& h, const HighsLp& lp) {
+  if (!lp.has_rounded_numbers_) return h.passModel(lp);
+  // The shortest decimal that the reader rounds to the double
+  auto decimal = [](const double value) {
+    char text[32];
+    for (int digits = 15; digits <= 17; ++digits) {
+      snprintf(text, sizeof(text), "%.*g", digits, value);
+      if (strtod(text, nullptr) == value) break;
+    }
+    return std::string(text);
+  };
+  HighsLp model = lp;
+  model.setMatrixDimensions();
+  model.ensureColwise();
+  const HighsInt num_row = model.num_row_;
+  const std::vector<double>& lower = model.row_lower_;
+  const std::vector<double>& upper = model.row_upper_;
+  REQUIRE(model.sense_ == ObjSense::kMinimize);
+  std::string rows = "NAME m\nROWS\n N obj\n";
+  std::string rhs = "RHS\n";
+  std::string ranges;
+  if (model.offset_ != 0) rhs += " RHS obj " + decimal(-model.offset_) + "\n";
+  for (HighsInt i = 0; i != num_row; ++i) {
+    const std::string name = "r" + std::to_string(i);
+    const bool has_lower = lower[i] != -kHighsInf;
+    const bool has_upper = upper[i] != kHighsInf;
+    rows += lower[i] == upper[i] ? " E "
+            : has_upper          ? " L "
+            : has_lower          ? " G "
+                                 : " N ";
+    rows += name + "\n";
+    if (has_lower || has_upper)
+      rhs += " RHS " + name + " " + decimal(has_upper ? upper[i] : lower[i]) +
+             "\n";
+    if (has_lower && has_upper && lower[i] != upper[i])
+      ranges += " RNG " + name + " " + decimal(upper[i] - lower[i]) + "\n";
+  }
+  std::string cols = "COLUMNS\n";
+  std::string bounds = "BOUNDS\n";
+  for (HighsInt i = 0; i != model.num_col_; ++i) {
+    const std::string name = "c" + std::to_string(i);
+    const bool integer = model.integrality_[i] == HighsVarType::kInteger;
+    if (integer) cols += " M 'MARKER' 'INTORG'\n";
+    cols += " " + name + " obj " + decimal(model.col_cost_[i]) + "\n";
+    for (HighsInt el = model.a_matrix_.start_[i];
+         el != model.a_matrix_.start_[i + 1]; ++el)
+      cols += " " + name + " r" + std::to_string(model.a_matrix_.index_[el]) +
+              " " + decimal(model.a_matrix_.value_[el]) + "\n";
+    if (integer) cols += " M 'MARKER' 'INTEND'\n";
+    const double col_lower = model.col_lower_[i];
+    const double col_upper = model.col_upper_[i];
+    bounds += col_lower == -kHighsInf
+                  ? " MI BND " + name + "\n"
+                  : " LO BND " + name + " " + decimal(col_lower) + "\n";
+    bounds += col_upper == kHighsInf
+                  ? " PL BND " + name + "\n"
+                  : " UP BND " + name + " " + decimal(col_upper) + "\n";
+  }
+  if (!ranges.empty()) ranges = "RANGES\n" + ranges;
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s%s%s%s%sENDATA\n", rows.c_str(), cols.c_str(), rhs.c_str(),
+          ranges.c_str(), bounds.c_str());
+  fclose(file);
+  const HighsStatus status = h.readModel(filename);
+  std::remove(filename.c_str());
+  return status;
+}
+
 // solves the MIP and checks its optimum. A second solve without presolve would
 // hide an error of presolve, so none is allowed unless solved_again is true. If
 // the best solution needs the room for the rounding errors of large terms, then
@@ -3961,7 +4035,7 @@ void checkOptimum(const HighsLp& lp, const std::string& presolve,
   h.setOptionValue("output_flag", dev_run);
   REQUIRE(h.setOptionValue("presolve", presolve) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   const HighsStatus status = h.run();
   REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
           tolerance);
@@ -7869,28 +7943,35 @@ TEST_CASE("bound-from-stored-side", "[highs_test_mip_solver]") {
   // and the small coefficient makes that 0.42 in the upper bound of x. As
   // integers counted as exact, that bound fell below zero, and the optimum was
   // lost
-  HighsLp lp;
-  lp.num_col_ = 4;
-  lp.num_row_ = 1;
-  lp.col_cost_ = {0, 0, 0, 1};
-  lp.col_lower_ = {0, 0, 0, 0};
-  lp.col_upper_ = {100, 1, 1, 2e9};
-  lp.integrality_.assign(4, HighsVarType::kInteger);
-  lp.row_lower_ = {-kHighsInf};
-  lp.row_upper_ = {-18431352323.999998105};
-  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-  lp.a_matrix_.start_ = {0, 4};
-  lp.a_matrix_.index_ = {0, 1, 2, 3};
-  lp.a_matrix_.value_ = {4.5147949e-6, -3937118400, -957714119.99999809, -12};
-  // The numbers are decimals, as in a file
-  lp.has_rounded_numbers_ = true;
-  lp.has_rounded_integer_ = true;
-  checkOptimumOfPresolve(lp, 1128043317, false, 1e-4);
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file,
+            "NAME m\nROWS\n N obj\n L r\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+            " x r 4.5147949e-6\n u r -3937118400\n v r -957714119.99999809\n"
+            " z obj 1\n z r -12\n M 'MARKER' 'INTEND'\nRHS\n"
+            " RHS r -18431352323.999998105\nBOUNDS\n UP BND x 100\n"
+            " UP BND u 1\n UP BND v 1\n UP BND z 2000000000\nENDATA\n");
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    h.setOptionValue("mip_rel_gap", 0.0);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().mip_solved_again == 0);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 1128043317) <
+            1e-4);
+    h.resetThreadScheduler(true);
+  }
 
   // A continuous column. min x + 9 y,  1e7 x - 3e-9 y = 19999999.9999999997,
   // 90000 y = 9000  with x integer. The side is stored as 2e7, so x = 2 gave
   // y <= 0, and the model was called infeasible
-  lp = HighsLp();
+  HighsLp lp;
   lp.num_col_ = 2;
   lp.num_row_ = 2;
   lp.col_cost_ = {1, 9};
@@ -10098,7 +10179,7 @@ TEST_CASE("mip-repair-infinite-value", "[highs_test_mip_solver]") {
   lp.has_rounded_numbers_ = true;
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 3e20) < 1e12);
@@ -10226,7 +10307,7 @@ TEST_CASE("mip-solve-again-merged-columns", "[highs_test_mip_solver]") {
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 75) < 1e-6);
@@ -14676,7 +14757,7 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
         h.setOptionValue("mip_rel_gap", 0.0);
         h.setOptionValue("mip_abs_gap", 0.0);
         h.setOptionValue("threads", threads);
-        REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+        REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
         REQUIRE(h.run() == HighsStatus::kOk);
         if (optimum == kHighsInf) {
           REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
@@ -14818,7 +14899,7 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
   h.setOptionValue("threads", 1);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   h.run();
   REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
   h.resetThreadScheduler(true);
@@ -14834,7 +14915,7 @@ TEST_CASE("mip-rounded-solution-that-needs-room", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {-770905.43978,    694.12751556,      967786.46836,
                          -701562.28371,    -770905.439779991, 694.127515559996,
                          967786.468359997, -701562.283710009};
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   h.run();
   REQUIRE((h.getModelStatus() != HighsModelStatus::kOptimal ||
            h.getInfo().objective_function_value < -742430384130.0));
@@ -15002,7 +15083,7 @@ TEST_CASE("mip-unproven-lp-beside-free-column", "[highs_test_mip_solver]") {
     highs.setOptionValue("mip_abs_gap", 0.0);
     highs.setOptionValue("mip_max_nodes", 1000);
     highs.setOptionValue("time_limit", 10.0);
-    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(passOrRead(highs, lp) == HighsStatus::kOk);
     REQUIRE(highs.run() != HighsStatus::kError);
     REQUIRE((highs.getModelStatus() == status ||
              (may_lack_proof &&
@@ -21590,4 +21671,80 @@ TEST_CASE("node-limit-ends-walk-of-strong-branching",
   REQUIRE(h.getModelStatus() == HighsModelStatus::kSolutionLimit);
   REQUIRE(h.getInfo().mip_node_count <= 2001);
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-model-changed-after-reading", "[highs_test_mip_solver]") {
+  // min -54 b,  0.1 x = side b,  x <= x_upper  with x integer and b binary, so
+  // b = 1 needs x = x_upper. The numbers of a file count as it writes them, and
+  // those of a model that is passed or was changed as their doubles.
+  // The reader notes what it has rounded, and an edit that puts the same double
+  // back left that note as it was
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto check = [&](const std::string& side, const double x_upper,
+                   const double of_file, const double of_doubles) {
+    const std::string upper = std::to_string(static_cast<int64_t>(x_upper));
+    const std::vector<HighsInt> rows = {0, 1};
+    const std::vector<double> ones = {1, 1};
+    const std::vector<double> col = {0.1, 1};
+    const std::vector<double> row = {0.1, -strtod(side.c_str(), nullptr)};
+    const std::vector<std::function<void(Highs&)>> edits = {
+        [&](Highs& h) {
+          h.deleteCols(0, 0);
+          h.addCol(0, 0, x_upper, 2, rows.data(), col.data());
+          h.changeColIntegrality(1, HighsVarType::kInteger);
+        },
+        [&](Highs& h) {
+          h.deleteRows(0, 1);
+          h.addRow(0, 0, 2, rows.data(), row.data());
+          h.addRow(-kHighsInf, x_upper + 1, 2, rows.data(), ones.data());
+        },
+        [&](Highs& h) { h.deleteRows(1, 1); },
+        [&](Highs& h) { h.addRow(0, 1, 1, &rows[1], ones.data()); },
+        [&](Highs& h) {
+          h.addCol(1, 0, 1, 0, nullptr, nullptr);
+          REQUIRE(!h.getLp().has_rounded_numbers_);
+          h.changeColIntegrality(2, HighsVarType::kInteger);
+        },
+        [&](Highs& h) { h.changeCoeff(0, 0, 0.1); },
+        [&](Highs& h) { h.changeColBounds(0, 0, x_upper); },
+        [&](Highs& h) { h.changeRowBounds(1, -kHighsInf, x_upper + 2); },
+        [&](Highs& h) { h.changeColCost(1, -54); },
+        [&](Highs& h) { h.changeColIntegrality(1, HighsVarType::kInteger); },
+        [&](Highs& h) { h.changeObjectiveOffset(0); },
+        [&](Highs& h) { h.scaleRow(0, 2); },
+        [&](Highs& h) {
+          const HighsLp lp = h.getLp();
+          h.passModel(lp);
+        }};
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString})
+      for (size_t i = 0; i <= edits.size(); ++i) {
+        FILE* file = fopen(filename.c_str(), "w");
+        fprintf(file,
+                "NAME m\nROWS\n N obj\n E r0\n L r1\nCOLUMNS\n"
+                " M 'MARKER' 'INTORG'\n x r0 0.1\n x r1 1\n b obj -54\n"
+                " b r0 -%s\n b r1 1\n M 'MARKER' 'INTEND'\nRHS\n"
+                " RHS r1 %.0f\nBOUNDS\n UP BND x %s\n UP BND b 1\nENDATA\n",
+                side.c_str(), x_upper + 1, upper.c_str());
+        fclose(file);
+        Highs h;
+        h.setOptionValue("output_flag", dev_run);
+        h.setOptionValue("presolve", presolve);
+        REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+        std::remove(filename.c_str());
+        // Last comes the model of the file, without an edit
+        if (i != edits.size()) edits[i](h);
+        INFO("edit " << i << ", presolve " << presolve << ", side " << side);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        const double optimum = i == edits.size() ? of_file : of_doubles;
+        REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) <
+                1e-6);
+        h.resetThreadScheduler(true);
+      }
+  };
+  // The side is 2^43 times the double 0.1, and the decimals miss it by 4.9e-5
+  check("879609302220.800048828125", 8796093022208, 0, -54);
+  // The decimals meet the row, and the doubles miss it by 3.9e-4
+  check("3518437209082.8", 35184372090828, -54, 0);
 }

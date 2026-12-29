@@ -67,6 +67,25 @@ class HighsLp {
   // model to a double. The doubles that a model is passed with are the model
   // itself
   bool has_rounded_numbers_ = false;
+  // What the reader of a file has rounded away from the numbers of the rows,
+  // if it is known for all of them
+  struct ReadingRemainder {
+    HighsInt row;
+    // The column of a coefficient, or which side of the row it is
+    HighsInt col;
+    // The double. If the model has another one there now, then HiGHS has scaled
+    // it
+    double value;
+    double remainder;
+  };
+  static constexpr HighsInt kLowerSide = -1;
+  static constexpr HighsInt kUpperSide = -2;
+  bool has_reading_remainders_ = false;
+  std::vector<ReadingRemainder> reading_remainders_;
+  // The doubles are the model itself from now on, whatever a reader has rounded
+  void forgetReading();
+  // This model is made from the numbers of the other one
+  void copyReading(const HighsLp& other);
   HighsLpMods mods_;
 
   bool operator==(const HighsLp& lp) const;

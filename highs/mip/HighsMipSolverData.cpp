@@ -981,6 +981,7 @@ void HighsMipSolverData::init() {
   mipsolver.orig_model_ = mipsolver.model_;
   feastol = mipsolver.options_mip_->mip_feasibility_tolerance;
   epsilon = mipsolver.options_mip_->small_matrix_value;
+  takeReadingRemainders();
   if (mipsolver.whole_) {
     const HighsMipSolver::Whole& whole = *mipsolver.whole_;
     const HighsMipSolverData& from = whole.mipdata;
@@ -2104,6 +2105,11 @@ HighsLp HighsMipSolverData::moveLp(const std::vector<double>& solution) const {
   move_lp.offset_ = 0;
   std::vector<HighsCDouble> lower(lp.row_lower_.begin(), lp.row_lower_.end());
   std::vector<HighsCDouble> upper(lp.row_upper_.begin(), lp.row_upper_.end());
+  if (knowsRemainders())
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      if (lp.row_lower_[i] != -kHighsInf) lower[i] += rowLowerRemainder[i];
+      if (lp.row_upper_[i] != kHighsInf) upper[i] += rowUpperRemainder[i];
+    }
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     if (lp.integrality_[i] == HighsVarType::kInteger) {
       move_lp.col_lower_[i] = move_lp.col_upper_[i] =
@@ -2115,8 +2121,8 @@ HighsLp HighsMipSolverData::moveLp(const std::vector<double>& solution) const {
     for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
          ++el) {
       const HighsInt row = lp.a_matrix_.index_[el];
-      const HighsCDouble term =
-          HighsCDouble(lp.a_matrix_.value_[el]) * solution[i];
+      HighsCDouble term = HighsCDouble(lp.a_matrix_.value_[el]) * solution[i];
+      if (knowsRemainders()) term += valueRemainder[el] * solution[i];
       if (lp.row_lower_[row] != -kHighsInf) lower[row] -= term;
       if (lp.row_upper_[row] != kHighsInf) upper[row] -= term;
     }
@@ -2157,7 +2163,17 @@ bool HighsMipSolverData::integersRefuted(
     col_room[i] = tolerance + rounding(solution[i]) +
                   rounding(lp.col_lower_[i]) + rounding(lp.col_upper_[i]);
   }
-  std::vector<double> row_room = rowReadingErrors(lp, largest);
+  std::vector<double> row_room = unknownReadingErrors(largest);
+  // The LP has the doubles as coefficients of the other changes
+  if (knowsRemainders())
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      if (lp.integrality_[i] != HighsVarType::kInteger)
+        for (HighsInt el = lp.a_matrix_.start_[i];
+             el != lp.a_matrix_.start_[i + 1]; ++el)
+          if (valueRemainder[el] != 0.0)
+            row_room[lp.a_matrix_.index_[el]] +=
+                std::fabs(valueRemainder[el]) *
+                (largest[i] + std::fabs(solution[i]));
   std::vector<HighsBool> of_integers(lp.num_row_, true);
   for (HighsInt i = 0; i != lp.num_col_; ++i)
     if (lp.integrality_[i] != HighsVarType::kInteger)
@@ -2231,9 +2247,77 @@ bool HighsMipSolverData::proofsCountReadingErrors() const {
     }
     if (!has_lower || !has_upper) size[i] = kHighsInf;
   }
+  if (knowsRemainders()) {
+    // Only a coefficient that was rounded has an error
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      if (size[i] == kHighsInf)
+        for (HighsInt el = matrix.start_[i]; el != matrix.start_[i + 1]; ++el)
+          if (valueRemainder[el] != 0.0) return false;
+    return true;
+  }
   const std::vector<double> errors = rowReadingErrors(lp, size);
   return std::all_of(errors.begin(), errors.end(),
                      [](const double error) { return error < kHighsInf; });
+}
+
+void HighsMipSolverData::takeReadingRemainders() {
+  rowLowerRemainder.clear();
+  rowUpperRemainder.clear();
+  valueRemainder.clear();
+  const HighsLp& lp = *mipsolver.orig_model_;
+  if (!lp.has_reading_remainders_) return;
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  std::vector<double> lower(lp.num_row_, 0.0);
+  std::vector<double> upper(lp.num_row_, 0.0);
+  std::vector<double> value(matrix.numNz(), 0.0);
+  // The place of the entries of a column by their rows
+  std::vector<HighsInt> place(lp.num_row_, -1);
+  HighsInt last_col = -1;
+  auto forgetPlaces = [&]() {
+    if (last_col != -1)
+      for (HighsInt el = matrix.start_[last_col];
+           el != matrix.start_[last_col + 1]; ++el)
+        place[matrix.index_[el]] = -1;
+  };
+  for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_) {
+    if (entry.row >= lp.num_row_ || entry.col >= lp.num_col_) return;
+    if (entry.col == HighsLp::kLowerSide) {
+      if (lp.row_lower_[entry.row] != entry.value) return;
+      lower[entry.row] = entry.remainder;
+    } else if (entry.col == HighsLp::kUpperSide) {
+      if (lp.row_upper_[entry.row] != entry.value) return;
+      upper[entry.row] = entry.remainder;
+    } else {
+      if (entry.col != last_col) {
+        forgetPlaces();
+        last_col = entry.col;
+        for (HighsInt el = matrix.start_[last_col];
+             el != matrix.start_[last_col + 1]; ++el)
+          place[matrix.index_[el]] = el;
+      }
+      const HighsInt el = place[entry.row];
+      if (el == -1 || matrix.value_[el] != entry.value) return;
+      value[el] = entry.remainder;
+    }
+  }
+  rowLowerRemainder = std::move(lower);
+  rowUpperRemainder = std::move(upper);
+  valueRemainder = std::move(value);
+  // If the proofs of the search don't count the reading errors, they can close
+  // the node of a solution that meets the numbers of the file. So a check that
+  // lets in solutions that miss the doubles needs a search that keeps them
+  if (!proofsCountReadingErrors()) {
+    rowLowerRemainder.clear();
+    rowUpperRemainder.clear();
+    valueRemainder.clear();
+  }
+}
+
+std::vector<double> HighsMipSolverData::unknownReadingErrors(
+    const std::vector<double>& col_value) const {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  return knowsRemainders() ? std::vector<double>(lp.num_row_, 0.0)
+                           : rowReadingErrors(lp, col_value);
 }
 
 bool HighsMipSolverData::pointExists(
@@ -2257,11 +2341,14 @@ bool HighsMipSolverData::pointExists(
   };
   auto between = [&](const double lower, const HighsCDouble& value,
                      const double upper, const double num, const double size,
-                     const double room) {
+                     const double room, const double lower_remainder,
+                     const double upper_remainder) {
     return (lower == -kHighsInf ||
-            certain(lower - value, num + 1, size + std::fabs(lower), room)) &&
+            certain(lower - value + lower_remainder, num + 2,
+                    size + std::fabs(lower), room)) &&
            (upper == kHighsInf ||
-            certain(value - upper, num + 1, size + std::fabs(upper), room));
+            certain(value - upper - upper_remainder, num + 2,
+                    size + std::fabs(upper), room));
   };
   std::vector<HighsCDouble> activity(lp.num_row_, 0.0);
   std::vector<double> size(lp.num_row_, 0.0);
@@ -2272,7 +2359,7 @@ bool HighsMipSolverData::pointExists(
     const double change = integer ? 0.0 : move[i];
     const double largest = std::fabs(value) + std::fabs(change);
     if (!between(lp.col_lower_[i], HighsCDouble(value) + change,
-                 lp.col_upper_[i], 2, largest, 0.0))
+                 lp.col_upper_[i], 2, largest, 0.0, 0.0, 0.0))
       return false;
     for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
          ++el) {
@@ -2282,30 +2369,40 @@ bool HighsMipSolverData::pointExists(
       activity[row] += HighsCDouble::product(coefficient, change);
       size[row] += std::fabs(coefficient) * largest;
       num[row] += 2;
+      if (knowsRemainders()) {
+        activity[row] += HighsCDouble::product(valueRemainder[el], value);
+        activity[row] += HighsCDouble::product(valueRemainder[el], change);
+        num[row] += 2;
+      }
     }
   }
   for (HighsInt i = 0; i != lp.num_row_; ++i)
     if (!between(lp.row_lower_[i], activity[i], lp.row_upper_[i], num[i],
-                 size[i], row_room[i]))
+                 size[i], row_room[i],
+                 knowsRemainders() ? rowLowerRemainder[i] : 0.0,
+                 knowsRemainders() ? rowUpperRemainder[i] : 0.0))
       return false;
   return true;
 }
 
 bool HighsMipSolverData::needsRoom(const std::vector<double>& solution) const {
   const HighsLp& lp = *mipsolver.orig_model_;
-  std::vector<double> row_value;
-  calculateRowValuesQuad(lp, solution, row_value);
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
-                        mipsolver.options_mip_->mip_feasibility_tolerance))
-      return true;
+  // The doubles of the model don't count if the numbers of its file are known
+  if (!knowsRemainders()) {
+    std::vector<double> row_value;
+    calculateRowValuesQuad(lp, solution, row_value);
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (!mipRowFeasible(lp.row_lower_[i], row_value[i], lp.row_upper_[i],
+                          mipsolver.options_mip_->mip_feasibility_tolerance))
+        return true;
+  }
   // The value of a row is a double, which can't tell a miss from zero if the
   // side is large, and an integer that is off by the tolerance can hide one.
   // But a solution that meets the decimals of the model misses the doubles by
   // their reading errors
-  std::vector<double> room = rowReadingErrors(lp, solution);
-  if (!lp.has_rounded_numbers_) {
-    // The numbers have no reading errors, but a solver that keeps the tolerance
+  std::vector<double> room = unknownReadingErrors(solution);
+  if (!lp.has_rounded_numbers_ || knowsRemainders()) {
+    // No reading error is unknown, but a solver that keeps the tolerance
     // in doubles can miss it by their rounding, as mipRowFeasible() allows. In
     // a row where that is as large as the tolerance, it could hide any miss
     for (HighsInt i = 0; i != lp.num_row_; ++i)
@@ -2349,7 +2446,7 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
   // count the errors, they can close the node of a better solution that meets
   // the decimals. This one must not become the optimum then
   const std::vector<double> counted_errors =
-      proofsCountReadingErrors() ? rowReadingErrors(lp, solution)
+      proofsCountReadingErrors() ? unknownReadingErrors(solution)
                                  : std::vector<double>(lp.num_row_, 0.0);
   std::vector<double> reading_error = counted_errors;
   for (HighsInt i = 0; i != lp.num_col_; ++i)
@@ -2678,6 +2775,8 @@ void HighsMipSolverData::performRestart() {
   presolvedModel = getLp().getLp();
   presolvedModel.offset_ = offset;
   presolvedModel.integrality_ = std::move(integrality);
+  // The LP solver takes its numbers as exact
+  presolvedModel.copyReading(model);
   // The rows of the model are those of the LP but for the coefficients that its
   // solver has dropped, and the sides that passLp() has moved for them. Without
   // such coefficients keep the matrix of the LP: its entries can have another

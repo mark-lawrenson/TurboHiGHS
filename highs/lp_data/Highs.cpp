@@ -498,10 +498,16 @@ HighsStatus Highs::writeInfo(const std::string& filename) const {
 // associated with it. Hence returnFromHighs is called at the end of
 // each
 HighsStatus Highs::passModel(HighsModel model) {
-  this->logHeader();
   // This is the "master" Highs::passModel, in that all the others
-  // (and readModel) eventually call it
+  // eventually call it
   //
+  // The model can be one that was read, and then changed
+  model.lp_.forgetReading();
+  return loadModel(std::move(model));
+}
+
+HighsStatus Highs::loadModel(HighsModel model) {
+  this->logHeader();
   HighsLogOptions& log_options = options_.log_options;
   // Possibly analyse the LP data
   if (kHighsAnalysisLevelModelData & options_.highs_analysis_level)
@@ -993,8 +999,8 @@ HighsStatus Highs::readModel(const std::string& filename) {
     removeRowsOfCountOne(options_.log_options, model.lp_);
   }
   return_status =
-      interpretCallStatus(options_.log_options, passModel(std::move(model)),
-                          return_status, "passModel");
+      interpretCallStatus(options_.log_options, loadModel(std::move(model)),
+                          return_status, "loadModel");
   return returnFromHighs(return_status);
 }
 
@@ -3480,6 +3486,7 @@ HighsStatus Highs::changeObjectiveSense(const ObjSense sense) {
   if ((sense == ObjSense::kMinimize) !=
       (model_.lp_.sense_ == ObjSense::kMinimize)) {
     model_.lp_.sense_ = sense;
+    model_.lp_.forgetReading();
     // Nontrivial change
     clearDerivedModelProperties();
     invalidateModelStatusSolutionAndInfo();
@@ -3492,6 +3499,7 @@ HighsStatus Highs::changeObjectiveOffset(const double offset) {
   // Update the objective value
   info_.objective_function_value += (offset - model_.lp_.offset_);
   model_.lp_.offset_ = offset;
+  model_.lp_.forgetReading();
   presolved_model_.lp_.offset_ += offset;
   return returnFromHighs(HighsStatus::kOk);
 }

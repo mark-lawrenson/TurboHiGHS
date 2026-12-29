@@ -1813,6 +1813,9 @@ class Highs {
   void setHighsModelStatusAndClearSolutionAndBasis(
       const HighsModelStatus model_status);
 
+  // Makes the model the incumbent one, for passModel and readModel
+  HighsStatus loadModel(HighsModel model);
+
   // Clears derived model properties (like any presolved model,
   // standard form LP, and ray information) that (unlike solution and
   // basis) cannot be updated

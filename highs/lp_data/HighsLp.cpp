@@ -232,9 +232,22 @@ void HighsLp::clear() {
   this->cost_row_location_ = -1;
   this->has_infinite_cost_ = false;
   this->fme_obj_col_ = -1;
+  this->forgetReading();
+  this->mods_.clear();
+}
+
+void HighsLp::forgetReading() {
   this->has_rounded_integer_ = false;
   this->has_rounded_numbers_ = false;
-  this->mods_.clear();
+  this->has_reading_remainders_ = false;
+  this->reading_remainders_.clear();
+}
+
+void HighsLp::copyReading(const HighsLp& other) {
+  this->has_rounded_integer_ = other.has_rounded_integer_;
+  this->has_rounded_numbers_ = other.has_rounded_numbers_;
+  this->has_reading_remainders_ = other.has_reading_remainders_;
+  this->reading_remainders_ = other.reading_remainders_;
 }
 
 void HighsLp::clearScale() {

@@ -511,6 +511,7 @@ HighsStatus Highs::addColsInterface(
   lp.has_infinite_cost_ = lp.has_infinite_cost_ || local_has_infinite_cost;
   assert(lp.has_infinite_cost_ == lp.hasInfiniteCost(options.infinite_cost));
 
+  model_.lp_.forgetReading();
   // Deduce the consequences of adding new columns
   invalidateModelStatusSolutionAndInfo();
 
@@ -636,6 +637,7 @@ HighsStatus Highs::addRowsInterface(HighsInt ext_num_new_row,
   lp.num_row_ += ext_num_new_row;
   assert(lp.legalDimensions("addRows", options.log_options));
 
+  model_.lp_.forgetReading();
   // Deduce the consequences of adding new rows
   invalidateModelStatusSolutionAndInfo();
   // Determine any implications for simplex data
@@ -741,6 +743,7 @@ void Highs::deleteColsInterface(HighsIndexCollection& index_collection) {
     lp.scale_.col.resize(lp.num_col_);
     lp.scale_.num_col = lp.num_col_;
   }
+  model_.lp_.forgetReading();
   // Deduce the consequences of deleting columns
   invalidateModelStatusSolutionAndInfo();
 
@@ -797,6 +800,7 @@ void Highs::deleteRowsInterface(HighsIndexCollection& index_collection) {
     lp.scale_.row.resize(lp.num_row_);
     lp.scale_.num_row = lp.num_row_;
   }
+  model_.lp_.forgetReading();
   // Deduce the consequences of deleting rows
   invalidateModelStatusSolutionAndInfo();
 
@@ -898,6 +902,7 @@ HighsStatus Highs::changeIntegralityInterface(
   HighsStatus return_status = changeLpIntegrality(model_.lp_, index_collection,
                                                   local_integrality, options_);
   assert(return_status != HighsStatus::kError);
+  model_.lp_.forgetReading();
   // Deduce the consequences of new integrality
   invalidateModelStatus();
   return return_status;
@@ -928,6 +933,7 @@ HighsStatus Highs::changeCostsInterface(HighsIndexCollection& index_collection,
   lp.has_infinite_cost_ = lp.has_infinite_cost_ || local_has_infinite_cost;
   assert(lp.has_infinite_cost_ == lp.hasInfiniteCost(options_.infinite_cost));
 
+  model_.lp_.forgetReading();
   // Deduce the consequences of new costs
   invalidateModelStatusSolutionAndInfo();
   // Determine any implications for simplex data
@@ -990,6 +996,7 @@ HighsStatus Highs::changeColBoundsInterface(
   // Update HiGHS basis status and (any) simplex move status of
   // nonbasic variables whose bounds have changed
   setNonbasicStatusInterface(index_collection, true);
+  model_.lp_.forgetReading();
   // Deduce the consequences of new col bounds
   if (!this->basis_.useful && feasibleWrtBounds()) {
     // Retain the solution if there's no basis, and the solution is
@@ -1041,6 +1048,7 @@ HighsStatus Highs::changeRowBoundsInterface(
   // Update HiGHS basis status and (any) simplex move status of
   // nonbasic variables whose bounds have changed
   setNonbasicStatusInterface(index_collection, false);
+  model_.lp_.forgetReading();
   // Deduce the consequences of new row bounds
   if (!this->basis_.useful && feasibleWrtBounds(false)) {
     // Retain the solution if there's no basis, and the solution is
@@ -1073,6 +1081,7 @@ HighsStatus Highs::changeCoeffInterface(const HighsInt ext_row,
       options_.log_options, lp, ext_row, ext_col, ext_new_value,
       loadedZeroValue(options_, lp.integrality_.size() > 0));
   assert(return_status != HighsStatus::kError);
+  model_.lp_.forgetReading();
   // Deduce the consequences of a changed element
   //
   // ToDo: Can do something more intelligent if element is in nonbasic
@@ -1133,6 +1142,7 @@ HighsStatus Highs::scaleColInterface(const HighsInt col,
       }
     }
   }
+  model_.lp_.forgetReading();
   // Deduce the consequences of a scaled column
   invalidateModelStatusSolutionAndInfo();
 
@@ -1180,6 +1190,7 @@ HighsStatus Highs::scaleRowInterface(const HighsInt row,
       }
     }
   }
+  model_.lp_.forgetReading();
   // Deduce the consequences of a scaled row
   invalidateModelStatusSolutionAndInfo();
 

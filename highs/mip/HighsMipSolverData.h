@@ -386,6 +386,19 @@ struct HighsMipSolverData {
   // model in full. For a column without a bound they only know the size of its
   // value in the LP, and a solution can have a much larger one
   bool proofsCountReadingErrors() const;
+
+  // What the reader of the original model has rounded away from its numbers.
+  // With that the checks of a solution measure the numbers of the file. They
+  // are empty if a number was changed since, or if the reader doesn't know them
+  std::vector<double> rowLowerRemainder;
+  std::vector<double> rowUpperRemainder;
+  std::vector<double> valueRemainder;
+  void takeReadingRemainders();
+  bool knowsRemainders() const { return !rowLowerRemainder.empty(); }
+
+  // The reading errors of the rows that the checks of a solution don't know
+  std::vector<double> unknownReadingErrors(
+      const std::vector<double>& col_value) const;
   double transformNewIntegerFeasibleSolution(
       const std::vector<double>& sol, const double solobj,
       const bool possibly_store_as_new_incumbent = true,

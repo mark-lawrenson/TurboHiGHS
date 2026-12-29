@@ -4632,9 +4632,27 @@ TEST_CASE("mip-solution-that-no-real-point-has", "[highs_test_presolve]") {
       " UP BND z 235\n LO BND x0 0\n UP BND x0 1099511627776\n"
       " LO BND y0 1048576\n UP BND y0 1048579\n LO BND w 1048574\n"
       " UP BND w 1048579\nENDATA\n";
+  // The reader rounds the side of r0 by 1.6e-3. A point at 2441946.4432 meets
+  // the doubles within 9.5e-7, but misses the numbers of the file by 1.18e-6
+  const std::string rounded =
+      "NAME m\nROWS\n N obj\n E r0\n E d0\n E d1\n E d2\nCOLUMNS\n x2 r0 4\n"
+      " x2 d2 4\n M 'MARKER' 'INTORG'\n w0 obj 3\n"
+      " w0 r0 35298371.79999999701976776123046875\n w0 d1 49\n"
+      " M 'MARKER' 'INTEND'\n x1 obj 1\n x1 r0 -6738.8\n x1 d1 1\n x0 obj 1\n"
+      " x0 r0 -8.6425\n x0 d0 1\n M 'MARKER' 'INTORG'\n w1 obj 1\n"
+      " w1 r0 38.018000000000000682121026329696178436279296875\n"
+      " M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n y obj 1\n"
+      " y r0 65830042.0631382465362548828125\n y d0 -3.8889\n y d1 -0.4219\n"
+      " y d2 -10.6464\n M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 31796414788673.416326911322565005320939235389232635498046875\n"
+      " RHS d2 4\nBOUNDS\n LO BND x2 0\n UP BND x2 2571257.6496\n LO BND w0 0\n"
+      " UP BND w0 100001\n LO BND x1 0\n UP BND x1 407482.0264\n LO BND x0 0\n"
+      " UP BND x0 3756896.1784\n LO BND w1 0\n UP BND w1 362801\n LO BND y 0\n"
+      " UP BND y 583028\nENDATA\n";
   for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
     REQUIRE(std::fabs(optimum(fraction, presolve) + 258) < 1e-3);
     REQUIRE(std::fabs(optimum(large, presolve) + 1049050) < 1e-3);
+    REQUIRE(std::fabs(optimum(rounded, presolve) - 2538464.858) < 1e-2);
   }
 }
 
