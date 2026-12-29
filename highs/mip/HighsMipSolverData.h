@@ -175,6 +175,9 @@ struct HighsMipSolverData {
   std::vector<double> rootlpsol;
   double firstlpsolobj;
   HighsBasis firstrootbasis;
+  // Sought by the first LP that needs it before there are workers, which only
+  // read it
+  HighsInnerDuals innerDuals;
   double rootlpsolobj;
   HighsInt numintegercols;
   HighsInt maxTreeSizeLog2;

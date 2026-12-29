@@ -279,6 +279,7 @@ bool HighsLpRelaxation::solveNodeLp() {
   kernel->integral_objective =
       mipsolver.mipdata_->objectiveFunction.isIntegral();
   if (kernel->version != nodeLpVersion) kernel->moves = proofMoves();
+  kernel->inner_duals = &mipsolver.mipdata_->innerDuals;
   try {
     nodeLpSolved = kernel->solve(lpsolver, nodeLpVersion, inStrongBranching,
                                  fixedNodeLpStart, trialsAhead);
@@ -2113,7 +2114,7 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
     std::vector<double>& multipliers, std::vector<double>& row_values,
-    const std::vector<double>& cost_errors) {
+    const std::vector<double>& cost_errors, const InnerDuals& inner_duals) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -2161,20 +2162,21 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     }
     return d;
   };
-  // The size of the terms of a reduced cost, and how large it can be if it is
-  // zero for the exact multipliers
-  auto negligible = [&](const HighsInt var) {
+  // How far the rounding of the coefficients can put a reduced cost off, and
+  // how large it can be if it is zero for the exact multipliers
+  auto error = [&](const HighsInt var) {
     if (!isCol(var))
-      return HighsLpProofSum::kSecondOrder *
-             HighsLpProofSum::reducedCostError(
-                 0, std::fabs(multipliers[var - lp.num_col_]));
+      return HighsLpProofSum::reducedCostError(
+          0, std::fabs(multipliers[var - lp.num_col_]));
     double spread = ray ? 0.0 : std::fabs(lp.col_cost_[var]);
     const HighsInt start = matrix.start_[var];
     const HighsInt end = matrix.start_[var + 1];
     for (HighsInt el = start; el != end; ++el)
       spread += std::fabs(matrix.value_[el] * multipliers[matrix.index_[el]]);
-    return HighsLpProofSum::kSecondOrder *
-           HighsLpProofSum::reducedCostError(end - start, spread);
+    return HighsLpProofSum::reducedCostError(end - start, spread);
+  };
+  auto negligible = [&](const HighsInt var) {
+    return HighsLpProofSum::kSecondOrder * error(var);
   };
 
   // Variable entering[k] is now basic instead of basic[leaving[k]]. Its column
@@ -2412,10 +2414,45 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     }
   };
 
+  // Whether a short step inside the dual makes up for the wrong sign of a
+  // reduced cost, as seekInnerDuals() sees to it. A row has a multiplier
+  // instead, which the step leaves out. Then the reduced costs of the columns
+  // in the row change
+  const double tolerance = solver.getOptions().dual_feasibility_tolerance;
+  const double least_room = tolerance * tolerance;
+  std::vector<double> row_room;
+  auto isTie = [&](const HighsInt var, const double reduced_cost) {
+    if (isCol(var))
+      return std::fabs(reduced_cost) <= std::max(least_room, error(var));
+    if (row_room.empty()) {
+      row_room.assign(num_row, kHighsInf);
+      for (HighsInt col = 0; col != lp.num_col_; ++col) {
+        if (col_lower[col] > -kHighsInf && col_upper[col] < kHighsInf) continue;
+        const double room = std::max(least_room, error(col));
+        for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1];
+             ++el) {
+          double& least = row_room[matrix.index_[el]];
+          least = std::min(least, room / std::fabs(matrix.value_[el]));
+        }
+      }
+    }
+    return std::fabs(reduced_cost) <= row_room[var - lp.num_col_];
+  };
+  // These are left to a step inside the dual. Without a point to step to, their
+  // variables have to enter like all others. The first one that would have to
+  // asks for the point
+  bool seek = static_cast<bool>(inner_duals);
+  const HighsInnerDuals* point = nullptr;
+
   // The proof leaves out a multiplier on a side that is not there. This changes
   // the reduced costs of the columns in the row, and a row that loses its value
   // can have such a multiplier
   auto finish = [&]() {
+    if (point) {
+      point->stepInside(lp, col_lower.data(), col_upper.data(), multipliers,
+                        rest);
+      has_rest = true;
+    }
     bool changed = true;
     while (changed) {
       changed = false;
@@ -2453,6 +2490,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
                         findStandIn(var) != stand_ins.end())))
         continue;
       if (std::fabs(d) <= negligible(var)) continue;
+      if (seek) point = inner_duals();
+      seek = false;
+      if (point && isTie(var, d)) continue;
       if (static_cast<HighsInt>(entering.size()) == max_exchanges ||
           mip.timer_.read() >= mip.options_mip_->time_limit ||
           (isCol(var)
@@ -2522,11 +2562,124 @@ HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
   std::vector<double> cost_errors(lpsolver.getNumCol());
   for (size_t i = 0; i != cost_errors.size(); ++i)
     cost_errors[i] = mipsolver.mipdata_->costRoundingError(i);
-  std::vector<double> rest =
-      repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
-                        std::numeric_limits<double>::max(), ray, multipliers,
-                        row_values, cost_errors);
-  return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
+  auto repair = [&](const InnerDuals& inner_duals) {
+    std::vector<double> rest =
+        repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
+                          std::numeric_limits<double>::max(), ray, multipliers,
+                          row_values, cost_errors, inner_duals);
+    return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
+  };
+  // The point is one for the costs of the model. A ray has none, and an LP of
+  // the feasibility pump has others
+  if (ray || lpsolver.getLp().col_cost_ != mipsolver.model_->col_cost_)
+    return repair({});
+  const std::vector<double> unrepaired = multipliers;
+  bool has_point = false;
+  const HighsLpProof proof = repair([&]() {
+    seekInnerDuals();
+    const HighsInnerDuals& point = mipsolver.mipdata_->innerDuals;
+    has_point = point.found();
+    return has_point ? &point : nullptr;
+  });
+  const double objective = lpsolver.getInfo().objective_function_value;
+  if (!has_point || proof.bound >= objective - objectiveTolerance(objective))
+    return proof;
+  // The bound pays for the step. Where that is too much, exchanges alone can
+  // still reach the objective, or end without a bound. The proof in doubles is
+  // for the bounds of the columns, which the first repair may have replaced
+  std::vector<double> stepped = std::move(multipliers);
+  std::vector<double> stepped_values = std::move(row_values);
+  multipliers = unrepaired;
+  prove<double>(multipliers, false);
+  const HighsLpProof exchanged = repair({});
+  if (exchanged.bound >= proof.bound) return exchanged;
+  multipliers = std::move(stepped);
+  row_values = std::move(stepped_values);
+  return proof;
+}
+
+void HighsLpRelaxation::seekInnerDuals() {
+  HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  // The basis of an LP with cuts does not fit, but that of the first root LP
+  const bool has_cuts = lpsolver.getNumRow() != mipsolver.numRow();
+  const HighsSolution& solution = lpsolver.getSolution();
+  const HighsBasis& basis =
+      has_cuts ? mipdata.firstrootbasis : lpsolver.getBasis();
+  const std::vector<double>& col_value =
+      has_cuts ? mipdata.firstlpsol : solution.col_value;
+  if (mipdata.innerDuals.sought || mipdata.hasMultipleWorkers() ||
+      lpsolver.getModelStatus() != HighsModelStatus::kOptimal ||
+      col_value.size() != static_cast<size_t>(mipsolver.numCol()))
+    return;
+  mipdata.innerDuals.sought = true;
+
+  // An optimum of the LP of the model with other costs has reduced costs of the
+  // right sign for these. If the cost of a column that lacks a bound has moved
+  // against that sign, then for the costs of the model its reduced cost is
+  // inside by as much. The LP solver can miss a sign by its tolerance, so the
+  // move is that much larger. A step as long as that tolerance then makes up
+  // for the rounding of the coefficients. A proof takes any sign of a column or
+  // row with two bounds. So one that isn't basic stays where it is, which saves
+  // most of the iterations. A bound that is tighter by now makes way, so that
+  // the basis is optimal but for the moves
+  HighsLp lp(*mipsolver.model_);
+  lp.integrality_.clear();
+  lp.a_matrix_.ensureColwise();
+  lp.col_lower_ = mipdata.getDomain().col_lower_;
+  lp.col_upper_ = mipdata.getDomain().col_upper_;
+  std::vector<double> row_value;
+  lp.a_matrix_.product(row_value, col_value);
+  const double tolerance = lpsolver.getOptions().dual_feasibility_tolerance;
+  const std::vector<double> rest(lp.num_row_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    const bool has_lower = lp.col_lower_[i] > -kHighsInf;
+    const bool has_upper = lp.col_upper_[i] < kHighsInf;
+    lp.col_lower_[i] = std::min(lp.col_lower_[i], col_value[i]);
+    lp.col_upper_[i] = std::max(lp.col_upper_[i], col_value[i]);
+    if (has_lower && has_upper) {
+      if (basis.col_status[i] != HighsBasisStatus::kBasic)
+        lp.col_lower_[i] = lp.col_upper_[i] = col_value[i];
+    } else if (has_lower || has_upper) {
+      double error;
+      HighsInnerDuals::reducedCost(lp, solution.row_dual, rest, i, error);
+      const double move = tolerance + std::max(tolerance, error / tolerance);
+      lp.col_cost_[i] += has_lower ? -move : move;
+    } else {
+      return;
+    }
+  }
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (lp.row_lower_[i] > -kHighsInf && lp.row_upper_[i] < kHighsInf &&
+        basis.row_status[i] != HighsBasisStatus::kBasic)
+      lp.row_lower_[i] = lp.row_upper_[i] = row_value[i];
+
+  Highs solver;
+  solver.setProfiling(mipsolver.profiling_);
+  solver.setOptionValue("output_flag", false);
+  solver.setOptionValue("presolve", kHighsOffString);
+  solver.setOptionValue("solver", kSimplexString);
+  // The basis is mostly primal feasible. It isn't where the first root LP after
+  // a restart had cuts, nor where an open column is at a bound of a node
+  solver.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  solver.setOptionValue("primal_feasibility_tolerance",
+                        lpsolver.getOptions().primal_feasibility_tolerance);
+  solver.setOptionValue("dual_feasibility_tolerance", tolerance);
+  solver.setOptionValue(
+      "time_limit",
+      std::max(mipsolver.options_mip_->time_limit - mipsolver.timer_.read(),
+               0.0));
+  if (!mipdata.passLp(std::move(lp), solver)) return;
+  solver.setBasis(basis, "HighsLpRelaxation::seekInnerDuals");
+  const HighsStatus call_status = solver.optimizeLp();
+  const HighsInt num_iteration =
+      std::max(HighsInt{0}, solver.getInfo().simplex_iteration_count);
+  numlpiters += num_iteration;
+  HighsWorkClock::add(HighsWorkClock::kSimplexRow,
+                      int64_t{num_iteration} * mipsolver.numRow());
+  if (call_status != HighsStatus::kError &&
+      solver.getModelStatus() == HighsModelStatus::kOptimal &&
+      solver.getSolution().dual_valid)
+    mipdata.innerDuals.setup(lpsolver.getLp(), solver.getSolution().row_dual);
 }
 
 void HighsLpRelaxation::setRowDuals(const std::vector<double>& row_dual,

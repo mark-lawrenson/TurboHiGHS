@@ -1708,6 +1708,7 @@ void HighsMipSolverData::runSetup() {
   if (upper_limit == kHighsInf) analyticCenterComputed = false;
   analyticCenterStatus = HighsModelStatus::kNotset;
   analyticCenter.clear();
+  innerDuals = HighsInnerDuals();
 
   symmetries.clear();
 

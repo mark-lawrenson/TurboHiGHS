@@ -19535,6 +19535,107 @@ TEST_CASE("mip-refined-multipliers-of-zero", "[highs_test_mip_solver]") {
   checkOptimum(lp, kHighsOffString, optimum);
 }
 
+namespace {
+// One unit of a good comes from 0.3 of another at a price of 1 each, or by way
+// of a third one from 0.1 and 0.2 of it. Both ways cost the same, so in the LP
+// rounding decides the sign of a reduced cost: 0.1 + 0.2 is more than 0.3 in
+// doubles, and in every other copy 0.1 + 0.7 is less than 0.8. The good can
+// also be turned back at a loss, so no row bounds how much is made. Then a
+// wrong sign leaves no dual bound at all. Returns what this adds to the optimum
+double addTies(HighsLp& lp, const HighsInt num_copy) {
+  for (HighsInt copy = 0; copy != num_copy; ++copy) {
+    const HighsInt price = lp.num_col_;
+    const HighsInt direct = price + 1;
+    const HighsInt first = price + 2;
+    const HighsInt second = price + 3;
+    const HighsInt back = price + 4;
+    const bool odd = copy % 2 == 1;
+    addColumns(lp, {1, 0, 0, 0, 0});
+    addRow(lp, {price, direct, first, second, back},
+           {1, odd ? -0.8 : -0.3, -0.1, odd ? -0.7 : -0.2, 0.2}, 0);
+    addRow(lp, {first, second}, {1, -1}, 0);
+    addRow(lp, {direct, second, back}, {1, 1, -1}, 1);
+  }
+  return num_copy / 2 * (0.3 + 0.8);
+}
+}  // namespace
+
+TEST_CASE("mip-ties-at-columns-without-bounds", "[highs_test_mip_solver]") {
+  // There were too many wrong signs to repair one by one, and the MIP ended as
+  // unknown
+  HighsLp lp = sevenRowsToCover();
+  const double cost = addTies(lp, 120);
+  checkOptimum(lp, kHighsOffString, 3 + cost);
+}
+
+TEST_CASE("mip-step-inside-that-costs-too-much", "[highs_test_mip_solver]") {
+  // Any amount can go out at no cost, and half of it come back. Only a limit
+  // that stands for none stops this. So the point inside the dual has a much
+  // lower bound than the LP, and a step towards it costs 1e-5. The one repair
+  // that is needed costs nothing, and then the root node is all
+  HighsLp lp = sevenRowsToCover();
+  const double cost = addTies(lp, 2);
+  const HighsInt out = lp.num_col_;
+  const HighsInt back = out + 1;
+  addColumns(lp, {0, 0});
+  addRow(lp, {out, back}, {1, -1}, -kHighsInf, 1e13);
+  addRow(lp, {out, back}, {-1, 2}, -kHighsInf, 0);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 3 - cost) < 1e-6);
+  REQUIRE(h.getInfo().mip_node_count <= 1);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-step-inside-with-a-column-outside", "[highs_test_mip_solver]") {
+  // The first column has the wrong sign by one rounding error, so a proof needs
+  // a step inside. The point is outside at the second one, as it can be where a
+  // multiplier was dropped. A step past the spare reduced cost of that column
+  // would leave no dual bound
+  for (const double spare : {1e-15, 1e-10}) {
+    HighsLp lp;
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {1, 1 + spare};
+    lp.col_lower_ = {0, 0};
+    lp.col_upper_ = {kHighsInf, kHighsInf};
+    lp.row_lower_ = {1, 1};
+    lp.row_upper_ = {1, 1};
+    lp.a_matrix_.num_col_ = 2;
+    lp.a_matrix_.num_row_ = 2;
+    lp.a_matrix_.start_ = {0, 1, 2};
+    lp.a_matrix_.index_ = {0, 1};
+    lp.a_matrix_.value_ = {1, 1};
+    HighsInnerDuals inner_duals;
+    inner_duals.setup(lp, {1 - 1e-7, 1 + 1e-6});
+    std::vector<double> multipliers{1 + std::numeric_limits<double>::epsilon(),
+                                    1};
+    std::vector<double> rest(2);
+    const std::vector<double> zeros(2);
+    const auto bound = [&]() {
+      return proveLp<HighsCDouble>(lp, multipliers, lp.col_cost_.data(),
+                                   zeros.data(),
+                                   {lp.col_lower_.data(), lp.col_upper_.data(),
+                                    zeros.data(), zeros.data(), zeros.data()},
+                                   rest)
+          .bound;
+    };
+    REQUIRE(bound() == -kHighsInf);
+    const bool stepped = inner_duals.stepInside(
+        lp, lp.col_lower_.data(), lp.col_upper_.data(), multipliers, rest);
+    REQUIRE(stepped == (spare == 1e-10));
+    if (!stepped) continue;
+    // The optimum is 2 + spare
+    REQUIRE(bound() <= 2 + spare);
+    REQUIRE(bound() >= 2 - 1e-12);
+  }
+}
+
 TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
   // While a round has fewer workers than threads, the others solve trials of
   // strong branching ahead. The search has to take the same path without them.

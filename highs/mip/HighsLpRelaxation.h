@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -191,9 +192,15 @@ class HighsLpRelaxation {
                      std::vector<double> rest = {},
                      const std::vector<double>& row_values = {}) const;
   // The same in extended precision and with repaired multipliers, after a proof
-  // in doubles that is not enough. For row_values, see repairMultipliers()
+  // in doubles that is not enough. For row_values, see repairMultipliers(). If
+  // the bound misses the objective of the LP after a step inside the dual, then
+  // a repair without one is tried too, and the better bound counts
   HighsLpProof proveAgain(std::vector<double>& multipliers, bool ray,
                           std::vector<double>& row_values);
+  // Seeks the point inside the dual that such a repair can step to, once for
+  // the model, at the first wrong sign in an LP before there are workers. They
+  // only read it
+  void seekInnerDuals();
   // Gives the LP solution the row duals that its bound has been proven with,
   // and the reduced costs that belong to them. Reduced cost fixing is only
   // right if the bound and the reduced costs come from the same duals
@@ -488,13 +495,20 @@ class HighsLpRelaxation {
   // second. So there are none after the time limit of mip. What the multipliers
   // prove then still holds.
   //
+  // Where only rounding decides the sign of a reduced cost, there can be too
+  // many exchanges to make. A step to a point inside the dual makes up for all
+  // of these at once, after the other exchanges. inner_duals is asked for that
+  // point when it is first needed, and returns null if there is none
+  //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
+  using InnerDuals = std::function<const HighsInnerDuals*()>;
   static std::vector<double> repairMultipliers(
       const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
       std::vector<double>& col_upper, double max_loss, bool ray,
       std::vector<double>& multipliers, std::vector<double>& row_values,
-      const std::vector<double>& cost_errors = {});
+      const std::vector<double>& cost_errors = {},
+      const InnerDuals& inner_duals = {});
 
   // The part of an objective of this size that doesn't matter
   double objectiveTolerance(double obj) const;

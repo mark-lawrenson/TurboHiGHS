@@ -61,6 +61,8 @@ struct NodeLpHook {
   double mip_offset = 0;
   bool integral_objective = false;
   std::vector<double> moves;
+  // Where a proof can step to if columns that lack a bound tie
+  const HighsInnerDuals* inner_duals = nullptr;
 
   // Updates between refactorisations, and snapshots kept
   static constexpr int kMaxUpdate = 48;
@@ -124,6 +126,9 @@ struct NodeLpHook {
   double max_primal_infeasibility_ = 0;
   double max_dual_infeasibility_ = 0;
   double objective_ = 0;
+  // Whether the duals have stepped inside. Then basic columns have reduced
+  // costs
+  bool stepped_ = false;
 
   void load(const HighsLp& lp);
   bool takeAhead(const Highs& highs, HighsTrialsAhead& ahead, int64_t serial,
@@ -325,7 +330,10 @@ inline bool NodeLpHook::testRoundedRows(const HighsLp& lp,
 //
 // The multipliers of a cutoff are those of the step that takes the reduced cost
 // of the entering column to zero. A slightly shorter step leaves it the right
-// sign, and so it does for the columns that tie with it
+// sign, and so it does for the columns that tie with it.
+//
+// Where other columns tie, their signs can still be wrong. Then the multipliers
+// step inside the dual, and those of the certificate become these
 inline HighsLpProof NodeLpHook::refinedProof(const HighsLp& lp,
                                              const int status) {
   const HighsInt n = lp.num_col_;
@@ -388,12 +396,21 @@ inline HighsLpProof NodeLpHook::refinedProof(const HighsLp& lp,
     for (HighsInt j = 0; j < n; j++)
       if (lp.col_lower_[j] <= -kHighsInf || lp.col_upper_[j] >= kHighsInf)
         size[j] = std::fabs(K.ox[j]);
-  return proveLp<HighsCDouble>(lp, std::move(y),
-                               infeasible ? nullptr : lp.col_cost_.data(),
-                               moves.data() + n,
-                               {lp.col_lower_.data(), lp.col_upper_.data(),
-                                moves.data(), moves.data(), size.data()},
-                               std::move(rest));
+  auto prove = [&](double* d) {
+    return proveLp<HighsCDouble>(
+        lp, y, infeasible ? nullptr : lp.col_cost_.data(), moves.data() + n,
+        {lp.col_lower_.data(), lp.col_upper_.data(), moves.data(), moves.data(),
+         size.data()},
+        rest, {}, d);
+  };
+  const HighsLpProof proof = prove(nullptr);
+  if (proof.bound != -kHighsInf || infeasible || !inner_duals ||
+      !inner_duals->stepInside(lp, lp.col_lower_.data(), lp.col_upper_.data(),
+                               y, rest))
+    return proof;
+  stepped_ = true;
+  y_ = y;
+  return prove(d_.data());
 }
 
 // Checks the claim of the kernel against the LP of the Highs instance. Uses of
@@ -547,11 +564,17 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
     dual = row_dual;
   }
   if (!at_sides) return Certificate::kBasis;
+  const double max_gap =
+      0.5 * primal_tolerance * std::max(1.0, 1e-3 * std::fabs(objective));
   HighsLpProof proof = terms.proof();
+  stepped_ = false;
   if (proof.bound == -kHighsInf && !taken) {
     NODE_LP_STAT(gNodeLpStats.refined++);
     proof = refinedProof(lp, status);
     NODE_LP_STAT(gNodeLpStats.refined_ok += proof.bound != -kHighsInf);
+    // A step is long if a reduced cost has the wrong sign by more than rounding
+    if (stepped_ && optimal && !(objective - proof.bound <= max_gap))
+      return Certificate::kGap;
   }
   if (infeasible)
     return provesInfeasible(proof, mip_tolerance) ? Certificate::kOk
@@ -576,9 +599,7 @@ inline NodeLpHook::Certificate NodeLpHook::certify(const Highs& highs,
   } else {
     if (!(primal <= at_bound)) return Certificate::kPrimal;
     if (!(dual <= 10 * dual_tolerance)) return Certificate::kDual;
-    if (!(gap <=
-          0.5 * primal_tolerance * std::max(1.0, 1e-3 * std::fabs(objective))))
-      return Certificate::kGap;
+    if (!(gap <= max_gap)) return Certificate::kGap;
   }
   bound = optimal ? std::min(proven, objective) : proven;
   objective_ = objective;
@@ -824,8 +845,9 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
                 solution.row_value.begin());
     solution.row_dual = y_;
     solution.col_dual.swap(d_);
-    for (HighsInt j = 0; j < n; j++)
-      if (claim_[j] == HighsBasisStatus::kBasic) solution.col_dual[j] = 0;
+    if (!stepped_)
+      for (HighsInt j = 0; j < n; j++)
+        if (claim_[j] == HighsBasisStatus::kBasic) solution.col_dual[j] = 0;
   }
   setClaimedBasis(basis);
   setFlags(basis, now_);

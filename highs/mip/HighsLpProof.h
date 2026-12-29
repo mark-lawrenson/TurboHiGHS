@@ -250,13 +250,14 @@ class HighsLpProofSum {
 // is lost only to the rounding errors of the multipliers. The part of them that
 // a double doesn't hold can be passed as rest, and an activity that stands in
 // for an infinite side of a row in row_values. That is infinite for a row
-// without one
+// without one. All reduced costs go to col_dual, if it is given
 template <typename Real>
 HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
                      const double* cost, const double* row_move,
                      const HighsLpProofColumns& columns,
                      std::vector<double> rest = {},
-                     const std::vector<double>& row_values = {}) {
+                     const std::vector<double>& row_values = {},
+                     double* col_dual = nullptr) {
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
   HighsLpProofSum sum(cost ? lp.offset_ : 0);
@@ -279,7 +280,7 @@ HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
       d[k] = 0.0;
       spread[k] = 0.0;
       // Such as a binary column that is fixed
-      if (columns.lower[j] == 0 && columns.upper[j] == 0 &&
+      if (!col_dual && columns.lower[j] == 0 && columns.upper[j] == 0 &&
           columns.lower_move[j] == 0 && columns.upper_move[j] == 0)
         continue;
       Real reduced_cost = cost ? cost[j] : 0.0;
@@ -296,6 +297,7 @@ HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
       }
       d[k] = reduced_cost;
       spread[k] = size;
+      if (col_dual) col_dual[j] = static_cast<double>(reduced_cost);
     }
     sum.addColumns(num, matrix.start_.data() + from, d, spread, columns, from);
   }
@@ -447,6 +449,116 @@ class HighsLpQuickProof {
   double error_ = 0;
   double growth_ = 1;
   bool usable_ = false;
+};
+
+// A point inside the dual of the LP of a model: multipliers of its rows with
+// which each column that lacks a bound has a reduced cost of the sign that a
+// proof needs. At a vertex many such columns can tie at zero, and then the
+// rounding of the coefficients decides their signs. A short step towards this
+// point gives them all their sign at once. The bound loses the length of the
+// step times what it is above that of the point. So the step is one from
+// refined multipliers, in extended precision, and no longer than those columns
+// need. There is no such point if a column has no bound at all, or if columns
+// can move without end at no cost
+class HighsInnerDuals {
+ public:
+  bool sought = false;
+
+  bool found() const { return !multipliers_.empty(); }
+
+  // For an LP that starts with the rows of the model
+  void setup(const HighsLp& lp, std::vector<double> multipliers) {
+    multipliers_ = std::move(multipliers);
+    multipliers_.resize(lp.num_row_);
+    std::vector<double> rest(lp.num_row_);
+    dropUnused(lp, multipliers_, rest);
+    reduced_cost_.resize(lp.num_col_);
+    double error;
+    for (HighsInt j = 0; j != lp.num_col_; ++j)
+      reduced_cost_[j] = reducedCost(lp, multipliers_, rest, j, error);
+  }
+
+  // Takes the shortest step after which no sign is wrong, from multipliers of
+  // an LP that starts with the rows of the model. Its columns have the bounds
+  // lower and upper, and rest is what a double doesn't hold of each multiplier.
+  // Returns whether there is such a step. Multipliers that don't count in a
+  // proof are dropped in any case
+  bool stepInside(const HighsLp& lp, const double* lower, const double* upper,
+                  std::vector<double>& multipliers,
+                  std::vector<double>& rest) const {
+    if (!found()) return false;
+    dropUnused(lp, multipliers, rest);
+    double step = 0;
+    double longest = 1;
+    for (HighsInt j = 0; j != lp.num_col_; ++j) {
+      const bool has_lower = lower[j] > -kHighsInf;
+      const bool has_upper = upper[j] < kHighsInf;
+      if (has_lower && has_upper) continue;
+      if (!has_lower && !has_upper) return false;
+      const double sign = has_lower ? 1 : -1;
+      double error;
+      const double d = sign * reducedCost(lp, multipliers, rest, j, error);
+      const double depth = sign * reduced_cost_[j];
+      // A proof takes one of the second order for zero
+      if (d < -HighsLpProofSum::kSecondOrder * error) {
+        if (!(depth > 0)) return false;
+        step = std::max(step, -d / depth);
+      } else if (depth < 0) {
+        // A multiplier that the point has dropped can leave it outside here
+        const double room = std::max(d, 0.0);
+        longest = std::min(longest, room / (room - depth));
+      }
+    }
+    if (step == 0) return true;
+    // One reduced cost would be zero but for rounding, so go twice as far
+    step *= 2;
+    if (!(step < longest)) return false;
+    // A cut has a multiplier of zero in the point
+    const HighsInt num_row = multipliers_.size();
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      HighsCDouble multiplier = HighsCDouble(multipliers[i]) + rest[i];
+      multiplier += ((i < num_row ? multipliers_[i] : 0.0) - multiplier) * step;
+      multipliers[i] = static_cast<double>(multiplier);
+      rest[i] = static_cast<double>(multiplier - multipliers[i]);
+    }
+    return true;
+  }
+
+  // Worked out in extended precision. error is how far the rounding of the
+  // coefficients can put it off
+  static double reducedCost(const HighsLp& lp,
+                            const std::vector<double>& multipliers,
+                            const std::vector<double>& rest, const HighsInt col,
+                            double& error) {
+    const HighsSparseMatrix& matrix = lp.a_matrix_;
+    assert(matrix.isColwise());
+    HighsCDouble d = lp.col_cost_[col];
+    double spread = std::fabs(lp.col_cost_[col]);
+    const HighsInt start = matrix.start_[col];
+    const HighsInt end = matrix.start_[col + 1];
+    for (HighsInt el = start; el != end; ++el) {
+      const HighsInt row = matrix.index_[el];
+      const HighsCDouble coefficient = matrix.value_[el];
+      d -= coefficient * multipliers[row];
+      d -= coefficient * rest[row];
+      spread += std::fabs(matrix.value_[el] * multipliers[row]);
+    }
+    error = HighsLpProofSum::reducedCostError(end - start, spread);
+    return static_cast<double>(d);
+  }
+
+ private:
+  std::vector<double> multipliers_;
+  std::vector<double> reduced_cost_;
+
+  // As in a proof, a multiplier does not count on an infinite side
+  static void dropUnused(const HighsLp& lp, std::vector<double>& multipliers,
+                         std::vector<double>& rest) {
+    for (HighsInt i = 0; i != lp.num_row_; ++i)
+      if (std::fabs(multipliers[i] > 0 ? lp.row_lower_[i] : lp.row_upper_[i]) >=
+          kHighsInf)
+        multipliers[i] = rest[i] = 0;
+  }
 };
 
 #endif
