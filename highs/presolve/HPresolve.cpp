@@ -3406,12 +3406,14 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     stayImplUpper += room;
   } else {
     // an LP uses the bounds as they are, but one that crosses the other bound
-    // of the column by no more than that error doesn't prove infeasibility
-    if (stayImplLower > oldStayUpper + primal_feastol &&
-        stayImplLower <= oldStayUpper + stayError)
+    // of the column by no more than that error doesn't prove infeasibility.
+    // compare the difference, as checkColBounds does: next to a large bound, the
+    // sum of the bound and the tolerance is rounded
+    const double lowerCrossing = stayImplLower - oldStayUpper;
+    if (lowerCrossing > primal_feastol && lowerCrossing <= stayError)
       stayImplLower = oldStayUpper;
-    if (stayImplUpper < oldStayLower - primal_feastol &&
-        stayImplUpper >= oldStayLower - stayError)
+    const double upperCrossing = oldStayLower - stayImplUpper;
+    if (upperCrossing > primal_feastol && upperCrossing <= stayError)
       stayImplUpper = oldStayLower;
   }
 

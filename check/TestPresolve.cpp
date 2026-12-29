@@ -5251,3 +5251,50 @@ TEST_CASE("presolve-lp-false-infeasible", "[highs_test_presolve]") {
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
 }
+
+TEST_CASE("doubleton-equation-crossing-next-to-large-bound",
+          "[highs_test_presolve]") {
+  // The point (-1e8, -99999999.75, 0, -1e9) meets the bounds and misses no row
+  // by more than 3.1e-7. The implied bound of a merged column crosses its other
+  // bound of -1e8 by 1.04e-7, which is far less than its rounding error.
+  // Presolve called the LP infeasible, since the tolerance of 1e-7 was rounded
+  // when it was added to that bound. With all signs changed, the lower bound
+  // crosses the upper one
+  for (const double sign : {1.0, -1.0}) {
+    HighsLp lp;
+    lp.num_col_ = 4;
+    lp.num_row_ = 2;
+    lp.col_cost_.assign(4, 0);
+    lp.col_lower_ = {-100000000, -99999999.75, 0, -1000000000};
+    lp.col_upper_ = {-99999999, -99999998.75, 1, -999999999};
+    lp.row_lower_ = {-4302999999.9925, -1100999999.9975};
+    lp.row_upper_ = lp.row_lower_;
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0, 4, 8};
+    lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+    lp.a_matrix_.value_ = {3, 0.03, 4, 4, 1, 0.01, 1, 1};
+    if (sign < 0) {
+      std::swap(lp.col_lower_, lp.col_upper_);
+      for (double& bound : lp.col_lower_) bound = -bound;
+      for (double& bound : lp.col_upper_) bound = -bound;
+      for (double& value : lp.a_matrix_.value_) value = -value;
+    }
+
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    const std::vector<double>& x = h.getSolution().col_value;
+    for (HighsInt i = 0; i < 4; ++i) {
+      REQUIRE(x[i] >= lp.col_lower_[i] - 1e-6);
+      REQUIRE(x[i] <= lp.col_upper_[i] + 1e-6);
+    }
+    for (HighsInt r = 0; r < 2; ++r) {
+      HighsCDouble miss = -lp.row_lower_[r];
+      for (HighsInt i = 0; i < 4; ++i)
+        miss += HighsCDouble(lp.a_matrix_.value_[4 * r + i]) * x[i];
+      REQUIRE(std::fabs(double(miss)) <= 1e-6);
+    }
+  }
+}
