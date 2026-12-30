@@ -1769,6 +1769,25 @@ double HighsSearch::boundOfOwnModel() {
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       proof_moves[i] = std::max(std::fabs(mipdata.rowLowerRemainder[i]),
                                 std::fabs(mipdata.rowUpperRemainder[i]));
+  // The remainders are doubles, and so rounded as well. Times a large column
+  // that can be more than what is left between a ray and a point of the file
+  if (!value_rest.empty()) {
+    std::vector<double> terms(lp.num_row_);
+    std::vector<HighsInt> num_term(lp.num_row_);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      for (HighsInt el = lp.a_matrix_.start_[i];
+           el != lp.a_matrix_.start_[i + 1]; ++el) {
+        const HighsInt row = lp.a_matrix_.index_[el];
+        terms[row] += std::fabs(lp.a_matrix_.value_[el]) *
+                      proofSize(lower[i], upper[i], point[i]);
+        ++num_term[row];
+      }
+    for (HighsInt i = 0; i != lp.num_row_; ++i) {
+      for (const double side : {lp.row_lower_[i], lp.row_upper_[i]})
+        if (std::fabs(side) != kHighsInf) terms[i] += std::fabs(side);
+      proof_moves[i] += kFilePrecision * (num_term[i] + 2.0) * terms[i];
+    }
+  }
 
   // What the multipliers of an LP prove as they are is sometimes better. The
   // columns of that LP have the bounds col_lower and col_upper

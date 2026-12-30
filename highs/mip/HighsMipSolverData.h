@@ -73,6 +73,10 @@ enum MipSolutionSource : int {
 class HighsLanes;
 class HighsTrialHelpers;
 
+// The rounding errors of a sum in extended precision, for each of its terms and
+// as a part of their size. The remainders of a file have errors like that too
+const double kFilePrecision = 64 * kHighsMacheps * kHighsMacheps;
+
 struct HighsMipSolverData {
   HighsMipSolver& mipsolver;
 

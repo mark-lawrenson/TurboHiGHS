@@ -22264,6 +22264,51 @@ TEST_CASE("mip-ray-of-file-rounded-point-breaks-bound",
   }
 }
 
+TEST_CASE("mip-ray-of-file-with-rounded-remainders",
+          "[highs_test_mip_solver]") {
+  // w0 = 8 and y = 609 give a point that meets the file exactly, and ray9 has no
+  // bound, so there is no optimum. The remainders of the numbers are rounded as
+  // well, and a proof that took them as exact closed the node of this point: it
+  // missed by 2.4e-26. The search then ended "Optimal"
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          "NAME m\nROWS\n N obj\n E d2\n E d0\n E l\n E d1\n L r0\n G r2\n"
+          " E r1\nCOLUMNS\n x0 obj 1\n x0 d0 1\n x0 r0 -74.751\n"
+          " x0 r2 613.04\n x0 r1 4.7762\n x1 d1 -1\n x1 r0 1535\n"
+          " x1 r2 -199.65\n x1 r1 -100.41\n M 'MARKER' 'INTORG'\n w0 obj -1\n"
+          " w0 d2 14575\n w0 l -1\n w0 d1 278.15\n"
+          " w0 r0 -536248.967999999993480741977691650390625\n"
+          " w0 r2 29196793.647500000894069671630859375\n"
+          " w0 r1 3149438.0885000000707805156707763671875\n"
+          " M 'MARKER' 'INTEND'\n M 'MARKER' 'INTORG'\n y obj 1\n y d2 126\n"
+          " y d0 93\n y l 1\n y d1 50\n"
+          " y r0 -84646.842999999993480741977691650390625\n"
+          " y r2 38528307.2199999988079071044921875\n"
+          " y r1 32449.4766000000017811544239521026611328125\n"
+          " M 'MARKER' 'INTEND'\n x2 d2 2\n x2 r0 -15\n x2 r1 428.33\n"
+          " ray9 obj -1\nRHS\n RHS d2 2\n RHS l 601\n"
+          " RHS r0 175.256000004022382199764251708984375\n"
+          " RHS r2 23656069095.9999992811679840087890625\n"
+          " RHS r1 861.7060000016509671695530414581298828125\nBOUNDS\n"
+          " LO BND x0 -113274\n UP BND x0 1\n LO BND x1 0\n"
+          " UP BND x1 65351.4\n LO BND w0 0\n UP BND w0 100013\n LO BND y 0\n"
+          " UP BND y 100609\n LO BND x2 -193332\n UP BND x2 1\n PL BND ray9\n"
+          "ENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-infeasible-only-if-file-is", "[highs_test_mip_solver]") {
   // The proofs of the search are about the doubles. If a column has no bound,
   // then a model can have solutions far away that the doubles don't have

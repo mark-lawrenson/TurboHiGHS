@@ -2424,10 +2424,6 @@ void HighsMipSolverData::setupFileSums() {
   }
 }
 
-// The rounding errors of a sum in extended precision, for each of its terms and
-// as a part of their size. The remainders of a file have errors like that too
-static const double kFilePrecision = 64 * kHighsMacheps * kHighsMacheps;
-
 // How many digits a double has after the decimal point: as many as binary ones
 static double numDecimals(const double value) {
   if (value == 0.0) return 0.0;
