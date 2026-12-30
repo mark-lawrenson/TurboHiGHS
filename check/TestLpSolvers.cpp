@@ -1827,6 +1827,48 @@ TEST_CASE("simplex-error-solve-again", "[highs_lp_solver]") {
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
 }
 
+TEST_CASE("infeasibility-proof-perturbed-bounds", "[highs_lp_solver]") {
+  // The sums of a 0/1 image along its columns, rows and both diagonals, with
+  // one of them moved, so the LP is infeasible. Phase 1 of primal simplex gets
+  // to an optimum under perturbed bounds, and its duals prove infeasibility.
+  // They weren't tested before the perturbation was removed, which took more
+  // iterations here than the limit, and never ended on larger LPs
+  const HighsInt n = 7;
+  const std::vector<std::string> image = {"1001111", "1110011", "1110110",
+                                          "0111111", "1011111", "1100011",
+                                          "0111111"};
+  const HighsInt num_diagonal = 2 * n - 1;
+  HighsLp lp;
+  lp.num_col_ = n * n;
+  lp.num_row_ = 2 * n + 2 * num_diagonal;
+  lp.col_cost_.assign(lp.num_col_, 0);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, 1);
+  lp.row_lower_.assign(lp.num_row_, 0);
+  for (HighsInt i = 0; i < n; i++) {
+    for (HighsInt j = 0; j < n; j++) {
+      const HighsInt down = n + i + j;
+      const HighsInt up = n + num_diagonal + i - j + n - 1;
+      for (const HighsInt row : {j, down, up, n + 2 * num_diagonal + i}) {
+        lp.a_matrix_.index_.push_back(row);
+        lp.a_matrix_.value_.push_back(1);
+        lp.row_lower_[row] += image[i][j] - '0';
+      }
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+  }
+  lp.row_lower_[2] += 1;
+  lp.row_upper_ = lp.row_lower_;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  highs.setOptionValue("simplex_iteration_limit", 60);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where

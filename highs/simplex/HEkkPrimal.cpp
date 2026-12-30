@@ -544,15 +544,24 @@ void HEkkPrimal::solvePhase1() {
     if (variable_in < 0) {
       // Optimal in phase 1, so should have primal infeasibilities
       assert(info.num_primal_infeasibilities > 0);
-      if (ekk_instance_.info_.bounds_shifted ||
-          ekk_instance_.info_.bounds_perturbed) {
-        // Remove any bound shifts or perturbations and return to
-        // phase 1
+      //
+      // The proof is tested on the bounds of the LP, so it can hold before
+      // any bound shifts or perturbations are removed. Without them phase 1
+      // can go on for ever at one point
+      const bool shifted = info.bounds_shifted || info.bounds_perturbed;
+      const bool refused_infeasibility = ekk_instance_.refused_infeasibility_;
+      const bool infeasible = phase1ProofOfInfeasibility();
+      if (shifted) {
+        // Remove any bound shifts or perturbations and return to phase 1,
+        // unless the LP is infeasible. If it isn't proved yet, that's no
+        // refusal of a claim
+        ekk_instance_.refused_infeasibility_ = refused_infeasibility;
         cleanup();
-      } else if (phase1ProofOfInfeasibility()) {
+      }
+      if (infeasible) {
         ekk_instance_.model_status_ = HighsModelStatus::kInfeasible;
         solve_phase = kSolvePhaseExit;
-      } else {
+      } else if (!shifted) {
         // The phase 1 duals don't prove infeasibility and there is no
         // basis change to make, so no definitive statement about the LP
         // can be made
