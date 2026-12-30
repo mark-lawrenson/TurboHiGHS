@@ -22,6 +22,7 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
 HighsStatus solveQp(HighsQpSolverObject& solver_object,
                     const std::string& message);
 
+bool lpIsUnconstrained(const HighsLp& lp);
 HighsStatus solveUnconstrainedLp(HighsLpSolverObject& solver_object);
 HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
                                  HighsModelStatus& model_status,

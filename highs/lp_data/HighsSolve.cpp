@@ -268,9 +268,9 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
       return_status = solveAfterRefusedInfeasibility(solver_object);
     return return_status;
   };
-  if (!solver_object.lp_.num_row_ || solver_object.lp_.numNz() == 0) {
-    // LP is unconstrained due to having no rows or a zero constraint
-    // matrix, so solve directly
+  if (lpIsUnconstrained(solver_object.lp_)) {
+    // LP is unconstrained due to having no rows, a zero constraint
+    // matrix, or only free rows with entries, so solve directly
     call_status = solveUnconstrainedLp(solver_object);
     return_status = interpretCallStatus(options.log_options, call_status,
                                         return_status, "solveUnconstrainedLp");
@@ -370,6 +370,17 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
   return return_status;
 }
 
+// An LP is unconstrained if it has no rows, a zero constraint matrix,
+// or only free rows: such rows bind no column
+bool lpIsUnconstrained(const HighsLp& lp) {
+  if (lp.num_row_ == 0 || lp.numNz() == 0) return true;
+  for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+    if (!highs_isInfinity(-lp.row_lower_[iRow]) ||
+        !highs_isInfinity(lp.row_upper_[iRow]))
+      return false;
+  return true;
+}
+
 // Solves an unconstrained LP without scaling, setting HighsBasis, HighsSolution
 // and HighsInfo
 HighsStatus solveUnconstrainedLp(HighsLpSolverObject& solver_object) {
@@ -389,12 +400,8 @@ HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
   resetModelStatusAndHighsInfo(model_status, highs_info);
 
   // Check that the LP really is unconstrained!
-  assert(lp.num_row_ == 0 || lp.numNz() == 0);
-  if (lp.num_row_ > 0) {
-    // LP has rows, but should only be here if the constraint matrix
-    // is zero
-    if (lp.numNz() > 0) return HighsStatus::kError;
-  }
+  assert(lpIsUnconstrained(lp));
+  if (!lpIsUnconstrained(lp)) return HighsStatus::kError;
 
   highsLogUser(options.log_options, HighsLogType::kInfo,
                "Solving an unconstrained LP with %" HIGHSINT_FORMAT
@@ -429,7 +436,10 @@ HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
       double primal_infeasibility = 0;
       double lower = lp.row_lower_[iRow];
       double upper = lp.row_upper_[iRow];
-      if (lower > primal_feasibility_tolerance) {
+      // A free row is feasible whatever its activity, which is set once
+      // the columns have their values
+      if (highs_isInfinity(-lower) && highs_isInfinity(upper)) {
+      } else if (lower > primal_feasibility_tolerance) {
         // Lower bound too large for zero activity
         primal_infeasibility = lower;
       } else if (upper < -primal_feasibility_tolerance) {
@@ -544,6 +554,21 @@ HighsStatus solveUnconstrainedLp(const HighsOptions& options, const HighsLp& lp,
     highs_info.sum_dual_infeasibilities += dual_infeasibility;
     highs_info.max_dual_infeasibility =
         std::max(dual_infeasibility, highs_info.max_dual_infeasibility);
+  }
+  if (lp.numNz() > 0) {
+    // Free rows keep their activity, with a dual of zero, and are basic
+    const HighsSparseMatrix& a = lp.a_matrix_;
+    if (a.isColwise()) {
+      for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+        for (HighsInt iEl = a.start_[iCol]; iEl < a.start_[iCol + 1]; iEl++)
+          solution.row_value[a.index_[iEl]] +=
+              a.value_[iEl] * solution.col_value[iCol];
+    } else {
+      for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+        for (HighsInt iEl = a.start_[iRow]; iEl < a.start_[iRow + 1]; iEl++)
+          solution.row_value[iRow] +=
+              a.value_[iEl] * solution.col_value[a.index_[iEl]];
+    }
   }
   highs_info.objective_function_value = objective;
   solution.value_valid = true;

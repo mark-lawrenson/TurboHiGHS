@@ -238,3 +238,59 @@ TEST_CASE("test-ipx-no-progress", "[highs_ipx]") {
   Highs h;
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("ipx-only-free-rows", "[highs_ipx]") {
+  // max x0 + 2 x1, x in [0, 1], with rows that have entries but no side.
+  // IPX drops free rows, so it saw an LP without rows and failed before
+  // crossover. Such rows bind nothing: each column goes to its best bound,
+  // each row keeps its activity with a dual of zero
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {1, 2};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1, 1};
+  lp.row_lower_ = {-kHighsInf, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 2, 3};
+  lp.a_matrix_.index_ = {0, 1, 0};
+  lp.a_matrix_.value_ = {3, -1, 5};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", "off");
+  for (const std::string solver : {"ipx", "simplex"}) {
+    for (const std::string crossover : {"off", "on"}) {
+      h.setOptionValue("solver", solver);
+      h.setOptionValue("run_crossover", crossover);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(h.getInfo().objective_function_value == 3);
+      const HighsSolution& s = h.getSolution();
+      REQUIRE(s.row_value[0] == 3 + 5);
+      REQUIRE(s.row_value[1] == -1);
+      REQUIRE(s.row_dual[0] == 0);
+      REQUIRE(s.row_dual[1] == 0);
+      if (crossover == "on") REQUIRE(h.getBasis().valid);
+    }
+  }
+  // A free column with a cost makes it unbounded
+  HighsLp unbounded = lp;
+  unbounded.col_upper_[1] = kHighsInf;
+  h.setOptionValue("solver", "ipx");
+  REQUIRE(h.passModel(unbounded) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  // With one side the row binds, and IPX solves it as before: 3 x0 + 5 x1 <= 4
+  HighsLp one_sided = lp;
+  one_sided.row_upper_[0] = 4;
+  for (const std::string crossover : {"off", "on"}) {
+    h.setOptionValue("run_crossover", crossover);
+    REQUIRE(h.passModel(one_sided) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - 1.6) < 1e-7);
+  }
+  h.resetThreadScheduler(true);
+}
