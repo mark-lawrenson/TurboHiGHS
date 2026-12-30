@@ -20871,8 +20871,8 @@ PolicyRun solveWithPolicy(const std::string& model, HighsInt threads,
 
 TEST_CASE("mip-search-policy", "[highs_test_mip_solver]") {
   using Hook = OneHookPolicy::Hook;
-  // The model restarts its root, and its search asks at every hook, but never
-  // whether to add a sub-MIP
+  // The model restarts its root. At one thread its search asks at every hook,
+  // and at eight it plunges without cuts if a policy refuses them
   const std::string model = "lseu";
   const double optimum = 1120;
 
@@ -20888,17 +20888,15 @@ TEST_CASE("mip-search-policy", "[highs_test_mip_solver]") {
   }
 
   SECTION("each hook changes the search and not the optimum") {
-    const PolicyRun none = solveWithPolicy(model, 8, nullptr);
-    const PolicyRun noneOfOther = solveWithPolicy("dcmulti", 8, nullptr);
     for (HighsInt hook = 0; hook != Hook::kNumHooks; ++hook) {
-      const bool other = hook == Hook::kSubMipAdded;
+      const HighsInt threads = hook == Hook::kNodeCuts ? 8 : 1;
+      const PolicyRun none = solveWithPolicy(model, threads, nullptr);
       const OneHookPolicy policy(hook);
-      const PolicyRun run =
-          solveWithPolicy(other ? "dcmulti" : model, 8, &policy);
+      const PolicyRun run = solveWithPolicy(model, threads, &policy);
       REQUIRE(policy.asked[hook] > 0);
-      REQUIRE(run.lp_iterations != (other ? noneOfOther : none).lp_iterations);
+      REQUIRE(run.lp_iterations != none.lp_iterations);
       REQUIRE(run.status == HighsModelStatus::kOptimal);
-      REQUIRE(std::fabs(run.objective - (other ? 188182 : optimum)) < 1e-6);
+      REQUIRE(std::fabs(run.objective - optimum) < 1e-6);
       using Payoffs = HighsPayoffs;
       if (hook == Hook::kRootRestart)
         REQUIRE(run.telemetry.root_passes.size() == 1);

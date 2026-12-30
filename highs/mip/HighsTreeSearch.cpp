@@ -828,8 +828,12 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
            static_cast<HighsInt>((3 * mipdata_->firstrootlpiters) / 2)});
       worker.getLpRelaxation().setIterationLimit(iterlimit);
       while (true) {
+        // The threads without a worker wait for a sub-MIP. With a cutoff it is
+        // left to the rounds that have a worker for every thread
         if (considerHeuristics &&
             (skip_separation || nodeLim == maxNodesPerWorkerLim) &&
+            (numWorkersInRound == max_num_workers ||
+             worker.upper_limit == kHighsInf) &&
             worker.getAllowHeuristics() &&
             mipdata_->moreHeuristicsAllowed(worker)) {
           const int64_t clock = HighsWorkClock::read();
