@@ -18,6 +18,7 @@
 #include "mip/HighsIndependentParts.h"
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsMipWorker.h"
+#include "mip/HighsRootNode.h"
 #include "mip/HighsSmallTree.h"
 #include "mip/HighsTreeSearch.h"
 #include "mip/MipTimer.h"
@@ -349,7 +350,7 @@ bool HighsMipSolver::solveRoot() {
                    "MIP-Timing: %11.2g - starting evaluate root node\n",
                    timer_.read());
     profiling_->start(kMipClockEvaluateRootNode);
-    mipdata_->evaluateRootNode(master_worker);
+    HighsRootNode(*this, master_worker).run();
     profiling_->stop(kMipClockEvaluateRootNode);
     if (starts_over_) return false;
     if (this->terminate()) {

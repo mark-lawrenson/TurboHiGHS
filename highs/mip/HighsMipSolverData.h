@@ -492,8 +492,6 @@ struct HighsMipSolverData {
                            HighsInt& ncuts, HighsLpRelaxation::Status& status);
   HighsLpRelaxation::Status evaluateRootLp(HighsMipWorker& worker);
 
-  void evaluateRootNode(HighsMipWorker& worker);
-
   bool addIncumbent(const std::vector<double>& sol, double solobj,
                     const int solution_source,
                     const bool print_display_line = true,

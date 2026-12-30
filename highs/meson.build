@@ -288,6 +288,7 @@ _srcs = [
     'mip/HighsPrimalHeuristics.cpp',
     'mip/HighsPseudocost.cpp',
     'mip/HighsRedcostFixing.cpp',
+    'mip/HighsRootNode.cpp',
     'mip/HighsSearch.cpp',
     'mip/HighsSeparation.cpp',
     'mip/HighsSeparator.cpp',
