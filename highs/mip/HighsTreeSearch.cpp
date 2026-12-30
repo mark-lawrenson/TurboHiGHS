@@ -165,6 +165,16 @@ void HighsTreeSearch::syncSolutions() {
   // Note: Upper bound / limit of workers updated via addIncumbent
   for (HighsMipWorker& worker : mipdata_->workers) {
     for (auto& sol : worker.solutions_) {
+      // Each solution can need LPs, and a round can leave thousands. Once the
+      // time is up, one is enough. The search has closed the nodes of the
+      // others, so the dual bound must not pass them
+      if (mipsolver.timer_.read() >= options_mip_->time_limit &&
+          mipsolver.haveFeasibleSolution()) {
+        mipdata_->unproven_bound =
+            std::min(mipdata_->unproven_bound,
+                     std::get<1>(sol) + mipsolver.model_->offset_);
+        continue;
+      }
       mipdata_->addIncumbent(std::get<0>(sol), std::get<1>(sol),
                              std::get<2>(sol));
     }
