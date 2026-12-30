@@ -872,6 +872,10 @@ class HPresolve {
   double impliedBoundError(HighsInt row, HighsInt col,
                            HighsHashTable<HighsInt, TermErrors>& errors) const;
 
+  // how far the activity of a row can be off by the errors of the implied
+  // bounds that it uses
+  double impliedBoundErrors(HighsInt row) const;
+
   // bounds on the rounding errors of the terms of a row: the error of a
   // coefficient counts over the bounds of its column, and that of a bound times
   // the coefficient. if large terms cancel, then neither the sides nor the
@@ -1027,15 +1031,16 @@ class HPresolve {
   // whether the coefficient val of column col can be dropped from a row. the
   // sides of an inequality are relaxed for the term, but not those of an
   // equation (row = -1: of the rows that Fourier-Motzkin makes). such a row
-  // then misses by the term, and in a MIP a later reduction can divide that by
-  // a small coefficient and round the bound of an integer column past an
-  // integer. so there only a term within the rounding error of the sides is
-  // negligible. half of the bound on that error remains for the sides
+  // then misses by the term, and a later reduction can divide that by a small
+  // coefficient: it moves the value of a column by far more, or rounds the
+  // bound of an integer column past an integer. so in an equation only a term
+  // within the rounding error of the sides is negligible. half of the bound on
+  // that error remains for the sides
   bool isCancelled(double val, HighsInt row, HighsInt col, double error) const {
     double maxTerm = options->small_matrix_value;
     if (mipsolver != nullptr && row == -1)
       maxTerm = kHighsTiny;
-    else if (mipsolver != nullptr && isEquation(row))
+    else if (isEquation(row))
       maxTerm = std::min(primal_feastol, 0.5 * sideError(row));
     return isCancelled(val, col, error, maxTerm);
   }

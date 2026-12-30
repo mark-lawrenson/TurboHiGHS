@@ -1096,6 +1096,22 @@ double HPresolve::impliedBoundError(
   return error;
 }
 
+double HPresolve::impliedBoundErrors(HighsInt row) const {
+  HighsHashTable<HighsInt, TermErrors> errors;
+  double sum = 0.0;
+  for (const HighsSliceNonzero& nonzero : getRowVector(row)) {
+    const HighsInt col = nonzero.index();
+    double error = 0.0;
+    if (implColLower[col] > model->col_lower_[col])
+      error = impliedBoundError(colLowerSource[col], col, errors);
+    if (implColUpper[col] < model->col_upper_[col])
+      error = std::max(error,
+                       impliedBoundError(colUpperSource[col], col, errors));
+    sum += std::abs(nonzero.value()) * error;
+  }
+  return sum;
+}
+
 HPresolve::TermErrors HPresolve::termErrors(HighsInt row) const {
   // the cast is cheaper than std::floor
   auto isInteger = [](double x) {
@@ -1924,8 +1940,7 @@ bool HPresolve::isCancelled(double val, HighsInt col, double error,
 
 void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
                                 double error, bool relax_equation) {
-  // Without integer columns a miss of small_matrix_value stays that small
-  if (mipsolver == nullptr || (val == 0.0 && error == 0.0)) return;
+  if (val == 0.0 && error == 0.0) return;
   const double atLower = val * model->col_lower_[col];
   const double atUpper = val * model->col_upper_[col];
   // an infinite bound is left only for a value that is zero up to underflow
@@ -3513,7 +3528,10 @@ HPresolve::Result HPresolve::singletonRow(HighsPostsolveStack& postsolve_stack,
 
   // printf("singleton row\n");
   // debugPrintRow(row);
-  const double rowError = std::max(sideError(row), termError(row, col));
+  // the row can miss the old bounds of the column by their errors too
+  const double rowError = std::max(
+      {sideError(row), termError(row, col),
+       std::abs(val) * std::max(colLowerError[col], colUpperError[col])});
   const double lostTerms = rowLostTerms[row];
   // delete row singleton nonzero directly, we have all information that we
   // need in local variables
@@ -3747,7 +3765,8 @@ HPresolve::Result HPresolve::rowPresolve(HighsPostsolveStack& postsolve_stack,
              impliedRowBounds.getSumUpper(row) <
                  model->row_lower_[row] - tolerance;
     };
-    if (missesSides(rowTolerance(row)) && missesSides(termError(row)))
+    if (missesSides(rowTolerance(row)) && missesSides(termError(row)) &&
+        missesSides(impliedBoundErrors(row)))
       return Result::kPrimalInfeasible;
     return Result::kOk;
   };

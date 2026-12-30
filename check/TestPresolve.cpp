@@ -5180,3 +5180,74 @@ TEST_CASE("cancelled-coefficient-of-far-column", "[highs_test_presolve]") {
   REQUIRE(h.getInfo().mip_dual_bound < optimum + 1e-5);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("presolve-lp-false-infeasible", "[highs_test_presolve]") {
+  // Feasible LPs that presolve ended as infeasible. Every number is exact, and
+  // so are the points that satisfy them
+  HighsLp lp;
+
+  SECTION("lost term of an equation") {
+    // An equation loses a term of 8e-10. It then gives a column its value by a
+    // coefficient of 4e-6, and other rows magnify what that misses
+    lp.num_col_ = 4;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {0, 0, 0, 0};
+    lp.col_lower_.assign(4, 0.0);
+    lp.col_upper_.assign(4, kHighsInf);
+    lp.row_lower_ = {-kHighsInf, 0.020996153354644775, -kHighsInf, 255.71875,
+                     0.33587646484375};
+    lp.row_upper_ = {0.5, kHighsInf, 48, 255.71875, 0.33587646484375};
+    lp.a_matrix_.start_ = {0, 3, 5, 7, 10};
+    lp.a_matrix_.index_ = {1, 3, 4, 1, 4, 2, 4, 0, 1, 3};
+    lp.a_matrix_.value_ = {0.00341796875, -0.28125, 0.0546875, 0.00439453125,
+                           0.0703125, 3, -3.814697265625e-06, 0.015625,
+                           1.862645149230957e-09, 8};
+  }
+
+  SECTION("error of an implied bound") {
+    // The implied bound of a column is off by 1e-10, which is within the
+    // tolerance, but a row has a coefficient of 5e2 to 3e5 there
+    lp.num_col_ = 5;
+    lp.num_row_ = 7;
+    lp.col_cost_ = {0, 0, 0, 16957502.26050403, 4829181.503156818};
+    lp.col_lower_.assign(5, -kHighsInf);
+    lp.col_upper_.assign(5, kHighsInf);
+    lp.row_lower_ = {419345.71875, 0, -kHighsInf, 0, -0.1459980010986328,
+                     13464423, 446124672};
+    lp.row_upper_ = {419345.71875, 0, 0, kHighsInf, kHighsInf, kHighsInf,
+                     kHighsInf};
+    lp.a_matrix_.start_ = {0, 2, 4, 8, 11, 14};
+    lp.a_matrix_.index_ = {0, 5, 0, 1, 0, 1, 5, 6, 2, 3, 5, 2, 3, 4};
+    lp.a_matrix_.value_ = {-2304, -73728, 0.03125, -0.01171875, 256, 0.00390625,
+                           8192, 262272, -1536, -0.09375, 9, 512, 0.03125,
+                           -9.5367431640625e-06};
+  }
+
+  SECTION("error of the old bound of a column") {
+    // A row with one column left misses the bound that another row gave the
+    // column, but only by the error of that bound
+    lp.num_col_ = 5;
+    lp.num_row_ = 6;
+    lp.col_cost_ = {0, 0, 0, 0, 0};
+    lp.col_lower_.assign(5, -kHighsInf);
+    lp.col_upper_.assign(5, kHighsInf);
+    lp.row_lower_ = {1970.5220260620117, 0, -kHighsInf, 102832809984,
+                     18683.47265625, 0};
+    lp.row_upper_ = {1970.5220260620117, 0, -1289945520, kHighsInf,
+                     18683.47265625, 0};
+    lp.a_matrix_.start_ = {0, 2, 4, 6, 9, 11};
+    lp.a_matrix_.index_ = {0, 2, 2, 3, 4, 5, 1, 3, 5, 0, 1};
+    lp.a_matrix_.value_ = {-6.67572021484375e-06, -6, -8192, -128,
+                           0.00048828125, -0.1875, -1536, 896, 0.0625,
+                           5.7220458984375e-06, 512};
+  }
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  // presolve makes more reductions if no basis is needed
+  h.setOptionValue("solver", kIpxString);
+  h.setOptionValue("run_crossover", kHighsOffString);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+}
