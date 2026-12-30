@@ -1455,8 +1455,9 @@ class HighsOptions : public HighsOptionsStruct {
 
     record_bool = new OptionRecordBool(
         "mip_find_analytic_centre",
-        "Compute the analytic centre at the root node. If false, centre-based "
-        "variable fixing and the central rounding heuristic are not used",
+        "Compute the analytic centre at the root node if no cutoff is known "
+        "there. If false, centre-based variable fixing and the central "
+        "rounding heuristic are not used",
         advanced, &mip_find_analytic_centre, true);
     records.push_back(record_bool);
 
@@ -1522,14 +1523,15 @@ class HighsOptions : public HighsOptionsStruct {
     record_double = new OptionRecordDouble(
         "mip_restart_end_root_fixing_rate",
         "Percentage of inactive integer columns that restarts at the end of "
-        "the root",
+        "the root. With a cutoff it takes at least "
+        "mip_restart_root_fixing_rate",
         advanced, &mip_restart_end_root_fixing_rate, 0.0, 2.5, 100.0);
     records.push_back(record_double);
 
     record_bool = new OptionRecordBool(
         "mip_restart_end_root_any_fixing",
         "Whether any inactive integer column restarts at the end of the first "
-        "root",
+        "root if no cutoff is known",
         advanced, &mip_restart_end_root_any_fixing, true);
     records.push_back(record_bool);
 

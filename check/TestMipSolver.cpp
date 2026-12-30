@@ -10338,7 +10338,8 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   // 0.05. The repaired solution is optimal, but clearly worse, so the MIP is
   // solved again. Presolve knows that s = 1, because the other coefficients are
   // even. Without it, the search takes thousands of nodes to find that no
-  // solution has s = 0. It gave up after 100, so that was not proven
+  // solution has s = 0. It gave up after 100, so that was not proven. The first
+  // solve finds z = 0 at seed 1, but not at every seed
   HighsLp lp;
   lp.num_col_ = 16;
   lp.num_row_ = 2;
@@ -10360,6 +10361,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
                          66, 126, 32,     124, 152, 100, 146, 182};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("random_seed", 1);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_small_tree", false) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -15318,7 +15320,8 @@ TEST_CASE("mip-start-over-with-late-solution", "[highs_test_mip_solver]") {
   // Items go into bins with a limit each, and no bin may weigh more than the
   // next. Each item is worth 10, and nine fit. The root restarts before it has
   // a solution of 80. That leaves one objective value to exclude, so the root
-  // starts again from the original model, once
+  // starts again from the original model, once. The restart takes away few
+  // columns, and a root that has a solution asks for more by default
   const std::vector<HighsInt> limit = {14, 9, 20, 20, 14, 24};
   const std::vector<std::vector<HighsInt>> weight = {
       {9, 8, 13, 4, 13, 13},  {11, 3, 13, 6, 12, 5}, {11, 3, 13, 11, 4, 8},
@@ -15358,6 +15361,7 @@ TEST_CASE("mip-start-over-with-late-solution", "[highs_test_mip_solver]") {
     h.setOptionValue("threads", threads);
     h.setOptionValue("mip_small_tree", false);
     h.setOptionValue("mip_heuristic_effort", 0);
+    h.setOptionValue("mip_restart_root_fixing_rate", 2.5);
     for (const std::string& heuristic :
          {"feasibility_jump", "rins", "rens", "root_reduced_cost", "zi_round",
           "shifting"})

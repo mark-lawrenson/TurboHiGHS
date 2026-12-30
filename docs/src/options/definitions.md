@@ -403,7 +403,7 @@
 - Default: "false"
 
 ## [mip\_find\_analytic\_centre](@id option-mip-find-analytic-centre)
-- Compute the analytic centre at the root node. If false, centre-based variable fixing and the central rounding heuristic are not used
+- Compute the analytic centre at the root node if no cutoff is known there. If false, centre-based variable fixing and the central rounding heuristic are not used
 - Type: boolean
 - Default: "true"
 

@@ -23,7 +23,10 @@ HighsRootNode::HighsRootNode(HighsMipSolver& mipsolver, HighsMipWorker& worker)
       profiling_(mipsolver.profiling_),
       worker(worker),
       policy(mipsolver.search_policy),
-      withCentre(options_mip_->mip_find_analytic_centre),
+      // The analytic centre helps to find a first solution. With a cutoff that
+      // is no longer the aim, so the root goes without it
+      withCentre(options_mip_->mip_find_analytic_centre &&
+                 mipdata_->upper_limit == kHighsInf),
       withLanes(options_mip_->mip_heuristic_run_lanes &&
                 mipsolver.getMaxNumWorkers() > 1 &&
                 (mipsolver.ownThreads() || mipsolver.simulatesThreads())),
@@ -515,10 +518,17 @@ HighsRootNode::Next HighsRootNode::restartAfterCuts() {
       options_mip_->presolve == kHighsOffString)
     return Next::kStep;
   const double fixing_rate = mipdata_->percentageInactiveIntegers();
-  const bool enough =
-      fixing_rate >= options_mip_->mip_restart_end_root_fixing_rate ||
-      (options_mip_->mip_restart_end_root_any_fixing && fixing_rate > 0 &&
-       mipdata_->numRestarts == 0);
+  double least_rate = options_mip_->mip_restart_end_root_fixing_rate;
+  // A restart for few inactive columns gives the heuristics another root to
+  // find a first solution at. With a cutoff it takes as many as the cut rounds
+  // do
+  if (mipdata_->upper_limit != kHighsInf)
+    least_rate =
+        std::max(options_mip_->mip_restart_root_fixing_rate, least_rate);
+  else if (options_mip_->mip_restart_end_root_any_fixing && fixing_rate > 0 &&
+           mipdata_->numRestarts == 0)
+    least_rate = 0;
+  const bool enough = fixing_rate >= least_rate;
   if (!enough || !restartAllowed(fixing_rate)) return Next::kStep;
   if (stall != -1) maxSepaRounds = std::min(maxSepaRounds, nseparounds);
   return restart(fixing_rate);
