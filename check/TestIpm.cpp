@@ -463,6 +463,22 @@ TEST_CASE("test-ipx-ray-row-values", "[highs_ipm]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-ipx-large-bounds-point", "[highs_ipm]") {
+  // With bounds up to 6e5 a point that misses the presolved rows by 1e-6 passes
+  // the relative test of IPX. Postsolve then made that 1.4e-4
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/ipx-large-bounds-point.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(highs.getInfo().max_primal_infeasibility < 1e-6);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
   // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
   // early, and one iterate has a gap of 2e-6 by chance. The gap of the next

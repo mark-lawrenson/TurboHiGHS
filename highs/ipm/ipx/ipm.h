@@ -49,6 +49,11 @@ private:
     static constexpr double kDivergeTol = 1e6;
     // IPM terminates after this many iterations in a row without progress.
     static constexpr Int kMaxIterNoProgress = 50;
+    // An optimal iterate that misses a row or bound by more than the tolerance
+    // gets at most this many further iterations, as long as each leaves less
+    // than this part of the miss.
+    static constexpr Int kMaxPolish = 5;
+    static constexpr double kPolishReduction = 0.1;
 
     // A model counts as primal or dual infeasible only if the iterate proves for
     // each of its primal or dual solutions an entry above this, in units of the

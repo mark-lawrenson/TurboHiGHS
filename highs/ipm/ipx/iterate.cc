@@ -60,6 +60,14 @@ Iterate::Iterate(const Model& model) : model_(model) {
     
 }
 
+void Iterate::Restore(const Iterate& other) {
+    x_ = other.x_; xl_ = other.xl_; xu_ = other.xu_;
+    y_ = other.y_; zl_ = other.zl_; zu_ = other.zu_;
+    variable_state_ = other.variable_state_;
+    evaluated_ = false;
+    postprocessed_ = other.postprocessed_;
+}
+
 void Iterate::Initialize(const Vector& x, const Vector& xl, const Vector& xu,
                          const Vector& y, const Vector& zl, const Vector& zu) {
     const Int m = model_.rows();

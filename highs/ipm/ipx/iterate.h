@@ -45,6 +45,10 @@ public:
     void Initialize(const Vector& x, const Vector& xl, const Vector& xu,
                     const Vector& y, const Vector& zl, const Vector& zu);
 
+    // Takes over the point and the variable states of @other, an iterate for the
+    // same model.
+    void Restore(const Iterate& other);
+
     // Adds sp*[dx;dxl;dxu] to the primal iterate and sd*[dy;dzl;dzu] to the
     // dual iterate (restrictions see below). Each of the pointer arguments can
     // be NULL, in which case its entries are assumed to be 0.0.

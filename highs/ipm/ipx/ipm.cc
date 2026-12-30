@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cassert>
 #include <limits>
+#include <memory>
 #include "ipm/ipx/timer.h"
 #include "ipm/ipx/utils.h"
 
@@ -57,11 +58,31 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
     last_gap_ = INFINITY;
     num_iter_no_progress_ = 0;
     best_measures_.fill(INFINITY);
+    std::unique_ptr<Iterate> accepted;
+    Int num_polish = 0;
 
     while (true) {
-        if (iterate->term_crit_reached()) {
+        // The test for an optimum is relative to the largest bound. With large
+        // bounds a point can pass it and miss a row by far more than the
+        // tolerance, and postsolve can make that miss larger still. A few more
+        // iterations usually remove it. Crossover would do so as well.
+        const bool reached = iterate->term_crit_reached();
+        if (accepted && (!reached || iterate->presidual() >
+                         kPolishReduction * accepted->presidual())) {
+            if (!reached || iterate->presidual() > accepted->presidual())
+                iterate->Restore(*accepted);
             info->status_ipm = IPX_STATUS_optimal;
             break;
+        }
+        if (reached) {
+            if (initial || control_.run_crossover() == 1 ||
+                num_polish == kMaxPolish || info->iter >= maxiter_ ||
+                iterate->presidual() <= iterate->feasibility_tol()) {
+                info->status_ipm = IPX_STATUS_optimal;
+                break;
+            }
+            accepted.reset(new Iterate(*iterate));
+            num_polish++;
         }
         const bool diverged = best_complementarity_ > 0.0 &&
             iterate_->complementarity() > kDivergeTol * best_complementarity_;
@@ -140,6 +161,13 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
         MakeStep(step);
         info->iter++;
         PrintOutput();
+    }
+
+    if (info->errflag && accepted) {
+        // The accepted point stands if a further iteration can't be done.
+        iterate->Restore(*accepted);
+        info->errflag = 0;
+        info->status_ipm = IPX_STATUS_optimal;
     }
 
     // Set status_ipm if errflag terminated IPM.
