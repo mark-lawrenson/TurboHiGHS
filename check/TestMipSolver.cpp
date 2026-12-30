@@ -22238,3 +22238,28 @@ TEST_CASE("mip-row-of-ray-that-needs-range", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-ray-of-file-rounded-point-breaks-bound",
+          "[highs_test_mip_solver]") {
+  // The file has a ray in x and y, but no point: row d asks for v = 1, which is
+  // above the bound by less than the tolerance. The rounded solution has v = 1
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file,
+            "min\n 64 x - 168 y\nst\n"
+            " c: - 88.0000000000000000000004 x + 231 y = 0\n"
+            " d: v + w = 1\nbounds\n x free\n v <= 0.9999999\n w <= 0\n"
+            "general\n x y\nend\n");
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kUnbounded);
+    h.resetThreadScheduler(true);
+  }
+}

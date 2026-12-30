@@ -2372,10 +2372,10 @@ static double numDecimals(const double value) {
 bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
   if (unlimitedRemainder.empty()) return false;
   const HighsLp& lp = *mipsolver.orig_model_;
-  // If no number has more than n digits after the decimal point, then a row of
-  // integer columns misses its side by a multiple of 10^-n. So the miss is zero
-  // if it is less than that, and extended precision can prove it. The value of
-  // any other column is rounded, and nothing is proven for its rows
+  // Any point of the file will do, so all values are rounded to whole numbers,
+  // also those of continuous columns. If no number has more than n digits after
+  // the decimal point, then a row misses its side by a multiple of 10^-n. So the
+  // miss is zero if it is less than that, and extended precision can prove it
   const double file_decimals = lp.reading_decimals_;
   auto unit = [](const double decimals) { return std::pow(10.0, -decimals); };
   if (unit(file_decimals) == 0.0) return false;
@@ -2395,9 +2395,7 @@ bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
   std::vector<double> row_decimals(lp.num_row_, file_decimals);
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
     const HighsVarType type = lp.integrality_[i];
-    const bool is_integer =
-        type == HighsVarType::kInteger || type == HighsVarType::kSemiInteger;
-    const double value = is_integer ? std::round(solution[i]) : solution[i];
+    const double value = std::round(solution[i]);
     const bool is_off = value == 0.0 && (type == HighsVarType::kSemiInteger ||
                                          type == HighsVarType::kSemiContinuous);
     if (!is_off) {
@@ -2411,7 +2409,6 @@ bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
       const HighsInt row = lp.a_matrix_.index_[el];
       const double coefficient = lp.a_matrix_.value_[el];
       if (coefficient == 0.0) continue;
-      if (!is_integer) return false;
       activity[row] += HighsCDouble::product(coefficient, value);
       activity[row] += HighsCDouble::product(unlimitedRemainder[el], value);
       size[row] += std::fabs(coefficient * value);
