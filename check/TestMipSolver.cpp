@@ -17523,7 +17523,8 @@ TEST_CASE("solve-again-drops-gain-from-tolerance", "[highs_test_mip_solver]") {
 
 TEST_CASE("solve-again-ends-without-result", "[highs_test_mip_solver]") {
   // The optimum is 0. The second solve keeps the value of 9.8e-16, and then its
-  // search branched on x0 without end. Without presolve two nodes are enough
+  // search branched on x0 without end. Without presolve two nodes are enough.
+  // One thread, because on a busy machine others can take most of the time
   HighsLp lp;
   lp.num_col_ = 7;
   lp.num_row_ = 5;
@@ -17540,9 +17541,11 @@ TEST_CASE("solve-again-ends-without-result", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 3, 5, 7, 10, 12};
   lp.a_matrix_.index_ = {4, 5, 6, 2, 3, 1, 3, 0, 1, 4, 2, 5};
   lp.a_matrix_.value_ = {1, -1, 1, 1, -1, 9.8e-16, 1, -2, 7, -8, 4, -5};
+  Highs::resetThreadScheduler(true);
   for (HighsInt seed = 0; seed < 5; ++seed) {
     Highs h;
     h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
     h.setOptionValue("random_seed", seed);
     h.setOptionValue("time_limit", 60);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
