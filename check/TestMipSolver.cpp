@@ -11176,6 +11176,41 @@ TEST_CASE("mip-bound-of-repaired-solution", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("mip-infeasible-by-equation-is-no-doubt",
+          "[highs_test_mip_solver]") {
+  // min a + b + c,  a + b + c = side,  a, b, c binary
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 1;
+  lp.col_cost_.assign(3, 1);
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 1);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0, 3};
+  lp.a_matrix_.index_ = {0, 1, 2};
+  lp.a_matrix_.value_ = {1, 1, 1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.setOptionValue("threads", 1) == HighsStatus::kOk);
+
+  // The side is 5e-5 from an integer. The tolerances of the row and of three
+  // integers add up to 4e-6, so there is no solution. HiGHS used to solve this
+  // again without presolve, because presolve at 1e-4 finds nothing
+  lp.row_lower_ = {1.00005};
+  lp.row_upper_ = {1.00005};
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_solved_again == 0);
+
+  // At 1.000003, a = 1.000001 and b = c = 1e-6 is a solution within the
+  // tolerances, so the equation proves nothing
+  REQUIRE(h.changeRowBounds(0, 1.000003, 1.000003) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getInfo().mip_solved_again == 1);
+}
+
 TEST_CASE("mip-solve-again-if-infeasible-in-doubt", "[highs_test_mip_solver]") {
   // min x + s,  a + 1000 x >= 1000,  y + x + 3e-4 z = 31
   // y + x - 9e-4 z = 31.000000005

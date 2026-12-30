@@ -841,6 +841,54 @@ bool propagationProvesInfeasible(const HighsLp& lp, const double tolerance) {
   return false;
 }
 
+// Whether an equation of integer columns has no solution, even if it and each
+// integer value may be missed by the tolerance. If its coefficients are multiples
+// of a unit, then so is its activity in integers, and the side can be too far
+// from each multiple. This takes the numbers of the model as they are, so
+// presolve has rounded nothing
+static bool equationProvesInfeasible(const HighsLp& lp,
+                                     const double tolerance) {
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  assert(matrix.isColwise());
+  // The unit is the smallest coefficient, and 0 if the row has another column
+  std::vector<double> unit(lp.num_row_, kHighsInf);
+  for (HighsInt col = 0; col < lp.num_col_; ++col)
+    for (HighsInt el = matrix.start_[col]; el < matrix.start_[col + 1]; ++el) {
+      const double size = std::fabs(matrix.value_[el]);
+      if (size == 0) continue;
+      double& row_unit = unit[matrix.index_[el]];
+      row_unit = lp.integrality_[col] == HighsVarType::kInteger
+                     ? std::min(row_unit, size)
+                     : 0;
+    }
+  // What the integer values may be off by, what the coefficients miss their
+  // multiples by, over the bounds of the columns, and the rounding errors of the
+  // terms
+  std::vector<double> room(lp.num_row_, tolerance);
+  for (HighsInt col = 0; col < lp.num_col_; ++col) {
+    const double range =
+        std::max(std::fabs(lp.col_lower_[col]), std::fabs(lp.col_upper_[col]));
+    for (HighsInt el = matrix.start_[col]; el < matrix.start_[col + 1]; ++el) {
+      const HighsInt row = matrix.index_[el];
+      const double value = matrix.value_[el];
+      if (value == 0 || unit[row] == 0) continue;
+      const double miss =
+          std::fabs(value - unit[row] * std::round(value / unit[row]));
+      room[row] += tolerance * std::fabs(value) +
+                   (miss + 1e-14 * std::fabs(value)) * (range + tolerance);
+    }
+  }
+  for (HighsInt row = 0; row < lp.num_row_; ++row) {
+    const double side = lp.row_lower_[row];
+    if (side != lp.row_upper_[row] || unit[row] == 0 || unit[row] == kHighsInf)
+      continue;
+    const double miss =
+        std::fabs(side - unit[row] * std::round(side / unit[row]));
+    if (miss > room[row] + 1e-14 * std::fabs(side)) return true;
+  }
+  return false;
+}
+
 bool HighsMipSolver::boundLacksTerms() const {
   return mipdata_->numDroppedUnboundedTerms != 0;
 }
@@ -891,7 +939,9 @@ bool HighsMipSolver::infeasibleInDoubt() const {
   if (!presolve_infeasible && !search_in_doubt) return false;
   // This takes much less time than presolve, and settles most infeasible models
   if (propagationProvesInfeasible(*orig_model_,
-                                  options_mip_->mip_feasibility_tolerance))
+                                  options_mip_->mip_feasibility_tolerance) ||
+      equationProvesInfeasible(*orig_model_,
+                               options_mip_->mip_feasibility_tolerance))
     return false;
   // Another presolve would round the same coefficients
   if (presolve_infeasible && mipdata_->infeasibleByRounding) return true;
