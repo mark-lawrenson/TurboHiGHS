@@ -486,7 +486,8 @@ struct HighsMipSolverData {
   bool fileHasRay() const;
   // Whether the numbers of the file have no solution even without integrality.
   // This is proven too
-  bool fileLpIsInfeasible() const;
+  bool fileLpIsInfeasible(const std::vector<double>& col_lower,
+                          const std::vector<double>& col_upper) const;
   // Whether pivots in extended precision find such a direction for an LP with
   // these remainders, and whether this basis stands for one
   bool pivotsToRay(const HighsLp& lp,

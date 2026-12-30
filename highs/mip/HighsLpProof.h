@@ -47,6 +47,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include "lp_data/HighsLp.h"
@@ -317,6 +319,338 @@ HighsLpProof proveLp(const HighsLp& lp, std::vector<double> y,
     sum.addColumns(num, matrix.start_.data() + from, d, spread, columns, from);
   }
   return sum.proof();
+}
+
+// Whether the sum of these products is zero, without any rounding. The sum is
+// kept as doubles whose digits don't overlap, so it is zero if none is left. A
+// HighsCDouble holds the sum and the product of two doubles exactly
+inline bool isExactlyZero(
+    const std::vector<std::pair<double, double>>& products) {
+  std::vector<double> parts;
+  auto add = [&](double value) {
+    size_t num = 0;
+    for (const double part : parts) {
+      const HighsCDouble sum = HighsCDouble(value) + part;
+      value = static_cast<double>(sum);
+      const double error = static_cast<double>(sum - value);
+      if (error != 0.0) parts[num++] = error;
+    }
+    parts.resize(num);
+    if (value != 0.0) parts.push_back(value);
+  };
+  for (const std::pair<double, double>& factors : products) {
+    if (factors.first == 0.0 || factors.second == 0.0) continue;
+    const HighsCDouble product = HighsCDouble(factors.first) * factors.second;
+    const double rounded = static_cast<double>(product);
+    // The error of a product near the smallest double is not a double. That of
+    // a larger one is at least the product times the squared precision
+    if (std::fabs(rounded) * kHighsMacheps * kHighsMacheps <
+        std::numeric_limits<double>::min())
+      return false;
+    add(rounded);
+    add(static_cast<double>(product - rounded));
+  }
+  return parts.empty();
+}
+
+// The smallest whole number that makes this value a whole number too, up to the
+// error, by its continued fraction. One if the value is a double, and infinite
+// if the number wouldn't be exact as a double
+inline double denominatorOf(const HighsCDouble& value, const double error) {
+  auto misses = [&](const HighsCDouble& number, const double room) {
+    return std::fabs(static_cast<double>(number)) > room;
+  };
+  if (!misses(value - static_cast<double>(value), error)) return 1.0;
+  const double largest = 1.0 / kHighsMacheps;
+  double last = 0.0;
+  double number = 1.0;
+  HighsCDouble rest = value - floor(value);
+  while (static_cast<double>(rest) > 0.0) {
+    rest = 1.0 / rest;
+    const double next = static_cast<double>(floor(rest)) * number + last;
+    if (!(next <= largest)) break;
+    last = number;
+    number = next;
+    const HighsCDouble product = value * number;
+    if (!misses(product - round(product), error * number)) return number;
+    rest -= floor(rest);
+  }
+  return kHighsInf;
+}
+
+// What a proof has to pay because a column without a bound needs a reduced cost
+// of exactly zero, or of one sign, and the multipliers y + rest only come near
+// that. However small its reduced cost is, the column can lie so far out that
+// the product counts. So the proof is about other multipliers, for which those
+// reduced costs are zero. They exist if the rows that can take the step to them
+// have a nonsingular matrix in these columns, and an approximate inverse shows
+// that and bounds the step. A column that is a sum of multiples of the others
+// needs no row of its own, because its reduced cost is that sum of theirs.
+// Infinite if no such rows are found. The arguments are those of proveLp(), and
+// precision is the relative error of a sum of products in HighsCDouble
+inline double priceOfExactMultipliers(
+    const HighsLp& lp, const std::vector<double>& y,
+    const std::vector<double>& rest, const double* cost, const double* row_move,
+    const HighsLpProofColumns& columns, const std::vector<double>& value_rest,
+    const double precision) {
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  auto coefficient = [&](const HighsInt el) {
+    HighsCDouble value = matrix.value_[el];
+    if (!value_rest.empty()) value += value_rest[el];
+    return value;
+  };
+  auto absolute = [](const HighsCDouble& value) {
+    return std::fabs(static_cast<double>(value));
+  };
+  // The side that a multiplier takes, and zero for one that takes none
+  auto side = [&](const HighsInt row) {
+    return y[row] > 0 ? lp.row_lower_[row] : lp.row_upper_[row];
+  };
+  std::vector<bool> counts(lp.num_row_);
+  double largest = 0.0;
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    counts[i] = y[i] != 0 && std::fabs(side(i)) < kHighsInf;
+    if (counts[i]) largest = std::max(largest, std::fabs(y[i]));
+  }
+  if (largest == 0.0) largest = 1.0;
+
+  std::vector<HighsCDouble> dual(lp.num_col_);
+  std::vector<double> spread(lp.num_col_);
+  std::vector<double> error(lp.num_col_);
+  std::vector<std::pair<double, double>> products;
+  for (HighsInt j = 0; j != lp.num_col_; ++j) {
+    dual[j] = cost ? cost[j] : 0.0;
+    spread[j] = absolute(dual[j]);
+    HighsInt num_term = 2;
+    bool is_known = true;
+    products.assign(1, {cost ? cost[j] : 0.0, 1.0});
+    for (HighsInt el = matrix.start_[j]; el != matrix.start_[j + 1]; ++el) {
+      const HighsInt row = matrix.index_[el];
+      if (!counts[row]) continue;
+      // What a coefficient lacks is rounded as well
+      if (!value_rest.empty() && value_rest[el] != 0.0) is_known = false;
+      products.emplace_back(matrix.value_[el], -y[row]);
+      if (!rest.empty()) products.emplace_back(matrix.value_[el], -rest[row]);
+      HighsCDouble multiplier = y[row];
+      if (!rest.empty()) multiplier += rest[row];
+      const HighsCDouble term = coefficient(el) * multiplier;
+      dual[j] -= term;
+      spread[j] += absolute(term);
+      ++num_term;
+    }
+    error[j] = precision * num_term * spread[j];
+    // A column that has its zero already needs no step
+    if (is_known && absolute(dual[j]) <= error[j] && isExactlyZero(products)) {
+      dual[j] = 0.0;
+      error[j] = 0.0;
+    }
+  }
+
+  // The columns that need a zero. A step can also spoil the sign of others
+  std::vector<double> step(lp.num_row_);
+  std::vector<double> change(lp.num_col_);
+  std::vector<bool> is_zero(lp.num_col_);
+  std::vector<HighsInt> cols;
+  while (true) {
+    const size_t num_before = cols.size();
+    for (HighsInt j = 0; j != lp.num_col_; ++j) {
+      if (is_zero[j]) continue;
+      const double value = static_cast<double>(dual[j]);
+      const double room = error[j] + change[j];
+      if ((columns.lower[j] == -kHighsInf && value > -room &&
+           room + value > 0) ||
+          (columns.upper[j] == kHighsInf && value < room && room - value > 0)) {
+        is_zero[j] = true;
+        cols.push_back(j);
+      }
+    }
+    if (cols.size() == num_before) break;
+
+    // Gauss-Jordan elimination of the transposed matrix in these columns, with
+    // the largest pivot of all rows that can take a step. That is each
+    // equation, and any other row as long as its multiplier keeps its sign. A
+    // unit of a row is what its multiplier can move by, and one of a column is
+    // the spread of its reduced cost. The inverse is dense, and must not have
+    // more numbers than the model
+    size_t dim = cols.size();
+    if (dim * dim >
+        2 * matrix.value_.size() + 3 * lp.num_col_ + 2 * lp.num_row_)
+      return kHighsInf;
+    std::vector<HighsInt> rows;
+    std::vector<HighsInt> place(lp.num_row_, -1);
+    std::vector<double> unit;
+    for (const HighsInt j : cols)
+      for (HighsInt el = matrix.start_[j]; el != matrix.start_[j + 1]; ++el) {
+        const HighsInt row = matrix.index_[el];
+        const bool is_equation = lp.row_lower_[row] == lp.row_upper_[row];
+        if (place[row] != -1 || matrix.value_[el] == 0.0 ||
+            (!is_equation && !counts[row]))
+          continue;
+        place[row] = static_cast<HighsInt>(rows.size());
+        rows.push_back(row);
+        unit.push_back(is_equation ? largest : std::fabs(y[row]));
+      }
+    const size_t num_row = rows.size();
+    auto scale = [&](const size_t k) {
+      return spread[cols[k]] == 0.0 ? 1.0 : spread[cols[k]];
+    };
+    std::vector<HighsCDouble> system(dim * num_row, 0.0);
+    for (size_t k = 0; k != dim; ++k)
+      for (HighsInt el = matrix.start_[cols[k]];
+           el != matrix.start_[cols[k] + 1]; ++el) {
+        const HighsInt i = place[matrix.index_[el]];
+        if (i != -1)
+          system[k * num_row + i] = coefficient(el) * unit[i] / scale(k);
+      }
+    std::vector<HighsCDouble> left = system;
+    std::vector<HighsCDouble> inverse(dim * dim, 0.0);
+    for (size_t k = 0; k != dim; ++k) inverse[k * dim + k] = 1.0;
+    std::vector<size_t> pivot_col(dim);
+    std::vector<bool> has_pivot(dim);
+    // Whether column k is exactly a sum of multiples of those with a pivot, in
+    // the cost and in each of the rows, as the elimination says. A factor like
+    // 15/7 is no double, so all are multiplied by their common denominator
+    auto isSumOfOthers = [&](const size_t k) {
+      double size = 0.0;
+      for (size_t i = 0; i != dim; ++i) size += absolute(inverse[k * dim + i]);
+      const double room = precision * (dim + 2) * size;
+      std::vector<HighsCDouble> factor(dim, 0.0);
+      double multiple = 1.0;
+      for (size_t i = 0; i != dim; ++i) {
+        if (absolute(inverse[k * dim + i]) <= room) continue;
+        const double ratio = scale(k) / scale(i);
+        factor[i] = inverse[k * dim + i] * scale(k) / scale(i);
+        multiple *=
+            denominatorOf(factor[i] * multiple, room * ratio * multiple);
+        if (!(multiple <= 1.0 / kHighsMacheps)) return false;
+      }
+      std::vector<std::vector<std::pair<double, double>>> terms(num_row + 1);
+      for (size_t i = 0; i != dim; ++i) {
+        const double whole = static_cast<double>(factor[i] * multiple);
+        if (whole == 0.0) continue;
+        const HighsInt col = cols[i];
+        terms[num_row].emplace_back(cost ? cost[col] : 0.0, whole);
+        for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1];
+             ++el) {
+          const HighsInt row = place[matrix.index_[el]];
+          if (row == -1) continue;
+          // What a coefficient lacks is rounded as well
+          if (!value_rest.empty() && value_rest[el] != 0.0) return false;
+          terms[row].emplace_back(matrix.value_[el], whole);
+        }
+      }
+      return std::all_of(terms.begin(), terms.end(), isExactlyZero);
+    };
+    for (size_t step_num = 0; step_num != dim; ++step_num) {
+      size_t best = 0;
+      size_t best_col = 0;
+      double best_value = 0.0;
+      for (size_t k = 0; k != dim; ++k)
+        for (size_t i = 0; !has_pivot[k] && i != num_row; ++i)
+          if (absolute(left[k * num_row + i]) > best_value) {
+            best_value = absolute(left[k * num_row + i]);
+            best = k;
+            best_col = i;
+          }
+      // If only rounding errors are left, the other columns need to be sums
+      double size = 0.0;
+      for (size_t i = 0; i != dim; ++i)
+        size += absolute(inverse[best * dim + i]);
+      if (best_value <= precision * (dim + 2) * size) {
+        for (size_t k = 0; k != dim; ++k)
+          if (!has_pivot[k] && !isSumOfOthers(k)) return kHighsInf;
+        break;
+      }
+      has_pivot[best] = true;
+      pivot_col[best] = best_col;
+      const HighsCDouble pivot = left[best * num_row + best_col];
+      for (size_t i = 0; i != num_row; ++i) left[best * num_row + i] /= pivot;
+      for (size_t i = 0; i != dim; ++i) inverse[best * dim + i] /= pivot;
+      for (size_t k = 0; k != dim; ++k) {
+        const HighsCDouble factor = left[k * num_row + best_col];
+        if (k == best || static_cast<double>(factor) == 0.0) continue;
+        for (size_t i = 0; i != num_row; ++i) {
+          left[k * num_row + i] -= factor * left[best * num_row + i];
+          left[k * num_row + i].renormalize();
+        }
+        for (size_t i = 0; i != dim; ++i) {
+          inverse[k * dim + i] -= factor * inverse[best * dim + i];
+          inverse[k * dim + i].renormalize();
+        }
+      }
+    }
+
+    // From here on without the sums
+    std::vector<size_t> kept;
+    for (size_t k = 0; k != dim; ++k)
+      if (has_pivot[k]) kept.push_back(k);
+    const size_t old_dim = dim;
+    dim = kept.size();
+    for (size_t k = 0; k != dim; ++k) {
+      for (size_t i = 0; i != dim; ++i)
+        inverse[k * dim + i] = inverse[kept[k] * old_dim + kept[i]];
+      for (size_t i = 0; i != num_row; ++i)
+        system[k * num_row + i] = system[kept[k] * num_row + i];
+      pivot_col[k] = pivot_col[kept[k]];
+    }
+
+    // How far the product of the two is from the unit matrix, at most. If that
+    // is less than one, then the matrix has an inverse
+    double miss = 0.0;
+    double largest_step = 0.0;
+    std::vector<double> first(dim);
+    for (size_t k = 0; k != dim; ++k) {
+      double row_miss = 0.0;
+      for (size_t l = 0; l != dim; ++l) {
+        HighsCDouble sum = k == l ? -1.0 : 0.0;
+        double size = 1.0;
+        for (size_t i = 0; i != dim; ++i) {
+          const HighsCDouble term =
+              inverse[k * dim + i] * system[i * num_row + pivot_col[l]];
+          sum += term;
+          size += absolute(term);
+        }
+        row_miss += absolute(sum) + precision * (dim + 2) * size;
+      }
+      miss = std::max(miss, row_miss);
+      for (size_t i = 0; i != dim; ++i)
+        first[k] += absolute(inverse[k * dim + i]) *
+                    (absolute(dual[cols[kept[i]]]) + error[cols[kept[i]]]) /
+                    scale(kept[i]);
+      largest_step = std::max(largest_step, first[k]);
+    }
+    if (!(miss < 0.5)) return kHighsInf;
+    std::fill(step.begin(), step.end(), 0.0);
+    std::fill(change.begin(), change.end(), 0.0);
+    for (size_t k = 0; k != dim; ++k) {
+      const HighsInt row = rows[pivot_col[k]];
+      // The factor is for the rounding of this sum of doubles
+      step[row] = (1.0 + 1e-9) * unit[pivot_col[k]] *
+                  (first[k] + 2.0 * miss * largest_step);
+      if (!std::isfinite(step[row]) ||
+          (lp.row_lower_[row] != lp.row_upper_[row] &&
+           step[row] >= std::fabs(y[row])))
+        return kHighsInf;
+    }
+    for (HighsInt j = 0; j != lp.num_col_; ++j)
+      for (HighsInt el = matrix.start_[j]; el != matrix.start_[j + 1]; ++el)
+        change[j] += std::fabs(matrix.value_[el]) * step[matrix.index_[el]];
+  }
+
+  double price = 0.0;
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (step[i] != 0.0)
+      price += step[i] * (std::fabs(side(i)) + row_move[i]);
+  for (HighsInt j = 0; j != lp.num_col_; ++j) {
+    const double moves = is_zero[j] ? absolute(dual[j]) + error[j] : change[j];
+    if (moves == 0.0) continue;
+    double reach = 0.0;
+    for (const double bound : {columns.lower[j], columns.upper[j]})
+      if (std::fabs(bound) < kHighsInf)
+        reach = std::max(reach, std::fabs(bound));
+    price += moves * reach;
+  }
+  return price;
 }
 
 // A weaker bound than that of proveLp, for much less work. Most proofs only

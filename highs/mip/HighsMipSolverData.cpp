@@ -3271,7 +3271,9 @@ bool HighsMipSolverData::fileHasRay() const {
   }
 }
 
-bool HighsMipSolverData::fileLpIsInfeasible() const {
+bool HighsMipSolverData::fileLpIsInfeasible(
+    const std::vector<double>& col_lower,
+    const std::vector<double>& col_upper) const {
   const HighsLp& lp = *mipsolver.orig_model_;
   // Nobody knows what was rounded away from a bound
   if (unlimitedRemainder.empty() || lp.has_rounded_bounds_) return false;
@@ -3333,8 +3335,8 @@ bool HighsMipSolverData::fileLpIsInfeasible() const {
     const bool is_semi = lp.integrality_[i] == HighsVarType::kSemiContinuous ||
                          lp.integrality_[i] == HighsVarType::kSemiInteger;
     const double lower =
-        is_semi ? std::min(lp.col_lower_[i], 0.0) : lp.col_lower_[i];
-    const double upper = lp.col_upper_[i];
+        is_semi ? std::min(col_lower[i], 0.0) : col_lower[i];
+    const double upper = col_upper[i];
     proof_lp.row_lower_.push_back(lower == 0.0 ? -kHighsInf : 0.0);
     proof_lp.row_upper_.push_back(upper == 0.0 ? kHighsInf : 0.0);
     auto addBound = [&](const double bound, const double least,

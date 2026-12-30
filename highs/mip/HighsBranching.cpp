@@ -1122,7 +1122,9 @@ HighsSearch::NodeResult HighsSearch::branch() {
       (sumOfFileRefuted(split_of_sum) ||
        (mipsolver.mipdata_->num_nodes ==
             mipsolver.mipdata_->num_nodes_before_run &&
-        nodestack.size() == 1 && mipsolver.mipdata_->fileLpIsInfeasible()))) {
+        nodestack.size() == 1 && mipsolver.mipdata_->fileLpIsInfeasible(
+                                         mipsolver.orig_model_->col_lower_,
+                                         mipsolver.orig_model_->col_upper_)))) {
     nodestack.back().opensubtrees = 0;
     return NodeResult::kLpInfeasible;
   }

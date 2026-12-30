@@ -22952,6 +22952,116 @@ TEST_CASE("mip-sum-with-more-decimals-than-the-file",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-far-column-needs-exact-zero", "[highs_test_mip_solver]") {
+  // The two rows are nearly multiples of each other. A sum of them contradicts
+  // itself but for a reduced cost of about 1e-15, and f = 12900770996 and
+  // g = 45152698478 meet both exactly, where that is worth more
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n L r0\n E r1\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n"
+          " f obj 0\n f r0 59832663505.6\n f r1 7467048937.644\n"
+          " g obj 0\n g r0 -17095046715.8857142857143\n"
+          " g r1 -2133442553.61257142857143\n"
+          " M 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r0 136760373727.0850692471646\n"
+          " RHS r1 17067540428.90050692471646\nBOUNDS\n"
+          " PL BND f\n PL BND g\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  // The search for the far solution has no end
+  h.setOptionValue("threads", 1);
+  // The small tree would end the model before the search
+  h.setOptionValue("mip_small_tree", false);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  REQUIRE(h.getInfo().mip_dual_bound <= 0.0);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-free-columns-that-are-a-sum", "[highs_test_mip_solver]") {
+  // Four columns without a bound above stand in three equations, and one is a
+  // sum of the others. So the equations can't give each its reduced cost of
+  // zero on its own. r0 to r3 leave x3 = 1 and x5 = x0 - 26.08, and x2 = 0 is
+  // best, so the optimum is 3 - 78.24
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n E r0\n E r1\n E r2\n E r3\n L r4\nCOLUMNS\n"
+          " x0 obj -3\n x0 r1 1\n x0 r2 -1\n x0 r4 6\n"
+          " x1 r0 -1\n x1 r1 1\n"
+          " M 'MARKER' 'INTORG'\n x2 obj 5\n M 'MARKER' 'INTEND'\n"
+          " x3 r1 -0.00000000000053\n x3 r4 -4\n"
+          " x4 r0 -1\n x4 r3 1\n"
+          " x5 obj 3\n x5 r1 -1\n x5 r2 1\nRHS\n"
+          " RHS obj -3\n RHS r0 -38.86\n RHS r1 26.18999999999947\n"
+          " RHS r2 -26.08\n RHS r3 38.75\n RHS r4 219.96\nRANGES\n"
+          " RNG r4 2\nBOUNDS\n LO BND x0 -5000\n LO BND x1 -5000\n"
+          " PL BND x2\n FR BND x3\n FR BND x4\n FR BND x5\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("threads", 1);
+  // The small tree would end the model before the search
+  h.setOptionValue("mip_small_tree", false);
+  h.setOptionValue("random_seed", 3);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 200);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(-75.24));
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-free-column-that-is-a-third-of-others",
+          "[highs_test_mip_solver]") {
+  // As above, but the multiples are thirds, which are no doubles
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n E r0\n E r1\n E r2\n E r3\n E r4\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n x0 obj 0\n M 'MARKER' 'INTEND'\n"
+          " x1 r1 0.0000000000000092\n x1 r4 -1\n x2 obj -1\n x2 r0 1\n"
+          " x2 r1 -1\n x2 r4 -1\n x3 obj 2\n x3 r1 1\n x3 r2 -1\n x4 obj -7\n"
+          " x4 r2 1\n x4 r3 -1\n x4 r4 -2\n x5 obj 6\n x5 r0 -1\n x5 r3 1\n"
+          " x5 r4 -2\n x6 r1 1\n x6 r3 -1\n x7 obj -2\n x7 r1 -1\n x7 r2 1\n"
+          " x8 obj 5\n x8 r1 -1\n x8 r3 1\nRHS\n RHS obj -5\n RHS r0 25.06\n"
+          " RHS r1 8.0400000000000552\n RHS r2 9.37\n RHS r3 -42.47\n"
+          " RHS r4 242.99\nBOUNDS\n FR BND x0\n LO BND x1 -28\n PL BND x1\n"
+          " FR BND x2\n LO BND x3 0\n PL BND x3\n FR BND x4\n"
+          " LO BND x5 -5000\n PL BND x5\n LO BND x6 0\n PL BND x6\n"
+          " LO BND x7 0\n UP BND x7 5000\n LO BND x8 0\n PL BND x8\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("threads", 1);
+  // The small tree would end the model before the search
+  h.setOptionValue("mip_small_tree", false);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setOptionValue("mip_max_nodes", 200);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(-251.15));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-infeasible-only-if-file-is", "[highs_test_mip_solver]") {
   // The proofs of the search are about the doubles. If a column has no bound,
   // then a model can have solutions far away that the doubles don't have

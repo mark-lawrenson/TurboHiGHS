@@ -1155,6 +1155,9 @@ double HighsSearch::boundOfOwnModel() {
     }
   }
 
+  // What the best ray would prove if it didn't pay for zeros
+  double unpaid_bound = -kHighsInf;
+
   // What the multipliers of an LP prove as they are is sometimes better. The
   // columns of that LP have the bounds col_lower and col_upper
   const std::vector<double> zeros(lp.num_col_);
@@ -1165,26 +1168,33 @@ double HighsSearch::boundOfOwnModel() {
                    std::vector<double> multipliers, const double* cost) {
     const std::vector<double>& moves =
         mipsolver.orig_model_->has_rounded_numbers_ ? proof_moves : row_moves;
-    const HighsLpProof proof =
+    // A column without a bound can be so far out that its reduced cost counts,
+    // however small it is
+    auto payForZeros = [&](HighsLpProof proof, const std::vector<double>& rest) {
+      if (proof.bound == -kHighsInf) return proof;
+      if (cost == nullptr)
+        unpaid_bound = std::max(unpaid_bound, proof.bound - proof.charge);
+      proof.bound -= priceOfExactMultipliers(lp, multipliers, rest, cost,
+                                             moves.data(), columns, value_rest,
+                                             kFilePrecision);
+      return proof.bound == -kHighsInf ? HighsLpProof() : proof;
+    };
+    const HighsLpProof proof = payForZeros(
         proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns, {},
-                              {}, value_rest);
+                              {}, value_rest),
+        {});
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
     std::vector<double> row_values;
     std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
         mipsolver, solver, col_lower, col_upper, 0.0, cost == nullptr,
         multipliers, row_values, {},
         has_all_terms ? value_rest : std::vector<double>());
-    // A value stands in for an infinite bound if nothing in the LP stops the
-    // variable. That says nothing about the model if the LP is not the model
-    // itself. Scaled up, a side can be infinite for the solver
-    const bool is_model = has_all_terms && &solver.getLp() == &solved_lp;
-    if (!is_model) row_values.clear();
-    const HighsLpProofColumns new_columns{col_lower.data(), col_upper.data(),
-                                          zeros.data(), zeros.data(),
-                                          zeros.data()};
-    const HighsLpProof repaired = proveLp<HighsCDouble>(
-        lp, multipliers, cost, moves.data(), is_model ? new_columns : columns,
-        std::move(rest), row_values, value_rest);
+    // The bounds and sides that it has put where there are none hold only for
+    // the LP in doubles
+    const HighsLpProof repaired = payForZeros(
+        proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns,
+                              rest, {}, value_rest),
+        rest);
     return repaired.bound - repaired.charge > proof.bound - proof.charge
                ? repaired
                : proof;
@@ -1192,6 +1202,7 @@ double HighsSearch::boundOfOwnModel() {
 
   // Whether the node has a point at all, as far as the rays tell
   bool has_point = true;
+  bool asked_file = false;
   auto provesNoPoint = [&](Highs& solver, std::vector<double>& col_lower,
                            std::vector<double>& col_upper) {
     HVector ray;
@@ -1208,10 +1219,21 @@ double HighsSearch::boundOfOwnModel() {
       if (!is_leaf)
         for (const double multiplier : multipliers)
           room += tolerance * std::fabs(multiplier);
+      unpaid_bound = -kHighsInf;
       const HighsLpProof proof =
           prove(solver, col_lower, col_upper, multipliers, nullptr);
       has_point = has_point && !provesInfeasible(proof, 0.0);
-      return provesInfeasible(proof, proof.charge + room);
+      if (provesInfeasible(proof, proof.charge + room)) return true;
+      // There can be a ray of the file far from this one
+      if (unpaid_bound <= room || asked_file) return false;
+      asked_file = true;
+      std::vector<double> file_lower = lower;
+      std::vector<double> file_upper = upper;
+      for (HighsInt i = 0; i != lp.num_col_; ++i) {
+        file_lower[i] *= col_scale[i];
+        file_upper[i] *= col_scale[i];
+      }
+      return mipdata.fileLpIsInfeasible(file_lower, file_upper);
     };
     bool has_ray = false;
     if (solver.getModelStatus() == HighsModelStatus::kInfeasible)
