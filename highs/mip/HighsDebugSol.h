@@ -37,6 +37,8 @@ struct HighsDebugSol {
 
   HighsDebugSol(HighsMipSolver& mipsolver);
 
+  bool beats(double limit) const;
+
   void newIncumbentFound();
 
   void activate();

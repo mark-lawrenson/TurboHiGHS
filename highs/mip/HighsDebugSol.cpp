@@ -124,8 +124,17 @@ void HighsDebugSol::registerDomain(const HighsDomain& domain) {
   }
 }
 
+bool HighsDebugSol::beats(double limit) const {
+  // The known solution is an answer of the solver and may violate a row by the
+  // tolerance. Through a large coefficient that buys a little of the objective,
+  // and then the search is right to prune what is only this much better
+  return limit == kHighsInf ||
+         debugSolObjective <= limit - mipsolver->mipdata_->feastol *
+                                          std::max(10.0, std::abs(limit));
+}
+
 void HighsDebugSol::newIncumbentFound() {
-  if (debugSolActive && debugSolObjective > mipsolver->mipdata_->upper_limit) {
+  if (debugSolActive && !beats(mipsolver->mipdata_->upper_limit)) {
     printf("debug sol inactive\n");
     debugSolActive = false;
   }
@@ -222,7 +231,7 @@ void HighsDebugSol::resetDomain(const HighsDomain& domain) {
 }
 
 void HighsDebugSol::nodePruned(const HighsDomain& localdomain, double cutoff) {
-  if (!debugSolActive || debugSolObjective > cutoff) return;
+  if (!debugSolActive || !beats(cutoff)) return;
 
   if (conflictingBounds.count(&localdomain) == 0) return;
 
