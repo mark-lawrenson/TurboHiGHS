@@ -318,6 +318,9 @@ class HEkk {
   // Whether the LP is as the user passed it, and not from presolve
   bool exact_lp_ = false;
 
+  // The errors that presolve has left in the LP, if it is from presolve
+  const HighsPresolveErrors* lp_errors_ = nullptr;
+
   // Data to be retained after computing primal or dual ray
   HighsRayRecord dual_ray_record_;
   HighsRayRecord primal_ray_record_;

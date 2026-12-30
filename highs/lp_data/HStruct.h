@@ -148,6 +148,16 @@ struct HighsPresolveLog {
   void clear();
 };
 
+// Bounds on the errors that presolve has left in the LP that it returns. Empty
+// if they aren't known
+struct HighsPresolveErrors {
+  std::vector<double> row_side;
+  std::vector<double> col_lower;
+  std::vector<double> col_upper;
+  // In the order of the values of the column-wise matrix
+  std::vector<double> matrix;
+};
+
 struct HighsIllConditioningRecord {
   HighsInt index;
   double multiplier;

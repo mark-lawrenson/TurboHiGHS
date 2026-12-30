@@ -28,6 +28,8 @@ HighsPresolveStatus PresolveComponent::run() {
   presolve.run(data_.postSolveStack);
   presolve_status_ = presolve.getPresolveStatus();
   if (!presolve.failed()) data_.presolve_log_ = presolve.getPresolveLog();
+  if (presolve_status_ == HighsPresolveStatus::kReduced)
+    data_.presolve_errors_ = presolve.getPresolveErrors();
   return presolve_status_;
 }
 

@@ -36,6 +36,7 @@ struct PresolveComponentData : public HighsComponentData {
   HighsSolution recovered_solution_;
   HighsBasis recovered_basis_;
   HighsPresolveLog presolve_log_;
+  HighsPresolveErrors presolve_errors_;
 
   void clear() {
     is_valid = false;
@@ -45,6 +46,7 @@ struct PresolveComponentData : public HighsComponentData {
     reduced_lp_.clear();
     recovered_solution_.clear();
     recovered_basis_.clear();
+    presolve_errors_ = HighsPresolveErrors();
   }
 
   virtual ~PresolveComponentData() = default;

@@ -3186,6 +3186,22 @@ void HPresolve::toCSC(std::vector<double>& Aval, std::vector<HighsInt>& Aindex,
   Aerror = std::move(error);
 }
 
+HighsPresolveErrors HPresolve::getPresolveErrors() const {
+  HighsPresolveErrors errors;
+  if (!hasPresolveDataStructures()) return errors;
+  for (HighsInt row = 0; row != model->num_row_; ++row)
+    errors.row_side.push_back(sideError(row));
+  for (HighsInt col = 0; col != model->num_col_; ++col) {
+    errors.col_lower.push_back(
+        std::max(colLowerError[col], colLowerValueError[col]));
+    errors.col_upper.push_back(
+        std::max(colUpperError[col], colUpperValueError[col]));
+  }
+  // toCSC has put them in the order of the matrix
+  errors.matrix = Aerror;
+  return errors;
+}
+
 HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
                                          HighsInt row,
                                          HighsPostsolveStack::RowType rowType) {

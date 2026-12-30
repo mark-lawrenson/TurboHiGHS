@@ -1253,6 +1253,9 @@ class HPresolve {
     return analysis_.presolve_log_;
   }
 
+  // the errors of the reduced LP, once presolve has returned it
+  HighsPresolveErrors getPresolveErrors() const;
+
   HighsPresolveStatus getPresolveStatus() const { return presolve_status_; }
 
   /// whether presolve stopped because the aggregator lost all symmetry of the

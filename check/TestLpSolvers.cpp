@@ -1983,3 +1983,56 @@ TEST_CASE("infeasibility-proof-beside-taboo-row", "[highs_lp_solver]") {
   REQUIRE(highs.run() == HighsStatus::kOk);
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
 }
+
+TEST_CASE("infeasibility-proof-of-feasible-lp", "[highs_lp_solver]") {
+  // Feasible LPs whose rows a small multiple of rounding errors shows to be
+  // infeasible. HiGHS 1.16.1 took each for a proof
+  HighsLp lp;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kSimplexString);
+
+  SECTION("errors of presolve") {
+    // Presolve leaves two rows, whose sides it has rounded. The gap of the
+    // proof is what the rounding is worth
+    lp.num_col_ = 4;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {0, 0, 0, 0};
+    lp.row_lower_ = {-152, -kHighsInf, -127839.99981689453, -kHighsInf,
+                     -kHighsInf};
+    lp.row_upper_ = {-152, -4090879.9375, -127839.99981689453, 0, 6291456};
+    lp.a_matrix_.start_ = {0, 4, 7, 10, 13};
+    lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 1, 2, 4};
+    lp.a_matrix_.value_ = {0.125, 48, 1.5, -0.5, 16, 0.5000014305114746, 0.25,
+                           -0.15625, 96.00006103515625, 3, -32, -1, 48};
+  }
+
+  SECTION("column that needs more than the large value") {
+    // The proof has a coefficient left of a column without an upper bound. It
+    // counted at 1e10, but the rows ask for a value of 3e10
+    highs.setOptionValue("presolve", kHighsOffString);
+    lp.num_col_ = 7;
+    lp.num_row_ = 10;
+    lp.col_cost_ = {0, 0, 0, 0, -1568.6015625, -193.28125, 0};
+    lp.row_lower_ = {-kHighsInf,         11789.296875,  110338386594.89062,
+                     -188286357654.0,    216,           63772920,
+                     -kHighsInf,         -2324522934.0, 564922988429.9766,
+                     -kHighsInf};
+    lp.row_upper_ = {-100620144, kHighsInf, kHighsInf, kHighsInf, 216, 63772920,
+                     507829292267.90625, kHighsInf, 564922988429.9766,
+                     578744169.75};
+    lp.a_matrix_.start_ = {0, 2, 4, 6, 11, 13, 16, 20};
+    lp.a_matrix_.index_ = {0, 4, 1, 9, 0, 8, 0, 1, 5, 6,
+                           9, 2, 6, 7, 8, 9, 2, 3, 6, 8};
+    lp.a_matrix_.value_ = {-24,  8,     -6,          2.25, 24,
+                           6,    -64,   0.015625,    40,   16,
+                           -1.5, 1,     56,          -2,   0.0546875,
+                           0.5,  3.515625, -6,       16.15625, 18};
+  }
+
+  lp.col_lower_.assign(lp.num_col_, 0.0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+}

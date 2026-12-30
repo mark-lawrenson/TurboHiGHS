@@ -5002,10 +5002,72 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
   double row_terms = proof_terms;
   double gap = 0.0;
   bool infinite_implied_upper = false;
+  // Largest value of a column that its bounds allow. If it has no bound on a
+  // side, the values can be as large as one that a side of a row gives it alone
+  auto largestValue = [&](const HighsInt iCol, const double lower,
+                          const double upper) {
+    const bool infinite_lower = highs_isInfinity(-lower);
+    const bool infinite_upper = highs_isInfinity(upper);
+    double value = infinite_lower ? 0.0 : std::fabs(lower);
+    if (!infinite_upper) value = std::max(value, std::fabs(upper));
+    if (!infinite_lower && !infinite_upper) return value;
+    for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+         iEl < lp.a_matrix_.start_[iCol + 1]; iEl++) {
+      const HighsInt iRow = lp.a_matrix_.index_[iEl];
+      for (const double side : {lp.row_lower_[iRow], lp.row_upper_[iRow]})
+        if (!highs_isInfinity(std::fabs(side)))
+          value = std::max(value, std::fabs(side / lp.a_matrix_.value_[iEl]));
+    }
+    return value;
+  };
+  // What the errors that presolve has left in the LP are worth in the proof
+  auto presolveErrors = [&](const std::vector<double>& lower,
+                            const std::vector<double>& upper) {
+    if (!lp_errors_ ||
+        lp_errors_->row_side.size() != static_cast<size_t>(lp.num_row_) ||
+        lp_errors_->col_lower.size() != static_cast<size_t>(lp.num_col_) ||
+        lp_errors_->matrix.size() != static_cast<size_t>(lp.a_matrix_.numNz()))
+      return 0.0;
+    // They are those of the LP before it was scaled
+    auto rowScale = [&](const HighsInt iRow) {
+      return lp.is_scaled_ ? lp.scale_.row[iRow] : 1.0;
+    };
+    double worth = 0.0;
+    for (HighsInt iX = 0; iX < row_ep.count; iX++) {
+      const HighsInt iRow = row_ep.index[iX];
+      worth += std::fabs(row_ep.array[iRow]) * rowScale(iRow) *
+               lp_errors_->row_side[iRow];
+    }
+    for (size_t i = 0; i < proof_index.size(); ++i) {
+      const HighsInt iCol = proof_index[i];
+      const bool at_upper = proof_value[i] > 0;
+      if (highs_isInfinity(std::fabs(at_upper ? upper[iCol] : lower[iCol])))
+        continue;
+      worth += std::fabs(proof_value[i]) *
+               (at_upper ? lp_errors_->col_upper[iCol]
+                         : lp_errors_->col_lower[iCol]) /
+               (lp.is_scaled_ ? lp.scale_.col[iCol] : 1.0);
+    }
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      double error = 0.0;
+      for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+           iEl < lp.a_matrix_.start_[iCol + 1]; iEl++) {
+        const HighsInt iRow = lp.a_matrix_.index_[iEl];
+        if (row_ep.array[iRow])
+          error += std::fabs(row_ep.array[iRow]) * rowScale(iRow) *
+                   lp_errors_->matrix[iEl];
+      }
+      if (error)
+        worth += error * (lp.is_scaled_ ? lp.scale_.col[iCol] : 1.0) *
+                 largestValue(iCol, lower[iCol], upper[iCol]);
+    }
+    return worth;
+  };
   auto gapIsProof = [&](const std::vector<double>& lower,
                         const std::vector<double>& upper) {
     HighsCDouble implied_upper = 0.0;
     HighsCDouble sumInf = 0.0;
+    double unbounded = 0.0;
     proof_size = row_size;
     proof_terms = row_terms;
     for (size_t i = 0; i < proof_index.size(); ++i) {
@@ -5015,6 +5077,9 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       if (highs_isInfinity(std::fabs(bound))) {
         sumInf += std::fabs(value);
         if (sumInf > options_->small_matrix_value) break;
+        unbounded += std::fabs(value) *
+                     std::max(kInfeasibilityProofLargeValue,
+                              largestValue(iCol, lower[iCol], upper[iCol]));
         continue;
       }
       const HighsCDouble term = static_cast<HighsCDouble>(value) * bound;
@@ -5045,10 +5110,12 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     // changes near machine precision remove the gap
     //
     // Small coefficients of columns at an infinite bound are charged at a
-    // large value
+    // large value, or at one that the row sides give the column if it is larger
     gap = double(proof_lower - implied_upper) - kHighsMacheps * proof_terms -
-          multiplier_rounding -
-          kInfeasibilityProofLargeValue * double(sumInf);
+          multiplier_rounding - unbounded;
+    // Presolve rounds the data of its LP, and that can be all that the gap is
+    if (!infinite_implied_upper && gap > 0.0)
+      gap -= presolveErrors(lower, upper);
     const bool gap_ok =
         gap > tolerance * std::max(1.0, kInfeasibilityProofMargin * proof_size);
     return !infinite_implied_upper && gap_ok;
@@ -5077,11 +5144,12 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       tightenByRows(iCol, row_lower, row_upper);
       // A column without a bound is charged at the large value, so a larger
       // bound is of no use
-      if (row_lower >= -kInfeasibilityProofLargeValue ||
-          !highs_isInfinity(-lower[iCol]))
+      const double large_value =
+          std::max(kInfeasibilityProofLargeValue,
+                   largestValue(iCol, lower[iCol], upper[iCol]));
+      if (row_lower >= -large_value || !highs_isInfinity(-lower[iCol]))
         lower[iCol] = row_lower;
-      if (row_upper <= kInfeasibilityProofLargeValue ||
-          !highs_isInfinity(upper[iCol]))
+      if (row_upper <= large_value || !highs_isInfinity(upper[iCol]))
         upper[iCol] = row_upper;
     }
     if (!lower.empty())
