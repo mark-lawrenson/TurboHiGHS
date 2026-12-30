@@ -3475,10 +3475,21 @@ void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
     }
     return max_error;
   };
-  const double initial_error = solveError(solve.array);
+  // The multiplier of a row whose slack is basic is known: it is the cost of
+  // the slack. The solution has that value, so what the solve gives instead
+  // must not hide an error. A large coefficient of the row can make it one
+  auto setKnown = [&](std::vector<double>& value) {
+    if (!dual) return;
+    for (HighsInt i = 0; i < num_row; i++) {
+      const HighsInt iVar = basis_.basicIndex_[i];
+      if (iVar >= lp_.num_col_) value[iVar - lp_.num_col_] = rhs.array[i];
+    }
+  };
+  std::vector<double> refined = solve.array;
+  setKnown(refined);
+  const double initial_error = solveError(refined);
   double error = initial_error;
   if (!(error > tolerance && error < kHighsInf)) return;
-  std::vector<double> refined = solve.array;
   while (error > tolerance) {
     HVector correction;
     correction.setup(num_row);
@@ -3499,6 +3510,7 @@ void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
       simplex_nla_.ftran(correction, expected_density);
     for (HighsInt i = 0; i < num_row; i++)
       refined[i] += correction.array[i] / residual_scale;
+    setKnown(refined);
     const double refined_error = solveError(refined);
     // As in LAPACK, give up when a step doesn't at least halve the error. The
     // factor is then no use, and values that are only better could pass for an

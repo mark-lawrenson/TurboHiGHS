@@ -1936,6 +1936,59 @@ TEST_CASE("basis-factor-growth", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("basic-slack-large-coefficients", "[highs_lp_solver]") {
+  // The slack of the first row enters the basis in the only iteration. The
+  // factor is updated for it, and a solve with that left a multiplier of about
+  // 1e-13 on the row. The solution has zero there, but the refinement measured
+  // the duals with the multiplier of the solve. With coefficients of 6.2e8,
+  // they missed the costs by 6e-5
+  const std::vector<std::vector<double>> matrix = {{6.2e8, 4.2e8, 1e8, 3.8e8},
+                                                   {15, 24, 0, 0},
+                                                   {80, 61, 96, 33},
+                                                   {86, 94, 0, 30}};
+  const HighsInt n = 4;
+  HighsLp lp;
+  lp.num_col_ = n;
+  lp.num_row_ = n;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {6792359, 6952739, 3084272, 2272927};
+  lp.col_lower_.assign(n, 0);
+  lp.col_upper_.assign(n, kHighsInf);
+  lp.row_lower_.assign(n, -kHighsInf);
+  lp.row_upper_ = {5.654e10, 2094, 8116, 9676};
+  for (HighsInt iCol = 0; iCol < n; iCol++) {
+    for (HighsInt iRow = 0; iRow < n; iRow++) {
+      if (!matrix[iRow][iCol]) continue;
+      lp.a_matrix_.index_.push_back(iRow);
+      lp.a_matrix_.value_.push_back(matrix[iRow][iCol]);
+    }
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  }
+  HighsBasis basis;
+  basis.col_status.assign(n, HighsBasisStatus::kBasic);
+  basis.row_status.assign(n, HighsBasisStatus::kUpper);
+  basis.valid = true;
+  for (const HighsInt strategy :
+       {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("simplex_strategy", strategy);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getBasis().row_status[0] == HighsBasisStatus::kBasic);
+    const HighsSolution& solution = highs.getSolution();
+    for (HighsInt iCol = 0; iCol < n; iCol++) {
+      HighsCDouble dual = lp.col_cost_[iCol];
+      for (HighsInt iRow = 0; iRow < n; iRow++)
+        dual -= HighsCDouble(matrix[iRow][iCol]) * solution.row_dual[iRow];
+      REQUIRE(std::fabs(double(dual) - solution.col_dual[iCol]) < 1e-6);
+    }
+  }
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where
