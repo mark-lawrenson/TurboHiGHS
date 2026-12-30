@@ -17,9 +17,117 @@
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsOptions.h"
 #include "lp_data/HighsSolution.h"
+#include "mip/HighsLpProof.h"
+#include "util/HighsCDouble.h"
 #include "util/stringutil.h"
 
 using std::min;
+
+// Gives a column without a bound one that the rows imply. Each holds for every
+// point that misses the rows and the bounds of the LP by at most the tolerance,
+// so lower and upper have to come with that tolerance. A row can imply a bound
+// only if its other columns have the bounds for it, and a bound found in one
+// pass can lead to others in the next
+static void addImpliedBounds(const HighsLp& lp, const double tolerance,
+                             std::vector<double>& lower,
+                             std::vector<double>& upper) {
+  const HighsInt max_passes = 10;
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  assert(matrix.isColwise());
+  struct Activity {
+    HighsCDouble sum = 0.0;
+    double size = 0;
+    HighsInt num_infinite = 0;
+  };
+  bool changed = true;
+  for (HighsInt pass = 0; changed && pass < max_passes; ++pass) {
+    changed = false;
+    std::vector<double> new_lower = lower;
+    std::vector<double> new_upper = upper;
+    // The least activity of a row is held against its upper side, and the
+    // largest one against its lower side
+    for (const bool least : {true, false}) {
+      std::vector<Activity> activity(lp.num_row_);
+      auto bound = [&](const HighsInt col, const double value) {
+        return (value > 0) == least ? lower[col] : upper[col];
+      };
+      for (HighsInt col = 0; col < lp.num_col_; ++col)
+        for (HighsInt el = matrix.start_[col]; el < matrix.start_[col + 1];
+             ++el) {
+          const double value = matrix.value_[el];
+          if (value == 0) continue;
+          Activity& row = activity[matrix.index_[el]];
+          if (std::fabs(bound(col, value)) >= kHighsInf) {
+            ++row.num_infinite;
+            continue;
+          }
+          const HighsCDouble term = HighsCDouble(value) * bound(col, value);
+          row.sum += term;
+          row.size += std::fabs(double(term));
+        }
+      for (HighsInt col = 0; col < lp.num_col_; ++col) {
+        if (lower[col] > -kHighsInf && upper[col] < kHighsInf) continue;
+        for (HighsInt el = matrix.start_[col]; el < matrix.start_[col + 1];
+             ++el) {
+          const double value = matrix.value_[el];
+          if (value == 0) continue;
+          const bool gives_upper = (value > 0) == least;
+          if (std::fabs(gives_upper ? upper[col] : lower[col]) < kHighsInf)
+            continue;
+          const HighsInt iRow = matrix.index_[el];
+          const double side = least ? lp.row_upper_[iRow] : lp.row_lower_[iRow];
+          if (std::fabs(side) >= kHighsInf) continue;
+          const Activity& row = activity[iRow];
+          const bool own_infinite = std::fabs(bound(col, value)) >= kHighsInf;
+          if (row.num_infinite != (own_infinite ? 1 : 0)) continue;
+          HighsCDouble room = HighsCDouble(side) - row.sum;
+          room += least ? tolerance : -tolerance;
+          if (!own_infinite) room += HighsCDouble(value) * bound(col, value);
+          // More than the rounding errors of the sum and of the quotient
+          const double error =
+              1e-14 * (row.size + std::fabs(side) + tolerance) /
+              std::fabs(value);
+          const double implied = double(room) / value;
+          if (!(std::fabs(implied) + error < kHighsInf)) continue;
+          if (gives_upper)
+            new_upper[col] = std::min(new_upper[col], implied + error);
+          else
+            new_lower[col] = std::max(new_lower[col], implied - error);
+          changed = true;
+        }
+      }
+    }
+    lower = std::move(new_lower);
+    upper = std::move(new_upper);
+  }
+}
+
+// Whether the row duals of a point prove that the LP has no point, not even one
+// that misses each row and each bound by the tolerance
+static bool dualsProveInfeasible(const HighsLp& lp,
+                                 const std::vector<double>& row_dual,
+                                 const double tolerance) {
+  std::vector<double> multipliers = row_dual;
+  if (lp.sense_ == ObjSense::kMaximize)
+    for (double& multiplier : multipliers) multiplier = -multiplier;
+  // The bounds have the tolerance already, so they can't be missed by more. The
+  // rounding of the sums is more than that of adding it
+  std::vector<double> lower = lp.col_lower_;
+  std::vector<double> upper = lp.col_upper_;
+  auto widen = [&](double& bound, const double move) {
+    if (std::fabs(bound) < kHighsInf)
+      bound += move * (1 + 1e-9) + std::copysign(1e-15 * std::fabs(bound), move);
+  };
+  for (double& bound : lower) widen(bound, -tolerance);
+  for (double& bound : upper) widen(bound, tolerance);
+  addImpliedBounds(lp, tolerance, lower, upper);
+  const std::vector<double> row_move(lp.num_row_, tolerance);
+  const std::vector<double> none(lp.num_col_, 0.0);
+  const HighsLpProof proof = proveLp<HighsCDouble>(
+      lp, multipliers, nullptr, row_move.data(),
+      {lower.data(), upper.data(), none.data(), none.data(), none.data()});
+  return proof.bound > proof.charge;
+}
 
 HighsStatus solveLpIpx(HighsLpSolverObject& solver_object) {
   return solveLpIpx(solver_object.options_, solver_object.timer_,
@@ -298,6 +406,19 @@ HighsStatus solveLpIpx(const HighsOptions& options, HighsTimer& timer,
       return HighsStatus::kWarning;
     } else {
       assert(ipx_info.status_ipm == IPX_STATUS_no_progress);
+      // The multipliers often grow along a proof of infeasibility before IPX
+      // finds that the LP is infeasible
+      const double tolerance = options.kkt_tolerance != kDefaultKktTolerance
+                                   ? options.kkt_tolerance
+                                   : options.primal_feasibility_tolerance;
+      if (highs_solution.dual_valid &&
+          dualsProveInfeasible(lp, highs_solution.row_dual, tolerance)) {
+        highsLogUser(options.log_options, HighsLogType::kInfo,
+                     "Ipx: IPM made no progress, but its duals prove that the "
+                     "LP is infeasible\n");
+        model_status = HighsModelStatus::kInfeasible;
+        return HighsStatus::kOk;
+      }
       reportIpmNoProgress(options, ipx_info);
       model_status = HighsModelStatus::kUnknown;
       return HighsStatus::kWarning;

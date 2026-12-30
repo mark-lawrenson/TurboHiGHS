@@ -420,6 +420,32 @@ TEST_CASE("test-ipx-diverged-gap", "[highs_ipm]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-ipx-duals-prove-infeasible", "[highs_ipm]") {
+  // 4x + y is to be at least 159 + miss and at most 159 - miss. IPX makes no
+  // progress on either LP, and its duals prove that neither has a point. But
+  // each row of the first can be met within the tolerance of 1e-7, so that LP
+  // must not be called infeasible
+  for (const double miss : {5e-8, 5e-7}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", kIpxString);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.addCol(1, 0, kHighsInf, 0, nullptr, nullptr);
+    highs.addCol(1, 0, kHighsInf, 0, nullptr, nullptr);
+    const HighsInt index[] = {0, 1};
+    const double value[] = {4, 1};
+    highs.addRow(159 + miss, kHighsInf, 2, index, value);
+    highs.addRow(-kHighsInf, 159 - miss, 2, index, value);
+    highs.run();
+    REQUIRE(highs.getModelStatus() == (miss < 1e-7
+                                           ? HighsModelStatus::kUnknown
+                                           : HighsModelStatus::kInfeasible));
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
   // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
   // early, and one iterate has a gap of 2e-6 by chance. The gap of the next
