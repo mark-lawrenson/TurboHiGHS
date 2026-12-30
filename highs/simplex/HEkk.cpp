@@ -20,6 +20,7 @@
 #include "lp_data/HighsModelUtils.h"
 #include "lp_data/HighsSolutionDebug.h"
 #include "parallel/HighsParallel.h"
+#include "presolve/HPresolve.h"
 #include "simplex/HEkkDual.h"
 #include "simplex/HEkkPrimal.h"
 #include "simplex/HSimplexDebug.h"
@@ -5083,8 +5084,10 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
   if (!proof_of_primal_infeasibility && may_refine) {
     // Basic columns have a zero coefficient but for the rounding of the
     // multipliers, which leaves about 1e-12. For a column without a bound this
-    // is charged at the large value, which can be more than the gap. So take
-    // the rounding out. If the proof still fails, the LP is treated as it was
+    // is charged at the large value, which can be more than the gap. So can the
+    // charge for a large bound, even if the coefficient is exactly zero. So
+    // take the rounding out. If the proof still fails, the LP is treated as it
+    // was
     const bool refused_infeasibility = refused_infeasibility_;
     refineProofMultipliers(multiplier);
     proof_lower = 0.0;
@@ -5110,6 +5113,26 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       if (!value) continue;
       proof_value.push_back(value);
       proof_index.push_back(iCol);
+    }
+    // The sums above are exact but for about the square of the machine
+    // precision. What is left is the rounding of the LP's own coefficients,
+    // which a short one doesn't have
+    rounding.assign(lp.num_col_, 0.0);
+    for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++) {
+      HighsInt num_term = 0;
+      for (HighsInt iEl = lp.a_matrix_.start_[iCol];
+           iEl < lp.a_matrix_.start_[iCol + 1]; iEl++) {
+        const double coefficient = lp.a_matrix_.value_[iEl];
+        const double term =
+            std::fabs(double(multiplier[lp.a_matrix_.index_[iEl]]) *
+                      coefficient);
+        if (!term) continue;
+        rounding[iCol] += presolve::HPresolve::isShort(coefficient)
+                              ? kHighsMacheps * term
+                              : term;
+        num_term++;
+      }
+      rounding[iCol] *= kHighsMacheps * (num_term + 2);
     }
     proof_of_primal_infeasibility = gapIsProof(lp.col_lower_, lp.col_upper_);
     refused_infeasibility_ = refused_infeasibility;

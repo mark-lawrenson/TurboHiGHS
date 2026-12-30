@@ -1584,6 +1584,58 @@ TEST_CASE("infeasibility-proof-better-than-optimum", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("infeasibility-proof-exact-coefficients", "[highs_lp_solver]") {
+  auto statusFrom = [&](const HighsLp& lp, const HighsBasis& basis) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    highs.run();
+    return highs.getModelStatus();
+  };
+  const HighsBasisStatus basic = HighsBasisStatus::kBasic;
+  const HighsBasisStatus at_lower = HighsBasisStatus::kLower;
+  const HighsBasisStatus at_upper = HighsBasisStatus::kUpper;
+  // Row 0 less row 2 leaves -t - s >= 1.5, and row 1 limits this to 1. x has
+  // a coefficient of exactly 7000 - 7000 in the proof. It was charged for
+  // rounding at its bound of 5e10, which was 0.62 and more than the gap of 0.5
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, 0, 0};
+  lp.col_lower_ = {-5e10, -1, -1, -1, -1};
+  lp.col_upper_ = {0, 0, 0, 0, 0};
+  lp.row_lower_ = {350000000000002.5, 3, 350000000000001, 3};
+  lp.row_upper_ = {kHighsInf, 3, 350000000000001, 3};
+  lp.a_matrix_.start_ = {0, 2, 4, 7, 10, 12};
+  lp.a_matrix_.index_ = {0, 2, 1, 3, 0, 1, 3, 0, 1, 3, 0, 2};
+  lp.a_matrix_.value_ = {-7000, -7000, -3, -3, -1, -3,
+                         -3,    -1,    -3, -3, -1, -1};
+  HighsBasis basis;
+  basis.col_status = {basic, basic, at_upper, basic, at_upper};
+  basis.row_status = {at_lower, at_lower, at_lower, basic};
+  REQUIRE(statusFrom(lp, basis) == HighsModelStatus::kInfeasible);
+
+  // p = 1.3 x and q = 7 x, so 8.3 x - p - q is zero. As doubles, 8.3 is 6.7e-16
+  // more than 1.3 + 7, and x = 8.8e14 makes this a gap of 0.59. It is only the
+  // rounding of the coefficients, so it proves nothing
+  lp.clear();
+  lp.num_col_ = 3;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 0, 0};
+  lp.col_lower_ = {8.8e14, -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {8.8e14, kHighsInf, kHighsInf};
+  lp.row_lower_ = {0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0};
+  lp.a_matrix_.start_ = {0, 3, 5, 7};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 2, 1, 2};
+  lp.a_matrix_.value_ = {1.3, 7, 8.3, -1, -1, -1, -1};
+  basis.col_status = {at_lower, basic, basic};
+  basis.row_status = {at_lower, at_lower, basic};
+  REQUIRE(statusFrom(lp, basis) != HighsModelStatus::kInfeasible);
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where
