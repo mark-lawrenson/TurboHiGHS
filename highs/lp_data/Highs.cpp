@@ -2526,9 +2526,10 @@ bool Highs::lpCleanupOriginal(OptimizeModelContext& context,
 // usual
 bool Highs::lpSolveFolded(OptimizeModelContext& context,
                           HighsLp& incumbent_lp) {
-  // Folding needs a crossover from a point in the middle of a face. If more
-  // than this share of the LP is left, that costs more than folding saves
-  const double kMaxFoldedShare = 0.3;
+  // Crossover and the last simplex solve are for the whole LP, so folding has
+  // to pay for them. The work of a solve grows faster than the size of its LP,
+  // so it does if at least half of the rows and columns go
+  const double kMaxFoldedShare = 0.5;
   // An explicit choice of solver is for the LP as it is
   if (options_.solver != kHighsChooseString) return false;
   // IPX leaves free rows out, and its crossover fails if no other is there
