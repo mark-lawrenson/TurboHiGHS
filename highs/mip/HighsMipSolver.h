@@ -237,7 +237,8 @@ class HighsMipSolver {
   void useSolution(const HighsEarlySolution& solution);
 
   void cleanupSolve();
-  // Whether the user has set a limit or a callback for the search as a whole
+  // Whether the user has set a limit or a callback for the search as a whole,
+  // or switched on a plug-in that needs the whole model
   bool limitsWholeModel() const;
   // Solves the reduced model in a small tree before the root node, if that ends
   // within its limit. Otherwise returns false, and nothing has changed

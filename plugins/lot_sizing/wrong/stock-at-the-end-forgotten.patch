@@ -1,0 +1,10 @@
+--- a/plugins/lot_sizing/lot_sizing.cpp
++++ b/plugins/lot_sizing/lot_sizing.cpp
+@@ -72,7 +72,6 @@
+       }
+       if (item[last].stock != -1) {
+         violation -= x[item[last].stock];
+-        add(item[last].stock, -1);
+       }
+       if (violation > 1e-4) rows.addAtMost(col, value, 0);
+     }

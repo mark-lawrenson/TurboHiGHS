@@ -29,9 +29,10 @@ class HighsMipSolver;
 ///  - `C source cutoff upper column:value ...`: a cut that a pool was offered
 ///
 /// Every solution of the model that costs no more than the cutoff has to
-/// satisfy the cut. The model is the presolved one, without its offset. A
-/// column is its number, and doubles have all their digits. The same cut can
-/// come more than once. Cuts of sub-MIPs are left out.
+/// satisfy the cut. For a cut of a HighsModelSeparator the cost doesn't matter.
+/// The model is the presolved one, without its offset. A column is its number,
+/// and doubles have all their digits. The same cut can come more than once.
+/// Cuts of sub-MIPs are left out.
 class HighsCutLog {
  public:
   explicit HighsCutLog(const std::string& file_name)

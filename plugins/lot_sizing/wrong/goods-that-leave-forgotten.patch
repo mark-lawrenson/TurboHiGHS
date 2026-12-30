@@ -1,0 +1,10 @@
+--- a/plugins/lot_sizing/lot_sizing.cpp
++++ b/plugins/lot_sizing/lot_sizing.cpp
+@@ -65,7 +65,6 @@
+           add(lot.setup, -needed);
+           for (HighsInt j : out) {
+             violation -= x[j];
+-            add(j, -1);
+           }
+           out.clear();
+         }

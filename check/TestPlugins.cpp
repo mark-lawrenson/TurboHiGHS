@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -10,19 +11,191 @@
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "catch.hpp"
+#include "mip/HighsMipSolver.h"
+#include "mip/HighsMipSolverData.h"
+#include "mip/HighsPlugins.h"
 #include "parallel/HighsParallel.h"
+#include "presolve/HPresolve.h"
 #include "util/HighsRandom.h"
 
 const bool dev_run = false;
 
+// A small model that has a solution, with all that presolve removes: fixed,
+// doubled and interchangeable columns, columns without bounds or in one row
+// alone, and equations. It has a block of columns num_copy times, each with
+// rows of its own, and all copies share the first rows
+static HighsLp drawModel(HighsRandom& random, const HighsInt num_copy) {
+  HighsLp lp;
+  const HighsInt num_shared = random.integer(1, 5);
+  const HighsInt num_own = random.integer(2, 5);
+  std::vector<double> activity(num_shared + num_own, 0);
+  std::vector<std::vector<double>> block;
+  auto addCol = [&](double cost, double upper, bool integral,
+                    const std::vector<double>& entries) {
+    const double value = random.integer(4);
+    for (HighsInt i = 0; i < num_shared + num_own; i++)
+      activity[i] += entries[i] * value * (i < num_shared ? num_copy : 1);
+    block.push_back(entries);
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(random.integer(6) ? 0 : -kHighsInf);
+    lp.col_upper_.push_back(upper);
+    lp.integrality_.push_back(integral ? HighsVarType::kInteger
+                                       : HighsVarType::kContinuous);
+  };
+  const HighsInt num_drawn = random.integer(3, 12 / num_copy + 2);
+  for (HighsInt j = 0; j < num_drawn; j++) {
+    std::vector<double> entries(num_shared + num_own, 0);
+    for (HighsInt k = random.integer(1, 4); k > 0; k--) {
+      const HighsInt i = random.integer(num_shared + num_own);
+      // integer columns are only merged if their own rows are a network
+      entries[i] = num_copy == 1 || i < num_shared ? random.integer(-3, 4)
+                                                   : 1 - 2 * random.integer(2);
+    }
+    const double cost = random.integer(-2, 5);
+    const double upper = random.integer(3) ? 3 + random.integer(5) : kHighsInf;
+    const bool integral = random.integer(2);
+    addCol(cost, upper, integral, entries);
+    if (random.integer(5) == 0) {
+      const double scale = random.integer(1, 3);
+      for (double& entry : entries) entry *= scale;
+      addCol(scale * cost, upper, integral, entries);
+    }
+  }
+
+  std::vector<double> lower, upper;
+  for (double value : activity) {
+    const HighsInt kind = random.integer(3);
+    lower.push_back(kind == 0 ? -kHighsInf : value);
+    upper.push_back(kind == 1 ? kHighsInf : value);
+  }
+  const HighsInt num_block = static_cast<HighsInt>(block.size());
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt copy = 0; copy < num_copy; copy++) {
+    for (HighsInt i = copy ? num_shared : 0; i < num_shared + num_own; i++) {
+      lp.row_lower_.push_back(lower[i]);
+      lp.row_upper_.push_back(upper[i]);
+    }
+    for (HighsInt j = 0; j < num_block; j++) {
+      if (copy) {
+        lp.col_cost_.push_back(lp.col_cost_[j]);
+        lp.col_lower_.push_back(lp.col_lower_[j]);
+        lp.col_upper_.push_back(lp.col_upper_[j]);
+        lp.integrality_.push_back(lp.integrality_[j]);
+      }
+      for (HighsInt i = 0; i < num_shared + num_own; i++) {
+        if (block[j][i] == 0) continue;
+        lp.a_matrix_.index_.push_back(i < num_shared ? i : i + copy * num_own);
+        lp.a_matrix_.value_.push_back(block[j][i]);
+      }
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+  }
+  lp.num_col_ = num_copy * num_block;
+  lp.num_row_ = num_shared + num_copy * num_own;
+  lp.setMatrixDimensions();
+  return lp;
+}
+
+TEST_CASE("row-to-presolved-space", "[highs_test_plugins]") {
+  // A row in the user's columns and its translation have to say the same about
+  // every point of the presolved model, whether the point satisfies them or not
+  highs::parallel::initialize_scheduler(1);
+  HighsRandom random(1);
+  HighsInt num_told = 0;
+  HighsInt num_untold = 0;
+  for (HighsInt draw = 0; draw < 3000; draw++) {
+    const HighsInt num_copy = random.integer(2) ? 1 : random.integer(2, 4);
+    const HighsLp lp = drawModel(random, num_copy);
+    const HighsInt num_block = lp.num_col_ / num_copy;
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    HighsCallback callback(&highs);
+    const HighsOptions& options = highs.getOptions();
+    HighsSolution none;
+    HighsProfiling profiling;
+    HighsMipSolver mipsolver(callback, options, highs.getLp(), none);
+    mipsolver.timer_.start();
+    profiling.initialize(mipsolver.timer_, true, true);
+    mipsolver.setProfiling(&profiling);
+    mipsolver.mipdata_.reset(new HighsMipSolverData(mipsolver));
+    mipsolver.mipdata_->init();
+    mipsolver.mipdata_->mergeColumns = true;
+    mipsolver.mipdata_->setupDomainPropagation();
+    presolve::HighsPostsolveStack& stack = mipsolver.mipdata_->postSolveStack;
+    presolve::HPresolve presolve;
+    presolve.setInput(mipsolver, -1);
+    REQUIRE(presolve.okSetupPresolveDataStructures());
+    if (presolve.run(stack) != HighsModelStatus::kNotset) continue;
+    // the solver would start again from the original model
+    if (presolve.aggregatorLostSymmetry()) continue;
+    const HighsLp& presolved = *mipsolver.model_;
+
+    for (HighsInt k = 0; k < 20; k++) {
+      std::map<HighsInt, double> row;
+      // half of the rows treat all copies alike
+      const bool alike = random.integer(2);
+      for (HighsInt i = random.integer(1, 4); i > 0; i--) {
+        const HighsInt col = random.integer(num_block);
+        const HighsInt copy = random.integer(num_copy);
+        const double coef = random.integer(1, 8) - 4.5;
+        for (HighsInt c = 0; c < num_copy; c++)
+          if (alike || c == copy) row[col + c * num_block] = coef;
+      }
+      std::vector<HighsInt> index;
+      std::vector<double> value;
+      for (const auto& entry : row) {
+        index.push_back(entry.first);
+        value.push_back(entry.second);
+      }
+      const double given = random.integer(-5, 6);
+      double upper = given;
+      if (!stack.transformRowToPresolvedSpace(index, value, upper)) {
+        ++num_untold;
+        continue;
+      }
+      ++num_told;
+      std::vector<double> x(presolved.num_col_);
+      for (HighsInt col = 0; col < presolved.num_col_; col++) {
+        const bool integral =
+            presolved.integrality_[col] != HighsVarType::kContinuous;
+        const double lower = std::max(presolved.col_lower_[col], -10.0);
+        const double most = std::min(presolved.col_upper_[col], lower + 10);
+        x[col] = lower + random.fraction() * (most - lower);
+        if (integral)
+          x[col] = std::min(std::max(std::round(x[col]), lower), most);
+      }
+      double left = -upper;
+      double size = std::fabs(upper);
+      for (size_t i = 0; i < index.size(); i++) {
+        left += value[i] * x[index[i]];
+        size += std::fabs(value[i] * x[index[i]]);
+      }
+      HighsSolution solution;
+      solution.col_value = x;
+      solution.value_valid = true;
+      stack.undoPrimal(options, solution);
+      double expected = -given;
+      for (const auto& entry : row)
+        expected += entry.second * solution.col_value[entry.first];
+      CAPTURE(draw, k, left, expected);
+      REQUIRE(std::fabs(left - expected) <= 1e-9 * (1 + size));
+    }
+  }
+  if (dev_run) printf("%d rows told, %d not\n", int(num_told), int(num_untold));
+  REQUIRE(num_told > num_untold);
+  HighsTaskExecutor::shutdown(true);
+}
+
 // Solves the model, and tests the cuts in the log one by one: no solution that
 // costs no more than the cutoff may violate one. A solver without cuts looks
-// for a solution that does. Tests only the cuts of one source if it is given.
-// Returns the number of different cuts from each source
-static std::map<std::string, HighsInt> testCuts(const HighsLp& lp,
-                                                const std::string& plugins,
-                                                const double objective,
-                                                const std::string& only = "") {
+// for a solution that does. If a plug-in is given, tests only its cuts, which
+// have to hold for every solution. Returns the number of different cuts from
+// each source
+static std::map<std::string, HighsInt> testCuts(
+    const HighsLp& lp, const std::string& plugins, const double objective,
+    const std::string& plugin = "") {
   const std::string file_name = "TestPlugins.cuts";
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
@@ -87,7 +260,7 @@ static std::map<std::string, HighsInt> testCuts(const HighsLp& lp,
       readEntries(words, index, value);
       if (!seen.insert(line).second) continue;
       num_cut[source]++;
-      if (!only.empty() && source != only) continue;
+      if (!plugin.empty() && source != plugin) continue;
 
       HighsLp ask = model;
       ask.setMatrixDimensions();
@@ -103,7 +276,7 @@ static std::map<std::string, HighsInt> testCuts(const HighsLp& lp,
       judge.setOptionValue("mip_root_sepa_rounds_factor", 0.0);
       judge.setOptionValue("mip_allow_cut_separation_at_nodes", false);
       REQUIRE(judge.passModel(ask) == HighsStatus::kOk);
-      if (cutoff < kHighsInf) {
+      if (plugin.empty() && cutoff < kHighsInf) {
         std::vector<HighsInt> cost_index;
         std::vector<double> cost_value;
         for (HighsInt col = 0; col < model.num_col_; col++) {
@@ -274,6 +447,31 @@ TEST_CASE("root-separators-without-rounds", "[highs_test_plugins]") {
   }
   std::remove(file_name.c_str());
   HighsTaskExecutor::shutdown(true);
+}
+
+TEST_CASE("plugin-models", "[highs_test_plugins]") {
+  // A plug-in brings small models of all forms that it handles, with numbers
+  // from 1. It has to find something in each, and all of it has to be right
+  for (const HighsSeparatorInfo& info : highsPlugins().separators) {
+    for (HighsInt k = 1;; k++) {
+      const std::string file_name = std::string(HIGHS_DIR) + "/plugins/" +
+                                    info.name + "/models/" + std::to_string(k) +
+                                    ".mps";
+      if (!std::ifstream(file_name).good()) break;
+      CAPTURE(file_name);
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      REQUIRE(highs.setOptionValue("mip_plugins", "-" + info.name) ==
+              HighsStatus::kOk);
+      REQUIRE(highs.readModel(file_name) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      auto num_cut =
+          testCuts(highs.getLp(), info.name,
+                   highs.getInfo().objective_function_value, info.name);
+      REQUIRE(num_cut[info.name] > 0);
+    }
+  }
 }
 
 TEST_CASE("plugin-names", "[highs_test_plugins]") {

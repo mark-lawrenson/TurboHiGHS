@@ -415,6 +415,10 @@ bool HighsMipSolver::isTimeToPause() const {
 
 bool HighsMipSolver::limitsWholeModel() const {
   const HighsOptions& options = *options_mip_;
+  for (const HighsSeparatorInfo& info : highsPlugins().separators)
+    if (info.whole_model &&
+        pluginIsOn(info.name, info.on, options.mip_plugins))
+      return true;
   return options.mip_max_nodes != kHighsIInf ||
          options.mip_max_stall_nodes != kHighsIInf ||
          options.mip_max_leaves != kHighsIInf ||

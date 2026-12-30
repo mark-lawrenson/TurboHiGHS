@@ -7,6 +7,7 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "presolve/HighsPostsolveStack.h"
 
+#include <algorithm>
 #include <numeric>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -66,6 +67,138 @@ void HighsPostsolveStack::LinearTransform::transformToPresolvedSpace(
     std::vector<double>& primalSol) const {
   primalSol[col] -= constant;
   primalSol[col] /= scale;
+}
+
+bool HighsPostsolveStack::transformRowToPresolvedSpace(
+    std::vector<HighsInt>& index, std::vector<double>& value,
+    double& upper) const {
+  // Reading changes the position in the data, and several threads can be here
+  HighsDataStack data = reductionValues;
+  std::vector<HighsCDouble> coef(nextColIndex, 0.0);
+  for (size_t i = 0; i != index.size(); ++i) coef[index[i]] += value[i];
+  HighsCDouble side = upper;
+  // The data has rounding errors, so the side needs room for those of its terms
+  double size = std::fabs(upper);
+  auto moveToSide = [&](HighsInt col, double constant) {
+    const HighsCDouble term = coef[col] * constant;
+    side -= term;
+    size += std::fabs(double(term));
+  };
+
+  // Each step gives the value of a column that it removes. That goes into the
+  // place of the column
+  for (const std::pair<ReductionType, size_t>& step : reductions) {
+    data.setPosition(step.second);
+    switch (step.first) {
+      case ReductionType::kLinearTransform: {
+        LinearTransform reduction;
+        data.pop(reduction);
+        moveToSide(reduction.col, reduction.constant);
+        coef[reduction.col] *= reduction.scale;
+        break;
+      }
+      case ReductionType::kFixedCol: {
+        std::vector<Nonzero> col_entries;
+        FixedCol reduction;
+        data.pop(col_entries);
+        data.pop(reduction);
+        if (coef[reduction.col] == 0.0) break;
+        moveToSide(reduction.col, reduction.fixValue);
+        coef[reduction.col] = 0.0;
+        break;
+      }
+      case ReductionType::kDoubletonEquation: {
+        std::vector<Nonzero> col_entries;
+        DoubletonEquation reduction;
+        data.pop(col_entries);
+        data.pop(reduction);
+        if (coef[reduction.colSubst] == 0.0) break;
+        coef[reduction.colSubst] /= reduction.coefSubst;
+        moveToSide(reduction.colSubst, reduction.rhs);
+        coef[reduction.col] -= coef[reduction.colSubst] * reduction.coef;
+        coef[reduction.colSubst] = 0.0;
+        break;
+      }
+      case ReductionType::kFreeColSubstitution: {
+        std::vector<Nonzero> col_entries;
+        std::vector<Nonzero> row_entries;
+        FreeColSubstitution reduction;
+        data.pop(col_entries);
+        data.pop(row_entries);
+        data.pop(reduction);
+        if (coef[reduction.col] == 0.0) break;
+        for (const Nonzero& entry : row_entries)
+          if (entry.index == reduction.col) coef[reduction.col] /= entry.value;
+        moveToSide(reduction.col, reduction.rhs);
+        for (const Nonzero& entry : row_entries)
+          if (entry.index != reduction.col)
+            coef[entry.index] -= coef[reduction.col] * entry.value;
+        coef[reduction.col] = 0.0;
+        break;
+      }
+      case ReductionType::kDuplicateColumn: {
+        // The column that stays is the sum of both. A row with that sum is
+        // told, but how postsolve splits the sum is not
+        DuplicateColumn reduction;
+        data.pop(reduction);
+        const HighsCDouble expected = coef[reduction.col] * reduction.colScale;
+        const double error = double(coef[reduction.duplicateCol] - expected);
+        if (std::fabs(error) > kHighsTiny * std::fabs(double(expected)))
+          return false;
+        coef[reduction.duplicateCol] = 0.0;
+        break;
+      }
+      case ReductionType::kMergedColumns: {
+        MergedColumns reduction;
+        std::vector<MergedClass> classes;
+        std::vector<MergedMember> members;
+        data.pop(reduction);
+        data.pop(classes);
+        data.pop(members);
+        auto member = members.begin();
+        for (const MergedClass& merged : classes) {
+          // Continuous members all get the value of the merged column. Integer
+          // ones can share the sum in any way, and postsolve may even change
+          // the sum, unless all of them leave or enter the same node
+          const auto first = member;
+          HighsCDouble sum = 0.0;
+          bool alike = true;
+          bool same_tail = first->tail != 0;
+          bool same_head = first->head != 0;
+          for (; member != first + merged.size; ++member) {
+            sum += coef[member->col];
+            alike = alike && coef[member->col] == coef[first->col];
+            same_tail = same_tail && member->tail == first->tail;
+            same_head = same_head && member->head == first->head;
+          }
+          const HighsCDouble each = coef[first->col];
+          if (merged.integral &&
+              !(alike && (each == 0.0 || same_tail || same_head)))
+            return false;
+          for (auto it = first; it != member; ++it) coef[it->col] = 0.0;
+          coef[merged.col] = merged.integral ? each : sum;
+        }
+        break;
+      }
+      default:
+        // The step leaves the values of the columns alone, or removes a column
+        // whose value postsolve chooses. The coefficient of that one stays
+        break;
+    }
+  }
+
+  index.clear();
+  value.clear();
+  for (size_t col = 0; col != origColIndex.size(); ++col) {
+    HighsCDouble& left = coef[origColIndex[col]];
+    if (left == 0.0) continue;
+    index.push_back(static_cast<HighsInt>(col));
+    value.push_back(double(left));
+    left = 0.0;
+  }
+  upper = double(side + 1e-15 * size);
+  return std::all_of(coef.begin(), coef.end(),
+                     [](const HighsCDouble& left) { return left == 0.0; });
 }
 
 static HighsBasisStatus computeRowStatus(double dual,

@@ -1,0 +1,18 @@
+--- a/plugins/lot_sizing/lot_sizing.cpp
++++ b/plugins/lot_sizing/lot_sizing.cpp
+@@ -54,7 +54,6 @@
+       double demand = 0;
+       std::vector<HighsInt> out;  // since the first of the lots
+       for (size_t t = last + 1; t-- != 0;) {
+-        demand += item[t].demand;
+         out.insert(out.end(), item[t].out.begin(), item[t].out.end());
+         for (const Lot& lot : item[t].lots) {
+           const double needed = std::min(demand, lot.most);
+@@ -69,6 +68,7 @@
+           }
+           out.clear();
+         }
++        demand += item[t].demand;
+       }
+       if (item[last].stock != -1) {
+         violation -= x[item[last].stock];

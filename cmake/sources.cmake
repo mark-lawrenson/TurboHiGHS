@@ -393,6 +393,7 @@ set(highs_sources
     mip/HighsMipSolver.cpp
     mip/HighsMipSolverData.cpp
     mip/HighsMipWorker.cpp
+    mip/HighsModelSeparator.cpp
     mip/HighsModkSeparator.cpp
     mip/HighsNetworkCutSeparator.cpp
     mip/HighsNodeQueue.cpp
@@ -557,6 +558,7 @@ set(highs_headers
     mip/HighsMipSolver.h
     mip/HighsMipSolverData.h
     mip/HighsMipWorker.h
+    mip/HighsModelSeparator.h
     mip/HighsModkSeparator.h
     mip/HighsMaxFlow.h
     mip/HighsNetworkCutSeparator.h

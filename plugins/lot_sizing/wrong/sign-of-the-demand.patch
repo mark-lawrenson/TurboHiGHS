@@ -1,0 +1,11 @@
+--- a/plugins/lot_sizing/lot_sizing.cpp
++++ b/plugins/lot_sizing/lot_sizing.cpp
+@@ -173,7 +173,7 @@
+     bool any_lot = false;
+     for (HighsInt row = first; row != -1; row = next[row]) {
+       Period period;
+-      period.demand = std::max(sign * model.row_upper_[row], 0.0);
++      period.demand = std::max(model.row_upper_[row], 0.0);
+       period.stock = stock[row];
+       for (const HighsInt j : out[row])
+         if (j != stock[row]) period.out.push_back(j);

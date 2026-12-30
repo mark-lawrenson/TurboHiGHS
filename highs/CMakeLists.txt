@@ -7,6 +7,31 @@ include(sources)
 set(sources ${highs_sources} ${cupdlp_sources} ${ipx_sources} ${basiclu_sources} ${hipo_sources} ${factor_highs_sources} ${hipo_util_sources})
 set(headers ${highs_headers} ${cupdlp_headers} ${ipx_headers} ${basiclu_headers} ${hipo_headers} ${factor_highs_headers} ${hipo_util_headers})
 
+# Each folder in plugins/ with a .cpp file is a plug-in of the MIP solver, and
+# mip/HighsPlugins.cpp finds them in this list, ordered by name
+file(GLOB plugin_sources CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/plugins/*/*.cpp)
+set(plugin_names)
+foreach(file ${plugin_sources})
+  get_filename_component(dir ${file} DIRECTORY)
+  get_filename_component(name ${dir} NAME)
+  list(APPEND plugin_names ${name})
+endforeach()
+list(REMOVE_DUPLICATES plugin_names)
+list(SORT plugin_names)
+set(plugin_list "#define HIGHS_PLUGIN_LIST(use)")
+foreach(name ${plugin_names})
+  string(APPEND plugin_list " use(${name})")
+endforeach()
+file(WRITE ${HIGHS_BINARY_DIR}/CMakeFiles/HighsPluginList.h "${plugin_list}\n")
+configure_file(${HIGHS_BINARY_DIR}/CMakeFiles/HighsPluginList.h
+  ${HIGHS_BINARY_DIR}/HighsPluginList.h COPYONLY)
+set_source_files_properties(mip/HighsPlugins.cpp PROPERTIES
+  COMPILE_DEFINITIONS "HIGHS_PLUGIN_LIST_FILE=\"HighsPluginList.h\"")
+# Two plug-ins can use the same names inside their files
+set_source_files_properties(${plugin_sources} PROPERTIES
+  SKIP_UNITY_BUILD_INCLUSION ON)
+list(APPEND sources ${plugin_sources})
+
 # Configure the config windows version file
 if(MSVC)
   string(REPLACE "." ","  PROJECT_RC_VERSION "${PROJECT_VERSION}")

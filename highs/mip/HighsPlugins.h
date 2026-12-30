@@ -25,6 +25,9 @@ struct HighsSeparatorInfo {
   /// queue. Null if the separator doesn't run there
   std::unique_ptr<HighsSeparator> (*make)(const HighsMipSolver& mipsolver,
                                           bool atNodes);
+  /// It needs the model as the user wrote it. So as long as it is on, a model
+  /// of independent parts is solved as a whole
+  bool whole_model;
 };
 
 struct HighsPlugins {
@@ -32,6 +35,12 @@ struct HighsPlugins {
 };
 
 const HighsPlugins& highsPlugins();
+
+/// Each folder in plugins/ that has a .cpp file defines this function once,
+/// with the name of the folder. It adds the parts of the plug-in to the lists
+#define HIGHS_PLUGIN(name)                        \
+  void highsPlugin_##name(HighsPlugins& plugins); \
+  void highsPlugin_##name(HighsPlugins& plugins)
 
 /// Whether a part is on. The option holds names, separated by commas, and a
 /// minus sign before one switches it off. The last one that names the part

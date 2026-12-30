@@ -20,6 +20,16 @@
 #include "mip/HighsTableauSeparator.h"
 #include "util/stringutil.h"
 
+// cmake writes this list from the folders in plugins/. Other builds have none
+#ifdef HIGHS_PLUGIN_LIST_FILE
+#include HIGHS_PLUGIN_LIST_FILE
+#else
+#define HIGHS_PLUGIN_LIST(use)
+#endif
+
+#define HIGHS_DECLARE_PLUGIN(name) HIGHS_PLUGIN(name);
+HIGHS_PLUGIN_LIST(HIGHS_DECLARE_PLUGIN)
+
 namespace {
 
 using Separator = std::unique_ptr<HighsSeparator>;
@@ -49,13 +59,16 @@ const HighsPlugins& highsPlugins() {
   static const HighsPlugins plugins = [] {
     HighsPlugins list;
     list.separators = {
-        {"subtour", true, atMainRoot<HighsSubtourSeparator>},
-        {"tableau", true, everywhere<HighsTableauSeparator>},
-        {"path", true, everywhere<HighsPathSeparator>},
-        {"mod_k", true, modk},
-        {"machine_scheduling", true, everywhere<HighsMachineSchedSeparator>},
-        {"network", true, atMainRoot<HighsNetworkCutSeparator>},
+        {"subtour", true, atMainRoot<HighsSubtourSeparator>, false},
+        {"tableau", true, everywhere<HighsTableauSeparator>, false},
+        {"path", true, everywhere<HighsPathSeparator>, false},
+        {"mod_k", true, modk, false},
+        {"machine_scheduling", true, everywhere<HighsMachineSchedSeparator>,
+         false},
+        {"network", true, atMainRoot<HighsNetworkCutSeparator>, false},
     };
+#define HIGHS_ADD_PLUGIN(name) highsPlugin_##name(list);
+    HIGHS_PLUGIN_LIST(HIGHS_ADD_PLUGIN)
     return list;
   }();
   return plugins;

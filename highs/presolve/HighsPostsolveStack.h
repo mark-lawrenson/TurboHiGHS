@@ -1056,6 +1056,13 @@ class HighsPostsolveStack {
     return reducedSolution;
   }
 
+  /// Turns a row that every solution of the original model satisfies into one
+  /// that says the same in the columns of the presolved model. False if there
+  /// is none, because the row has a column whose value postsolve chooses
+  bool transformRowToPresolvedSpace(std::vector<HighsInt>& index,
+                                    std::vector<double>& value,
+                                    double& upper) const;
+
   bool isColLinearlyTransformable(HighsInt col) const {
     assert(col >= 0);
     assert(static_cast<size_t>(col) < origColIndex.size());

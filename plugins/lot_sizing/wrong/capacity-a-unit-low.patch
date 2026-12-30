@@ -1,0 +1,11 @@
+--- a/plugins/lot_sizing/lot_sizing.cpp
++++ b/plugins/lot_sizing/lot_sizing.cpp
+@@ -57,7 +57,7 @@
+         demand += item[t].demand;
+         out.insert(out.end(), item[t].out.begin(), item[t].out.end());
+         for (const Lot& lot : item[t].lots) {
+-          const double needed = std::min(demand, lot.most);
++          const double needed = std::min(demand, lot.most - 1);
+           const double gain = x[lot.make] - needed * x[lot.setup];
+           if (gain <= 1e-6) continue;
+           violation += gain;
