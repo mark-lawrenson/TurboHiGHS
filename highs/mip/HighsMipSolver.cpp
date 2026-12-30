@@ -933,6 +933,35 @@ bool HighsMipSolver::boundLacksTerms() const {
   return mipdata_->numDroppedUnboundedTerms != 0;
 }
 
+double HighsMipSolver::boundInDoubt() const {
+  const std::vector<double>& remainder = mipdata_->unlimitedRemainder;
+  if (remainder.empty()) return kHighsInf;
+  const HighsLp& lp = *orig_model_;
+  const double sense = static_cast<double>(lp.sense_);
+  bool in_doubt = false;
+  HighsCDouble bound = sense * lp.offset_;
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    const double cost = sense * lp.col_cost_[i];
+    if (cost != 0.0)
+      bound += HighsCDouble::product(
+          cost, cost > 0.0 ? lp.col_lower_[i] : lp.col_upper_[i]);
+    // Continuous columns are left out. A solution can need the exact numbers
+    // there too, but many models have such a column, and nearly all of their
+    // bounds are right
+    if (lp.integrality_[i] != HighsVarType::kInteger ||
+        (lp.col_lower_[i] != -kHighsInf && lp.col_upper_[i] != kHighsInf))
+      continue;
+    in_doubt = in_doubt ||
+               std::any_of(remainder.begin() + lp.a_matrix_.start_[i],
+                           remainder.begin() + lp.a_matrix_.start_[i + 1],
+                           [](const double value) { return value != 0.0; });
+  }
+  if (!in_doubt) return kHighsInf;
+  // The error terms of an infinite sum are not a number
+  return std::isfinite(static_cast<double>(bound)) ? static_cast<double>(bound)
+                                                   : -kHighsInf;
+}
+
 bool HighsMipSolver::droppedTermsCanCount() const {
   // A limit of the user ends the solve
   return boundLacksTerms() &&
@@ -1308,6 +1337,13 @@ void HighsMipSolver::cleanupSolve() {
   // values it left out. Its bound may not hold for the model
   if (!submip && boundLacksTerms() && !droppedTermsCanCount())
     dual_bound_ = -sense * kHighsInf;
+  // The same holds for a bound that doesn't count rounded coefficients. No
+  // solve follows that settles it: one without presolve has the same proofs
+  if (!submip && modelstatus_ != HighsModelStatus::kOptimal &&
+      modelstatus_ != HighsModelStatus::kInfeasible &&
+      modelstatus_ != HighsModelStatus::kUnbounded &&
+      modelstatus_ != HighsModelStatus::kUnboundedOrInfeasible)
+    dual_bound_ = sense * std::min(sense * dual_bound_, boundInDoubt());
 
   profiling_->stop(kPostsolveTime);
   timer_.stop();
@@ -1367,6 +1403,7 @@ void HighsMipSolver::returnAfterException() {
   if (mipdata_ && options_mip_->presolve != kHighsOffString)
     dual_bound_ = std::min(dual_bound_, mipdata_->dropped_objective);
   if (mipdata_ && boundLacksTerms()) dual_bound_ = -kHighsInf;
+  if (mipdata_) dual_bound_ = std::min(dual_bound_, boundInDoubt());
   if (orig_model_->sense_ == ObjSense::kMaximize) {
     dual_bound_ = -dual_bound_;
     primal_bound_ = -primal_bound_;

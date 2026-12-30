@@ -22671,3 +22671,42 @@ TEST_CASE("small-tree-agrees-with-search", "[highs_test_mip_solver]") {
   REQUIRE(num_status[HighsModelStatus::kOptimal] > 20);
   REQUIRE(num_status[HighsModelStatus::kInfeasible] > 5);
 }
+
+TEST_CASE("mip-bound-at-limit-with-rounded-coefficients",
+          "[highs_test_mip_solver]") {
+  // The only solution of the file has f0 = 4502952072 and f1 = 900590414, and
+  // needs the last digits of the coefficients. The doubles of the file don't
+  // have it, so a search that stopped at the limit claimed a bound of -9
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file, "%s",
+          "NAME m\nROWS\n N obj\n E r0\n E r1\n E r2\nCOLUMNS\n"
+          " MK 'MARKER' 'INTORG'\n f0 obj 0\n f0 r0 -77.1327861767\n"
+          " f0 r1 -2.53993394305\n f0 r2 51.2936698544\n MK 'MARKER' 'INTEND'\n"
+          " MK 'MARKER' 'INTORG'\n f1 obj 0\n f1 r0 385.6639308835003\n"
+          " f1 r1 12.69966971525004\n f1 r2 -256.4683492720002\n"
+          " MK 'MARKER' 'INTEND'\n MK 'MARKER' 'INTORG'\n b0 obj 1\n"
+          " b0 r1 0.96\n b0 r2 1\n MK 'MARKER' 'INTEND'\n"
+          " MK 'MARKER' 'INTORG'\n b1 obj -1\n b1 r0 0.96\n b1 r1 2\n"
+          " b1 r2 0.96\n MK 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r0 -144.6653021762758\n RHS r1 14.92016813751656\n"
+          " RHS r2 112.1871595907172\nBOUNDS\n FR BND f0\n FR BND f1\n"
+          " LO BND b0 0\n UP BND b0 10\n LO BND b1 0\n UP BND b1 10\nENDATA\n");
+  fclose(file);
+  for (const HighsInt limit : {1, 2, 100}) {
+    for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("mip_max_nodes", limit);
+      REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+      REQUIRE(h.run() != HighsStatus::kError);
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+      // The bounds of the columns alone prove -10
+      REQUIRE(std::fabs(h.getInfo().mip_dual_bound + 10.0) < 1e-6);
+      h.resetThreadScheduler(true);
+    }
+  }
+  std::remove(filename.c_str());
+}

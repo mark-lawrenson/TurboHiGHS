@@ -260,6 +260,11 @@ class HighsMipSolver {
   // Whether presolve dropped small matrix values of columns without a bound.
   // The model can have better solutions with them than the bound allows
   bool boundLacksTerms() const;
+  // If an integer column without a bound has a coefficient that was rounded on
+  // reading, then the proofs of the search can cut off a solution of the file,
+  // and a bound from them is in doubt. Returns what the bounds of the columns
+  // alone say about the objective to minimize then, and infinity otherwise
+  double boundInDoubt() const;
   // Whether the result must not stand because presolve dropped small matrix
   // values of columns without a bound. However small such a term is, it can
   // decide the value of an integer column, or move a column whose coefficient
