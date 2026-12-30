@@ -375,6 +375,7 @@ set(highs_sources
     lp_data/HighsSolutionDebug.cpp
     lp_data/HighsSolve.cpp
     lp_data/HighsStatus.cpp
+    mip/HighsBranching.cpp
     mip/HighsCliqueTable.cpp
     mip/HighsConflictPool.cpp
     mip/HighsCutGeneration.cpp

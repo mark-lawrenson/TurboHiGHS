@@ -9,6 +9,7 @@
 #define HIGHS_SEARCH_H_
 
 #include <cstdint>
+#include <functional>
 #include <queue>
 #include <vector>
 
@@ -124,7 +125,7 @@ class HighsSearch {
 
   std::vector<double> subrootsol;
   std::vector<NodeData> nodestack;
-  // buffers of selectBranchingCandidate, kept to reuse their memory
+  // buffers of Trials, kept to reuse their memory
   struct {
     std::vector<double> upscore;
     std::vector<double> downscore;
@@ -132,7 +133,6 @@ class HighsSearch {
     std::vector<HighsBool> downscorereliable;
     std::vector<double> upbound;
     std::vector<double> downbound;
-    std::vector<HighsInt> evalqueue;
     std::vector<std::pair<double, HighsInt>> askqueue;
   } sbBuffers;
   // A node can have a feasible LP and no integral point in a strip
@@ -149,7 +149,7 @@ class HighsSearch {
   } strip;
   StabilizerOrbitWorkspace stabilizerOrbitWorkspace;
   HighsHashTable<HighsInt, int> reliableatnode;
-  // Trials of selectBranchingCandidate that threads without a worker solve
+  // Trials that threads without a worker solve
   std::shared_ptr<HighsTrialsAhead> trialsAhead;
 
   // add the proof of the last infeasible LP to the strip, and return whether
@@ -189,6 +189,40 @@ class HighsSearch {
                      HighsBoundType boundtype);
 
   void stashNodeToProcessed(double lb, double estimate, HighsInt depth);
+
+  // The parts of branch(), in HighsBranching.cpp
+  class Trials;
+  // Splits the node at a fractional column, if there is one. Before that it can
+  // close one side after another, which changes the LP solution. Gives the
+  // bound of the side that comes first
+  NodeResult splitAtFraction(double& child_bound);
+  // Says how many samples a pseudocost needs so that nothing is tried. Returns
+  // the most LP iterations that all trials may take
+  int64_t limitTrials(HighsInt minrel, HighsInt& own_minrel);
+  // The place of a column in the list of fractional ones, or -1 if a trial has
+  // changed the node
+  HighsInt selectBranchingCandidate(int64_t maxSbIters, double& downNodeLb,
+                                    double& upNodeLb);
+  // Which side of a split comes first
+  bool upSideFirst(HighsInt col, double value);
+
+  // Splits the node although no column is fractional. The LP solution violates
+  // the model then, or the LP has no result with a proof. It can close the node
+  // instead. If there is no split then all integer columns that matter are
+  // fixed. If it returns false, some are not, but no split would lead anywhere
+  bool splitWithoutFraction(bool own_model);
+  // Splits the node at the column with the best score among those that help
+  void splitAnyOf(const std::vector<HighsInt>& cols,
+                  const std::function<bool(HighsInt, double)>& helps);
+  double pointToSplit(HighsInt col, bool at_solution) const;
+  bool upSideFirstWithoutFraction(HighsInt col) const;
+
+  // Solves a node without a split once more, in other ways
+  NodeResult solveFixedNode(bool own_model);
+  // Closes the node without a proof. Its bound stays in the dual bound, because
+  // a better solution can be here. That does not matter for a heuristic or a
+  // sub-MIP, which prove nothing about the MIP
+  void giveUpNode();
 
  public:
   HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost);
@@ -266,9 +300,6 @@ class HighsSearch {
   void installNode(HighsNodeQueue::OpenNode&& node);
 
   void addInfeasibleConflict();
-
-  HighsInt selectBranchingCandidate(int64_t maxSbIters, double& downNodeLb,
-                                    double& upNodeLb);
 
   // The solution of the LP with its integers rounded, as one of the original
   // model
