@@ -43,7 +43,7 @@ void IPM::StartingPoint(KKTSolver* kkt, Iterate* iterate, Info* info) {
     }
 }
 
-void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
+void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
     const Model& model = iterate->model();
     const Int m = model.rows();
     const Int n = model.cols();
@@ -63,35 +63,49 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
             info->status_ipm = IPX_STATUS_optimal;
             break;
         }
-        if (num_bad_iter_ >= 5 ||
-            (best_complementarity_ > 0.0 &&
-            iterate_->complementarity() > kDivergeTol * best_complementarity_)) {
+        const bool diverged = best_complementarity_ > 0.0 &&
+            iterate_->complementarity() > kDivergeTol * best_complementarity_;
+        if (num_bad_iter_ >= 5 || diverged) {
             // No progress in reducing the complementarity gap.
-            // Check if model seems to be primal or dual infeasible.
+            // Check if model seems to be primal or dual infeasible. The
+            // objectives of a model with an optimum can be as far apart while
+            // its residuals still fall, so ask the iterate for a ray as well.
+            // Ask for less of one where the iterations end anyway.
+            const bool ends = !initial &&
+                (diverged || num_iter_no_progress_ >= kMaxIterNoProgress);
+            const double min_ray_size = ends ? kMinRaySizeAtEnd : kMinRaySize;
             bool dualized = iterate_->model().dualized();
             double pobjective = iterate_->pobjective_after_postproc();
             double dobjective = iterate_->dobjective_after_postproc();
             if (iterate_->presidual() > iterate_->feasibility_tol() * (1.0 + model.norm_bounds()) &&
-		dobjective > std::max(10.0 * std::abs(pobjective), 1.0)) {
+                dobjective > std::max(10.0 * std::abs(pobjective), 1.0) &&
+                LeastPrimalSize() > min_ray_size * (1.0 + model.norm_bounds())) {
                 // Dual objective tends to positive infinity. Looks like the
                 // model is dual unbounded, i.e. primal infeasible.
                 info->status_ipm = dualized ?
                     IPX_STATUS_dual_infeas : IPX_STATUS_primal_infeas;
-            } else if (iterate_->dresidual() > iterate_->feasibility_tol() * (1.0 + model.norm_c()) &&
-		       pobjective < -std::max(10.0 * std::abs(dobjective), 1.0)) {
+                break;
+            }
+            if (iterate_->dresidual() > iterate_->feasibility_tol() * (1.0 + model.norm_c()) &&
+                pobjective < -std::max(10.0 * std::abs(dobjective), 1.0) &&
+                LeastDualSize() > min_ray_size * (1.0 + model.norm_c())) {
                 // Primal objective tends to negative infinity. Looks like the
                 // model is primal unbounded, i.e. dual infeasible.
                 info->status_ipm = dualized ?
                     IPX_STATUS_primal_infeas : IPX_STATUS_dual_infeas;
+                break;
             }
-            else {
+            // The iterations can still lead to the optimum or to a ray, but with
+            // a gap that has diverged they often end in numbers too large to
+            // compute with. The initial ones leave that to the better
+            // preconditioner that comes next.
+            if (initial || diverged) {
                 info->status_ipm = IPX_STATUS_no_progress;
+                break;
             }
-            break;
         }
         if (num_bad_iter_ >= control_.ipm_max_bad_iter()) {
-            // The caller wants fewer bad iterations than the test above needs
-            // to tell a model that is infeasible or unbounded.
+            // The caller wants no more bad iterations.
             info->status_ipm = IPX_STATUS_no_progress;
             break;
         }
@@ -216,6 +230,65 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
       info->centring_tried = true;
     } // if (control_.runCentring() && info->status_ipm ==
       // IPX_STATUS_optimal && !info->centring_tried)
+}
+
+double IPM::LeastPrimalSize() const {
+    // With d = -AI'y each x with AI*x = b has b'y + d'x = 0. The bounds of x
+    // give the least value of each term, and where there is none, x[j] has to
+    // make up for the rest. Even spread over all of them that takes an entry of
+    // the size returned. It holds for any y, so a multiplier that its slack
+    // variable has no bound for, which is often mere rounding, is left out.
+    const Model& model = iterate_->model();
+    const Int m = model.rows();
+    const Int n = model.cols();
+    auto bound = [&](Int j, double d) {
+        return d > 0.0 ? model.lb(j) : model.ub(j);
+    };
+    Vector y = iterate_->y();
+    for (Int i = 0; i < m; i++)
+        if (!std::isfinite(bound(n+i, -y[i])))
+            y[i] = 0.0;
+    double least = Dot(model.b(), y);
+    double unbounded = 0.0;
+    for (Int j = 0; j < n+m; j++) {
+        const double d = -DotColumn(model.AI(), j, y);
+        if (d == 0.0) continue;
+        if (std::isfinite(bound(j, d)))
+            least += d * bound(j, d);
+        else
+            unbounded += std::abs(d);
+    }
+    if (!(least > 0.0)) return 0.0;
+    return unbounded > 0.0 ? least / unbounded : INFINITY;
+}
+
+double IPM::LeastDualSize() const {
+    // Move x[j] only in a direction without a bound. Then c'd >= y'AI*d for the
+    // y of each dual solution. The slack variables take up what they can.
+    const Model& model = iterate_->model();
+    const Int m = model.rows();
+    const Int n = model.cols();
+    auto direction = [&](Int j, double d) {
+        if (std::isfinite(model.lb(j))) d = std::max(d, 0.0);
+        if (std::isfinite(model.ub(j))) d = std::min(d, 0.0);
+        return d;
+    };
+    Vector row(m);
+    double cost = 0.0;
+    for (Int j = 0; j < n; j++) {
+        const double d = direction(j, iterate_->x()[j]);
+        if (d == 0.0) continue;
+        cost += model.c(j) * d;
+        ScatterColumn(model.AI(), j, d, row);
+    }
+    for (Int i = 0; i < m; i++) {
+        const double d = direction(n+i, -row[i]);
+        cost += model.c(n+i) * d;
+        row[i] += d;
+    }
+    if (!(cost < 0.0)) return 0.0;
+    const double miss = Onenorm(row);
+    return miss > 0.0 ? -cost / miss : INFINITY;
 }
 
 void IPM::ComputeStartingPoint() {

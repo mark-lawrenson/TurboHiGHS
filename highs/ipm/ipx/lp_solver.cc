@@ -504,7 +504,7 @@ void LpSolver::RunInitialIPM(IPM& ipm) {
     } else {
         ipm.maxiter(std::min(switchiter, control_.ipm_maxiter()));
     }
-    ipm.Driver(&kkt, iterate_.get(), &info_);
+    ipm.Driver(&kkt, iterate_.get(), &info_, true);
     switch (info_.status_ipm) {
     case IPX_STATUS_optimal:
         // If the IPM reached its termination criterion in the initial
@@ -571,7 +571,7 @@ void LpSolver::RunMainIPM(IPM& ipm) {
     Timer timer;
     ipm.PrintHeader();
     ipm.maxiter(control_.ipm_maxiter());
-    ipm.Driver(&kkt, iterate_.get(), &info_);
+    ipm.Driver(&kkt, iterate_.get(), &info_, false);
     info_.time_ipm2 = timer.Elapsed();
 }
 

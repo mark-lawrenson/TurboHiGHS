@@ -163,6 +163,9 @@ HighsStatus solveLpIpx(const HighsOptions& options, HighsTimer& timer,
   // the bound. That can be a large part of the range of the variable, and the
   // MIP solver fixes a column that the analytic centre has at a bound
   if (options.run_centring) parameters.ipm_drop_primal = 0;
+  // A centre needs no status, so don't go on after five short steps to look
+  // for a ray
+  if (options.run_centring) parameters.ipm_max_bad_iter = 5;
   parameters.max_centring_steps = options.max_centring_steps;
   parameters.centring_ratio_tolerance = options.centring_ratio_tolerance;
 

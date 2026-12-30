@@ -35,7 +35,7 @@ public:
     // IPX_STATUS_no_progress   if no progress over a number of iterations,
     // IPX_STATUS_time_limit    if interrupted by time limit,
     // IPX_STATUS_failed        if the KKT solver failed with info->errflag.
-    void Driver(KKTSolver* kkt, Iterate* iterate, Info* info);
+    void Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial);
 
     Int maxiter() const { return maxiter_; }
     void maxiter(Int i) { maxiter_ = i; }
@@ -50,6 +50,20 @@ private:
     // IPM terminates after this many iterations in a row without progress.
     static constexpr Int kMaxIterNoProgress = 50;
 
+    // A model counts as primal or dual infeasible only if the iterate proves for
+    // each of its primal or dual solutions an entry above this, in units of the
+    // largest bound or cost of the scaled model. Long schedules and balances
+    // that compound have solutions with entries of up to 1e5, and on the way to
+    // them the iterates look as if there were none. So the iterations go on
+    // until there is little doubt.
+    static constexpr double kMinRaySize = 1e6;
+    // The same where the main iterations end without an answer
+    static constexpr double kMinRaySizeAtEnd = 1e5;
+
+    // Return a size that the largest entry of each primal solution x, or of the
+    // y of each dual one, has at least, or 0 if the iterate proves none.
+    double LeastPrimalSize() const;
+    double LeastDualSize() const;
     void ComputeStartingPoint();
     void Predictor(Step& step);
     void AddCorrector(Step& step);

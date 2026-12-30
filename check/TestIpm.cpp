@@ -328,6 +328,98 @@ TEST_CASE("test-ipx-gap-stall-optimal", "[highs_ipm]") {
   }
 }
 
+TEST_CASE("test-ipx-short-steps", "[highs_ipm]") {
+  // The first LP has an optimum of 5: c58 makes y48 and y67 zero, and then c43
+  // allows no more than -5 for y68. The first steps of IPX are short, and it
+  // called the LP infeasible or unbounded because the objectives were far apart.
+  // The others have no optimum, and IPX has to say so still
+  const std::vector<std::string> models = {"optimal", "infeasible",
+                                           "unbounded"};
+  for (const std::string& model : models) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", kIpxString);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.setOptionValue("allow_unbounded_or_infeasible", true);
+    highs.readModel(std::string(HIGHS_DIR) +
+                    "/check/instances/ipx-short-steps-" + model + ".mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    const HighsModelStatus status = highs.getModelStatus();
+    if (model == "optimal") {
+      REQUIRE(status == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getInfo().objective_function_value - 5) < 1e-6);
+    } else if (model == "infeasible") {
+      REQUIRE(status == HighsModelStatus::kInfeasible);
+    } else {
+      REQUIRE((status == HighsModelStatus::kUnbounded ||
+               status == HighsModelStatus::kUnboundedOrInfeasible));
+    }
+    highs.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("test-ipx-compounding-stock", "[highs_ipm]") {
+  // A stock triples in each of 12 periods, up to 1 is bought in each, and the
+  // last stock is sold. It is 265720, far above every bound, and on the way
+  // there IPX called the LP infeasible or unbounded
+  const HighsInt num_period = 12;
+  HighsLp lp;
+  lp.num_col_ = 2 * num_period;
+  lp.num_row_ = num_period;
+  lp.col_cost_.assign(lp.num_col_, 0);
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.row_lower_.assign(num_period, 0);
+  lp.row_upper_.assign(num_period, 0);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt period = 0; period < num_period; ++period) {
+    const HighsInt stock = period;
+    const HighsInt bought = num_period + period;
+    lp.col_cost_[bought] = 1;
+    lp.col_upper_[bought] = 1;
+    if (period > 0) {
+      lp.a_matrix_.index_.push_back(stock - 1);
+      lp.a_matrix_.value_.push_back(-3);
+    }
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {stock, bought});
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {1, -1});
+    lp.a_matrix_.start_.push_back(HighsInt(lp.a_matrix_.index_.size()));
+  }
+  lp.col_cost_[num_period - 1] = -1;
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.passModel(lp);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value + 265708) < 1);
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-ipx-diverged-gap", "[highs_ipm]") {
+  // Every point misses a row by 6e-8 or more, which is within the tolerance, so
+  // no iterate has evidence for a ray. IPX must stop when the gap diverges, not
+  // when its numbers overflow, which gave a solve error
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/ipx-diverged-gap.mps");
+  REQUIRE(highs.run() == HighsStatus::kWarning);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnknown);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
   // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
   // early, and one iterate has a gap of 2e-6 by chance. The gap of the next
