@@ -11,7 +11,7 @@ namespace ipx {
 Crossover::Crossover(const Control& control) : control_(control) {}
 
 void Crossover::PushAll(Basis* basis, Vector& x, Vector& y, Vector& z,
-                        const double* weights, Info* info) {
+                        const double* weights, Info* info, bool from_folded_lp) {
     const Model& model = basis->model();
     const Int m = model.rows();
     const Int n = model.cols();
@@ -52,6 +52,16 @@ void Crossover::PushAll(Basis* basis, Vector& x, Vector& y, Vector& z,
         if (basis->IsNonbasic(j) && x[j] != lb[j] && x[j] != ub[j] &&
             !(std::isinf(lb[j]) && std::isinf(ub[j]) && x[j] == 0.0))
             primal_superbasics.push_back(j);
+    }
+    // Unfolding can leave many columns between bounds. Push short columns
+    // first so that early basis exchanges keep the remaining solves sparse.
+    if (from_folded_lp && primal_superbasics.size() * 10 >= size_t(n+m)) {
+        const SparseMatrix& AI = model.AI();
+        std::sort(primal_superbasics.begin(), primal_superbasics.end(),
+                  [&](Int i, Int j) {
+                      return std::make_pair(AI.entries(i), i) <
+                             std::make_pair(AI.entries(j), j);
+                  });
     }
     h_logging_stream
         << Textline("Number of primal pushes required:")

@@ -18,7 +18,7 @@ HighsStatus callCrossover(const HighsOptions& options, const HighsLp& lp,
                           HighsBasis& highs_basis,
                           HighsSolution& highs_solution,
                           HighsModelStatus& model_status, HighsInfo& highs_info,
-                          HighsCallback& highs_callback) {
+                          HighsCallback& highs_callback, bool from_folded_lp) {
   ipx::Int num_col, num_row;
   double offset;
   std::vector<ipx::Int> Ap, Ai;
@@ -241,13 +241,13 @@ HighsStatus callCrossover(const HighsOptions& options, const HighsLp& lp,
     } else {
       highsLogUser(log_options, HighsLogType::kInfo, "\n");
     }
-    crossover_status = lps.CrossoverFromStartingPoint(x.data(), slack.data(),
-                                                      y.data(), z.data());
+    crossover_status = lps.CrossoverFromStartingPoint(
+        x.data(), slack.data(), y.data(), z.data(), from_folded_lp);
   } else {
     highsLogUser(log_options, HighsLogType::kInfo,
                  "Calling IPX crossover with only primal values\n");
-    crossover_status = lps.CrossoverFromStartingPoint(x.data(), slack.data(),
-                                                      nullptr, nullptr);
+    crossover_status = lps.CrossoverFromStartingPoint(
+        x.data(), slack.data(), nullptr, nullptr, from_folded_lp);
   }
 
   if (crossover_status != 0) {

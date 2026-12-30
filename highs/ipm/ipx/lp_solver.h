@@ -121,7 +121,7 @@ public:
     Int CrossoverFromStartingPoint(const double* x_start,
                                    const double* slack_start,
                                    const double* y_start,
-                                   const double* z_start);
+                                   const double* z_start, bool from_folded_lp);
 
     // -------------------------------------------------------------------------
     // The remaining methods are for debugging.
@@ -176,7 +176,7 @@ private:
     void BuildStartingBasis();
     void RunMainIPM(IPM& ipm);
     void BuildCrossoverStartingPoint();
-    void RunCrossover();
+    void RunCrossover(bool from_folded_lp = false);
     void PrintSummary();
 
     Control control_;

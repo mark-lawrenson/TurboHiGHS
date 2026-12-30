@@ -2578,7 +2578,7 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
                      std::max(options_.time_limit - timer_.read(), 0.0));
     timer_.start(timer_.solve_clock);
     callCrossover(options_, incumbent_lp, basis_, solution_, model_status_,
-                  info_, callback_);
+                  info_, callback_, /*from_folded_lp=*/true);
     timer_.stop(timer_.solve_clock);
     options_undo.reset();
     if (basis_.valid) {

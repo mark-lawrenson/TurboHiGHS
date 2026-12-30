@@ -193,7 +193,8 @@ void LpSolver::ClearIPMStartingPoint() {
 Int LpSolver::CrossoverFromStartingPoint(const double* x_start,
                                          const double* slack_start,
                                          const double* y_start,
-                                         const double* z_start) {
+                                         const double* z_start,
+                                         bool from_folded_lp) {
     const Int m = model_.rows();
     const Int n = model_.cols();
     const Vector& lb = model_.lb();
@@ -252,7 +253,7 @@ Int LpSolver::CrossoverFromStartingPoint(const double* x_start,
         }
     }
 
-    RunCrossover();
+    RunCrossover(from_folded_lp);
     return 0;
 }
 
@@ -593,7 +594,7 @@ void LpSolver::BuildCrossoverStartingPoint() {
         crossover_weights_[j] = iterate_->ScalingFactor(j);
 }
 
-void LpSolver::RunCrossover() {
+void LpSolver::RunCrossover(bool from_folded_lp) {
     assert(basis_);
     const Int m = model_.rows();
     const Int n = model_.cols();
@@ -609,7 +610,7 @@ void LpSolver::RunCrossover() {
 
     Crossover crossover(control_);
     crossover.PushAll(basis_.get(), x_crossover_, y_crossover_, z_crossover_,
-                      weights, &info_);
+                      weights, &info_, from_folded_lp);
     info_.time_crossover =
         crossover.time_primal() + crossover.time_dual();
     info_.updates_crossover =

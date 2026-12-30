@@ -50,14 +50,14 @@ public:
     // weights: Must either be NULL or an array of size n+m.
     //          If given, then primal pushes are executed in decreasing order of
     //          weights and dual pushes in increasing order.
-    //          If NULL, then both phases push variables in increasing order of
-    //          index.
+    //          If NULL, dual pushes follow increasing index and primal pushes
+    //          decreasing index, except for large sets of unfolded primal pushes.
     //
     // On return info->status_crossover and info->errflag have been set by
     // PushPrimal() or PushDual().
     //
     void PushAll(Basis* basis, Vector& x, Vector& y, Vector& z,
-                 const double* weights, Info* info);
+                 const double* weights, Info* info, bool from_folded_lp);
 
     // Pushes a set of primal variables to one of their bounds.
     //
