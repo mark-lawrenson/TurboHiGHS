@@ -1476,6 +1476,45 @@ void HighsMipSolverData::runSetup() {
     }
   }
 
+  // the most that the numbers of the file can add to each row beyond those of
+  // the model. without presolve the rows still have the doubles that were read.
+  // a column that is gone was fixed or merged with an equal one
+  hiddenFraction.assign(mipsolver.numRow(), 0.0);
+  const HighsLp& orig = *mipsolver.orig_model_;
+  if (!orig.reading_remainders_.empty() && !mipsolver.submip &&
+      mipsolver.options_mip_->presolve == kHighsOffString) {
+    auto newIndex = [](const std::vector<HighsInt>& orig_index, HighsInt num) {
+      std::vector<HighsInt> index(num, -1);
+      for (size_t i = 0; i != orig_index.size(); ++i)
+        if (orig_index[i] < num)
+          index[orig_index[i]] = static_cast<HighsInt>(i);
+      return index;
+    };
+    const std::vector<HighsInt> rows =
+        newIndex(postSolveStack.getOrigRowIndex(), orig.num_row_);
+    const std::vector<HighsInt> cols =
+        newIndex(postSolveStack.getOrigColIndex(), orig.num_col_);
+    for (const HighsLp::ReadingRemainder& entry : orig.reading_remainders_) {
+      if (entry.row < 0 || entry.row >= orig.num_row_ || entry.col < 0 ||
+          entry.col >= orig.num_col_ || rows[entry.row] == -1)
+        continue;
+      const HighsInt col = cols[entry.col];
+      const HighsLp& lp = col == -1 ? orig : model;
+      const HighsInt i = col == -1 ? entry.col : col;
+      hiddenFraction[rows[entry.row]] +=
+          std::fabs(entry.remainder) *
+          std::max(std::fabs(lp.col_lower_[i]), std::fabs(lp.col_upper_[i]));
+    }
+  }
+  // the model of an independent part has no numbers of the file
+  if (mipsolver.whole_)
+    for (HighsInt row = 0; row != mipsolver.numRow(); ++row) {
+      const HighsInt part_row = postSolveStack.getOrigRowIndex(row);
+      if (part_row < orig.num_row_)
+        hiddenFraction[row] =
+            mipsolver.whole_->mipdata
+                .hiddenFraction[mipsolver.whole_->rows[part_row]];
+    }
   rowintegral.resize(mipsolver.numRow());
 
 #ifdef HIGHS_DEBUGSOL
@@ -1521,7 +1560,7 @@ void HighsMipSolverData::runSetup() {
     bool integral = true;
     // the most that the fractional parts of the coefficients can add to the
     // activity over the bounds of the columns
-    double maxfraction = 0.0;
+    double maxfraction = hiddenFraction[i];
     for (HighsInt j = start; j != end; ++j) {
       HighsInt col = ARindex_[j];
       double fraction = fractionality(ARvalue_[j]);

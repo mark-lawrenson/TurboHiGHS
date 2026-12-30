@@ -166,6 +166,9 @@ struct HighsMipSolverData {
     return numRestarts != 0 || mipsolver.whole_ != nullptr;
   }
   std::vector<HighsBool> rowintegral;
+  // The most that the numbers of the file can add to a row beyond those of the
+  // model. It is zero after presolve
+  std::vector<double> hiddenFraction;
   std::vector<HighsInt> uplocks;
   std::vector<HighsInt> downlocks;
   std::vector<HighsInt> integer_cols;

@@ -8067,6 +8067,97 @@ TEST_CASE("scaled-continuous-column", "[highs_test_mip_solver]") {
   checkOptimumOfPresolve(lp, 3);
 }
 
+TEST_CASE("integral-row-only-as-doubles", "[highs_test_mip_solver]") {
+  // Each file has a point that meets it within the tolerance. As doubles the
+  // coefficients of a row are integers, and no integers reach its side. Then
+  // the sides of the row were rounded past each other
+  const std::string name = Catch::getResultCapture().getCurrentTestName();
+  auto check = [&](const std::string& filename, const std::string& text,
+                   HighsInt max_nodes = 100) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    for (const std::string& presolve : {kHighsOffString, kHighsOnString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("mip_max_nodes", max_nodes);
+      h.setOptionValue("mip_rel_gap", 0.01);
+      REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+      h.resetThreadScheduler(true);
+    }
+    std::remove(filename.c_str());
+  };
+  // f = 3e12 and g = 5e12
+  check(name + ".lp",
+        "min\n obj: b\nst\n r0: 800 f - 480 g = 0\n"
+        " r1: 40 f - 24.000000000000000008 g = -0.00004\nbounds\n f free\n"
+        " g free\n 0 <= b <= 3\ngeneral\n f g b\nend\n");
+  // x = 500000000001 and y = -250000000000. In the second model the solve
+  // without presolve merges y and z
+  for (const bool equal : {false, true}) {
+    check(name + ".lp",
+          std::string("min\n obj: b\nst\n r0: 3.00000000000000001 x + 6 y") +
+              (equal ? " + 6 z" : "") +
+              " = 3.000005\nbounds\n -1e12 <= x <= 1e12\n"
+              " -1e12 <= y <= 1e12\n" +
+              (equal ? " -1e12 <= z <= 1e12\n" : "") +
+              " 0 <= b <= 3\ngeneral\n x y b" + (equal ? " z" : "") +
+              "\nend\n");
+    check(name + ".mps",
+          std::string("NAME m\nROWS\n N obj\n E r0\nCOLUMNS\n"
+                      " M 'MARKER' 'INTORG'\n x r0 3.00000000000000001\n"
+                      " y r0 6\n b obj 1\n") +
+              (equal ? " z r0 6\n" : "") +
+              " M 'MARKER' 'INTEND'\nRHS\n RHS r0 3.000005\nBOUNDS\n"
+              " LO BND x -1e12\n UP BND x 1e12\n LO BND y -1e12\n"
+              " UP BND y 1e12\n UP BND b 3\n" +
+              (equal ? " LO BND z -1e12\n UP BND z 1e12\n" : "") +
+              "ENDATA\n");
+  }
+  // x = -500000000000 and y + z = 1000000000001. The columns that are merged
+  // have the number that was rounded
+  check(name + ".lp",
+        "min\n obj: b\nst\n r0: 6 x + 3.00000000000000001 y"
+        " + 3.00000000000000001 z = 3.00001\nbounds\n -1e12 <= x <= 1e12\n"
+        " -1e12 <= y <= 1e12\n -1e12 <= z <= 1e12\n 0 <= b <= 3\ngeneral\n"
+        " x y z b\nend\n");
+  check(name + ".mps",
+        "NAME m\nROWS\n N obj\n E r0\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+        " x r0 6\n y r0 3.00000000000000001\n z r0 3.00000000000000001\n"
+        " b obj 1\n M 'MARKER' 'INTEND'\nRHS\n RHS r0 3.00001\nBOUNDS\n"
+        " LO BND x -1e12\n UP BND x 1e12\n LO BND y -1e12\n UP BND y 1e12\n"
+        " LO BND z -1e12\n UP BND z 1e12\n UP BND b 3\nENDATA\n");
+  // The equation is a model of its own next to three knapsacks. A limit on the
+  // nodes would keep them together
+  std::string costs;
+  std::string rows;
+  std::string binaries;
+  for (HighsInt part = 0; part != 3; ++part) {
+    HighsInt capacity = 0;
+    rows += " k" + std::to_string(part) + ":";
+    for (HighsInt i = 0; i != 70; ++i) {
+      const std::string col =
+          " v" + std::to_string(part) + "_" + std::to_string(i);
+      const HighsInt weight = 20 + 53 * i % 67;
+      capacity += weight / 2;
+      costs += " - " + std::to_string(20 + 37 * i % 71) + col;
+      rows += " + " + std::to_string(weight) + col;
+      binaries += col + "\n";
+    }
+    rows += " <= " + std::to_string(capacity) + "\n";
+  }
+  check(name + ".lp",
+        "min\n obj:" + costs +
+            "\nst\n r0: 3.00000000000000001 x + 6 y = 3.000005\n" + rows +
+            "bounds\n -1e12 <= x <= 1e12\n -1e12 <= y <= 1e12\n"
+            "general\n x y\nbinary\n" +
+            binaries + "end\n",
+        kHighsIInf);
+}
+
 TEST_CASE("propagation-row-misses-by-rounding", "[highs_test_mip_solver]") {
   // min x + w
   // 8 y + 0.01 v >= 0.01,  0.9 x + 0.6 w = 6,  -z + 0.5 v >= -100,  w + v <= 5
