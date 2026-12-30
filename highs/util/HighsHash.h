@@ -192,6 +192,13 @@ struct HighsHashHelpers {
 
   /// compute a * b mod 2^61-1
   static u64 multiply_modM61(u64 a, u64 b) {
+#ifdef __SIZEOF_INT128__
+    const unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
+    // 2^61 is 1, so the bits above the lower 61 are added to these
+    u64 sum = (static_cast<u64>(product) & M61()) +
+              static_cast<u64>(product >> 61);
+    return sum >= M61() ? sum - M61() : sum;
+#else
     u64 ahi = a >> 32;
     u64 bhi = b >> 32;
     u64 alo = a & 0xffffffffu;
@@ -222,6 +229,7 @@ struct HighsHashHelpers {
     u64 result = (term_0 & M61()) + ab61;
     if (result >= M61()) result -= M61();
     return result;
+#endif
   }
 
   static u64 modexp_M61(u64 a, u64 e) {
