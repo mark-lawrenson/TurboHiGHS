@@ -55,6 +55,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
 
   HighsMipSolverData& mipdata = *lp->getMipSolver().mipdata_;
   HighsCutPool& cutpool = mipworker_.getCutPool();
+  const int64_t clock = HighsWorkClock::read();
 
   auto propagateAndResolve = [&]() {
     if (propdomain.infeasible() || mipworker_.getGlobalDomain().infeasible()) {
@@ -111,6 +112,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     lp->getMipSolver().profiling_->stop(implBoundClock);
 
   HighsInt ncuts = 0;
+  HighsInt numAddedCuts = 0;
   HighsInt numboundchgs = propagateAndResolve();
   if (numboundchgs == -1)
     return 0;
@@ -153,9 +155,12 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     }
     cutpool.separate(sol.col_value, propdomain, cutset, mipdata.feastol,
                      mipdata.cutpools, candidates);
+    for (const auto& separator : separators)
+      if (separator) separator->cutsTaken(cutpool, cutset);
 
     if (cutset.numCuts() > 0) {
       ncuts += cutset.numCuts();
+      numAddedCuts += cutset.numCuts();
       lp->addCuts(cutset);
       status = lp->resolveLp(&propdomain);
       lp->performAging(true);
@@ -240,7 +245,10 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     }
   }
 
-  if (!addPoolCuts()) return 0;
+  if (!addPoolCuts()) ncuts = 0;
+  const int64_t work = HighsWorkClock::read() - clock;
+  for (const auto& separator : separators)
+    if (separator) separator->roundEnded(numAddedCuts, work);
 
   return ncuts;
 }

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "../extern/pdqsort/pdqsort.h"
 #include "mip/HighsCutGeneration.h"
@@ -20,6 +21,7 @@
 #include "mip/HighsMipSolverData.h"
 #include "mip/HighsRowTeam.h"
 #include "mip/HighsTransformedLp.h"
+#include "mip/HighsWorkClock.h"
 
 struct FractionalInteger {
   double fractionality;
@@ -42,6 +44,7 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                                                HighsLpAggregator& lpAggregator,
                                                HighsTransformedLp& transLp,
                                                HighsCutPool& cutpool) {
+  cutIds.clear();
   Highs& lpSolver = lpRelaxation.getLpSolver();
   const bool nk = lpRelaxation.hasNodeLpInverse();
   if (!nk && !lpSolver.hasInvert()) return;
@@ -258,6 +261,15 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     }
   };
 
+  // The clock has no price of its own for a row of the tableau. Its nonzeros
+  // are charged like those of a row that is propagated. This thread is charged
+  // for all rows that it tries, also for one that another thread made, so that
+  // the clock is the same with help and without
+  const HighsInt numRowsToTry =
+      static_cast<HighsInt>(std::min(fractionalBasisvars.size(), mostRows()));
+  std::vector<int64_t> numRowEntries(numRowsToTry);
+  callWork = -HighsWorkClock::read();
+
   auto makeRow = [&](HighsInt k, bool negation, HighsRowTeam::Work& work) {
     if (negation) {
       work.aggregator.getCurrentAggregation(work.inds, work.vals, work.rhs,
@@ -265,10 +277,15 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
       return true;
     }
     const FractionalInteger& fracvar = fractionalBasisvars[k];
+    int64_t numEntries = 0;
+    numRowEntries[k] = numEntries;
     if (isSurelyTooLong(fracvar, work.buffer)) return false;
 
-    for (const auto& rowWeight : fracvar.row_ep)
+    for (const auto& rowWeight : fracvar.row_ep) {
       work.aggregator.addRow(rowWeight.first, rowWeight.second);
+      numEntries += lpRelaxation.getRowLen(rowWeight.first);
+    }
+    numRowEntries[k] = numEntries;
 
     const std::vector<HighsInt>& baseRowInds = work.inds;
     const std::vector<double>& baseRowVals = work.vals;
@@ -293,6 +310,8 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     mip.mipdata_->debugSolution.checkRowAggregation(
         lpSolver.getLp(), baseRowInds.data(), baseRowVals.data(),
         baseRowInds.size());
+    // once for each of the two signs of the row
+    numRowEntries[k] = numEntries + 2 * baseRowInds.size();
     return true;
   };
 
@@ -301,14 +320,70 @@ void HighsTableauSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     // the row before this one gave the first cuts
     if (bestScore == -1.0 && numNewCuts != 0)
       bestScore = fractionalBasisvars[k - 1].score;
-    return numNewCuts >= 1000 || fractionalBasisvars[k].score <
-                                     bestScoreFac[numNewCuts >= 50] * bestScore;
+    if (numNewCuts >= 1000 || fractionalBasisvars[k].score <
+                                  bestScoreFac[numNewCuts >= 50] * bestScore)
+      return true;
+    cutIds.push_back(HighsLpRelaxation::takeRowIds(0));
+    return false;
   };
 
   HighsRowTeam::Work work(lpAggregator, transLp, cutGen);
-  const HighsRowTeam::Session session(rowTeam, pace, fractionalBasisvars.size(),
-                                      lpRelaxation, transLp, cutpool);
-  HighsRowTeam::separate(session.team(), fractionalBasisvars.size(), work,
-                         makeRow, false, stop,
+  const HighsRowTeam::Session session(rowTeam, pace, numRowsToTry, lpRelaxation,
+                                      transLp, cutpool);
+  HighsRowTeam::separate(session.team(), numRowsToTry, work, makeRow, false,
+                         stop,
                          [&]() { return transLp.getGlobaldom().infeasible(); });
+  for (size_t row = 0; row != cutIds.size(); ++row)
+    HighsWorkClock::add(HighsWorkClock::kPropagatedEntry, numRowEntries[row]);
+  cutIds.push_back(HighsLpRelaxation::takeRowIds(0));
+  callWork += HighsWorkClock::read();
+}
+
+static size_t placeOf(size_t row) {
+  size_t place = 0;
+  for (; row != 0; row /= 2) ++place;
+  return place;
+}
+
+// The best rows are tried first, and most cuts that are added to the LP come
+// from the first few: a cut that is nearly parallel to a better one stays out.
+// So a call goes down its rows for as long as rows in the same places have
+// given as many cuts for their work as whole rounds have. A place counts as
+// good until enough of its rows were tried
+size_t HighsTableauSeparator::mostRows() const {
+  if (numRows == 0) return std::numeric_limits<size_t>::max();
+  // The cuts that a row has to give, on average, to be worth its work
+  const double least = double(numRoundCuts) / double(roundWork) *
+                       double(rowWork) / double(numRows);
+  size_t most = 1;
+  for (const Places& place : places) {
+    if (place.numTaken + 1.0 < least * (place.numTried + 1.0)) break;
+    if (&place != &places[0]) most *= 2;
+  }
+  return most;
+}
+
+void HighsTableauSeparator::cutsTaken(const HighsCutPool& cutpool,
+                                      const HighsCutSet& cutset) {
+  for (HighsInt i = 0; i != cutset.numCuts(); ++i) {
+    if (cutset.cutpools[i] != cutpool.index_) continue;
+    const auto next =
+        std::upper_bound(cutIds.begin(), cutIds.end(),
+                         cutpool.getCutId(cutset.cutindices[i]));
+    // Other cuts are older or of other separators
+    if (next != cutIds.begin() && next != cutIds.end())
+      ++places[placeOf(next - cutIds.begin() - 1)].numTaken;
+  }
+}
+
+void HighsTableauSeparator::roundEnded(int64_t numCuts, int64_t work) {
+  if (cutIds.size() > 1) {
+    const size_t numTried = cutIds.size() - 1;
+    for (size_t row = 0; row != numTried; ++row) ++places[placeOf(row)].numTried;
+    numRows += numTried;
+    rowWork += callWork;
+    numRoundCuts += numCuts;
+    roundWork += work;
+  }
+  cutIds.clear();
 }

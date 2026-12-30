@@ -13,6 +13,7 @@
 #ifndef MIP_HIGHS_SEPARATOR_H_
 #define MIP_HIGHS_SEPARATOR_H_
 
+#include <cstdint>
 #include <string>
 
 #include "util/HighsType.h"
@@ -32,6 +33,7 @@ class HighsCutPool;
 class HighsLpAggregator;
 class HighsMipSolver;
 class HighsRowTeam;
+struct HighsCutSet;
 
 /// Finds cuts: rows that hold for every solution better than the incumbent and
 /// that the LP solution violates. It adds them to the pool, which chooses those
@@ -67,6 +69,16 @@ class HighsSeparator {
                                   HighsLpAggregator& lpAggregator,
                                   HighsTransformedLp& transLp,
                                   HighsCutPool& cutpool) {}
+
+  /// The cuts of all separators that go into the LP, told each time that the
+  /// pool has chosen some. With them a separator can learn which of its own are
+  /// worth their time
+  virtual void cutsTaken(const HighsCutPool& cutpool,
+                         const HighsCutSet& cutset) {}
+
+  /// The end of a round: how many cuts went into the LP in it, and what all of
+  /// it cost on the work clock
+  virtual void roundEnded(int64_t numCuts, int64_t work) {}
 
   void run(HighsLpRelaxation& lpRelaxation, HighsLpAggregator& lpAggregator,
            HighsTransformedLp& transLp, HighsCutPool& cutpool);

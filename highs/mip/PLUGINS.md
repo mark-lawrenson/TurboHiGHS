@@ -35,7 +35,7 @@ by one on drawn models. The others have no such test here yet.
 | Handles | Rows in which an integer column is basic and has a fractional value |
 | Runs | At the root and at the nodes |
 | Worth | Not measured alone |
-| History | From HiGHS |
+| History | From HiGHS. CUT-93 ends a call at the first rows that have given fewer cuts for their work than whole rounds |
 
 ### path
 
