@@ -1683,6 +1683,92 @@ TEST_CASE("infeasibility-proof-infinite-bound", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("infeasibility-proof-primal-unscaled", "[highs_lp_solver]") {
+  // Primal simplex proves that the scaled LP is infeasible. The proof wasn't
+  // checked for the unscaled LP, since it has no row index, so dual simplex
+  // solved that LP. Its basis was singular after one iteration, and the status
+  // was kSolveError
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 38;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, -kHighsInf, 0, 0, -kHighsInf, 0,
+                   -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {0, 0, 0, kHighsInf, kHighsInf, 0, kHighsInf, 0, 0};
+  lp.row_lower_ = {0, 0, -kHighsInf, -kHighsInf, 0, -kHighsInf, -kHighsInf, 0,
+                   -kHighsInf, 0, 0, 0, -kHighsInf, 0, -kHighsInf, 0, 64,
+                   -kHighsInf, -kHighsInf, 0, 0, 0, -kHighsInf, 0, -kHighsInf,
+                   -kHighsInf, 0, -kHighsInf, 0, -kHighsInf, 0, 0, -kHighsInf,
+                   0, 0, -kHighsInf, -kHighsInf, 0};
+  lp.row_upper_ = {kHighsInf, kHighsInf, 0, 0, kHighsInf, 4, 0, kHighsInf, 0,
+                   kHighsInf, kHighsInf, kHighsInf, 0, kHighsInf, 0, kHighsInf,
+                   64, 0, 0, kHighsInf, kHighsInf, kHighsInf, 0, kHighsInf, 0,
+                   0, kHighsInf, 0, kHighsInf, 0, kHighsInf, kHighsInf, 0,
+                   kHighsInf, kHighsInf, 0, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0, 18, 42, 65, 90, 116, 142, 167, 190, 214};
+  lp.a_matrix_.index_ = {1, 3, 6, 7, 8, 9, 14, 15, 18, 19, 21, 22, 24, 25, 27,
+                         30, 32, 36, 1, 3, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16,
+                         18, 19, 21, 22, 24, 25, 26, 27, 30, 32, 33, 36, 1, 3,
+                         5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 18, 19, 21, 22, 24,
+                         25, 27, 30, 32, 36, 37, 1, 3, 5, 6, 7, 8, 9, 14, 15,
+                         16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 28, 30, 31, 32,
+                         35, 36, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 18,
+                         19, 21, 22, 23, 24, 25, 27, 30, 32, 33, 36, 37, 0, 1,
+                         3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21,
+                         22, 24, 25, 27, 28, 30, 32, 34, 36, 1, 3, 4, 5, 6, 7,
+                         8, 9, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25, 27, 29,
+                         30, 31, 32, 35, 36, 1, 3, 5, 6, 7, 8, 9, 13, 14, 15,
+                         16, 18, 19, 21, 22, 24, 25, 27, 29, 30, 32, 34, 36, 0,
+                         1, 2, 3, 5, 6, 7, 8, 9, 13, 14, 15, 16, 18, 19, 20, 21,
+                         22, 24, 25, 27, 30, 32, 36};
+  lp.a_matrix_.value_ = {1003, -22042, -2521, 2002, -1002, 7331, -13602,
+                         62.6875, -96.3125, 82.671875, 817984, -2521,
+                         -18.765625, -4523, -7081, 5801, -65.0625, -2391,
+                         -10001, 138002, -993776, 10020, -20002, 25201, -75901,
+                         -10, 10, 124222, -625.0625, -7950208, 627.5,
+                         -285.953125, -7488064, 10022, 303.328125, 43501, -10,
+                         38601, -115001, 1575.0625, 2, 26201, -26601, 144002,
+                         -501400, 10001, -30002, 10001, -65587, 1, -1, 62675,
+                         -625.0625, -4011200, 1825.0625, -320.34375, -5765568,
+                         24601, 187.515625, 50401, 54001, -50001, 625.0625,
+                         14513, -0.625, 10001, -79480, 432008, -13001, 30402,
+                         -29401, 65511, -54001, 662.5625, 3456064, -0.15625,
+                         -962.5625, 528.140625, 5760064, -10801, -471.90625,
+                         -43546, -1, -37987, -0.0625, 82022, -1, -1725.0625,
+                         -10, -13701, 10001, -10, -220480, 432008, -10001,
+                         26002, -10022, 154501, 10, -1, -54001, 625.0625,
+                         3456064, -625.0625, 443.765625, 5763392, -10001, 0.625,
+                         -498.453125, -95701, -38601, 58001, -625.0625, 20,
+                         -33222, -0.0625, -0.15625, -10058, 81002, 1, -440008,
+                         25201, -20002, 19401, -120501, 55001, -962.5625,
+                         -3520064, -0.015625, 725.0625, -281.265625, 0.0625,
+                         -9100864, 22401, 199.015625, 43501, 36501, -0.625,
+                         -51001, 625.0625, -10, 34520, 22440, -168002, 10,
+                         432008, -14801, 51262, -24601, 65501, -54001, 650.0625,
+                         3456064, -1200.0625, 630.5625, 5760064, -10001,
+                         -0.0625, -498.453125, -109601, -81701, 1, 75001, 10,
+                         -1825.0625, 1, -14501, -18813, 87002, -794560, 27601,
+                         -30402, 18401, -69401, -20, 99320, -1405.4375,
+                         -6356480, 625.0625, -281.265625, -6566464, 26201,
+                         209.390625, 91301, 36501, 10, -50057, 652.5, 1, 13501,
+                         0.015625, -22201, -1, 138002, -432008, 10640, -36402,
+                         10022, -65501, 2, 54001, -627.5, -3456064, 726.375,
+                         -281.265625, -0.625, -8528832, 10601, 188.328125,
+                         43501, 54001, -50001, 650.0625, 21501};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("simplex_strategy", kSimplexStrategyPrimal);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  // The proof is the dual ray, for the rows of the unscaled LP
+  bool has_dual_ray = false;
+  std::vector<double> ray(lp.num_row_);
+  REQUIRE(highs.getDualRay(has_dual_ray, ray.data()) == HighsStatus::kOk);
+  REQUIRE(has_dual_ray);
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where

@@ -4688,14 +4688,24 @@ bool HEkk::logicalBasis() const {
 
 bool HEkk::proofOfPrimalInfeasibility() {
   // To be called from outside HEkk when row_ep is not known
-  assert(dual_ray_record_.index >= 0);
+  assert(dual_ray_record_.known());
   HighsLp& lp = this->lp_;
   HighsInt move_out = dual_ray_record_.sign;
   HighsInt row_out = dual_ray_record_.index;
-  // Compute the basis inverse row
   HVector row_ep;
   row_ep.setup(lp.num_row_);
-  unitBtran(row_out, row_ep);
+  if (row_out == kNoRayIndex) {
+    // Primal simplex has no row for its proof, but saves the multipliers, for
+    // the unscaled LP
+    assert(!lp.is_scaled_);
+    move_out = 1;
+    row_ep.array = dual_ray_record_.value;
+    for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+      if (row_ep.array[iRow]) row_ep.index[row_ep.count++] = iRow;
+  } else {
+    // Compute the basis inverse row
+    unitBtran(row_out, row_ep);
+  }
   return proofOfPrimalInfeasibility(row_ep, move_out, row_out);
 }
 

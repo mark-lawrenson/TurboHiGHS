@@ -398,7 +398,7 @@ inline HighsStatus solveLpSimplex(HighsLpSolverObject& solver_object,
         ekk_instance.exit_algorithm_ == SimplexAlgorithm::kDual)
       assert(ekk_instance.dual_ray_record_.index != kNoRayIndex);
     if (scaled_model_status == HighsModelStatus::kInfeasible &&
-        ekk_instance.dual_ray_record_.index != kNoRayIndex) {
+        ekk_instance.dual_ray_record_.known()) {
       ekk_instance.setNlaPointersForLpAndScale(ekk_lp);
       if (ekk_instance.proofOfPrimalInfeasibility()) solve_unscaled_lp = false;
     }
