@@ -627,7 +627,9 @@ void full_api() {
   assert(dual_solution_status == kHighsSolutionStatusNone);
   // The basis status value should indicate invalidity
   assert(basis_validity == kHighsBasisValidityInvalid);
-  assert(mip_node_count == 1);
+  // At most the root node is needed. The rounded solution of the LP is optimal,
+  // and the bounds alone can prove it, so there may be no node
+  assert(mip_node_count <= 1);
 
   // Get the primal and dual solution
   Highs_getSolution(highs, col_value, col_dual, row_value, row_dual);
