@@ -1300,6 +1300,9 @@ void fullApiMip() {
   assert(return_status == kHighsStatusError);
 
   Highs_setStringOptionValue(highs, "presolve", "off");
+  // The node count below is that of the search. The small tree before it
+  // branches on this model.
+  Highs_setBoolOptionValue(highs, "mip_small_tree", 0);
   return_status = Highs_run(highs);
 
   // Even after solving the problem, Highs_getBasis should return error
