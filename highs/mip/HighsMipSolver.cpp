@@ -1367,6 +1367,11 @@ void HighsMipSolver::cleanupSolve() {
       modelstatus_ != HighsModelStatus::kUnboundedOrInfeasible)
     dual_bound_ = sense * std::min(sense * dual_bound_, boundInDoubt());
 
+  // An LP without bound does not show whether presolve, which found the MIP
+  // infeasible, or a solution within the tolerances is right
+  if (was_infeasible_ && modelstatus_ == HighsModelStatus::kUnbounded)
+    modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
+
   profiling_->stop(kPostsolveTime);
   timer_.stop();
 

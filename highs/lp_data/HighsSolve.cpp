@@ -1318,17 +1318,13 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
                 : "it dropped a solution that violates the MIP");
         options_undo.set(options.presolve, kHighsOffString);
         solver.solves_again_ = true;
+        solver.was_infeasible_ = status == HighsModelStatus::kInfeasible;
         // The count of nodes goes on from the solves before
         if (extra_nodes) solver.node_budget_ = solver.node_count_ + extra_nodes;
         solver.run(true);
         // A solution that violates the model is not returned
         if (!solver.haveFeasibleSolution())
           solver.solution_objective_ = kHighsInf;
-        // An LP without bound does not show whether presolve or a solution
-        // within the tolerances is right
-        if (status == HighsModelStatus::kInfeasible &&
-            solver.modelstatus_ == HighsModelStatus::kUnbounded)
-          solver.modelstatus_ = HighsModelStatus::kUnboundedOrInfeasible;
         warnIfDroppedBetter();
         return HighsStatus::kOk;
       });

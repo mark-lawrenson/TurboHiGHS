@@ -23068,3 +23068,48 @@ TEST_CASE("mip-root-bound-just-above-limit", "[highs_test_mip_solver]") {
     }
   }
 }
+
+TEST_CASE("mip-report-has-returned-status", "[highs_test_mip_solver]") {
+  // Presolve calls the MIP infeasible, and the solve without presolve finds a
+  // solution within the tolerances and the ray of the last column. HiGHS
+  // returned "Primal infeasible or unbounded", but had reported "Unbounded"
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {1, 0, -1, -5, -1};
+  lp.col_lower_ = {65536, 0, 65536, 0, 0};
+  lp.col_upper_ = {65539, 1099511627776, 65536, 4, kHighsInf};
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kInteger);
+  lp.integrality_[1] = HighsVarType::kContinuous;
+  lp.integrality_[4] = HighsVarType::kContinuous;
+  lp.row_lower_ = {0, -257797609.99993896484375, 129128190.000091552734375};
+  lp.row_upper_ = {0, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 4, 6, 7, 7};
+  lp.a_matrix_.index_ = {0, 0, 1, 2, 1, 2, 2};
+  lp.a_matrix_.value_ = {-16852.611419677734375,
+                         1,
+                         -5108.137359619140625,
+                         2554.0686798095703125,
+                         86085461,
+                         -43042727,
+                         9};
+  Highs h;
+  // The logging callback is only called when output_flag is true
+  h.setOptionValue("log_to_console", dev_run);
+  h.setOptionValue("threads", 1);
+  std::vector<std::string> reported;
+  h.setCallback([&](int, const std::string& message, const HighsCallbackOutput*,
+                    HighsCallbackInput*, void*) {
+    const std::string status = "  Status            ";
+    if (message.compare(0, status.size(), status) == 0)
+      reported.push_back(message.substr(status.size()));
+  });
+  REQUIRE(h.startCallback(kCallbackLogging) == HighsStatus::kOk);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(reported.size() == 2);
+  REQUIRE(reported[0] == "Infeasible\n");
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+  REQUIRE(reported[1] == h.modelStatusToString(h.getModelStatus()) + "\n");
+  h.resetThreadScheduler(true);
+}

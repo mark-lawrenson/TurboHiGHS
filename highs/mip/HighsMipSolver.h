@@ -207,6 +207,8 @@ class HighsMipSolver {
   double reported_objective_ = kHighsInf;
   // Whether the MIP is solved again without presolve
   bool solves_again_ = false;
+  // Whether the solve before that one ended with "Infeasible"
+  bool was_infeasible_ = false;
   // Whether the search ends here, to start again from the original model with
   // the solution that it has: see HighsMipSolverData::shouldStartOver()
   bool starts_over_ = false;
