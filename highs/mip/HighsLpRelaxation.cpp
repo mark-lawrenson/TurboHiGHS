@@ -333,6 +333,19 @@ double HighsLpRelaxation::rayValue() const {
   return file_decides ? std::numeric_limits<double>::max() : 0.0;
 }
 
+bool HighsLpRelaxation::rowProvesNothing(
+    const HighsInt row, const HighsDomain& globaldomain) const {
+  if (rayValue() == 0.0) return false;
+  HighsInt len = 0;
+  const HighsInt* inds = nullptr;
+  const double* vals = nullptr;
+  getRow(row, len, inds, vals);
+  return std::any_of(inds, inds + len, [&](const HighsInt col) {
+    return globaldomain.col_lower_[col] == -kHighsInf ||
+           globaldomain.col_upper_[col] == kHighsInf;
+  });
+}
+
 std::vector<uint8_t> HighsLpRelaxation::columnsWithoutRange(
     const HighsDomain& globaldomain) const {
   std::vector<uint8_t> without(lpsolver.getNumCol());
@@ -688,7 +701,9 @@ void HighsLpRelaxation::computeBasicDegenerateDuals(
         if (val == 0) continue;
         // only this side proves a bound, however small the multiplier is
         const double side = val > 0 ? rowUpper(iRow) : rowLower(iRow);
-        if (std::fabs(side) == kHighsInf) validProof = false;
+        // the row counts for the whole model, as in storeDualInfProof
+        if (std::fabs(side) == kHighsInf || rowProvesNothing(iRow, globaldom))
+          validProof = false;
         rhs += static_cast<HighsCDouble>(val) * side;
         roundingError += std::fabs(val) * rowRoundingError(iRow, globaldom);
       }
@@ -1422,7 +1437,6 @@ void HighsLpRelaxation::storeDualInfProof() {
 
   // The row that the ray adds up to counts for the whole model. If a ray that
   // needs a column without a range proves nothing, then neither does its row
-  const bool needs_range = rayValue() != 0.0;
   double roundingError = 0.0;
 
   for (HighsInt i = 0; i < row_ep.count; ++i) {
@@ -1439,19 +1453,17 @@ void HighsLpRelaxation::storeDualInfProof() {
       upper += static_cast<HighsCDouble>(weight) * rowLower(iRow);
     }
 
+    if (rowProvesNothing(iRow, globaldomain)) {
+      hasdualproof = false;
+      return;
+    }
     HighsInt len;
     const HighsInt* inds;
     const double* vals;
     getRow(iRow, len, inds, vals);
 
-    for (HighsInt j = 0; j < len; ++j) {
-      if (needs_range && (globaldomain.col_lower_[inds[j]] == -kHighsInf ||
-                          globaldomain.col_upper_[inds[j]] == kHighsInf)) {
-        hasdualproof = false;
-        return;
-      }
+    for (HighsInt j = 0; j < len; ++j)
       row_ap.add(inds[j], HighsCDouble::product(weight, vals[j]));
-    }
     roundingError += std::fabs(weight) * rowRoundingError(iRow, globaldomain);
   }
 

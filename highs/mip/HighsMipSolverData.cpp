@@ -8,7 +8,9 @@
 #include "mip/HighsMipSolverData.h"
 
 #include <functional>
+#include <map>
 #include <random>
+#include <set>
 #include <sstream>
 
 #include "../extern/pdqsort/pdqsort.h"
@@ -2291,6 +2293,7 @@ void HighsMipSolverData::takeReadingRemainders() {
   valueRemainder.clear();
   unlimitedRemainder.clear();
   costRemainder.clear();
+  fileSums.clear();
   const HighsLp& lp = *mipsolver.orig_model_;
   if (lp.reading_remainders_.empty() && !lp.has_reading_remainders_) return;
   const HighsSparseMatrix& matrix = lp.a_matrix_;
@@ -2345,11 +2348,79 @@ void HighsMipSolverData::takeReadingRemainders() {
   if (!proofs_count && knows_costs) {
     unlimitedRemainder = valueRemainder;
     costRemainder = std::move(cost);
+    setupFileSums();
   }
   if (!proofs_count || !lp.has_reading_remainders_) {
     rowLowerRemainder.clear();
     rowUpperRemainder.clear();
     valueRemainder.clear();
+  }
+}
+
+void HighsMipSolverData::setupFileSums() {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  // Powers of ten are doubles up to this one, and nobody knows what was rounded
+  // away from a bound
+  if (lp.reading_decimals_ > 22 || lp.has_rounded_bounds_) return;
+  fileUnits = std::pow(10.0, lp.reading_decimals_);
+  std::vector<std::vector<std::pair<HighsInt, double>>> terms(lp.num_row_);
+  std::vector<bool> usable(lp.num_row_, true);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      if (lp.a_matrix_.value_[el] == 0.0) continue;
+      const HighsInt row = lp.a_matrix_.index_[el];
+      const double units = std::round(static_cast<double>(
+          (HighsCDouble(lp.a_matrix_.value_[el]) + unlimitedRemainder[el]) *
+          fileUnits));
+      // Below 2^53 the rounded number is the one in the file
+      if (lp.integrality_[i] != HighsVarType::kInteger ||
+          std::fabs(units) >= 9007199254740992.0)
+        usable[row] = false;
+      terms[row].emplace_back(i, units);
+    }
+
+  std::vector<HighsCDouble> lower(lp.row_lower_.begin(), lp.row_lower_.end());
+  std::vector<HighsCDouble> upper(lp.row_upper_.begin(), lp.row_upper_.end());
+  for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_) {
+    if (entry.col == HighsLp::kLowerSide) lower[entry.row] += entry.remainder;
+    if (entry.col == HighsLp::kUpperSide) upper[entry.row] += entry.remainder;
+  }
+  // The two sides of a sum can be two rows of the file
+  std::map<std::vector<std::pair<HighsInt, double>>,
+           std::pair<HighsCDouble, HighsCDouble>>
+      sums;
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    if (!usable[i]) continue;
+    auto sum = sums.emplace(std::move(terms[i]),
+                            std::make_pair(HighsCDouble(-kHighsInf),
+                                           HighsCDouble(kHighsInf)));
+    std::pair<HighsCDouble, HighsCDouble>& sides = sum.first->second;
+    if (lp.row_lower_[i] != -kHighsInf && lower[i] > sides.first)
+      sides.first = lower[i];
+    if (lp.row_upper_[i] != kHighsInf && upper[i] < sides.second)
+      sides.second = upper[i];
+  }
+  for (const auto& sum : sums) {
+    const std::pair<HighsCDouble, HighsCDouble>& sides = sum.second;
+    if (static_cast<double>(sides.first) == -kHighsInf ||
+        static_cast<double>(sides.second) == kHighsInf)
+      continue;
+    int64_t divisor = 0;
+    FileSum file_sum;
+    for (const std::pair<HighsInt, double>& term : sum.first) {
+      if (lp.col_lower_[term.first] != -kHighsInf &&
+          lp.col_upper_[term.first] != kHighsInf)
+        file_sum.bounded.push_back(term);
+      else
+        divisor = HighsIntegers::gcd(
+            divisor, static_cast<int64_t>(std::fabs(term.second)));
+    }
+    if (divisor == 0) continue;
+    file_sum.divisor = static_cast<double>(divisor);
+    file_sum.lower = sides.first * fileUnits;
+    file_sum.upper = sides.second * fileUnits;
+    fileSums.push_back(std::move(file_sum));
   }
 }
 
@@ -2592,20 +2663,242 @@ bool HighsMipSolverData::fileHasRay() const {
     std::vector<double> value(lp.num_col_);
     for (HighsInt i = 0; i != lp.num_col_; ++i)
       value[i] = static_cast<double>(direction[i]);
-    if (isRayOfFile(basis, value)) return true;
+    if (isRay(lp, unlimitedRemainder, costRemainder, basis, value)) return true;
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       dual[i] += HighsCDouble(solver.getSolution().row_dual[i]) * violation;
     last_violation = violation;
   }
 }
 
-bool HighsMipSolverData::isRayOfFile(
-    const HighsBasis& basis, const std::vector<double>& lp_value) const {
+bool HighsMipSolverData::fileLpIsInfeasible() const {
   const HighsLp& lp = *mipsolver.orig_model_;
+  // Nobody knows what was rounded away from a bound
+  if (unlimitedRemainder.empty() || lp.has_rounded_bounds_) return false;
+  std::vector<double> lower_remainder(lp.num_row_, 0.0);
+  std::vector<double> upper_remainder(lp.num_row_, 0.0);
+  for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_) {
+    if (entry.col == HighsLp::kLowerSide)
+      lower_remainder[entry.row] = entry.remainder;
+    else if (entry.col == HighsLp::kUpperSide)
+      upper_remainder[entry.row] = entry.remainder;
+  }
+
+  // An LP has no solution if a sum of its rows asks for more than the bounds of
+  // the columns allow. The multipliers of such a sum are a ray of this LP. It
+  // has a column for each side and for each bound that isn't zero, and a row
+  // for each column
+  HighsLp proof_lp;
+  std::vector<double> value_remainder;
+  std::vector<double> cost_remainder;
+  std::vector<std::vector<std::pair<HighsInt, HighsInt>>> entries(lp.num_row_);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el)
+      if (lp.a_matrix_.value_[el] != 0.0)
+        entries[lp.a_matrix_.index_[el]].emplace_back(i, el);
+  std::vector<HighsInt>& start = proof_lp.a_matrix_.start_;
+  std::vector<HighsInt>& index = proof_lp.a_matrix_.index_;
+  std::vector<double>& value = proof_lp.a_matrix_.value_;
+  start.assign(1, 0);
+  auto endColumn = [&](const double cost, const double remainder,
+                       const double lower, const double upper) {
+    proof_lp.col_cost_.push_back(-cost);
+    cost_remainder.push_back(-remainder);
+    proof_lp.col_lower_.push_back(lower);
+    proof_lp.col_upper_.push_back(upper);
+    start.push_back(static_cast<HighsInt>(index.size()));
+  };
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    const bool has_lower = lp.row_lower_[i] != -kHighsInf;
+    const bool has_upper = lp.row_upper_[i] != kHighsInf;
+    const bool is_equation = lp.row_lower_[i] == lp.row_upper_[i];
+    auto addSide = [&](const double side, const double remainder,
+                       const double lower, const double upper) {
+      for (const std::pair<HighsInt, HighsInt>& entry : entries[i]) {
+        index.push_back(entry.first);
+        value.push_back(lp.a_matrix_.value_[entry.second]);
+        value_remainder.push_back(unlimitedRemainder[entry.second]);
+      }
+      endColumn(side, remainder, lower, upper);
+    };
+    if (has_lower)
+      addSide(lp.row_lower_[i], lower_remainder[i],
+              is_equation ? -kHighsInf : 0.0, kHighsInf);
+    if (has_upper && !is_equation)
+      addSide(lp.row_upper_[i], upper_remainder[i], -kHighsInf, 0.0);
+  }
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    // A semi-continuous column can be zero too
+    const bool is_semi = lp.integrality_[i] == HighsVarType::kSemiContinuous ||
+                         lp.integrality_[i] == HighsVarType::kSemiInteger;
+    const double lower =
+        is_semi ? std::min(lp.col_lower_[i], 0.0) : lp.col_lower_[i];
+    const double upper = lp.col_upper_[i];
+    proof_lp.row_lower_.push_back(lower == 0.0 ? -kHighsInf : 0.0);
+    proof_lp.row_upper_.push_back(upper == 0.0 ? kHighsInf : 0.0);
+    auto addBound = [&](const double bound, const double least,
+                        const double most) {
+      index.push_back(i);
+      value.push_back(1.0);
+      value_remainder.push_back(0.0);
+      endColumn(bound, 0.0, least, most);
+    };
+    if (lower != -kHighsInf && lower != 0.0) addBound(lower, 0.0, kHighsInf);
+    if (upper != kHighsInf && upper != 0.0) addBound(upper, -kHighsInf, 0.0);
+  }
+  proof_lp.num_row_ = lp.num_col_;
+  proof_lp.num_col_ = static_cast<HighsInt>(proof_lp.col_cost_.size());
+  proof_lp.integrality_.assign(proof_lp.num_col_, HighsVarType::kContinuous);
+  proof_lp.a_matrix_.num_col_ = proof_lp.num_col_;
+  proof_lp.a_matrix_.num_row_ = proof_lp.num_row_;
+  return pivotsToRay(proof_lp, value_remainder, cost_remainder);
+}
+
+bool HighsMipSolverData::pivotsToRay(
+    const HighsLp& lp, const std::vector<double>& value_remainder,
+    const std::vector<double>& cost_remainder) const {
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  const size_t dim = lp.num_row_;
+  // The inverse is dense, and must not take more room than the model
+  if (dim * dim > matrix.value_.size() + lp.num_col_ + lp.num_row_)
+    return false;
+
+  // Primal simplex from the point zero, where it stays: the first step that is
+  // longer than zero is the ray. The numbers of the file can differ by less
+  // than doubles can tell, so all of it is in extended precision. A row has a
+  // slack for what it adds up to, with an index after those of the columns
+  const HighsInt num_var = lp.num_col_ + lp.num_row_;
+  auto canMove = [&](const HighsInt var, const bool up) {
+    if (var < lp.num_col_)
+      return up ? lp.col_upper_[var] > 0.0 : lp.col_lower_[var] < 0.0;
+    const HighsInt row = var - lp.num_col_;
+    return up ? lp.row_upper_[row] > 0.0 : lp.row_lower_[row] < 0.0;
+  };
+  auto forEachEntry = [&](const HighsInt var,
+                          const std::function<void(HighsInt, HighsCDouble)>&
+                              apply) {
+    if (var >= lp.num_col_) {
+      apply(var - lp.num_col_, -1.0);
+      return;
+    }
+    for (HighsInt el = matrix.start_[var]; el != matrix.start_[var + 1]; ++el)
+      apply(matrix.index_[el],
+            HighsCDouble(matrix.value_[el]) + value_remainder[el]);
+  };
+  auto cost = [&](const HighsInt var) {
+    return var < lp.num_col_
+               ? HighsCDouble(lp.col_cost_[var]) + cost_remainder[var]
+               : HighsCDouble(0.0);
+  };
+  // A sum that is no more than its rounding errors is zero
+  auto isZero = [&](const HighsCDouble& sum, const double size) {
+    return std::fabs(static_cast<double>(sum)) <=
+           kFilePrecision * static_cast<double>(dim + 1) * size;
+  };
+  auto absolute = [](const HighsCDouble& value) {
+    return std::fabs(static_cast<double>(value));
+  };
+
+  std::vector<HighsInt> basic(dim);
+  std::vector<HighsBool> is_basic(num_var, false);
+  std::vector<HighsCDouble> inverse(dim * dim, 0.0);
+  for (size_t i = 0; i != dim; ++i) {
+    basic[i] = lp.num_col_ + static_cast<HighsInt>(i);
+    is_basic[basic[i]] = true;
+    inverse[i * dim + i] = -1.0;
+  }
+  // The rule of the smallest index never comes back to a basis, unless rounding
+  // makes it
+  std::set<std::vector<HighsBool>> seen;
+  while (seen.insert(is_basic).second) {
+    std::vector<HighsCDouble> dual(dim, 0.0);
+    std::vector<double> dual_size(dim, 0.0);
+    for (size_t k = 0; k != dim; ++k)
+      for (size_t i = 0; i != dim; ++i) {
+        const HighsCDouble term = cost(basic[k]) * inverse[k * dim + i];
+        dual[i] += term;
+        dual_size[i] += absolute(term);
+      }
+    // A product takes the low part of a number to be small
+    for (HighsCDouble& sum : dual) sum.renormalize();
+    HighsInt entering = -1;
+    bool up = false;
+    for (HighsInt var = 0; var != num_var && entering == -1; ++var) {
+      if (is_basic[var]) continue;
+      HighsCDouble sum = cost(var);
+      double size = absolute(sum);
+      forEachEntry(var, [&](const HighsInt row, const HighsCDouble& value) {
+        sum -= value * dual[row];
+        size += absolute(value) * dual_size[row];
+      });
+      if (isZero(sum, size)) continue;
+      up = sum < 0.0;
+      if (canMove(var, up)) entering = var;
+    }
+    if (entering == -1) return false;
+
+    // How the basic variables move with it, and the first that can't
+    std::vector<HighsCDouble> change(dim, 0.0);
+    std::vector<double> change_size(dim, 0.0);
+    forEachEntry(entering, [&](const HighsInt row, const HighsCDouble& value) {
+      for (size_t k = 0; k != dim; ++k) {
+        const HighsCDouble term = inverse[k * dim + row] * value;
+        change[k] -= term;
+        change_size[k] += absolute(term);
+      }
+    });
+    size_t leaving = dim;
+    for (size_t k = 0; k != dim; ++k) {
+      change[k].renormalize();
+      if (isZero(change[k], change_size[k])) {
+        change[k] = 0.0;
+        continue;
+      }
+      if (!canMove(basic[k], (change[k] > 0.0) == up) &&
+          (leaving == dim || basic[k] < basic[leaving]))
+        leaving = k;
+    }
+    if (leaving == dim) {
+      HighsBasis basis;
+      std::vector<double> value(lp.num_col_, 0.0);
+      for (HighsInt i = 0; i != num_var; ++i)
+        (i < lp.num_col_ ? basis.col_status : basis.row_status)
+            .push_back(is_basic[i] ? HighsBasisStatus::kBasic
+                                   : HighsBasisStatus::kNonbasic);
+      // Only which of the basic columns move is asked for
+      for (size_t k = 0; k != dim; ++k)
+        if (basic[k] < lp.num_col_ && change[k] != 0.0) value[basic[k]] = 1.0;
+      if (entering < lp.num_col_)
+        value[entering] = up ? 1.0 : -1.0;
+      else
+        return false;
+      return isRay(lp, value_remainder, cost_remainder, basis, value);
+    }
+
+    is_basic[basic[leaving]] = false;
+    is_basic[entering] = true;
+    basic[leaving] = entering;
+    const HighsCDouble pivot = -change[leaving];
+    for (size_t j = 0; j != dim; ++j) inverse[leaving * dim + j] /= pivot;
+    for (size_t k = 0; k != dim; ++k)
+      if (k != leaving)
+        for (size_t j = 0; j != dim; ++j) {
+          inverse[k * dim + j] += change[k] * inverse[leaving * dim + j];
+          inverse[k * dim + j].renormalize();
+        }
+  }
+  return false;
+}
+
+bool HighsMipSolverData::isRay(const HighsLp& lp,
+                               const std::vector<double>& value_remainder,
+                               const std::vector<double>& cost_remainder,
+                               const HighsBasis& basis,
+                               const std::vector<double>& lp_value) const {
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   const HighsInt sense = static_cast<HighsInt>(lp.sense_);
   auto coefficient = [&](const HighsInt el) {
-    return HighsCDouble(matrix.value_[el]) + unlimitedRemainder[el];
+    return HighsCDouble(matrix.value_[el]) + value_remainder[el];
   };
 
   // The nonbasic columns of the direction are at 0, 1 or -1, and the nonbasic
@@ -2651,12 +2944,17 @@ bool HighsMipSolverData::isRayOfFile(
   }
   // The inverse is dense, and must not take more room than the model
   const size_t dim = basic_cols.size();
-  if (rows.size() != dim || dim * dim > matrix.value_.size()) return false;
+  if (rows.size() != dim ||
+      dim * dim > matrix.value_.size() + lp.num_col_ + lp.num_row_)
+    return false;
 
-  // The approximate inverse of the equations, by Gauss-Jordan elimination
+  // The approximate inverse of the equations, by Gauss-Jordan elimination. Rows
+  // that differ by less than a double can tell need extended precision here. A
+  // sum that has cancelled is normalized, because a product takes its low part
+  // to be small
   std::vector<HighsCDouble> equations(dim * dim, 0.0);
-  std::vector<double> left(dim * dim);
-  std::vector<double> inverse(dim * dim, 0.0);
+  std::vector<HighsCDouble> left(equations.size());
+  std::vector<HighsCDouble> inverse(dim * dim, 0.0);
   for (size_t k = 0; k != dim; ++k) {
     const HighsInt col = basic_cols[k];
     for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el)
@@ -2664,15 +2962,14 @@ bool HighsMipSolverData::isRayOfFile(
         equations[place[matrix.index_[el]] * dim + k] = coefficient(el);
     inverse[k * dim + k] = 1.0;
   }
-  for (size_t i = 0; i != dim * dim; ++i)
-    left[i] = static_cast<double>(equations[i]);
+  left = equations;
   for (size_t k = 0; k != dim; ++k) {
     size_t pivot = k;
     for (size_t i = k + 1; i != dim; ++i)
-      if (std::fabs(left[i * dim + k]) > std::fabs(left[pivot * dim + k]))
+      if (abs(left[i * dim + k]) > abs(left[pivot * dim + k]))
         pivot = i;
-    const double pivot_value = left[pivot * dim + k];
-    if (pivot_value == 0.0) return false;
+    const HighsCDouble pivot_value = left[pivot * dim + k];
+    if (static_cast<double>(pivot_value) == 0.0) return false;
     for (size_t j = 0; j != dim; ++j) {
       std::swap(left[k * dim + j], left[pivot * dim + j]);
       std::swap(inverse[k * dim + j], inverse[pivot * dim + j]);
@@ -2680,11 +2977,13 @@ bool HighsMipSolverData::isRayOfFile(
       inverse[k * dim + j] /= pivot_value;
     }
     for (size_t i = 0; i != dim; ++i) {
-      const double factor = left[i * dim + k];
-      if (i == k || factor == 0.0) continue;
+      const HighsCDouble factor = left[i * dim + k];
+      if (i == k || static_cast<double>(factor) == 0.0) continue;
       for (size_t j = 0; j != dim; ++j) {
         left[i * dim + j] -= factor * left[k * dim + j];
+        left[i * dim + j].renormalize();
         inverse[i * dim + j] -= factor * inverse[k * dim + j];
+        inverse[i * dim + j].renormalize();
       }
     }
   }
@@ -2704,24 +3003,33 @@ bool HighsMipSolverData::isRayOfFile(
             (term_error * std::fabs(static_cast<double>(direction[i])) +
              error[i]);
       }
+    for (HighsCDouble& sum : activity) sum.renormalize();
   };
 
-  // Refine the basic columns until that gives nothing more
+  // Refine the basic columns until that gives nothing more. The limit below
+  // takes the sizes of these terms, so they have to get small, and not only
+  // their sum
   std::vector<double> error(lp.num_col_, 0.0);
-  double last_change = kHighsInf;
+  double last_size = kHighsInf;
   while (true) {
     computeActivity(error);
-    double change = 0.0;
-    std::vector<double> changes(dim, 0.0);
+    double largest_size = 0.0;
+    std::vector<HighsCDouble> changes(dim, 0.0);
     for (size_t i = 0; i != dim; ++i) {
-      for (size_t j = 0; j != dim; ++j)
-        changes[i] -=
-            inverse[i * dim + j] * static_cast<double>(activity[rows[j]]);
-      change = std::max(change, std::fabs(changes[i]));
+      double size = 0.0;
+      for (size_t j = 0; j != dim; ++j) {
+        const HighsCDouble term = inverse[i * dim + j] * activity[rows[j]];
+        changes[i] -= term;
+        size += std::fabs(static_cast<double>(term));
+      }
+      largest_size = std::max(largest_size, size);
     }
-    if (!(change < 0.5 * last_change)) break;
-    last_change = change;
-    for (size_t i = 0; i != dim; ++i) direction[basic_cols[i]] += changes[i];
+    if (!(largest_size < 0.5 * last_size)) break;
+    last_size = largest_size;
+    for (size_t i = 0; i != dim; ++i) {
+      direction[basic_cols[i]] += changes[i];
+      direction[basic_cols[i]].renormalize();
+    }
   }
 
   // How far the refined columns can be from the exact solution x of the
@@ -2744,7 +3052,7 @@ bool HighsMipSolverData::isRayOfFile(
       defect[i] += std::fabs(static_cast<double>(sum)) +
                    kFilePrecision * static_cast<double>(dim + 1) * size;
       residual[i] +=
-          std::fabs(inverse[i * dim + j]) *
+          std::fabs(static_cast<double>(inverse[i * dim + j])) *
           (std::fabs(static_cast<double>(activity[rows[j]])) +
            activity_error[rows[j]]);
     }
@@ -2769,7 +3077,7 @@ bool HighsMipSolverData::isRayOfFile(
   for (const HighsInt i : cols) {
     if (!keeps(lp.col_lower_[i], direction[i], lp.col_upper_[i], error[i]))
       return false;
-    gain -= (HighsCDouble(lp.col_cost_[i]) + costRemainder[i]) * direction[i] *
+    gain -= (HighsCDouble(lp.col_cost_[i]) + cost_remainder[i]) * direction[i] *
             static_cast<double>(sense);
     gain_error += std::fabs(lp.col_cost_[i]) *
                   (kFilePrecision * static_cast<double>(cols.size()) *

@@ -22263,3 +22263,105 @@ TEST_CASE("mip-ray-of-file-rounded-point-breaks-bound",
     h.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("mip-infeasible-only-if-file-is", "[highs_test_mip_solver]") {
+  // The proofs of the search are about the doubles. If a column has no bound,
+  // then a model can have solutions far away that the doubles don't have
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  auto solve = [&](const std::string& text, const std::string& presolve) {
+    FILE* file = fopen(filename.c_str(), "w");
+    fprintf(file, "%s", text.c_str());
+    fclose(file);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", presolve);
+    // The search for a far solution has no end. Its nodes are tiny, and several
+    // threads would only wait for each other
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("mip_max_nodes", 10000);
+    REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+    std::remove(filename.c_str());
+    h.run();
+    const HighsModelStatus status = h.getModelStatus();
+    h.resetThreadScheduler(true);
+    return status;
+  };
+
+  // f0 = -2046858747, f1 = 2046858744 and b0 = 0 meet the first file exactly,
+  // and f0 = 663766917, f1 = 2446981434 and b0 = 2 the second
+  const std::string solvable[] = {
+      "NAME m\nROWS\n N obj\n L r0\n E r1\n L r2\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n"
+      " f0 r0 -0.334470941478\n f0 r1 275959.223513\n f0 r2 -89.8468468367\n"
+      " f1 r0 -0.3344709414779992\n f1 r1 275959.2235130005\n"
+      " f1 r2 -89.84684683669996\n"
+      " b0 obj 1\n b0 r0 1\n b0 r2 -3\n"
+      " M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 2.0034144619209952\n RHS r1 -827876.6471096280\n"
+      " RHS r2 269.54062238444976\nBOUNDS\n"
+      " MI BND f0\n UP BND f0 0\n PL BND f1\n UP BND b0 3\nENDATA\n",
+      "NAME m\nROWS\n N obj\n E r0\n E r1\nCOLUMNS\n"
+      " M 'MARKER' 'INTORG'\n"
+      " f0 obj -1\n f0 r0 217345.915\n f0 r1 162718.666\n"
+      " f1 obj -1\n f1 r0 -58957.1403842920\n f1 r1 -44139.02523971110073\n"
+      " b0 r1 1\n"
+      " M 'MARKER' 'INTEND'\nRHS\n"
+      " RHS r0 -0.0942347280\n RHS r1 -108007255.74101001384682\nBOUNDS\n"
+      " PL BND f0\n PL BND f1\n UP BND b0 3\nENDATA\n"};
+  for (const std::string& text : solvable)
+    for (const std::string& presolve : {kHighsChooseString, kHighsOffString})
+      REQUIRE(solve(text, presolve) != HighsModelStatus::kInfeasible);
+
+  // x = 1e19 + 1, w = (x + 1) / 2 and y = (x + 1) / 3 meet this file: the first
+  // rows are -1.4 + 3e-20 x = -1.1 there. The search got to a basis whose rows
+  // cut that off, see HighsLpRelaxation::computeBasicDegenerateDuals(). Presolve
+  // still ends the model as infeasible
+  REQUIRE(solve("NAME m\nROWS\n N obj\n G r0G\n L r0L\n E r1\nCOLUMNS\n"
+                " M 'MARKER' 'INTORG'\n"
+                " x r0G 1.40000000000000000003\n"
+                " x r0L 1.40000000000000000003\n x r1 -1\n w r1 2\n"
+                " y r0G -4.2\n y r0L -4.2\n v obj 3\n"
+                " M 'MARKER' 'INTEND'\nRHS\n RHS r0G -1.1812\n"
+                " RHS r0L -0.8312\n RHS r1 1\nBOUNDS\n"
+                " PL BND x\n FR BND w\n FR BND y\n UP BND v 1\nENDATA\n",
+                kHighsOffString) != HighsModelStatus::kInfeasible);
+
+  // 2.13 c0 + 10.65 c1 is a multiple of 2.13, and no choice of v0 and v1 leaves
+  // one between the sides of r0. With a lower side of -2.13 there is a solution
+  // at that side: c0 = -7, c1 = 1, c2 = 7, z = 6 and v0 = v1 = 1
+  auto multiples = [](const std::string& lower) {
+    return "NAME m\nROWS\n N obj\n G r0G\n L r0L\n G r1G\n L r1L\n E r2E\n"
+           " L r3L\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+           " c0 obj 3.13\n c0 r0G 2.13\n c0 r0L 2.13\n c0 r2E 1\n"
+           " c1 obj 28.65\n c1 r0G 10.65\n c1 r0L 10.65\n c1 r1G 7\n"
+           " c1 r1L 7\n c1 r2E -3\n"
+           " c2 obj -36\n c2 r1G -12\n c2 r1L -12\n z obj 2\n z r2E 2\n"
+           " v0 obj -2\n v0 r0G 0.426\n v0 r0L 0.426\n v0 r3L 6\n"
+           " v1 obj 6\n v1 r0G 1.704\n v1 r0L 1.704\n v1 r3L 7\n"
+           " v2 obj 5\n v2 r3L 2\n M 'MARKER' 'INTEND'\nRHS\n RHS r0G " +
+           lower +
+           "\n RHS r0L -0.9585\n RHS r1G -82\n RHS r1L -76.5\n RHS r2E 2\n"
+           " RHS r3L 15\nBOUNDS\n FR B c0\n PL B c1\n FR B c2\n FR B z\n"
+           " UP B v0 1\n UP B v1 1\n UP B v2 1\nENDATA\n";
+  };
+  // The two equations leave only zero, but their doubles are multiples of each
+  // other
+  auto equations = [](const std::string& lower) {
+    return "NAME m\nROWS\n N obj\n G r0\n E r1\n E r2\nCOLUMNS\n"
+           " M 'MARKER' 'INTORG'\n"
+           " x0 obj -1.05\n x0 r0 -2.7\n x0 r1 2.4\n x0 r2 -0.6\n"
+           " x1 obj -0.7\n x1 r0 -1.80000000000000000003\n x1 r1 1.6\n"
+           " x1 r2 -0.400000000000000000002\n M 'MARKER' 'INTEND'\nRHS\n"
+           " RHS r0 " +
+           lower + "\nBOUNDS\n FR BND x0\n MI BND x1\n UP BND x1 0\nENDATA\n";
+  };
+  for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+    REQUIRE(solve(multiples("-1.491"), presolve) ==
+            HighsModelStatus::kInfeasible);
+    REQUIRE(solve(multiples("-2.13"), presolve) !=
+            HighsModelStatus::kInfeasible);
+    REQUIRE(solve(equations("9"), presolve) == HighsModelStatus::kInfeasible);
+    REQUIRE(solve(equations("0"), presolve) != HighsModelStatus::kInfeasible);
+  }
+}

@@ -301,6 +301,9 @@ class HighsSearch {
   // cuts, and it is solved from scratch. If the solution that attains the bound
   // is integral, then it is offered as an incumbent
   double boundOfOwnModel();
+  // Whether a sum of the file has no value between its sides at this node.
+  // Otherwise split is a column whose splits can show that, or -1
+  bool sumOfFileRefuted(HighsInt& split) const;
 
   void evalUnreliableBranchCands();
 

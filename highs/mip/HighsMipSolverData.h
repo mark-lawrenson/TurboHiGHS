@@ -403,12 +403,33 @@ struct HighsMipSolverData {
   // know what it is worth, and valueRemainder is empty then
   std::vector<double> unlimitedRemainder;
   std::vector<double> costRemainder;
+  // The sums of integer columns in the file, if there is an unlimitedRemainder
+  // and a column without a bound is among them. Such columns add a multiple of
+  // the greatest common divisor of their coefficients. All numbers are whole
+  // here: they count units of the last decimal place in the file
+  struct FileSum {
+    double divisor;
+    HighsCDouble lower;
+    HighsCDouble upper;
+    std::vector<std::pair<HighsInt, double>> bounded;  // the other columns
+  };
+  std::vector<FileSum> fileSums;
+  double fileUnits = 0.0;  // how many of these units make 1
+  void setupFileSums();
   // Whether the objective gets better without end in a direction that exists
   // for the numbers of the file, though not for their doubles. This is proven
   bool fileHasRay() const;
-  // Whether that direction is the one that this basis of the LP stands for
-  bool isRayOfFile(const HighsBasis& basis,
-                   const std::vector<double>& lp_value) const;
+  // Whether the numbers of the file have no solution even without integrality.
+  // This is proven too
+  bool fileLpIsInfeasible() const;
+  // Whether pivots in extended precision find such a direction for an LP with
+  // these remainders, and whether this basis stands for one
+  bool pivotsToRay(const HighsLp& lp,
+                   const std::vector<double>& value_remainder,
+                   const std::vector<double>& cost_remainder) const;
+  bool isRay(const HighsLp& lp, const std::vector<double>& value_remainder,
+             const std::vector<double>& cost_remainder, const HighsBasis& basis,
+             const std::vector<double>& lp_value) const;
   // Whether it is proven that this solution, with its integers rounded, meets
   // the numbers of the file exactly, without any tolerance
   bool meetsFile(const std::vector<double>& solution) const;

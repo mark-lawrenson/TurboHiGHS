@@ -1549,6 +1549,42 @@ HighsInt HighsSearch::selectColOfViolatedRow(
   return col;
 }
 
+bool HighsSearch::sumOfFileRefuted(HighsInt& split) const {
+  split = -1;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  // As in boundOfOwnModel(), a column that was merged into another one is zero
+  std::vector<HighsInt> reduced_col(mipsolver.orig_model_->num_col_, -1);
+  for (HighsInt i = 0; i != mipsolver.numCol(); ++i)
+    reduced_col[mipdata.postSolveStack.getOrigColIndex(i)] = i;
+  // A solution can miss the sides by the tolerance. That is far more than the
+  // rounding errors here
+  const double room = mipdata.fileUnits * mipdata.feastol;
+  double widest = 0.0;
+  for (const HighsMipSolverData::FileSum& sum : mipdata.fileSums) {
+    // What is left for the columns without a bound
+    HighsCDouble lower = sum.lower - room;
+    HighsCDouble upper = sum.upper + room;
+    const bool can_refute = static_cast<double>(upper - lower) < sum.divisor;
+    for (const std::pair<HighsInt, double>& term : sum.bounded) {
+      const HighsInt col = reduced_col[term.first];
+      if (col == -1) continue;
+      const double value = term.second;
+      const double least = localdom.col_lower_[col];
+      const double most = localdom.col_upper_[col];
+      lower -= HighsCDouble::product(value, value > 0 ? most : least);
+      upper -= HighsCDouble::product(value, value > 0 ? least : most);
+      const double width = std::fabs(value) * (most - least);
+      if (can_refute && width > widest) {
+        widest = width;
+        split = col;
+      }
+    }
+    // If a bound is infinite, then so are these, and nothing is refuted
+    if (floor(upper / sum.divisor) * sum.divisor < lower) return true;
+  }
+  return false;
+}
+
 double HighsSearch::boundOfOwnModel() {
   const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
   HighsLp node_lp = *mipsolver.orig_model_;
@@ -1986,6 +2022,19 @@ HighsSearch::NodeResult HighsSearch::branch() {
       closedByOwnModel())
     return NodeResult::kLpInfeasible;
 
+  // While there is no solution, a ray that needs a column without a bound
+  // proves nothing. A sum of the file can, once its other columns are fixed. So split
+  // those first, or the search could split the others without end
+  HighsInt split_of_sum = -1;
+  if (own_model && getCutoffBound() == kHighsInf &&
+      (sumOfFileRefuted(split_of_sum) ||
+       (mipsolver.mipdata_->num_nodes ==
+            mipsolver.mipdata_->num_nodes_before_run &&
+        nodestack.size() == 1 && mipsolver.mipdata_->fileLpIsInfeasible()))) {
+    nodestack.back().opensubtrees = 0;
+    return NodeResult::kLpInfeasible;
+  }
+
   inbranching = true;
   strip.numClosed = 0;
   strip.inds.clear();
@@ -1998,7 +2047,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
   double childLb = getCurrentLowerBound();
   NodeResult result = NodeResult::kOpen;
   int64_t num_closed = 0;
-  while (nodestack.back().opensubtrees == 2 &&
+  while (split_of_sum == -1 && nodestack.back().opensubtrees == 2 &&
          lp->scaledOptimal(lp->getStatus()) &&
          !lp->getFractionalIntegers().empty()) {
     int64_t sbmaxiters = 0;
@@ -2253,6 +2302,13 @@ HighsSearch::NodeResult HighsSearch::branch() {
 
   if (currnode.opensubtrees != 2 || result == NodeResult::kSubOptimal)
     return result;
+
+  if (split_of_sum != -1) {
+    const double middle = std::floor(0.5 * localdom.col_lower_[split_of_sum] +
+                                     0.5 * localdom.col_upper_[split_of_sum]);
+    currnode.branchingdecision = {middle, split_of_sum, HighsBoundType::kUpper};
+    currnode.branching_point = middle;
+  }
 
   // Close the node without a proof. Its bound stays in the dual bound,
   // because a better solution can be here. That does not matter for a

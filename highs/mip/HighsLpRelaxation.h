@@ -179,6 +179,8 @@ class HighsLpRelaxation {
   std::vector<double> proofMoves() const;
   // The value that a ray counts for a column without a range, see proofSize()
   double rayValue() const;
+  // Whether rayValue() rules out a proof with this row
+  bool rowProvesNothing(HighsInt row, const HighsDomain& globaldomain) const;
   // The columns that rowRoundingError() leaves out, since they lack a bound
   std::vector<uint8_t> columnsWithoutRange(
       const HighsDomain& globaldomain) const;

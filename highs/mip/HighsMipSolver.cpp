@@ -876,9 +876,14 @@ bool HighsMipSolver::infeasibleInDoubt() const {
            options_mip_->mip_feasibility_tolerance * coef;
   };
   bool search_in_doubt = false;
-  if (modelstatus_ == HighsModelStatus::kInfeasible && !haveFeasibleSolution())
+  if (modelstatus_ == HighsModelStatus::kInfeasible &&
+      !haveFeasibleSolution()) {
+    // The proofs of a search after presolve don't count the reading errors of a
+    // column without a bound, so they can cut off a solution of the file
+    search_in_doubt = !mipdata_->unlimitedRemainder.empty();
     for (size_t row = 0; row != mipdata_->rowMagnitude.size(); ++row)
       search_in_doubt = search_in_doubt || sideInDoubt(row);
+  }
   if (!presolve_infeasible && !search_in_doubt) return false;
   // This takes much less time than presolve, and settles most infeasible models
   if (propagationProvesInfeasible(*orig_model_,
