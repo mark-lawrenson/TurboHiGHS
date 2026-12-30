@@ -3410,6 +3410,13 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     // infeasibility. the one with the larger error then gives way. compare the
     // difference, as checkColBounds does: next to a large bound, the sum of the
     // bound and the tolerance is rounded
+    //
+    // the bounds of the substituted column may cross by the tolerance, and the
+    // ratio of the coefficients magnifies that. so the bounds that the equation
+    // implies can cross each other, each with the error of the equation
+    const double ownCrossing = stayImplLower - stayImplUpper;
+    if (ownCrossing > primal_feastol && ownCrossing <= 2 * stayError)
+      stayImplLower = stayImplUpper;
     const double lowerError = colLowerError[staycol];
     const double upperError = colUpperError[staycol];
     const double lowerCrossing = stayImplLower - oldStayUpper;

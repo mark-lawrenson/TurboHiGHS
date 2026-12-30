@@ -5242,6 +5242,24 @@ TEST_CASE("presolve-lp-false-infeasible", "[highs_test_presolve]") {
                            5.7220458984375e-06, 512};
   }
 
+  SECTION("bounds of an equation that cross each other") {
+    // The bounds of column 3 cross by 3e-12, and an equation multiplies that by
+    // 3e5 for column 0. The point is (956, 957, 655, 796)
+    lp.num_col_ = 4;
+    lp.num_row_ = 6;
+    lp.col_cost_.assign(4, 0.0);
+    lp.col_lower_.assign(4, -kHighsInf);
+    lp.col_upper_.assign(4, kHighsInf);
+    lp.row_lower_ = {-9369, -26399, -kHighsInf,
+                     -1606.125, 19140, -95519.64990234375};
+    lp.row_upper_ = {-9369, kHighsInf, -300,
+                     -1606.125, 19140, -95519.64990234375};
+    lp.a_matrix_.start_ = {0, 1, 3, 7, 11};
+    lp.a_matrix_.index_ = {5, 3, 4, 0, 1, 2, 3, 0, 1, 2, 5};
+    lp.a_matrix_.value_ = {0.0003662109375, 0.375, 20,  -14,  -40, 36,
+                           -3,              -0.25, -0.25, -30, -120};
+  }
+
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   // presolve makes more reductions if no basis is needed
