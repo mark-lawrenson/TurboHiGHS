@@ -54,6 +54,7 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info) {
     num_bad_iter_ = 0;
     num_gap_stalls_ = 0;
     stalled_gap_ = INFINITY;
+    last_gap_ = INFINITY;
     num_iter_no_progress_ = 0;
     best_measures_.fill(INFINITY);
 
@@ -764,6 +765,9 @@ void IPM::MakeStep(const Step& step, bool isCentring) {
         // long steps since the gap last fell, apart from the bad iterations:
         // Driver() takes those as a sign of an infeasible or unbounded LP,
         // and a feasible iterate is none.
+        // The objectives can cross, which leaves one iterate with a tiny gap by
+        // chance. So a step that reduces the gap of the last iterate is no
+        // stall, even if an earlier gap was smaller.
         const double gap = std::abs(iterate_->pobjective_after_postproc() -
                                     iterate_->dobjective_after_postproc());
         if (!iterate_->feasible() || iterate_->optimal()) {
@@ -772,9 +776,11 @@ void IPM::MakeStep(const Step& step, bool isCentring) {
         } else if (!(gap > reduction_thresh * stalled_gap_)) {
             num_gap_stalls_ = 0;
             stalled_gap_ = gap;
-        } else if (std::max(step_primal_, step_dual_) >= large_step_thresh) {
+        } else if (std::max(step_primal_, step_dual_) >= large_step_thresh &&
+                   gap > reduction_thresh * last_gap_) {
             num_gap_stalls_++;
         }
+        last_gap_ = gap;
         best_complementarity_ =
             std::min(best_complementarity_, iterate_->complementarity());
 

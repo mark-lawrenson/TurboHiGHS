@@ -327,3 +327,21 @@ TEST_CASE("test-ipx-gap-stall-optimal", "[highs_ipm]") {
     highs.resetThreadScheduler(true);
   }
 }
+
+TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
+  // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
+  // early, and one iterate has a gap of 2e-6 by chance. The gap of the next
+  // ones falls from 0.014 to 0.0003, but IPX compared each with the tiny one,
+  // took the steps for a stall and stopped just before the optimum
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/ipx-gap-crossing.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - 1) < 1e-6);
+  highs.resetThreadScheduler(true);
+}

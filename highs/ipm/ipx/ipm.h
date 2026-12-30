@@ -83,10 +83,12 @@ private:
     // Counts the # bad iterations since the last good iteration. An iteration
     // is bad if the primal or dual step size is < 0.05.
     Int num_bad_iter_{0};
-    // Counts the long steps that left the iterate feasible and not optimal
-    // since its objective gap last fell to 0.9 of stalled_gap_.
+    // Counts the long steps that left the iterate feasible and not optimal, and
+    // its objective gap above 0.9 of last_gap_, the gap before the step, since
+    // the gap last fell to 0.9 of stalled_gap_.
     Int num_gap_stalls_{0};
     double stalled_gap_{INFINITY};
+    double last_gap_{INFINITY};
     // Counts the iterations since a residual above its tolerance, the
     // complementarity gap or the objective gap last fell to 0.9 of the
     // smallest value it had, whatever the step sizes. The values are kept in
