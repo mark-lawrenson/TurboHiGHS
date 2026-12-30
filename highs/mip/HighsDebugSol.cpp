@@ -275,14 +275,16 @@ void HighsDebugSol::checkConflictReasonFrontier(
   for (const HighsDomain::ConflictSet::LocalDomChg& domchg :
        reasonSideFrontier) {
     HighsInt col = domchg.domchg.column;
+    // The conflict asks a continuous column to stay a tolerance off its bound,
+    // which a value just below it still does by the tolerance
+    const double tol =
+        mipsolver->isColIntegral(col) ? mipsolver->mipdata_->feastol : 0.0;
 
     if (domchg.domchg.boundtype == HighsBoundType::kLower) {
-      if (debugSolution[col] >=
-          domchg.domchg.boundval - mipsolver->mipdata_->feastol)
+      if (debugSolution[col] >= domchg.domchg.boundval - tol)
         ++numActiveBoundChgs;
     } else {
-      if (debugSolution[col] <=
-          domchg.domchg.boundval + mipsolver->mipdata_->feastol)
+      if (debugSolution[col] <= domchg.domchg.boundval + tol)
         ++numActiveBoundChgs;
     }
   }
