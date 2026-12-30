@@ -106,8 +106,9 @@ class HighsColumnMerging {
 
   void setup();
   void setupCodes();
+  void setupRows();
   void setupElements();
-  bool setupLpCells(HighsInt max_num_cell);
+  void setupCells(const std::vector<uint64_t>& key);
   void addCell(HighsInt start, HighsInt size);
   bool refine(HighsInt max_num_cell);
   void splitCell(HighsInt cell, HighsInt from, HighsInt to);

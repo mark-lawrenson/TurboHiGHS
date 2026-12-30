@@ -11,6 +11,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <tuple>
@@ -26,6 +27,9 @@ namespace presolve {
 static constexpr double kMaxMergedValue = 1e9;
 // passes after which the classes are not looked at any further
 static constexpr HighsInt kMaxNumPass = 100;
+// rounds over the matrix of an LP, after which only classes that split are
+// looked at again
+static constexpr HighsInt kMaxNumRound = 5;
 
 static uint64_t addCodes(uint64_t a, uint64_t b) {
   const uint64_t sum = a + b;
@@ -34,15 +38,18 @@ static uint64_t addCodes(uint64_t a, uint64_t b) {
 
 // the double, an integer of 53 bits times a power of two, modulo 2^61 - 1
 static uint64_t valueCode(double value) {
-  int exponent;
-  const uint64_t mantissa = static_cast<uint64_t>(
-      std::ldexp(std::frexp(std::fabs(value), &exponent), 53));
-  // 2^61 is 1 in this field, so the power of two rotates the 61 bits
-  exponent = (exponent - 53) % 61;
-  if (exponent < 0) exponent += 61;
-  const uint64_t code = ((mantissa << exponent) & HighsHashHelpers::M61()) |
-                        (mantissa >> (61 - exponent));
-  return value < 0 && code != 0 ? HighsHashHelpers::M61() - code : code;
+  uint64_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const uint64_t biased_exponent = (bits >> 52) & 0x7ff;
+  uint64_t mantissa = bits & 0xfffffffffffff;
+  if (biased_exponent != 0) mantissa |= uint64_t{1} << 52;
+  // the exponent is that less 1075, or -1074 for a subnormal number. 2^61 is 1
+  // in this field, so the power of two rotates the 61 bits. 1098 is 18 * 61
+  const int shift = static_cast<int>(
+      (std::max(biased_exponent, uint64_t{1}) + 1098 - 1075) % 61);
+  const uint64_t code = ((mantissa << shift) & HighsHashHelpers::M61()) |
+                        (mantissa >> (61 - shift));
+  return (bits >> 63) != 0 && code != 0 ? HighsHashHelpers::M61() - code : code;
 }
 
 static bool isWhole(double value) {
@@ -181,16 +188,18 @@ HighsColumnMerging::HighsColumnMerging(const HighsLp& lp, bool as_lp)
 }
 
 void HighsColumnMerging::setupCodes() {
+  a_code_.resize(lp_.a_matrix_.start_[num_col_]);
+  for (size_t el = 0; el != a_code_.size(); ++el)
+    a_code_[el] = valueCode(lp_.a_matrix_.value_[el]);
+}
+
+void HighsColumnMerging::setupRows() {
   const std::vector<HighsInt>& start = lp_.a_matrix_.start_;
   const std::vector<HighsInt>& index = lp_.a_matrix_.index_;
   const std::vector<double>& value = lp_.a_matrix_.value_;
   const HighsInt num_nz = start[num_col_];
-  a_code_.resize(num_nz);
   ar_start_.assign(num_row_ + 1, 0);
-  for (HighsInt el = 0; el != num_nz; ++el) {
-    a_code_[el] = valueCode(value[el]);
-    ++ar_start_[index[el] + 1];
-  }
+  for (HighsInt el = 0; el != num_nz; ++el) ++ar_start_[index[el] + 1];
   std::partial_sum(ar_start_.begin(), ar_start_.end(), ar_start_.begin());
   ar_index_.resize(num_nz);
   ar_value_.resize(num_nz);
@@ -214,37 +223,24 @@ void HighsColumnMerging::setupElements() {
   sum_.assign(num_element, 0);
 }
 
-bool HighsColumnMerging::setupLpCells(HighsInt max_num_cell) {
-  // put the columns into cells by their costs and bounds, and the rows by their
-  // sides. returns false once there are more cells than the given number
+void HighsColumnMerging::setupCells(const std::vector<uint64_t>& key) {
+  // put the columns with the same key into a cell, and the rows as well
   setupElements();
   std::vector<HighsInt> size;
-  auto assignCells = [&](HighsInt first, HighsInt num,
-                         const std::vector<double>* cost,
-                         const std::vector<double>& lower,
-                         const std::vector<double>& upper) {
-    // adding zero takes the sign of a zero away
-    using Key = std::array<double, 3>;
-    HighsHashTable<Key, HighsInt> cell_of_key;
-    for (HighsInt i = 0; i != num; ++i) {
-      const Key key = {(cost ? (*cost)[i] : 0.0) + 0.0, lower[i] + 0.0,
-                       upper[i] + 0.0};
-      HighsInt& cell = cell_of_key[key];
+  auto assignCells = [&](HighsInt first, HighsInt last) {
+    HighsHashTable<uint64_t, HighsInt> cell_of_key;
+    for (HighsInt i = first; i != last; ++i) {
+      HighsInt& cell = cell_of_key[key[i]];
       if (cell == 0) {
         size.push_back(0);
         cell = static_cast<HighsInt>(size.size());
-        if (cell > max_num_cell) return false;
       }
-      cell_[first + i] = cell - 1;
+      cell_[i] = cell - 1;
       ++size[cell - 1];
     }
-    return true;
   };
-  if (!assignCells(0, num_col_, &lp_.col_cost_, lp_.col_lower_,
-                   lp_.col_upper_) ||
-      !assignCells(num_col_, num_row_, nullptr, lp_.row_lower_,
-                   lp_.row_upper_))
-    return false;
+  assignCells(0, num_col_);
+  assignCells(num_col_, num_col_ + num_row_);
 
   std::vector<HighsInt> next(size.size() + 1, 0);
   std::partial_sum(size.begin(), size.end(), next.begin() + 1);
@@ -255,7 +251,6 @@ bool HighsColumnMerging::setupLpCells(HighsInt max_num_cell) {
   }
   for (size_t cell = 0; cell != size.size(); ++cell)
     addCell(first_position[cell], size[cell]);
-  return true;
 }
 
 void HighsColumnMerging::setup() {
@@ -263,6 +258,7 @@ void HighsColumnMerging::setup() {
   const std::vector<HighsInt>& index = lp_.a_matrix_.index_;
   const std::vector<double>& value = lp_.a_matrix_.value_;
   setupCodes();
+  setupRows();
 
   whole_row_.assign(num_row_, true);
   row_max_.assign(num_row_, 0.0);
@@ -674,8 +670,90 @@ bool HighsColumnMerging::findLpClasses(double max_share,
   small_matrix_value_ = small_matrix_value;
   const HighsInt max_num_cell =
       static_cast<HighsInt>(max_share * (num_col_ + num_row_));
-  if (!setupLpCells(max_num_cell)) return false;
+
+  // Most LPs don't fold, and that shows after a few rounds over the matrix. The
+  // key of a column or row stands for all that is known of its class: its cost
+  // and bounds, and then in each round the sums of its coefficients over the
+  // classes so far. A sum over all classes with the keys as factors stands for
+  // these, since the keys are as good as random
+  std::vector<uint64_t> key(num_col_ + num_row_);
+  // the number of different keys, or max_num + 1 if there are more. at most half
+  // of the table is taken, by keys that are at the slot of their leading bits or
+  // follow it
+  int log2_size = 1;
+  while (int64_t{1} << log2_size < 2 * (int64_t{max_num_cell} + 1)) ++log2_size;
+  std::vector<uint64_t> table;
+  auto numKeys = [&](HighsInt first, HighsInt last, HighsInt max_num) {
+    table.assign(size_t{1} << log2_size, 0);
+    HighsInt num = 0;
+    for (HighsInt i = first; i != last && num <= max_num; ++i) {
+      size_t slot = key[i] >> (61 - log2_size);
+      while (table[slot] != 0 && table[slot] != key[i])
+        slot = (slot + 1) & (table.size() - 1);
+      if (table[slot] == 0) {
+        table[slot] = key[i];
+        ++num;
+      }
+    }
+    return num;
+  };
+  auto newKey = [](uint64_t old_key, uint64_t sum) {
+    return HighsHashHelpers::hash(std::make_pair(old_key, sum)) &
+           HighsHashHelpers::M61();
+  };
+  // adding zero takes the sign of a zero away
+  for (HighsInt col = 0; col != num_col_; ++col)
+    key[col] = HighsHashHelpers::hash(std::array<double, 3>{
+                   lp_.col_cost_[col] + 0.0, lp_.col_lower_[col] + 0.0,
+                   lp_.col_upper_[col] + 0.0}) &
+               HighsHashHelpers::M61();
+  for (HighsInt row = 0; row != num_row_; ++row)
+    key[num_col_ + row] =
+        HighsHashHelpers::hash(std::array<double, 2>{
+            lp_.row_lower_[row] + 0.0, lp_.row_upper_[row] + 0.0}) &
+        HighsHashHelpers::M61();
+  HighsInt num_row_cell = numKeys(num_col_, num_col_ + num_row_, max_num_cell);
+  HighsInt num_col_cell = numKeys(0, num_col_, max_num_cell - num_row_cell);
+  if (num_col_cell + num_row_cell > max_num_cell) return false;
+
   setupCodes();
+  const std::vector<HighsInt>& start = lp_.a_matrix_.start_;
+  const std::vector<HighsInt>& index = lp_.a_matrix_.index_;
+  std::vector<uint64_t> row_sum(num_row_);
+  bool stable = false;
+  for (HighsInt round = 0; !stable && round != kMaxNumRound; ++round) {
+    const HighsInt num_cell = num_col_cell + num_row_cell;
+    std::fill(row_sum.begin(), row_sum.end(), 0);
+    for (HighsInt col = 0; col != num_col_; ++col) {
+      for (HighsInt el = start[col]; el != start[col + 1]; ++el)
+        row_sum[index[el]] =
+            addCodes(row_sum[index[el]],
+                     HighsHashHelpers::multiply_modM61(a_code_[el], key[col]));
+    }
+    for (HighsInt row = 0; row != num_row_; ++row)
+      key[num_col_ + row] = newKey(key[num_col_ + row], row_sum[row]);
+    num_row_cell =
+        numKeys(num_col_, num_col_ + num_row_, max_num_cell - num_col_cell);
+    if (num_col_cell + num_row_cell > max_num_cell) return false;
+    for (HighsInt col = 0; col != num_col_; ++col) {
+      uint64_t sum = 0;
+      for (HighsInt el = start[col]; el != start[col + 1]; ++el)
+        sum = addCodes(sum, HighsHashHelpers::multiply_modM61(
+                                a_code_[el], key[num_col_ + index[el]]));
+      key[col] = newKey(key[col], sum);
+    }
+    num_col_cell = numKeys(0, num_col_, max_num_cell - num_row_cell);
+    if (num_col_cell + num_row_cell > max_num_cell) return false;
+    stable = num_col_cell + num_row_cell == num_cell;
+  }
+
+  setupCells(key);
+  setupRows();
+  if (stable) return true;
+  // the columns of a cell agree in their sums over the cells of rows, so that
+  // only the cells of columns, which come first, can split others
+  queue_.resize(num_col_cell);
+  std::fill(queued_.begin() + num_col_cell, queued_.end(), false);
   return refine(max_num_cell);
 }
 

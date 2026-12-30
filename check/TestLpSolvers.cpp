@@ -2256,3 +2256,101 @@ TEST_CASE("infeasibility-proof-of-feasible-lp", "[highs_lp_solver]") {
   REQUIRE(highs.run() == HighsStatus::kOk);
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
 }
+
+TEST_CASE("folded-lp", "[highs_lp_solver]") {
+  // Machines that are all alike make four products, and work overtime beyond a
+  // capacity of 10. The LP folds to one machine and is solved in that way first
+  const HighsInt num_machine = 50;
+  const std::vector<double> demand = {100, 90, 80, 70};
+  const HighsInt num_product = demand.size();
+  HighsLp lp;
+  lp.num_col_ = num_machine * (num_product + 1);
+  lp.num_row_ = num_machine + num_product;
+  lp.a_matrix_.format_ = MatrixFormat::kColwise;
+  for (HighsInt machine = 0; machine < num_machine; machine++) {
+    for (HighsInt product = 0; product < num_product; product++) {
+      // the work is the number of the product, and so is the cost
+      lp.col_cost_.push_back(product + 1);
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(),
+                                 {machine, num_machine + product});
+      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(),
+                                 {product + 1.0, 1.0});
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+    lp.col_cost_.push_back(3);
+    lp.a_matrix_.index_.push_back(machine);
+    lp.a_matrix_.value_.push_back(-1);
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+  }
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.row_lower_.assign(num_machine, -kHighsInf);
+  lp.row_lower_.insert(lp.row_lower_.end(), demand.begin(), demand.end());
+  lp.row_upper_.assign(num_machine, 10);
+  lp.row_upper_.insert(lp.row_upper_.end(), num_product, kHighsInf);
+  // 800 units of work, of which 300 are overtime
+  const double optimal_objective = 800 + 3 * 300;
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  const HighsInfo& info = h.getInfo();
+  SECTION("optimal") {
+    for (const ObjSense sense : {ObjSense::kMinimize, ObjSense::kMaximize}) {
+      if (sense == ObjSense::kMaximize)
+        for (double& cost : lp.col_cost_) cost = -cost;
+      lp.sense_ = sense;
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("solver", kSimplexString) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      const HighsInt num_iteration = info.simplex_iteration_count;
+
+      REQUIRE(h.clearSolver() == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("solver", kHighsChooseString) ==
+              HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(info.objective_function_value -
+                        HighsInt(sense) * optimal_objective) <= 1e-6);
+      REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+      REQUIRE(info.dual_solution_status == kSolutionStatusFeasible);
+      REQUIRE(info.primal_dual_objective_error <= 1e-9);
+      REQUIRE(10 * info.simplex_iteration_count <= num_iteration);
+      // The basis is an optimal one of the LP itself
+      REQUIRE(h.getBasis().valid);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(info.simplex_iteration_count == 0);
+    }
+  }
+  SECTION("free rows") {
+    lp.row_lower_.assign(lp.num_row_, -kHighsInf);
+    lp.row_upper_.assign(lp.num_row_, kHighsInf);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(info.objective_function_value == 0);
+    REQUIRE(h.getBasis().valid);
+  }
+  SECTION("infeasible") {
+    for (HighsInt machine = 0; machine < num_machine; machine++)
+      lp.col_upper_[machine * (num_product + 1) + num_product] = 1;
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    bool has_ray = false;
+    std::vector<double> ray(lp.num_row_);
+    REQUIRE(h.getDualRay(has_ray, ray.data()) == HighsStatus::kOk);
+    REQUIRE(has_ray);
+  }
+  SECTION("unbounded") {
+    for (HighsInt machine = 0; machine < num_machine; machine++)
+      lp.col_cost_[machine * (num_product + 1) + num_product] = -1;
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+    bool has_ray = false;
+    std::vector<double> ray(lp.num_col_);
+    REQUIRE(h.getPrimalRay(has_ray, ray.data()) == HighsStatus::kOk);
+    REQUIRE(has_ray);
+  }
+  h.resetThreadScheduler(true);
+}

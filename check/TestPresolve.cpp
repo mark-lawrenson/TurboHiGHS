@@ -3775,6 +3775,56 @@ TEST_CASE("merge-columns-model", "[highs_test_presolve]") {
   REQUIRE(stack.getReducedPrimalSolution(solution.col_value) == y);
 }
 
+TEST_CASE("merge-columns-lp", "[highs_test_presolve]") {
+  // The relaxation has the same classes. An optimal solution of the merged LP
+  // is one of the LP, with its duals, once it is unfolded
+  HighsLp lp = itemsInBins();
+  lp.integrality_.clear();
+  // 14 columns and rows are left of 30
+  REQUIRE(!presolve::HighsColumnMerging(lp, true).findLpClasses(0.4, 1e-9));
+  presolve::HighsColumnMerging merging(lp, true);
+  REQUIRE(merging.findLpClasses(0.5, 1e-9));
+  HighsLp merged = lp;
+  std::vector<double> row_magnitude(lp.num_row_);
+  std::vector<double> cost_error(lp.num_col_);
+  merging.mergeModel(merged, row_magnitude, cost_error);
+  REQUIRE(merged.num_col_ == 9);
+  REQUIRE(merged.num_row_ == 5);
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  merged.integrality_.clear();
+  REQUIRE(h.passModel(merged) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  HighsSolution solution = h.getSolution();
+  merging.unfold(solution);
+  REQUIRE(solution.col_value.size() == 21);
+  REQUIRE(solution.row_dual.size() == 9);
+  const std::pair<double, double> point = evaluate(lp, solution.col_value);
+  REQUIRE(point.first <= 1e-9);
+  REQUIRE(doubleEqual(point.second, h.getInfo().objective_function_value));
+  double dual_objective = 0;
+  for (HighsInt row = 0; row < lp.num_row_; row++) {
+    const double dual = solution.row_dual[row];
+    if (dual != 0)
+      dual_objective +=
+          dual * (dual > 0 ? lp.row_lower_[row] : lp.row_upper_[row]);
+  }
+  for (HighsInt col = 0; col < lp.num_col_; col++) {
+    double dual = lp.col_cost_[col];
+    for (HighsInt el = lp.a_matrix_.start_[col];
+         el < lp.a_matrix_.start_[col + 1]; el++)
+      dual -=
+          lp.a_matrix_.value_[el] * solution.row_dual[lp.a_matrix_.index_[el]];
+    REQUIRE(std::fabs(dual - solution.col_dual[col]) <= 1e-9);
+    dual_objective +=
+        dual * (dual > 0 ? lp.col_lower_[col] : lp.col_upper_[col]);
+  }
+  REQUIRE(doubleEqual(dual_objective, point.second));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("merge-columns-solve", "[highs_test_presolve]") {
   const HighsLp lp = itemsInBins();
   const double optimal_objective = 76;
