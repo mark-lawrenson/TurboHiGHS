@@ -9220,7 +9220,7 @@ TEST_CASE("repair-of-point-with-large-terms", "[highs_test_mip_solver]") {
 }
 
 TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
-  // max w,  960.0006 x = 55891782132.342,  200 x + 7.4 y <= b
+  // min -w,  960.0006 x = 55891782132.342,  200 x + 7.4 y <= b
   // 0 <= w,  58220570 <= x <= 58220573,  -7 <= y <= 3,  w and x integer
   // Only x = 58220570, y = -7 can meet the rows. With b = 11644113948.2 it does
   // so exactly, and the model is unbounded. With 5e-6 less the model is
@@ -9230,8 +9230,7 @@ TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
   HighsLp lp;
   lp.num_col_ = 3;
   lp.num_row_ = 2;
-  lp.sense_ = ObjSense::kMaximize;
-  lp.col_cost_ = {1, 0, 0};
+  lp.col_cost_ = {-1, 0, 0};
   lp.col_lower_ = {0, 58220570, -7};
   lp.col_upper_ = {kHighsInf, 58220573, 3};
   lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
@@ -9242,20 +9241,24 @@ TEST_CASE("unbounded-only-with-feasible-point", "[highs_test_mip_solver]") {
   lp.a_matrix_.start_ = {0, 1, 3};
   lp.a_matrix_.index_ = {1, 1, 2};
   lp.a_matrix_.value_ = {960.0006, 200, 7.4};
+  // The numbers are decimals, as in a file. Their doubles have no such point: x
+  // misses the first row by 5e-6 there
+  lp.has_rounded_numbers_ = true;
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("presolve", kHighsOffString);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
-  REQUIRE(h.changeRowBounds(1, -kHighsInf, 11644113948.199995) ==
-          HighsStatus::kOk);
+  lp.row_upper_[1] = 11644113948.199995;
+  REQUIRE(passOrRead(h, lp) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
 
-  // max w,  1.9997 x = 1523.7714 + d,  x <= 762,  w integer. With d = 0 x is
+  // min -w,  1.9997 x = 1523.7714 + d,  x <= 762,  w integer. With d = 0 x is
   // 762. With d = 1e-9 no x meets the row and its bound, although 762 misses
   // the row by less than the tolerance
+  lp.has_rounded_numbers_ = false;
   lp.num_row_ = 1;
   lp.col_lower_ = {0, 0, 0};
   lp.col_upper_ = {kHighsInf, 762, 3};
@@ -21326,6 +21329,36 @@ TEST_CASE("mip-ray-needs-feasible-point", "[highs_test_mip_solver]") {
       h.resetThreadScheduler(true);
     }
   }
+}
+
+TEST_CASE("mip-ray-needs-real-point", "[highs_test_mip_solver]") {
+  // The last column has a ray, but there is no solution: the best point of the
+  // other columns misses the second row by 1.8e-4. As a double, the row value
+  // of 4.5e12 is equal to the side, and HiGHS returned unbounded. Each number
+  // of the file is a double, so rounded decimals don't explain the miss
+  const std::string model_file =
+      Catch::getResultCapture().getCurrentTestName() + ".lp";
+  FILE* file = fopen(model_file.c_str(), "w");
+  fprintf(file, "%s",
+          "min\n -2 y - w - z - r\nst\n x - 21216.287322998046875 y = 0\n"
+          " 3220.178863525390625 x + 7 w + z = 4477504027633\n"
+          " 3220.178863525390625 x - 68320240 w >= 68320240.00018310546875\n"
+          "bounds\n y >= 65536\n x <= 1099511627776\n 65534 <= w <= 65536\n"
+          "general\n y w\nbinary\n z\nend\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  std::remove(model_file.c_str());
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+
+  // Without the second row there is a point, and the ray counts
+  REQUIRE(h.changeRowBounds(1, -kHighsInf, kHighsInf) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  h.resetThreadScheduler(true);
 }
 
 TEST_CASE("ray-denies-optimal-solution", "[highs_test_mip_solver]") {

@@ -725,8 +725,10 @@ HighsModelStatus HighsMipSolver::statusWithRay() const {
   // tolerances does not show that there is one. It has to meet the rows within
   // the tolerance, without the room for large terms. Moved into its bounds and to
   // integers, it has to meet them up to the rounding errors of the solver that
-  // computed it
-  bool feasible = haveFeasibleSolution();
+  // computed it. The value of a large row is a double that can hide a miss, so
+  // there must be no proof either that no solution has these integers
+  bool feasible =
+      haveFeasibleSolution() && !mipdata_->integersRefuted(solution_);
   if (feasible) {
     const double precision = 1e-13;
     const double tolerance = options_mip_->mip_feasibility_tolerance;
