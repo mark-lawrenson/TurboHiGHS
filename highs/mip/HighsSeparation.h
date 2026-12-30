@@ -36,6 +36,7 @@ class HighsSeparation {
   HighsMipWorker& mipworker_;
   HighsInt implBoundClock;
   HighsInt cliqueClock;
+  // As in highsPlugins(), and null for one that doesn't run here
   std::vector<std::unique_ptr<HighsSeparator>> separators;
   HighsCutSet cutset;
   HighsLpRelaxation* lp;

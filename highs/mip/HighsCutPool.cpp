@@ -15,6 +15,7 @@
 #include <tuple>
 
 #include "../extern/pdqsort/pdqsort.h"
+#include "mip/HighsCutLog.h"
 #include "mip/HighsDomain.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
@@ -576,6 +577,9 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
                               bool extractCliques, bool isConflict,
                               std::pair<HighsInt, HighsInt>* duplicate) {
   mipsolver.mipdata_->debugSolution.checkCut(Rindex, Rvalue, Rlen, rhs);
+  if (mipsolver.cut_log_)
+    mipsolver.cut_log_->add(mipsolver, *this, isConflict ? "conflict" : source,
+                            Rindex, Rvalue, Rlen, rhs);
 
   sortBuffer.resize(Rlen);
 

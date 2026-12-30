@@ -55,6 +55,7 @@ test_array = [
   ['test_TestNames', 'TestNames.cpp'],
   ['test_TestOptions', 'TestOptions.cpp'],
   ['test_TestPdlp', 'TestPdlp.cpp'],
+  ['test_TestPlugins', 'TestPlugins.cpp'],
   ['test_TestPresolve', 'TestPresolve.cpp'],
   ['test_TestPresolveRules', 'TestPresolveRules.cpp'],
   ['test_TestQpOracle', 'TestQpOracle.cpp'],

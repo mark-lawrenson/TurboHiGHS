@@ -261,6 +261,7 @@ _srcs = [
     'mip/HighsCliqueTable.cpp',
     'mip/HighsConflictPool.cpp',
     'mip/HighsCutGeneration.cpp',
+    'mip/HighsCutLog.cpp',
     'mip/HighsCutPool.cpp',
     'mip/HighsDebugSol.cpp',
     'mip/HighsDomain.cpp',

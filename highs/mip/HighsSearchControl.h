@@ -20,6 +20,7 @@
 
 #include "io/HighsIO.h"
 #include "lp_data/HConst.h"
+#include "mip/HighsPlugins.h"
 #include "mip/HighsWorkClock.h"
 
 // What the calls of one part of the search have cost and brought so far.
@@ -55,6 +56,23 @@ struct HighsPayoff {
   }
 };
 
+// What the calls of one separator have cost and brought so far. For the log
+// alone: no policy may decide from seconds, since they differ from run to run
+struct HighsSeparatorCount {
+  int64_t calls = 0;  // one a round, and one for each time that separateFirst
+                      // found rows
+  int64_t paid = 0;   // calls that brought cuts
+  int64_t cuts = 0;   // new ones in the pool
+  double seconds = 0.0;
+
+  void add(const HighsSeparatorCount& later) {
+    calls += later.calls;
+    paid += later.paid;
+    cuts += later.cuts;
+    seconds += later.seconds;
+  }
+};
+
 struct HighsPayoffs {
   enum Part {
     kRootCuts,         // a cut round of the root; gains objective of its LP
@@ -67,15 +85,23 @@ struct HighsPayoffs {
     kNumParts
   };
   std::array<HighsPayoff, kNumParts> parts;
+  std::vector<HighsSeparatorCount> separators;  // as in highsPlugins()
+
+  HighsPayoffs() : separators(highsPlugins().separators.size()) {}
 
   HighsPayoff& operator[](Part part) { return parts[part]; }
   const HighsPayoff& operator[](Part part) const { return parts[part]; }
 
-  void clear() { parts.fill(HighsPayoff()); }
+  void clear() {
+    parts.fill(HighsPayoff());
+    separators.assign(separators.size(), HighsSeparatorCount());
+  }
 
   // Adds calls that came after those counted here, and clears them there
   void take(HighsPayoffs& later) {
     for (size_t i = 0; i != parts.size(); ++i) parts[i].add(later.parts[i]);
+    for (size_t i = 0; i != separators.size(); ++i)
+      separators[i].add(later.separators[i]);
     later.clear();
   }
 };
@@ -172,6 +198,15 @@ class HighsSearchTelemetry {
                   names[i], (long long)part.calls, (long long)part.paid,
                   (long long)part.streak, (long long)part.lp_iterations,
                   seconds(part.work), part.gain);
+    }
+    for (size_t i = 0; i != payoffs.separators.size(); ++i) {
+      const HighsSeparatorCount& count = payoffs.separators[i];
+      highsLogDev(log_options, HighsLogType::kInfo,
+                  "  Separator %-18s %lld calls, %lld paid, %lld cuts, %.3f "
+                  "seconds\n",
+                  highsPlugins().separators[i].name.c_str(),
+                  (long long)count.calls, (long long)count.paid,
+                  (long long)count.cuts, count.seconds);
     }
   }
 

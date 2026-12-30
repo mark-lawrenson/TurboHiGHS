@@ -377,6 +377,7 @@ set(highs_sources
     mip/HighsCliqueTable.cpp
     mip/HighsConflictPool.cpp
     mip/HighsCutGeneration.cpp
+    mip/HighsCutLog.cpp
     mip/HighsCutPool.cpp
     mip/HighsDebugSol.cpp
     mip/HighsDomain.cpp
@@ -537,6 +538,7 @@ set(highs_headers
     mip/HighsCliqueTable.h
     mip/HighsConflictPool.h
     mip/HighsCutGeneration.h
+    mip/HighsCutLog.h
     mip/HighsCutPool.h
     mip/HighsDebugSol.h
     mip/HighsDomain.h

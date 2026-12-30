@@ -314,6 +314,8 @@ const string kLogFileString = "log_file";
 const string kMipDebugSolutionFileString = "mip_debug_solution_file";
 #endif
 const string kMipImprovingSolutionFileString = "mip_improving_solution_file";
+const string kMipPluginsString = "mip_plugins";
+const string kMipCutLogFileString = "mip_cut_log_file";
 
 // Strings for HiPO system option
 const string kHipoSystemString = "hipo_system";
@@ -552,6 +554,8 @@ struct HighsOptionsStruct {
   HighsInt mip_search_prepared_nodes;
   bool mip_search_early_round_end;
   bool mip_search_trials_ahead;
+  std::string mip_plugins;
+  std::string mip_cut_log_file;
   bool mip_allow_cut_separation_at_nodes;
   bool mip_separation_by_yield;
   double mip_root_sepa_rounds_factor;
@@ -760,6 +764,8 @@ struct HighsOptionsStruct {
         mip_search_early_round_end(true),
         mip_search_trials_ahead(true),
         // clang-format off
+        mip_plugins(""),
+        mip_cut_log_file(""),
         mip_allow_cut_separation_at_nodes(true),
         mip_separation_by_yield(true),
         mip_root_sepa_rounds_factor(1.0),
@@ -1451,6 +1457,20 @@ class HighsOptions : public HighsOptionsStruct {
         "variable fixing and the central rounding heuristic are not used",
         advanced, &mip_find_analytic_centre, true);
     records.push_back(record_bool);
+
+    record_string = new OptionRecordString(
+        kMipPluginsString,
+        "Parts of the MIP solver to switch on, or off with a minus sign, by "
+        "name and separated by commas, such as \"-mod_k,-path\"",
+        advanced, &mip_plugins, "");
+    records.push_back(record_string);
+
+    record_string = new OptionRecordString(
+        kMipCutLogFileString,
+        "File for all cuts that the MIP solver derives, each to be tested on "
+        "its own: not written for an empty string \\\"\\\"",
+        advanced, &mip_cut_log_file, kHighsFilenameDefault);
+    records.push_back(record_string);
 
     record_bool = new OptionRecordBool(
         "mip_allow_cut_separation_at_nodes",

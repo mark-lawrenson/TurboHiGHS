@@ -229,6 +229,7 @@ TEST_NAMES = [
     "TestLpSolvers",
     "TestLpValidation",
     "TestMipSolver",
+    "TestPlugins",
     "TestPresolve",
     "TestPresolveRules",
     "TestQpOracle",

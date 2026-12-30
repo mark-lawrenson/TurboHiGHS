@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <queue>
 
 #include "mip/HighsCliqueTable.h"
@@ -34,11 +35,12 @@ HighsSeparation::HighsSeparation(HighsMipWorker& mipworker, bool atNodes)
   */
   implBoundClock = 990;
   cliqueClock = 991;
-  for (const HighsSeparatorInfo& info : highsPlugins().separators) {
-    std::unique_ptr<HighsSeparator> separator =
-        info.make(mipworker.getMipSolver(), atNodes);
-    if (separator) separators.push_back(std::move(separator));
-  }
+  const HighsMipSolver& mipsolver = mipworker.getMipSolver();
+  for (const HighsSeparatorInfo& info : highsPlugins().separators)
+    separators.push_back(
+        pluginIsOn(info.name, info.on, mipsolver.options_mip_->mip_plugins)
+            ? info.make(mipsolver, atNodes)
+            : nullptr);
 }
 
 HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
@@ -46,6 +48,7 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   const HighsSolution& sol = lp->getLpSolver().getSolution();
 
   HighsMipSolverData& mipdata = *lp->getMipSolver().mipdata_;
+  HighsCutPool& cutpool = mipworker_.getCutPool();
 
   auto propagateAndResolve = [&]() {
     if (propdomain.infeasible() || mipworker_.getGlobalDomain().infeasible()) {
@@ -93,10 +96,11 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
 
   if (!mipdata.parallelLockActive())
     lp->getMipSolver().profiling_->start(implBoundClock);
+  cutpool.source = "implied_bounds";
   mipdata.implications.separateImpliedBounds(
-      *lp, lp->getSolution().col_value, mipworker_.getCutPool(),
-      mipdata.feastol, mipworker_.getGlobalDomain(),
-      mipdata.parallelLockActive());
+      *lp, lp->getSolution().col_value, cutpool, mipdata.feastol,
+      mipworker_.getGlobalDomain(), mipdata.parallelLockActive());
+  cutpool.source = "other";
   if (!mipdata.parallelLockActive())
     lp->getMipSolver().profiling_->stop(implBoundClock);
 
@@ -109,14 +113,15 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
 
   if (!mipdata.parallelLockActive())
     lp->getMipSolver().profiling_->start(cliqueClock);
+  cutpool.source = "cliques";
   mipdata.cliquetable.separateCliques(
-      lp->getMipSolver(), sol.col_value, mipworker_.getCutPool(),
-      mipdata.feastol,
+      lp->getMipSolver(), sol.col_value, cutpool, mipdata.feastol,
       mipdata.parallelLockActive() ? mipworker_.randgen
                                    : mipdata.cliquetable.getRandgen(),
       mipdata.parallelLockActive()
           ? mipworker_.getNumNeighbourhoodQueries()
           : mipdata.cliquetable.getNumNeighbourhoodQueries());
+  cutpool.source = "other";
   if (!mipdata.parallelLockActive())
     lp->getMipSolver().profiling_->stop(cliqueClock);
 
@@ -135,14 +140,13 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
 
     // The violated cuts of the global pool compete with those of the worker's
     std::vector<HighsCutCandidate> candidates;
-    if (&mipworker_.getCutPool() != &mipdata.getCutPool()) {
+    if (&cutpool != &mipdata.getCutPool()) {
       mipdata.getCutPool().separate(sol.col_value, propdomain, cutset,
                                     mipdata.feastol, mipdata.cutpools,
                                     candidates, lp);
     }
-    mipworker_.getCutPool().separate(sol.col_value, propdomain, cutset,
-                                     mipdata.feastol, mipdata.cutpools,
-                                     candidates);
+    cutpool.separate(sol.col_value, propdomain, cutset, mipdata.feastol,
+                     mipdata.cutpools, candidates);
 
     if (cutset.numCuts() > 0) {
       ncuts += cutset.numCuts();
@@ -163,12 +167,37 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
     return true;
   };
 
+  // Around the call of a separator: name it in the log of the cuts, and count
+  // what it costs and brings
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point began;
+  HighsInt numCutsBefore = 0;
+  auto enter = [&](size_t separator) {
+    cutpool.source = highsPlugins().separators[separator].name.c_str();
+    numCutsBefore = cutpool.getNumCuts();
+    began = Clock::now();
+  };
+  auto leave = [&](size_t separator, bool counts) {
+    cutpool.source = "other";
+    if (!counts) return;
+    HighsSeparatorCount call;
+    call.calls = 1;
+    call.cuts = cutpool.getNumCuts() - numCutsBefore;
+    call.paid = call.cuts > 0;
+    call.seconds = std::chrono::duration<double>(Clock::now() - began).count();
+    mipworker_.payoffs.separators[separator].add(call);
+  };
+
   // One LP solution shows few of the rows that say something about the whole
   // model, so each of these separators gets rounds of its own
   const HighsInt maxFirstRounds = 100;
-  for (const std::unique_ptr<HighsSeparator>& separator : separators) {
+  for (size_t i = 0; i != separators.size(); ++i) {
+    if (!separators[i]) continue;
     for (HighsInt round = 0; round < maxFirstRounds; ++round) {
-      if (!separator->separateFirst(*lp, mipworker_.getCutPool())) break;
+      enter(i);
+      const bool found = separators[i]->separateFirst(*lp, cutpool);
+      leave(i, found);
+      if (!found) break;
       HighsRoundEnd::publishWorkClock();
       const HighsInt before = ncuts;
       if (!addPoolCuts()) return 0;
@@ -193,8 +222,11 @@ HighsInt HighsSeparation::separationRound(HighsDomain& propdomain,
   HighsWorkClock::add(HighsWorkClock::kSeparationEntry,
                       lp->getLp().a_matrix_.numNz());
 
-  for (const std::unique_ptr<HighsSeparator>& separator : separators) {
-    separator->run(*lp, lpAggregator, transLp, mipworker_.getCutPool());
+  for (size_t i = 0; i != separators.size(); ++i) {
+    if (!separators[i]) continue;
+    enter(i);
+    separators[i]->run(*lp, lpAggregator, transLp, cutpool);
+    leave(i, true);
     HighsRoundEnd::publishWorkClock();
     if (mipworker_.getGlobalDomain().infeasible()) {
       status = HighsLpRelaxation::Status::kInfeasible;

@@ -7,6 +7,10 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsPlugins.h"
 
+#include <algorithm>
+#include <sstream>
+#include <utility>
+
 #include "mip/HighsMachineSchedSeparator.h"
 #include "mip/HighsMipSolver.h"
 #include "mip/HighsModkSeparator.h"
@@ -14,6 +18,7 @@
 #include "mip/HighsPathSeparator.h"
 #include "mip/HighsSubtourSeparator.h"
 #include "mip/HighsTableauSeparator.h"
+#include "util/stringutil.h"
 
 namespace {
 
@@ -44,14 +49,46 @@ const HighsPlugins& highsPlugins() {
   static const HighsPlugins plugins = [] {
     HighsPlugins list;
     list.separators = {
-        {"subtour", atMainRoot<HighsSubtourSeparator>},
-        {"tableau", everywhere<HighsTableauSeparator>},
-        {"path", everywhere<HighsPathSeparator>},
-        {"mod_k", modk},
-        {"machine_scheduling", everywhere<HighsMachineSchedSeparator>},
-        {"network", atMainRoot<HighsNetworkCutSeparator>},
+        {"subtour", true, atMainRoot<HighsSubtourSeparator>},
+        {"tableau", true, everywhere<HighsTableauSeparator>},
+        {"path", true, everywhere<HighsPathSeparator>},
+        {"mod_k", true, modk},
+        {"machine_scheduling", true, everywhere<HighsMachineSchedSeparator>},
+        {"network", true, atMainRoot<HighsNetworkCutSeparator>},
     };
     return list;
   }();
   return plugins;
+}
+
+// The names in the option, and whether each is switched on
+static std::vector<std::pair<std::string, bool>> switches(
+    const std::string& option) {
+  std::vector<std::pair<std::string, bool>> list;
+  std::istringstream words(option);
+  std::string word;
+  while (std::getline(words, word, ',')) {
+    trim(word);
+    if (word.empty()) continue;
+    const bool on = word[0] != '-';
+    list.emplace_back(on ? word : word.substr(1), on);
+  }
+  return list;
+}
+
+bool pluginIsOn(const std::string& name, bool on, const std::string& option) {
+  for (const auto& named : switches(option))
+    if (named.first == name) on = named.second;
+  return on;
+}
+
+std::string unknownPlugin(const std::string& option) {
+  const std::vector<HighsSeparatorInfo>& known = highsPlugins().separators;
+  for (const auto& named : switches(option))
+    if (std::none_of(known.begin(), known.end(),
+                     [&](const HighsSeparatorInfo& info) {
+                       return info.name == named.first;
+                     }))
+      return named.first;
+  return "";
 }

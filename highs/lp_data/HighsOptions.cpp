@@ -15,6 +15,7 @@
 #include <cctype>
 
 #include "HighsExternalApi.h"
+#include "mip/HighsPlugins.h"
 #include "util/HighsSolverSelect.h"
 #include "util/stringutil.h"
 
@@ -204,6 +205,19 @@ bool optionHipoFactorOk(const HighsLogOptions& report_log_options,
                joinOptionValues({kHipoFactorMultifrontal, kHipoFactorUplooking,
                                  kHighsChooseString})
                    .c_str());
+  return false;
+}
+
+static bool optionMipPluginsOk(const HighsLogOptions& report_log_options,
+                               const string& value) {
+  const std::string unknown = unknownPlugin(value);
+  if (unknown.empty()) return true;
+  std::vector<std::string> names;
+  for (const HighsSeparatorInfo& info : highsPlugins().separators)
+    names.push_back(info.name);
+  highsLogUser(report_log_options, HighsLogType::kError,
+               "Name \"%s\" in %s option is not one of %s\n", unknown.c_str(),
+               kMipPluginsString.c_str(), joinOptionValues(names).c_str());
   return false;
 }
 
@@ -456,6 +470,9 @@ OptionStatus checkOptionValue(const HighsLogOptions& report_log_options,
   } else if (option.name == kHipoFactorString) {
     if (!optionHipoFactorOk(report_log_options, value))
       return OptionStatus::kIllegalValue;
+  } else if (option.name == kMipPluginsString) {
+    if (!optionMipPluginsOk(report_log_options, value))
+      return OptionStatus::kIllegalValue;
   }
   return OptionStatus::kOk;
 }
@@ -688,7 +705,7 @@ void possibleLowerCaseOptionValue(const std::string& name, std::string& value) {
 #ifdef HIGHS_DEBUGSOL
       name == kMipDebugSolutionFileString ||
 #endif
-      name == kMipImprovingSolutionFileString)
+      name == kMipImprovingSolutionFileString || name == kMipCutLogFileString)
     return;
   // Transform other options to lower case
   std::transform(value.begin(), value.end(), value.begin(),

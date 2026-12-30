@@ -20,6 +20,7 @@
 
 struct HighsSeparatorInfo {
   std::string name;
+  bool on;  // unless the option mip_plugins says otherwise
   /// Makes one for a root node, or for the nodes that a worker takes from the
   /// queue. Null if the separator doesn't run there
   std::unique_ptr<HighsSeparator> (*make)(const HighsMipSolver& mipsolver,
@@ -31,5 +32,13 @@ struct HighsPlugins {
 };
 
 const HighsPlugins& highsPlugins();
+
+/// Whether a part is on. The option holds names, separated by commas, and a
+/// minus sign before one switches it off. The last one that names the part
+/// decides
+bool pluginIsOn(const std::string& name, bool on, const std::string& option);
+
+/// The first name in the option that no part has, or an empty string
+std::string unknownPlugin(const std::string& option);
 
 #endif

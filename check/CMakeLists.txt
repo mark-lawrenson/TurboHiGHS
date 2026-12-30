@@ -71,6 +71,7 @@ if ((NOT FAST_BUILD OR ALL_TESTS) AND NOT (BUILD_EXTRA_UNIT_ONLY))
       TestOptions.cpp
       TestOutOfMemory.cpp
       TestPdlp.cpp
+      TestPlugins.cpp
       TestPresolve.cpp
       TestPresolveRules.cpp
       TestQpOracle.cpp

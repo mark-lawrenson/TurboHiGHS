@@ -12,6 +12,7 @@
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
 #include "mip/HighsCliqueTable.h"
+#include "mip/HighsCutLog.h"
 #include "mip/HighsCutPool.h"
 #include "mip/HighsDomain.h"
 #include "mip/HighsIndependentParts.h"
@@ -94,6 +95,15 @@ void HighsMipSolver::run(const bool again) {
   if (!submip && options_mip_->mip_improving_solution_file != "")
     improving_solution_file_ = fopen(
         options_mip_->mip_improving_solution_file.c_str(), again ? "a" : "w");
+  if (!submip && !again && !options_mip_->mip_cut_log_file.empty()) {
+    cut_log_ = std::make_shared<HighsCutLog>(options_mip_->mip_cut_log_file);
+    if (!cut_log_->isOpen()) {
+      highsLogUser(options_mip_->log_options, HighsLogType::kError,
+                   "Cannot open the file %s for the cuts\n",
+                   options_mip_->mip_cut_log_file.c_str());
+      cut_log_.reset();
+    }
+  }
 
   std::unique_ptr<HighsMipSolverData> last_run;
   double proven_bound = -kHighsInf;
@@ -509,6 +519,7 @@ bool HighsMipSolver::solveParts() {
   // The known solution has the names of all columns, and a part has none
   part_options.mip_debug_solution_file = "";
 #endif
+  part_options.mip_cut_log_file = "";
   part_options.mip_heuristic_run_early_search = false;
   part_options.mip_abs_gap = options.mip_abs_gap / num_parts;
   std::vector<std::unique_ptr<Solve>> solves(num_parts);
@@ -588,6 +599,7 @@ bool HighsMipSolver::solveParts() {
         solve.solver.reset(
             new HighsMipSolver(callback, solve.options, solve.lp, part_start));
         solve.solver->whole_ = &solve.whole;
+        solve.solver->cut_log_ = cut_log_;
         solve.solver->initialiseTerminator(*this);
         solve.solver->setProfiling(profiling_);
       }

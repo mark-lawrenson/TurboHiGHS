@@ -129,6 +129,7 @@ class HighsCutPool {
 
  public:
   HighsInt index_;
+  const char* source = "other";  // who adds cuts now, for the log of them
 
   HighsCutPool(HighsInt ncols, HighsInt agelim, HighsInt softlimit,
                HighsInt index)

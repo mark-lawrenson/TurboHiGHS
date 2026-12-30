@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 
 #include "Highs.h"
 #include "lp_data/HighsCallback.h"
@@ -23,6 +24,7 @@ class HighsCutPool;
 struct HighsPseudocostInitialization;
 class HighsCliqueTable;
 class HighsImplications;
+class HighsCutLog;
 class HighsSearchPolicy;
 class HighsTreeSearch;
 
@@ -87,6 +89,7 @@ class HighsMipSolver {
   double primal_dual_integral_;
 
   FILE* improving_solution_file_;
+  std::shared_ptr<HighsCutLog> cut_log_;  // or null
   std::vector<HighsObjectiveSolution> saved_objective_and_solution_;
 
   bool submip;
