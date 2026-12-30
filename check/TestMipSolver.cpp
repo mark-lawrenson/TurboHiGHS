@@ -19516,6 +19516,9 @@ TEST_CASE("mip-split-beside-unproven-ray", "[highs_test_mip_solver]") {
   // y_0 = 1 needs values above the largest double, and a ray that shows it is
   // no proof. Nodes were given up if no column of the ray was left to split,
   // even if a split of another column fixes one of them
+  //
+  // An earlier case can have left a scheduler with more threads
+  Highs::resetThreadScheduler(true);
   auto solve = [&](const std::vector<double>& costs,
                    const std::vector<double>& weights, const double capacity,
                    const HighsInt length, const bool wide,
