@@ -1,14 +1,22 @@
-# HiGHS - Linear optimization software
+# TurboHiGHS, an experimental fork of HiGHS
 
-This is an experimental fork of [HiGHS](https://github.com/ERGO-Code/HiGHS).
-We're testing whether AI agents can reduce the time it takes to solve
-mixed-integer programs without introducing wrong answers. Agents work on the
-C++ solver here and on a separate [Rust port](https://github.com/mark-lawrenson/HiGHS/tree/rust).
+TurboHiGHS is an independent, experimental fork of [HiGHS](https://github.com/ERGO-Code/HiGHS)
+that builds on the HiGHS team's work. AI agents wrote its changes to the
+mixed-integer (MIP) solver, and no human has reviewed the code.
 
-[mip-torture](https://github.com/mark-lawrenson/mip-torture) checks solutions
-and bounds, then times competing builds on the same problems. See the
-[measured results](https://github.com/mark-lawrenson/mip-torture#results-so-far)
-for comparisons with upstream and earlier versions of this fork.
+**[TurboHiGHS v0.1](https://github.com/mark-lawrenson/TurboHiGHS/tree/v0.1) is about
+2.8 times as fast as HiGHS 1.16.1 on the 240 MIPLIB 2017 benchmark models, and
+solves 210 against 183.** It took 35.8% of HiGHS's time (95% interval 31.0% to
+41.4%, shifted geometric mean, 8 threads, two-hour limit, one run per model on the
+same server). On altered copies of 40 MIPLIB models kept out of development, the
+testbench measured 5.0 times as fast. Every v0.1 answer on the benchmark passed
+our checks, but it still gets some small generated models wrong.
+
+[mip-testbench](https://github.com/mark-lawrenson/mip-testbench) checks every
+answer against the model and available proofs, and times competing builds on the
+same problems. See the [0.1 results](https://github.com/mark-lawrenson/mip-testbench/blob/main/experiments/writeups/turbohighs-0.1-results.md)
+and [how 0.1 was made](https://github.com/mark-lawrenson/mip-testbench/blob/main/experiments/writeups/how-turbohighs-0.1-was-made.md).
+A [Rust port](https://github.com/mark-lawrenson/TurboHiGHS-rust) is parked.
 
 <!-- ![Build Status](https://github.com/ERGO-Code/HiGHS/actions/workflows/build.yml/badge.svg) -->
 
