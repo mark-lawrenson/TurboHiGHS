@@ -457,6 +457,11 @@ HighsStatus solveLpIpx(const HighsOptions& options, HighsTimer& timer,
     getHighsNonVertexSolution(options, lp, num_col, num_row, rhs,
                               constraint_type, lps, model_status,
                               highs_solution);
+    // As for HiPO, rounding sets the row values that IPX keeps apart from A * x
+    // for a point far along a ray. HiGHS calls the LP unbounded if the point is
+    // feasible, so give it the activities of the point itself
+    if (model_status == HighsModelStatus::kUnboundedOrInfeasible)
+      calculateRowValuesQuad(lp, highs_solution);
     return HighsStatus::kOk;
   }
 

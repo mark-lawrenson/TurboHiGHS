@@ -446,6 +446,23 @@ TEST_CASE("test-ipx-duals-prove-infeasible", "[highs_ipm]") {
   }
 }
 
+TEST_CASE("test-ipx-ray-row-values", "[highs_ipm]") {
+  // An unbounded LP. The last point is far along the ray and feasible, but the
+  // row values that IPX keeps apart from A * x had drifted from it, and HiGHS
+  // couldn't tell that the LP isn't infeasible
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/ipx-ray-row-values.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
   // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
   // early, and one iterate has a gap of 2e-6 by chance. The gap of the next
