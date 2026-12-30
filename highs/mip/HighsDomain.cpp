@@ -2505,7 +2505,6 @@ void HighsDomain::changeBound(HighsDomainChange boundchg, Reason reason) {
     }
     if (boundchg.boundval > col_upper_[boundchg.column]) {
       if (boundchg.boundval - col_upper_[boundchg.column] > feastol()) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
         if (!infeasible_) {
           infeasible_pos = domchgstack_.size();
           infeasible_ = true;
@@ -2529,7 +2528,6 @@ void HighsDomain::changeBound(HighsDomainChange boundchg, Reason reason) {
     }
     if (boundchg.boundval < col_lower_[boundchg.column]) {
       if (col_lower_[boundchg.column] - boundchg.boundval > feastol()) {
-        mipsolver->mipdata_->debugSolution.nodePruned(*this);
         if (!infeasible_) {
           infeasible_pos = domchgstack_.size();
           infeasible_ = true;
@@ -2545,6 +2543,8 @@ void HighsDomain::changeBound(HighsDomainChange boundchg, Reason reason) {
     colUpperPos_[boundchg.column] = domchgstack_.size();
   }
 
+  // Where the bounds cross one of them loses the known solution. The debug
+  // solution knows the old one, and stops here if the new one is wrong
   mipsolver->mipdata_->debugSolution.boundChangeAdded(
       *this, boundchg, reason.type == Reason::kBranching);
 
