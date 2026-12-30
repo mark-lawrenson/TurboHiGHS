@@ -12,10 +12,9 @@
 #include <cassert>
 #include <cstring>
 #include <exception>
+#include <thread>
 #include <type_traits>
 #include <utility>
-
-#include "parallel/HighsSpinMutex.h"
 
 class HighsSplitDeque;
 
@@ -174,8 +173,8 @@ class HighsTask {
         // the task has been stolen, but the stealer has not yet started
         // executing the task in this case, yield and check again in a spin
         // loop until the stealer executes the task and becomes visible to
-        // this thread
-        HighsSpinMutex::yieldProcessor();
+        // this thread. The stealer may be waiting for this processor
+        std::this_thread::yield();
         state = metadata.stealer.load(std::memory_order_acquire);
       }
     }

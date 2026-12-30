@@ -646,6 +646,8 @@ class HighsSplitDeque {
             waitForTaskToFinish(popResult.second, stealer);
             break;
           }
+          // The thread that has the work may be waiting for this processor
+          std::this_thread::yield();
         }
       }
 

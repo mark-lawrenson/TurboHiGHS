@@ -79,6 +79,8 @@ class HighsTaskExecutor {
         numTries *= 2;
       else
         break;
+      // The thread that has the work may be waiting for this processor
+      std::this_thread::yield();
     }
 
     return nullptr;
@@ -208,6 +210,8 @@ class HighsTaskExecutor {
           numTries *= 2;
         else
           break;
+        // The thread that has the work may be waiting for this processor
+        std::this_thread::yield();
       }
 
       if (!stolenTask->isFinished())

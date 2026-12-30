@@ -69,6 +69,8 @@ class HighsBinarySemaphore {
         spinIters *= 2;
       else
         break;
+      // The thread that has the work may be waiting for this processor
+      std::this_thread::yield();
     }
 
     std::unique_lock<std::mutex> lg{data_->mutex};

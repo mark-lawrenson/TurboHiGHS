@@ -63,6 +63,8 @@ class HighsMutex {
         numTries *= 2;
       else
         break;
+      // The thread that has the work may be waiting for this processor
+      std::this_thread::yield();
     }
 
     // The lock is still not available, now we will try to set ourselves as the
@@ -87,8 +89,9 @@ class HighsMutex {
         // if we observe that the semaphore is unlocked but has its state not
         // equal to zero it means another worker has just been notified to take
         // the lock, but not yet taken it. Before we can set ourselves as the
-        // next worker we need to wait for its state to be in locked state.
-        HighsSpinMutex::yieldProcessor();
+        // next worker we need to wait for its state to be in locked state. That
+        // worker may be waiting for this processor
+        std::this_thread::yield();
         s = state.load(std::memory_order_relaxed);
       }
     }
