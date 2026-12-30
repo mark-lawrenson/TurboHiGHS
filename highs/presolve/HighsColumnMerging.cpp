@@ -35,12 +35,13 @@ static uint64_t addCodes(uint64_t a, uint64_t b) {
 // the double, an integer of 53 bits times a power of two, modulo 2^61 - 1
 static uint64_t valueCode(double value) {
   int exponent;
-  const double mantissa = std::frexp(std::fabs(value), &exponent);
-  // 2^61 is 1 in this field
+  const uint64_t mantissa = static_cast<uint64_t>(
+      std::ldexp(std::frexp(std::fabs(value), &exponent), 53));
+  // 2^61 is 1 in this field, so the power of two rotates the 61 bits
   exponent = (exponent - 53) % 61;
   if (exponent < 0) exponent += 61;
-  const uint64_t code = HighsHashHelpers::multiply_modM61(
-      static_cast<uint64_t>(std::ldexp(mantissa, 53)), uint64_t{1} << exponent);
+  const uint64_t code = ((mantissa << exponent) & HighsHashHelpers::M61()) |
+                        (mantissa >> (61 - exponent));
   return value < 0 && code != 0 ? HighsHashHelpers::M61() - code : code;
 }
 
@@ -169,38 +170,26 @@ class Sides {
 };
 }  // namespace
 
-HighsColumnMerging::HighsColumnMerging(const HighsLp& lp)
-    : lp_(lp), num_col_(lp.num_col_), num_row_(lp.num_row_), num_node_(0) {
+HighsColumnMerging::HighsColumnMerging(const HighsLp& lp, bool as_lp)
+    : lp_(lp),
+      as_lp_(as_lp),
+      num_col_(lp.num_col_),
+      num_row_(lp.num_row_),
+      num_node_(0) {
   assert(lp.a_matrix_.isColwise());
-  assert(lp.integrality_.size() == static_cast<size_t>(num_col_));
+  assert(as_lp || lp.integrality_.size() == static_cast<size_t>(num_col_));
 }
 
-void HighsColumnMerging::setup() {
+void HighsColumnMerging::setupCodes() {
   const std::vector<HighsInt>& start = lp_.a_matrix_.start_;
   const std::vector<HighsInt>& index = lp_.a_matrix_.index_;
   const std::vector<double>& value = lp_.a_matrix_.value_;
   const HighsInt num_nz = start[num_col_];
-
-  whole_row_.assign(num_row_, true);
-  row_max_.assign(num_row_, 0.0);
-  for (HighsInt row = 0; row != num_row_; ++row) {
-    whole_row_[row] =
-        isWhole(lp_.row_lower_[row]) && isWhole(lp_.row_upper_[row]);
-    row_max_[row] = std::max(absIfFinite(lp_.row_lower_[row]),
-                             absIfFinite(lp_.row_upper_[row]));
-  }
-
   a_code_.resize(num_nz);
   ar_start_.assign(num_row_ + 1, 0);
-  for (HighsInt col = 0; col != num_col_; ++col) {
-    const bool integer = lp_.integrality_[col] == HighsVarType::kInteger;
-    for (HighsInt el = start[col]; el != start[col + 1]; ++el) {
-      const HighsInt row = index[el];
-      a_code_[el] = valueCode(value[el]);
-      ++ar_start_[row + 1];
-      row_max_[row] = std::max(row_max_[row], std::fabs(value[el]));
-      if (!integer || !isWhole(value[el])) whole_row_[row] = false;
-    }
+  for (HighsInt el = 0; el != num_nz; ++el) {
+    a_code_[el] = valueCode(value[el]);
+    ++ar_start_[index[el] + 1];
   }
   std::partial_sum(ar_start_.begin(), ar_start_.end(), ar_start_.begin());
   ar_index_.resize(num_nz);
@@ -213,6 +202,82 @@ void HighsColumnMerging::setup() {
       ar_index_[pos] = col;
       ar_value_[pos] = value[el];
       ar_code_[pos] = a_code_[el];
+    }
+  }
+}
+
+void HighsColumnMerging::setupElements() {
+  const HighsInt num_element = num_col_ + num_row_;
+  element_.resize(num_element);
+  position_.resize(num_element);
+  cell_.resize(num_element);
+  sum_.assign(num_element, 0);
+}
+
+bool HighsColumnMerging::setupLpCells(HighsInt max_num_cell) {
+  // put the columns into cells by their costs and bounds, and the rows by their
+  // sides. returns false once there are more cells than the given number
+  setupElements();
+  std::vector<HighsInt> size;
+  auto assignCells = [&](HighsInt first, HighsInt num,
+                         const std::vector<double>* cost,
+                         const std::vector<double>& lower,
+                         const std::vector<double>& upper) {
+    // adding zero takes the sign of a zero away
+    using Key = std::array<double, 3>;
+    HighsHashTable<Key, HighsInt> cell_of_key;
+    for (HighsInt i = 0; i != num; ++i) {
+      const Key key = {(cost ? (*cost)[i] : 0.0) + 0.0, lower[i] + 0.0,
+                       upper[i] + 0.0};
+      HighsInt& cell = cell_of_key[key];
+      if (cell == 0) {
+        size.push_back(0);
+        cell = static_cast<HighsInt>(size.size());
+        if (cell > max_num_cell) return false;
+      }
+      cell_[first + i] = cell - 1;
+      ++size[cell - 1];
+    }
+    return true;
+  };
+  if (!assignCells(0, num_col_, &lp_.col_cost_, lp_.col_lower_,
+                   lp_.col_upper_) ||
+      !assignCells(num_col_, num_row_, nullptr, lp_.row_lower_,
+                   lp_.row_upper_))
+    return false;
+
+  std::vector<HighsInt> next(size.size() + 1, 0);
+  std::partial_sum(size.begin(), size.end(), next.begin() + 1);
+  const std::vector<HighsInt> first_position = next;
+  for (HighsInt i = 0; i != num_col_ + num_row_; ++i) {
+    position_[i] = next[cell_[i]]++;
+    element_[position_[i]] = i;
+  }
+  for (size_t cell = 0; cell != size.size(); ++cell)
+    addCell(first_position[cell], size[cell]);
+  return true;
+}
+
+void HighsColumnMerging::setup() {
+  const std::vector<HighsInt>& start = lp_.a_matrix_.start_;
+  const std::vector<HighsInt>& index = lp_.a_matrix_.index_;
+  const std::vector<double>& value = lp_.a_matrix_.value_;
+  setupCodes();
+
+  whole_row_.assign(num_row_, true);
+  row_max_.assign(num_row_, 0.0);
+  for (HighsInt row = 0; row != num_row_; ++row) {
+    whole_row_[row] =
+        isWhole(lp_.row_lower_[row]) && isWhole(lp_.row_upper_[row]);
+    row_max_[row] = std::max(absIfFinite(lp_.row_lower_[row]),
+                             absIfFinite(lp_.row_upper_[row]));
+  }
+  for (HighsInt col = 0; col != num_col_; ++col) {
+    const bool integer = lp_.integrality_[col] == HighsVarType::kInteger;
+    for (HighsInt el = start[col]; el != start[col + 1]; ++el) {
+      const HighsInt row = index[el];
+      row_max_[row] = std::max(row_max_[row], std::fabs(value[el]));
+      if (!integer || !isWhole(value[el])) whole_row_[row] = false;
     }
   }
 
@@ -246,11 +311,8 @@ void HighsColumnMerging::setup() {
   if (lp_.fme_obj_col_ >= 0) alone[lp_.fme_obj_col_] = lp_.fme_obj_col_;
 
   const HighsInt num_element = num_col_ + num_row_;
-  element_.resize(num_element);
+  setupElements();
   std::iota(element_.begin(), element_.end(), 0);
-  position_.resize(num_element);
-  cell_.resize(num_element);
-  sum_.assign(num_element, 0);
 
   auto colKey = [&](HighsInt col) {
     return std::make_tuple(lp_.integrality_[col] == HighsVarType::kInteger,
@@ -291,12 +353,14 @@ void HighsColumnMerging::addCell(HighsInt start, HighsInt size) {
   for (HighsInt i = start; i != start + size; ++i) cell_[element_[i]] = cell;
 }
 
-void HighsColumnMerging::refine() {
+bool HighsColumnMerging::refine(HighsInt max_num_cell) {
   // split cells until the elements of each cell have the same sum of
-  // coefficients over every other cell
+  // coefficients over every other cell. returns false once there are more cells
+  // than the given number
   const std::vector<HighsInt>& a_start = lp_.a_matrix_.start_;
   const std::vector<HighsInt>& a_index = lp_.a_matrix_.index_;
   while (!queue_.empty()) {
+    if (numCells() > max_num_cell) return false;
     const HighsInt cell = queue_.back();
     queue_.pop_back();
     queued_[cell] = false;
@@ -338,6 +402,7 @@ void HighsColumnMerging::refine() {
     }
     for (HighsInt element : touched_) sum_[element] = 0;
   }
+  return numCells() <= max_num_cell;
 }
 
 void HighsColumnMerging::splitCell(HighsInt cell, HighsInt from, HighsInt to) {
@@ -571,7 +636,7 @@ bool HighsColumnMerging::findClasses(double min_reduction,
   setup();
   // each pass takes classes apart, so that fewer columns go
   for (HighsInt pass = 0; pass != kMaxNumPass; ++pass) {
-    refine();
+    refine(num_col_ + num_row_);
     const HighsInt num_removed = numRemovedCol();
     if (num_removed == 0 || num_removed < min_reduction * num_col_)
       return false;
@@ -603,6 +668,44 @@ bool HighsColumnMerging::findClasses(double min_reduction,
   return false;
 }
 
+bool HighsColumnMerging::findLpClasses(double max_share,
+                                       double small_matrix_value) {
+  assert(as_lp_);
+  small_matrix_value_ = small_matrix_value;
+  const HighsInt max_num_cell =
+      static_cast<HighsInt>(max_share * (num_col_ + num_row_));
+  if (!setupLpCells(max_num_cell)) return false;
+  setupCodes();
+  return refine(max_num_cell);
+}
+
+void HighsColumnMerging::unfold(HighsSolution& solution) const {
+  // the first member of each class has the index of the merged column or row,
+  // unless the entries of the row cancel
+  std::vector<HighsInt> new_index(numCells(), -1);
+  for (HighsInt col = 0; col != num_col_; ++col)
+    if (new_col_index_[col] != -1) new_index[cell_[col]] = new_col_index_[col];
+  for (HighsInt row = 0; row != num_row_; ++row)
+    if (new_row_index_[row] != -1)
+      new_index[cell_[num_col_ + row]] = new_row_index_[row];
+  // each member has the value of the class, and an equal part of its dual
+  auto expand = [&](std::vector<double>& value, HighsInt first, HighsInt num,
+                    bool dual) {
+    std::vector<double> expanded(num, 0.0);
+    for (HighsInt i = 0; i != num; ++i) {
+      const HighsInt cell = cell_[first + i];
+      if (new_index[cell] == -1) continue;
+      expanded[i] = value[new_index[cell]];
+      if (dual) expanded[i] /= cell_size_[cell];
+    }
+    value = std::move(expanded);
+  };
+  expand(solution.col_value, 0, num_col_, false);
+  expand(solution.col_dual, 0, num_col_, true);
+  expand(solution.row_value, num_col_, num_row_, false);
+  expand(solution.row_dual, num_col_, num_row_, true);
+}
+
 std::vector<double> HighsColumnMerging::mergeBoundErrors(
     const std::vector<double>& error) const {
   // the columns of a class have the same bounds, but maybe not the same errors
@@ -619,7 +722,7 @@ std::vector<double> HighsColumnMerging::mergeBoundErrors(
 void HighsColumnMerging::mergeModel(HighsLp& lp,
                                     std::vector<double>& row_magnitude,
                                     std::vector<double>& cost_error) {
-  assert(&lp == &lp_);
+  assert(lp.num_col_ == num_col_ && lp.num_row_ == num_row_);
   const HighsInt num_cell = numCells();
   // columns that stay keep their order, and new ones come behind them
   std::vector<HighsInt> col_of_cell(num_cell, -1);
@@ -697,7 +800,7 @@ void HighsColumnMerging::mergeModel(HighsLp& lp,
       else
         merged_value = sums.sum[cell].hi * scale;
       num_entry[cell] = 0;
-      if (merged_value == 0.0) continue;
+      if (std::fabs(merged_value) <= small_matrix_value_) continue;
       row_index.push_back(new_row);
       col_index.push_back(col_of_cell[cell]);
       coefficient.push_back(merged_value);
@@ -738,7 +841,7 @@ void HighsColumnMerging::mergeModel(HighsLp& lp,
     // the common value of columns that are implied integer need not be whole
     integrality[new_col] = isMergeable(cell) && !is_sum
                                ? HighsVarType::kContinuous
-                               : lp.integrality_[col];
+                               : colType(col);
     if (!lp.col_names_.empty())
       col_names[new_col] = std::move(lp.col_names_[col]);
   }

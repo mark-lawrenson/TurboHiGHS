@@ -30,6 +30,7 @@
 #include "mip/HighsMipSolver.h"
 #include "model/HighsHessianUtils.h"
 #include "parallel/HighsParallel.h"
+#include "presolve/HighsColumnMerging.h"
 #include "presolve/ICrashX.h"
 #include "simplex/HSimplex.h"
 #include "simplex/HSimplexDebug.h"
@@ -1813,6 +1814,7 @@ void Highs::optimizeModelLp(OptimizeModelContext& context) {
     if (lpSolveOriginal(context, incumbent_lp, lp_solve_msg, lp_solve_msg))
       return;
   } else {
+    if (lpSolveFolded(context, incumbent_lp)) return;
     HighsLp* lp = &incumbent_lp;
     if (lpPresolve(context, presolve_, lp)) return;
     if (lpSolveReduced(context, model_presolve_status_, *lp)) return;
@@ -2512,6 +2514,94 @@ bool Highs::lpCleanupOriginal(OptimizeModelContext& context,
       info_.pdlp_iteration_count += lp_state.presolved_lp_pdlp_iteration_count;
     }
   }
+  return false;
+}
+
+// An LP often repeats a structure, so that its rows and columns fall into few
+// classes whose members play the same role. An LP with one row and one column
+// for each class then has the same optimal objective value. Solve this folded
+// LP first. Its solution unfolds to an optimal point of the incumbent LP, from
+// which crossover finds a basis and simplex finishes. Returns whether that or a
+// limit ends the solve, and otherwise leaves the incumbent LP to be solved as
+// usual
+bool Highs::lpSolveFolded(OptimizeModelContext& context,
+                          HighsLp& incumbent_lp) {
+  // Folding needs a crossover from a point in the middle of a face. If more
+  // than this share of the LP is left, that costs more than folding saves
+  const double kMaxFoldedShare = 0.3;
+  // An explicit choice of solver is for the LP as it is
+  if (options_.solver != kHighsChooseString) return false;
+  // IPX leaves free rows out, and its crossover fails if no other is there
+  if (lpIsUnconstrained(incumbent_lp)) return false;
+  presolve::HighsColumnMerging merging(incumbent_lp, true);
+  if (!merging.findLpClasses(kMaxFoldedShare, options_.small_matrix_value))
+    return false;
+  HighsLp folded_lp = incumbent_lp;
+  std::vector<double> row_magnitude(incumbent_lp.num_row_);
+  std::vector<double> cost_error(incumbent_lp.num_col_);
+  merging.mergeModel(folded_lp, row_magnitude, cost_error);
+  folded_lp.integrality_.clear();
+  folded_lp.clearScale();
+  highsLogUser(options_.log_options, HighsLogType::kInfo,
+               "Rows and columns fall into classes, so solve the folded LP "
+               "first: rows %d -> %d, columns %d -> %d, nonzeros %d -> %d\n",
+               int(incumbent_lp.num_row_), int(folded_lp.num_row_),
+               int(incumbent_lp.num_col_), int(folded_lp.num_col_),
+               int(incumbent_lp.numNz()), int(folded_lp.numNz()));
+
+  const LpState lp_state = context.lp_state;
+  HighsUndoStack options_undo;
+  // Whether the LP is unbounded or infeasible is for the incumbent LP to tell,
+  // since the numbers of the folded LP may be rounded
+  options_undo.set(options_.allow_unbounded_or_infeasible, true);
+  PresolveComponent presolve;
+  HighsLp* lp = &folded_lp;
+  const bool stopped =
+      lpPresolve(context, presolve, lp) ||
+      lpSolveReduced(context, presolve.presolve_status_, *lp) ||
+      lpPostsolve(context, presolve, presolve.presolve_status_, folded_lp) ||
+      lpCleanupOriginal(context, folded_lp);
+  options_undo.reset();
+
+  // Nothing else that belongs to the folded LP can be used from here on
+  context.lp_state = lp_state;
+  context.status = HighsStatus::kOk;
+  cleared_simplex_work_ += ekk_instance_.cumulative_synthetic_tick_ +
+                           ekk_instance_.total_synthetic_tick_;
+  ekk_instance_.clear();
+  clearPresolve();
+  basis_.clear();
+  if (!stopped && model_status_ == HighsModelStatus::kOptimal) {
+    merging.unfold(solution_);
+    options_undo.set(options_.time_limit,
+                     std::max(options_.time_limit - timer_.read(), 0.0));
+    timer_.start(timer_.solve_clock);
+    callCrossover(options_, incumbent_lp, basis_, solution_, model_status_,
+                  info_, callback_);
+    timer_.stop(timer_.solve_clock);
+    options_undo.reset();
+    if (basis_.valid) {
+      context.lp_state.postsolve_recovered_basis = true;
+      if (!lpCleanupOriginal(context, incumbent_lp))
+        lpFinish(context, incumbent_lp);
+      return true;
+    }
+  }
+  const bool limit = model_status_ == HighsModelStatus::kTimeLimit ||
+                     model_status_ == HighsModelStatus::kIterationLimit ||
+                     model_status_ == HighsModelStatus::kInterrupt;
+  if (limit) {
+    setHighsModelStatusAndClearSolutionAndBasis(model_status_);
+    context.lp_state.no_incumbent_lp_solution_or_basis = true;
+    lpFinish(context, incumbent_lp);
+    return true;
+  }
+  model_status_ = HighsModelStatus::kNotset;
+  invalidateSolution();
+  invalidateBasis();
+  highsLogUser(options_.log_options, HighsLogType::kInfo,
+               "The folded LP has no solution to unfold, so solve the LP "
+               "itself\n");
   return false;
 }
 
@@ -4504,7 +4594,7 @@ HighsPresolveStatus Highs::runPresolve(PresolveComponent& presolve, HighsLp& lp,
     //
     // Other LP presolve calls report reductions locally
     reportPresolveReductions(options_.log_options, presolve_return_status, lp,
-                             presolve_.getReducedProblem());
+                             presolve.getReducedProblem());
   }
 
   highsLogDev(options_.log_options, HighsLogType::kVerbose,

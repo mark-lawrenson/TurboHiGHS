@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "lp_data/HStruct.h"
 #include "lp_data/HighsLp.h"
 #include "presolve/HighsPostsolveStack.h"
 
@@ -42,19 +43,33 @@ namespace presolve {
 ///
 /// Numbers are only taken as equal if they are the same double, and a class for
 /// which the merged model would need a rounded number isn't merged
+///
+/// An LP can be merged as well, with every column taken as continuous. The dual
+/// values of its rows and columns can be averaged over the classes in the same
+/// way, so a solution of the merged LP unfolds to an optimal point of the LP.
+/// The numbers of a merged LP may be rounded, since simplex finishes the solve
+/// on the LP itself
 class HighsColumnMerging {
  public:
-  explicit HighsColumnMerging(const HighsLp& lp);
+  explicit HighsColumnMerging(const HighsLp& lp, bool as_lp = false);
 
   /// find the classes, and return whether merging them removes at least the
   /// given share of the columns. a merged coefficient that isn't zero is larger
   /// than small_matrix_value
   bool findClasses(double min_reduction, double small_matrix_value);
 
-  /// replace the model, which must be the one that the classes were found for,
-  /// by the merged one. row_magnitude has the largest side that each row has
-  /// had in presolve, and gets those of the merged rows. cost_error has bounds
-  /// on the errors of the costs, and gets those of the merged columns
+  /// find the classes of an LP, and return whether merging them leaves at most
+  /// the given share of its columns and rows. a merged coefficient of at most
+  /// small_matrix_value is taken as zero
+  bool findLpClasses(double max_share, double small_matrix_value);
+
+  /// turn a solution of the merged LP into one of the LP
+  void unfold(HighsSolution& solution) const;
+
+  /// replace the model, which must be the one that the classes were found for
+  /// or a copy of it, by the merged one. row_magnitude has the largest side that
+  /// each row has had in presolve, and gets those of the merged rows. cost_error
+  /// has bounds on the errors of the costs, and gets those of the merged columns
   void mergeModel(HighsLp& lp, std::vector<double>& row_magnitude,
                   std::vector<double>& cost_error);
 
@@ -81,21 +96,28 @@ class HighsColumnMerging {
   bool isMergeable(HighsInt cell) const {
     return cell_size_[cell] > 1 && element_[cell_start_[cell]] < num_col_;
   }
+  HighsVarType colType(HighsInt col) const {
+    return as_lp_ ? HighsVarType::kContinuous : lp_.integrality_[col];
+  }
   bool isInteger(HighsInt cell) const {
-    return lp_.integrality_[element_[cell_start_[cell]]] ==
-           HighsVarType::kInteger;
+    return colType(element_[cell_start_[cell]]) == HighsVarType::kInteger;
   }
   HighsInt numRemovedCol() const;
 
   void setup();
+  void setupCodes();
+  void setupElements();
+  bool setupLpCells(HighsInt max_num_cell);
   void addCell(HighsInt start, HighsInt size);
-  void refine();
+  bool refine(HighsInt max_num_cell);
   void splitCell(HighsInt cell, HighsInt from, HighsInt to);
   void dissolve(HighsInt cell);
   bool dissolveUnsplittable();
   bool dissolveInexact(double small_matrix_value, bool& equitable);
 
   const HighsLp& lp_;
+  const bool as_lp_;
+  double small_matrix_value_ = 0.0;
   HighsInt num_col_;
   HighsInt num_row_;
 

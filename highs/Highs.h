@@ -1769,6 +1769,7 @@ class Highs {
   bool lpPostsolve(OptimizeModelContext& context, PresolveComponent& presolve,
                    const HighsPresolveStatus presolve_status, HighsLp& lp);
   bool lpCleanupOriginal(OptimizeModelContext& context, HighsLp& incumbent_lp);
+  bool lpSolveFolded(OptimizeModelContext& context, HighsLp& incumbent_lp);
   void lpFinish(OptimizeModelContext& context, const HighsLp& lp);
   HighsStatus lpTimedSolve(OptimizeModelContext& context, HighsLp& lp,
                            const std::string& description, double& time);
