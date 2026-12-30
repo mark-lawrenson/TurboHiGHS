@@ -205,6 +205,164 @@ static HighsStatus solveWithOtherSimplex(HighsLpSolverObject& solver_object,
              : HighsStatus::kWarning;
 }
 
+// What the duals of the wrong sign add to the objective. Each is within the
+// dual feasibility tolerance, but the dual objective takes it times the side
+// that its sign asks for. So it is worth its product with the distance to that
+// side, or with the value where there is no such side. Also gives the largest
+// such dual
+static double worthOfWrongSigns(const HighsLp& lp,
+                                const HighsSolution& solution,
+                                double& largest_dual) {
+  double worth = 0;
+  largest_dual = 0;
+  auto add = [&](const double dual, const double value, const double lower,
+                 const double upper) {
+    if (!dual) return;
+    const bool at_lower = (HighsInt)lp.sense_ * dual > 0;
+    const double side = at_lower ? lower : upper;
+    const double other_side = at_lower ? upper : lower;
+    const bool no_side = highs_isInfinity(std::fabs(side));
+    if (!no_side && std::fabs(value - side) <= std::fabs(value - other_side))
+      return;
+    const double distance = std::fabs(no_side ? value : value - side);
+    if (!distance) return;
+    worth += std::fabs(dual) * distance;
+    largest_dual = std::max(largest_dual, std::fabs(dual));
+  };
+  for (HighsInt iCol = 0; iCol < lp.num_col_; iCol++)
+    add(solution.col_dual[iCol], solution.col_value[iCol], lp.col_lower_[iCol],
+        lp.col_upper_[iCol]);
+  for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++)
+    add(solution.row_dual[iRow], solution.row_value[iRow], lp.row_lower_[iRow],
+        lp.row_upper_[iRow]);
+  return worth;
+}
+
+// If the duals of an optimal solution have wrong signs that are worth more than
+// the optimality tolerance, go on from its basis with a dual feasibility
+// tolerance that is smaller than the largest of them by as much. Keep the first
+// solution unless this gives an optimal one that is worth less and has no error
+// that is both larger and above the user's tolerance
+static void solveOnForDualSigns(HighsLpSolverObject& solver_object) {
+  HighsOptions& options = solver_object.options_;
+  HEkk& ekk_instance = solver_object.ekk_instance_;
+  const HighsInfo info = solver_object.highs_info_;
+  double largest_dual;
+  const double worth = worthOfWrongSigns(
+      solver_object.lp_, solver_object.solution_, largest_dual);
+  const double error =
+      worth / (1 + 2 * std::fabs(info.objective_function_value));
+  if (!(error > options.optimality_tolerance)) return;
+  const double user_tolerance = options.dual_feasibility_tolerance;
+  const double start_tolerance = std::min(largest_dual, user_tolerance);
+  const double tolerance =
+      std::max(kMinimumKktTolerance,
+               start_tolerance * options.optimality_tolerance / error);
+  // Simplex can't be asked for less
+  if (tolerance >= start_tolerance) return;
+  const HighsBasis basis = solver_object.basis_;
+  const HighsSolution solution = solver_object.solution_;
+  bool returned = false;
+  auto simplex = [&]() {
+    returned = false;
+    return solveCatchCall(options.log_options, "Simplex",
+                          solver_object.model_status_, [&] {
+                            const HighsStatus status =
+                                solveLpSimplex(solver_object);
+                            returned = true;
+                            return status;
+                          });
+  };
+  HighsStatus call_status;
+  {
+    // Restores the user's options even if a callback throws
+    HighsUndoStack undo;
+    undo.set(options.simplex_strategy, kSimplexStrategyPrimal);
+    undo.set(options.dual_feasibility_tolerance, tolerance);
+    undo.set(ekk_instance.user_dual_tolerance_, user_tolerance);
+    call_status = simplex();
+  }
+  const HighsInfo& new_info = solver_object.highs_info_;
+  const HighsInt simplex_iteration_count = new_info.simplex_iteration_count;
+  const bool optimal =
+      call_status == HighsStatus::kOk &&
+      solver_object.model_status_ == HighsModelStatus::kOptimal;
+  const bool better =
+      optimal &&
+      new_info.max_primal_infeasibility <=
+          std::max(options.primal_feasibility_tolerance,
+                   info.max_primal_infeasibility) &&
+      new_info.max_dual_infeasibility <=
+          std::max(user_tolerance, info.max_dual_infeasibility) &&
+      worthOfWrongSigns(solver_object.lp_, solver_object.solution_,
+                        largest_dual) < worth;
+  highsLogDev(options.log_options, HighsLogType::kInfo,
+              "Wrong dual signs worth %g, objective %.17g: dual tolerance %g, "
+              "%d more iterations, objective %.17g%s\n",
+              worth, info.objective_function_value, tolerance,
+              int(simplex_iteration_count - info.simplex_iteration_count),
+              new_info.objective_function_value,
+              better    ? ""
+              : optimal ? ", not better"
+                        : ", not optimal");
+  if (better) return;
+  auto restore = [&]() {
+    solver_object.basis_ = basis;
+    solver_object.solution_ = solution;
+    solver_object.highs_info_ = info;
+    solver_object.highs_info_.simplex_iteration_count = simplex_iteration_count;
+    solver_object.model_status_ = HighsModelStatus::kOptimal;
+  };
+  ekk_instance.invalidate();
+  restore();
+  // Don't rely on simplex after an exception
+  if (!returned) return;
+  // Give the first basis back to simplex, since ranging and the next solve need
+  // its factor. That takes no iterations, so allow none. Simplex then leaves
+  // the factor and the values of this basis even if it isn't optimal for the
+  // scaled LP, as when the first solve ended with the LP that isn't scaled.
+  // Primal simplex stops before it moves a variable, and Dantzig pricing has no
+  // edge weights to compute first. The first solution stands, since the new
+  // factor may give values with larger errors
+  {
+    HighsUndoStack undo;
+    undo.set(options.simplex_strategy, kSimplexStrategyPrimal);
+    undo.set(options.simplex_primal_edge_weight_strategy,
+             kSimplexEdgeWeightStrategyDantzig);
+    undo.set(options.simplex_iteration_limit, 0);
+    call_status = simplex();
+  }
+  // The side of a fixed variable follows the sign of its dual, which can be a
+  // rounding error
+  auto sameBasis = [](const std::vector<HighsBasisStatus>& a,
+                      const std::vector<HighsBasisStatus>& b,
+                      const std::vector<double>& lower,
+                      const std::vector<double>& upper) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+      if (a[i] == b[i]) continue;
+      if (lower[i] < upper[i] || a[i] == HighsBasisStatus::kBasic ||
+          b[i] == HighsBasisStatus::kBasic)
+        return false;
+    }
+    return true;
+  };
+  const HighsLp& lp = solver_object.lp_;
+  const HighsBasis& new_basis = solver_object.basis_;
+  const bool has_factor =
+      call_status != HighsStatus::kError &&
+      sameBasis(new_basis.col_status, basis.col_status, lp.col_lower_,
+                lp.col_upper_) &&
+      sameBasis(new_basis.row_status, basis.row_status, lp.row_lower_,
+                lp.row_upper_);
+  if (!has_factor) {
+    highsLogDev(options.log_options, HighsLogType::kInfo,
+                "No factor for the first basis\n");
+    ekk_instance.invalidate();
+  }
+  restore();
+}
+
 // The method below runs the simplex, IPX, HiPO or PDLP solver on the LP
 HighsStatus solveLp(HighsLpSolverObject& solver_object,
                     const std::string& message) {
@@ -277,6 +435,9 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
     if (solver_object.model_status_ == HighsModelStatus::kUnknown &&
         refused_infeasibility)
       return_status = solveWithOtherSimplex(solver_object, refused_proof);
+    if (solver_object.model_status_ == HighsModelStatus::kOptimal &&
+        solver_object.ekk_instance_.exact_lp_)
+      solveOnForDualSigns(solver_object);
     return return_status;
   };
   if (lpIsUnconstrained(solver_object.lp_)) {

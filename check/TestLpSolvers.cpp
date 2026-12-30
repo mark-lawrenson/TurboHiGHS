@@ -1,5 +1,6 @@
 #include <chrono>
 #include <fstream>
+#include <stdexcept>
 #include <thread>
 
 #include "HCheckConfig.h"
@@ -1933,6 +1934,161 @@ TEST_CASE("basis-factor-growth", "[highs_lp_solver]") {
         REQUIRE(std::fabs(highs.getSolution().row_dual[i] - dual[i]) < 1e-6);
       }
     }
+  }
+}
+
+TEST_CASE("dual-of-wrong-sign-times-range", "[highs_lp_solver]") {
+  // The cost of the first column is within the dual feasibility tolerance of
+  // zero, so simplex stopped with the column at zero. Over its range that cost
+  // is worth 2e-5, where the objective is zero
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-2e-8, 1};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {1000, kHighsInf};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {2000};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  for (const HighsInt strategy :
+       {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("solver", kSimplexString);
+    highs.setOptionValue("simplex_strategy", strategy);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value + 2e-5) < 1e-9);
+    // The user's tolerance is back
+    REQUIRE(highs.getOptions().dual_feasibility_tolerance == 1e-7);
+    REQUIRE(highs.getOptions().simplex_strategy == strategy);
+
+    // The same as a maximisation
+    REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+    REQUIRE(highs.changeColCost(0, 2e-8) == HighsStatus::kOk);
+    REQUIRE(highs.changeColCost(1, -1) == HighsStatus::kOk);
+    REQUIRE(highs.changeObjectiveSense(ObjSense::kMaximize) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value - 2e-5) < 1e-9);
+
+    highs.resetGlobalScheduler(true);
+  }
+}
+
+TEST_CASE("dual-of-wrong-sign-fallback", "[highs_lp_solver]") {
+  // The cost of the first column is within the dual feasibility tolerance of
+  // zero, but worth more than the optimality tolerance, so simplex goes on. If
+  // that doesn't end optimal, the first solution stands, with the user's
+  // options and a factor of its basis
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-2e-8, 1};
+  lp.col_lower_ = {100, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.row_lower_ = {0};
+  lp.row_upper_ = {kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, 1};
+  auto requireFirstSolution = [](Highs& highs, const double x) {
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(highs.getSolution().col_value[0] == x);
+    REQUIRE(highs.getOptions().dual_feasibility_tolerance == 1e-7);
+    HighsRanging ranging;
+    REQUIRE(highs.getRanging(ranging) == HighsStatus::kOk);
+    double kappa;
+    REQUIRE(highs.getKappa(kappa) == HighsStatus::kOk);
+  };
+  for (const HighsInt strategy :
+       {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("solver", kSimplexString);
+    highs.setOptionValue("simplex_strategy", strategy);
+    // Going on finds that the LP is unbounded. With a coefficient of 2^-10 the
+    // LP is scaled, and the first solution isn't optimal for the scaled LP
+    for (const double coefficient : {std::ldexp(1.0, -10), 1.0}) {
+      lp.a_matrix_.value_[0] = coefficient;
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      requireFirstSolution(highs, 100);
+    }
+
+    // Going on takes a step, and may have none
+    REQUIRE(highs.changeColBounds(0, 0, 1000) == HighsStatus::kOk);
+    REQUIRE(highs.changeRowBounds(0, -kHighsInf, 2000) == HighsStatus::kOk);
+    REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+    REQUIRE(highs.setOptionValue("simplex_iteration_limit", 0) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    requireFirstSolution(highs, 0);
+
+    // A callback throws at each line of the log in turn, once what the solver
+    // catches and once what it doesn't. If a solution is called optimal then it
+    // is right, and the user's options are back
+    highs.setOptionValue("simplex_iteration_limit", kHighsIInf);
+    highs.setOptionValue("output_flag", true);
+    highs.setOptionValue("log_to_console", false);
+    highs.setOptionValue("log_dev_level", kHighsLogDevLevelVerbose);
+    HighsInt lines_left = kHighsIInf;
+    bool thrown = false;
+    bool caught_by_solver = false;
+    highs.setCallback([&](int, const std::string&, const HighsCallbackOutput*,
+                          HighsCallbackInput*, void*) {
+      if (lines_left-- != 0) return;
+      thrown = true;
+      if (caught_by_solver) throw std::runtime_error("callback");
+      throw 1;
+    });
+    highs.startCallback(kCallbackLogging);
+    for (const bool unbounded : {false, true}) {
+      lp.col_lower_[0] = unbounded ? 100 : 0;
+      lp.col_upper_[0] = unbounded ? kHighsInf : 1000;
+      const double x = unbounded ? 100 : 1000;
+      for (const bool caught : {false, true}) {
+        caught_by_solver = caught;
+        thrown = true;
+        for (HighsInt line = 0; thrown; line++) {
+          REQUIRE(line < 1000);
+          lines_left = kHighsIInf;
+          REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+          lines_left = line;
+          thrown = false;
+          bool passed_on = false;
+          try {
+            highs.run();
+          } catch (const int) {
+            passed_on = true;
+          } catch (const std::runtime_error&) {
+            // Some lines are logged outside the solver
+            passed_on = true;
+          }
+          lines_left = kHighsIInf;
+          REQUIRE(highs.getOptions().dual_feasibility_tolerance == 1e-7);
+          REQUIRE(highs.getOptions().simplex_strategy == strategy);
+          REQUIRE(highs.getOptions().simplex_iteration_limit == kHighsIInf);
+          if (passed_on ||
+              highs.getModelStatus() != HighsModelStatus::kOptimal)
+            continue;
+          // Without the second solve, the first solution is at a lower bound
+          const double value = highs.getSolution().col_value[0];
+          REQUIRE((value == x || value == lp.col_lower_[0]));
+          if (!thrown) REQUIRE(value == x);
+        }
+      }
+    }
+    lp.col_lower_[0] = 100;
+    lp.col_upper_[0] = kHighsInf;
+
+    highs.resetGlobalScheduler(true);
   }
 }
 

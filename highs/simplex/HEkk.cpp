@@ -3438,6 +3438,9 @@ void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
   const HighsScale& scale = lp_.scale_;
   const double tolerance = dual ? options_->dual_feasibility_tolerance
                                 : options_->primal_feasibility_tolerance;
+  // Duals within the user's tolerance will do, even if the solve asks for more
+  const double accepted_error =
+      dual ? std::max(tolerance, user_dual_tolerance_) : tolerance;
   std::vector<HighsCDouble> residual(num_row);
   // The largest error in the LP that isn't scaled
   auto solveError = [&](const std::vector<double>& value) {
@@ -3504,6 +3507,7 @@ void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
       correction.index[correction.count++] = i;
     }
     const double expected_density = 1;
+    const std::vector<double> previous = refined;
     if (dual)
       simplex_nla_.btran(correction, expected_density);
     else
@@ -3515,7 +3519,11 @@ void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
     // As in LAPACK, give up when a step doesn't at least halve the error. The
     // factor is then no use, and values that are only better could pass for an
     // optimal solution
-    if (!(refined_error <= 0.5 * error)) return;
+    if (!(refined_error <= 0.5 * error)) {
+      if (error == initial_error || error > accepted_error) return;
+      refined = previous;
+      break;
+    }
     error = refined_error;
   }
   highsLogDev(options_->log_options, HighsLogType::kInfo,

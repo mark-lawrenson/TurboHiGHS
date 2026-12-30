@@ -14041,9 +14041,13 @@ TEST_CASE("mip-lp-repaired-multipliers", "[highs_test_mip_solver]") {
     highs.setOptionValue("presolve", kHighsOffString);
     REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
     REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+    // Without iterations, simplex keeps this basis even if duals of the wrong
+    // sign are worth going on
+    highs.setOptionValue("simplex_iteration_limit", 0);
     REQUIRE(highs.run() == HighsStatus::kOk);
     REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(highs.getInfo().simplex_iteration_count == 0);
+    highs.setOptionValue("simplex_iteration_limit", kHighsIInf);
     std::vector<double> lower = lp.col_lower_;
     std::vector<double> upper = lp.col_upper_;
     const std::vector<double> zeros(lp.num_col_);

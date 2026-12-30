@@ -318,6 +318,10 @@ class HEkk {
   // Whether the LP is as the user passed it, and not from presolve
   bool exact_lp_ = false;
 
+  // The user's dual feasibility tolerance while a solve goes on with a smaller
+  // one, and otherwise zero
+  double user_dual_tolerance_ = 0;
+
   // The errors that presolve has left in the LP, if it is from presolve
   const HighsPresolveErrors* lp_errors_ = nullptr;
 
