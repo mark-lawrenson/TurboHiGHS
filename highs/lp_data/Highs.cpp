@@ -4842,6 +4842,8 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
   ekk_instance_.exact_lp_ = this->exact_incumbent_lp_ && &lp == &model_.lp_;
   if (&lp == &presolve_.getReducedProblem())
     ekk_instance_.lp_errors_ = &presolve_.data_.presolve_errors_;
+  // False for the relaxation in the MIP solver, which recovers by itself
+  solver_object.solve_again_after_error_ = this->exact_incumbent_lp_;
 
   // Solve the LP
   return_status = solveLp(solver_object, message);

@@ -1769,6 +1769,64 @@ TEST_CASE("infeasibility-proof-primal-unscaled", "[highs_lp_solver]") {
   REQUIRE(has_dual_ray);
 }
 
+TEST_CASE("simplex-error-solve-again", "[highs_lp_solver]") {
+  // The LP is infeasible. After presolve dual simplex gets to a singular basis
+  // after one iteration on the unscaled LP, and the status was kSolveError.
+  // Simplex hadn't claimed that the LP is infeasible, so the other algorithm
+  // wasn't tried
+  HighsLp lp;
+  lp.num_col_ = 20;
+  lp.num_row_ = 16;
+  lp.col_cost_.assign(lp.num_col_, 0);
+  lp.col_lower_ = {0, -kHighsInf, -kHighsInf, 0, -kHighsInf, 0, -kHighsInf, 0,
+                   -kHighsInf, 0, -kHighsInf, 0, -kHighsInf, -kHighsInf,
+                   -kHighsInf, 0, 0, 0, 0, -kHighsInf};
+  lp.col_upper_ = {kHighsInf, 0, 0, kHighsInf, 0, kHighsInf, 0, kHighsInf, 0,
+                   kHighsInf, 0, kHighsInf, 0, 0, 0, kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, 0};
+  lp.row_lower_ = {500200, 1867999.5, 112635.5, -kHighsInf, -kHighsInf, 17510,
+                   1005.5, 1000615, 1419, -kHighsInf, -kHighsInf, 15462,
+                   1498.25, 2037500, 1401.5, -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 14529, 13003.45, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, 18067.25, 19052.75,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf, 33352130};
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 15, 22, 29, 36, 43, 50, 57, 60, 67, 74,
+                         81, 88, 95, 102, 109, 116};
+  lp.a_matrix_.index_ = {0, 15, 1, 15, 2, 15, 2, 15, 3, 4, 5, 6, 7, 8, 15, 3, 4,
+                         5, 6, 7, 8, 15, 3, 4, 5, 6, 7, 8, 15, 3, 4, 5, 6, 7, 8,
+                         15, 3, 4, 5, 6, 7, 8, 15, 3, 4, 5, 6, 7, 8, 15, 3, 4,
+                         5, 6, 7, 8, 15, 3, 4, 15, 9, 10, 11, 12, 13, 14, 15, 9,
+                         10, 11, 12, 13, 14, 15, 9, 10, 11, 12, 13, 14, 15, 9,
+                         10, 11, 12, 13, 14, 15, 9, 10, 11, 12, 13, 14, 15, 9,
+                         10, 11, 12, 13, 14, 15, 9, 10, 11, 12, 13, 14, 15, 9,
+                         10, 11, 12, 13, 14, 15};
+  lp.a_matrix_.value_ = {1095044, 8767907, -201384, -213546, -1026132, -2096018,
+                         1803556, 3654077, -17958, -18657, -10570, -1039,
+                         -950385, -2605, -8396590, 2860, 2183, 2324, 175,
+                         225372, 118, 2010019, -14699, -16188, -17111, -1210,
+                         -1302276, -1898, -11639471, 8427, 8102, 17649, 1686,
+                         1669753, 1861, 15043307, -4698, -2629, -5293, -258,
+                         -519396, -516, -4659206, 14359, 9902, 17909, 801,
+                         698954, 940, 6242231, -4141, -4423, -4610, -371,
+                         -277070, -415, -2469935, -13286, -18579, 199183,
+                         -13370, -17293, -9953, -891, -1729739, -1075,
+                         -15461932, -17958, -18657, -10570, -1039, -950385,
+                         -2605, -8424345, -12290, -18512, -25954, -1731,
+                         -2076767, -1073, -18629248, 9045, 11233, 12470, 1288,
+                         2000800, 1220, 17957313, 9473, 9167, 6184, 660,
+                         1308260, 1237, 11708344, 15363, 8254, 11309, 1271,
+                         1841991, 813, 16477345, 4698, 2629, 5293, 258, 519396,
+                         516, 4648759, -13839, -19455, -13157, -1179, -1082372,
+                         -905, -9634440};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kSimplexString);
+  highs.setOptionValue("simplex_strategy", kSimplexStrategyDual);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where

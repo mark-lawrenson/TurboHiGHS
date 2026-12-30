@@ -40,6 +40,9 @@ class HighsLpSolverObject {
   HighsTimer& timer_;
   HighsProfiling* profiling_ = nullptr;
   HighsModelStatus model_status_ = HighsModelStatus::kNotset;
+  // Whether to solve again with the other simplex algorithm if simplex fails.
+  // The MIP solver has its own way to recover
+  bool solve_again_after_error_ = false;
   void setProfiling(HighsProfiling* profiling) {
     assert(profiling);
     profiling_ = profiling;

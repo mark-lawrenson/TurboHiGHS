@@ -155,14 +155,14 @@ static HighsStatus solveLpWithSelection(HighsLpSolverObject& solver_object,
 }
 
 // Simplex claimed that the LP is infeasible, but the proof doesn't hold, so
-// the model status is unknown, or simplex went on to a singular basis and
-// failed. This happens at a nearly singular basis, from which simplex finds
-// nothing better to do, so solve the LP from scratch with the other simplex
-// algorithm. Unless this gives a definitive model status, keep the result of
-// the first solve, since its basis is typically dual feasible, but report any
-// limit that stopped the second solve
-static HighsStatus solveAfterRefusedInfeasibility(
-    HighsLpSolverObject& solver_object) {
+// the model status is unknown, or simplex failed at a singular basis, with or
+// without such a claim. This happens at a nearly singular basis, from which
+// simplex finds nothing better to do, so solve the LP from scratch with the
+// other simplex algorithm. Unless this gives a definitive model status, keep
+// the result of the first solve, since its basis is typically dual feasible,
+// but report any limit that stopped the second solve
+static HighsStatus solveWithOtherSimplex(HighsLpSolverObject& solver_object,
+                                         const char* reason) {
   HighsOptions& options = solver_object.options_;
   HEkk& ekk_instance = solver_object.ekk_instance_;
   const HighsBasis basis = solver_object.basis_;
@@ -172,7 +172,7 @@ static HighsStatus solveAfterRefusedInfeasibility(
   const HighsModelStatus first_status = solver_object.model_status_;
 
   highsLogUser(options.log_options, HighsLogType::kInfo,
-               "Proof of LP infeasibility is not reliable, so solve again\n");
+               "%s, so solve again\n", reason);
   ekk_instance.invalidate();
   solver_object.basis_.clear();
   options.simplex_strategy = first_strategy == kSimplexStrategyPrimal
@@ -243,19 +243,30 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
   //
   // lambda for solving LP by simplex
   auto simplexSolve = [&]() -> HighsStatus {
+    const char* refused_proof = "Proof of LP infeasibility is not reliable";
     return_status = HighsStatus::kOk;
     solver_object.ekk_instance_.refused_infeasibility_ = false;
+    // An exception, such as the interrupt of a task, isn't a failure of simplex
+    bool simplex_failed = false;
     call_status = solveCatchCall(options.log_options, "Simplex",
-                                 solver_object.model_status_,
-                                 [&] { return solveLpSimplex(solver_object); });
+                                 solver_object.model_status_, [&] {
+                                   const HighsStatus status =
+                                       solveLpSimplex(solver_object);
+                                   simplex_failed =
+                                       status == HighsStatus::kError;
+                                   return status;
+                                 });
     return_status = interpretCallStatus(options.log_options, call_status,
                                         return_status, "solveLpSimplex");
     const bool refused_infeasibility =
         solver_object.ekk_instance_.refused_infeasibility_;
     if (return_status == HighsStatus::kError) {
-      if (solver_object.model_status_ == HighsModelStatus::kSolveError &&
-          refused_infeasibility)
-        return_status = solveAfterRefusedInfeasibility(solver_object);
+      if (simplex_failed &&
+          solver_object.model_status_ == HighsModelStatus::kSolveError &&
+          (refused_infeasibility || solver_object.solve_again_after_error_))
+        return_status = solveWithOtherSimplex(
+            solver_object,
+            refused_infeasibility ? refused_proof : "Simplex failed");
       return return_status;
     }
     if (!isSolutionRightSize(solver_object.lp_, solver_object.solution_)) {
@@ -265,7 +276,7 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
     }
     if (solver_object.model_status_ == HighsModelStatus::kUnknown &&
         refused_infeasibility)
-      return_status = solveAfterRefusedInfeasibility(solver_object);
+      return_status = solveWithOtherSimplex(solver_object, refused_proof);
     return return_status;
   };
   if (lpIsUnconstrained(solver_object.lp_)) {

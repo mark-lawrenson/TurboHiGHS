@@ -128,7 +128,11 @@ TEST_CASE("Ekk-excessive-primal-value", "[highs_test_ekk]") {
   lp.a_matrix_.value_ = {1e-6, -1e6, -2, -1, 1};
   lp.a_matrix_.format_ = MatrixFormat::kColwise;
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(highs.run() == HighsStatus::kError);
+  // Dual simplex fails, and primal simplex then proves that the LP is
+  // infeasible: given the last row, the first one needs a negative value of
+  // the first column, and the second a positive one
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
   REQUIRE(log.find("Excessive primal value") != std::string::npos);
 
   highs.resetThreadScheduler(true);
