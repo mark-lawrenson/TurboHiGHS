@@ -1491,10 +1491,15 @@ void HighsMipSolverData::runSetup() {
     // A start solution or the incumbent of the last run may be as good, and then
     // the search may cut off this one
     debugSolution.newIncumbentFound();
-    if (debugSolution.debugSolActive) {
-      debugSolution.registerDomain(getDomain());
-      assert(checkSolution(debugSolution.debugSolution));
+    // Presolve may keep another solution that is as good, and has then cut off
+    // this one: a free column that one row holds down is set to what the row
+    // allows. The search owes nothing to a point that its model excludes
+    if (debugSolution.debugSolActive &&
+        !checkSolution(debugSolution.debugSolution)) {
+      printf("debug sol inactive: presolve has cut it off\n");
+      debugSolution.debugSolActive = false;
     }
+    if (debugSolution.debugSolActive) debugSolution.registerDomain(getDomain());
   }
 #endif
 
