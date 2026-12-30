@@ -927,23 +927,16 @@ void HighsMipSolverData::updateTelemetry() {
 
 bool HighsMipSolverData::heuristicsWithinEffort() const {
   // in the beginning of the search and in sub-MIP heuristics we only allow
-  // what is proportionally for the currently spent effort plus an initial
-  // offset. This is because in a sub-MIP we usually do a truncated search and
-  // therefore should not extrapolate the time we spent for heuristics as in
-  // the other case. Moreover, since we estimate the total effort for
-  // exploring the tree based on the weight of the already pruned nodes, the
-  // estimated effort the is not expected to be a good prediction in the
-  // beginning.
-  if (mipsolver.submip) {
+  // what is proportionally for the currently spent effort. This is because in a
+  // sub-MIP we usually do a truncated search and therefore should not
+  // extrapolate the time we spent for heuristics as in the other case.
+  // Moreover, since we estimate the total effort for exploring the tree based
+  // on the weight of the already pruned nodes, the estimated effort the is not
+  // expected to be a good prediction in the beginning.
+  if (mipsolver.submip || (pruned_treeweight < 1e-3 &&
+                           num_leaves - num_leaves_before_run < 10 &&
+                           num_nodes - num_nodes_before_run < 1000)) {
     return heuristic_lp_iterations < total_lp_iterations * heuristic_effort;
-  } else if (pruned_treeweight < 1e-3 &&
-             num_leaves - num_leaves_before_run < 10 &&
-             num_nodes - num_nodes_before_run < 1000) {
-    // in the main MIP solver allow an initial offset of 10000 heuristic LP
-    // iterations
-    if (heuristic_lp_iterations <
-        total_lp_iterations * heuristic_effort + 10000)
-      return true;
   } else if (heuristic_lp_iterations <
              100000 + ((total_lp_iterations - heuristic_lp_iterations -
                         sb_lp_iterations) >>
