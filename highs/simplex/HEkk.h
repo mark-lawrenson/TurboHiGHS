@@ -484,6 +484,7 @@ class HEkk {
                        const HighsInt debug_report = kDebugReportOff);
   void fullPrice(const HVector& full_col, HVector& full_row);
   void computePrimal();
+  void refineSolve(const bool dual, const HVector& rhs, HVector& solve);
   void computeDual();
   double computeDualForTableauColumn(const HighsInt iVar,
                                      const HVector& tableau_column) const;

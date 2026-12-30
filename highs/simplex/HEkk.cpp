@@ -3428,6 +3428,92 @@ void HEkk::recordSolve(SolveReuse& reuse, HVector& rhs, HVector& solve,
                            basis_.basicIndex_.begin() + num_row);
 }
 
+void HEkk::refineSolve(const bool dual, const HVector& rhs, HVector& solve) {
+  // The entries of the factor can grow by many orders of magnitude although
+  // each pivot passes the threshold, and then the values of the basic variables
+  // miss the rows, or the duals miss the costs of the basic variables. Nothing
+  // else would tell, since the values of the rows come from the same solve, and
+  // the duals of the basic variables are taken as zero
+  const HighsInt num_row = lp_.num_row_;
+  const HighsScale& scale = lp_.scale_;
+  const double tolerance = dual ? options_->dual_feasibility_tolerance
+                                : options_->primal_feasibility_tolerance;
+  std::vector<HighsCDouble> residual(num_row);
+  // The largest error in the LP that isn't scaled
+  auto solveError = [&](const std::vector<double>& value) {
+    for (HighsInt iRow = 0; iRow < num_row; iRow++)
+      residual[iRow] = rhs.array[iRow];
+    for (HighsInt i = 0; i < num_row; i++) {
+      const HighsInt iVar = basis_.basicIndex_[i];
+      auto subtract = [&](const HighsInt iRow, const double coefficient) {
+        if (dual)
+          residual[i] -= HighsCDouble(coefficient) * value[iRow];
+        else
+          residual[iRow] -= HighsCDouble(coefficient) * value[i];
+      };
+      if (iVar >= lp_.num_col_) {
+        subtract(iVar - lp_.num_col_, 1.0);
+      } else {
+        for (HighsInt iEl = lp_.a_matrix_.start_[iVar];
+             iEl < lp_.a_matrix_.start_[iVar + 1]; iEl++)
+          subtract(lp_.a_matrix_.index_[iEl], lp_.a_matrix_.value_[iEl]);
+      }
+    }
+    double max_error = 0.0;
+    for (HighsInt i = 0; i < num_row; i++) {
+      double error = std::fabs(double(residual[i]));
+      if (lp_.is_scaled_) {
+        const HighsInt iVar = basis_.basicIndex_[i];
+        if (!dual)
+          error /= scale.row[i];
+        else if (iVar < lp_.num_col_)
+          error /= scale.col[iVar];
+        else
+          error *= scale.row[iVar - lp_.num_col_];
+      }
+      max_error = std::max(max_error, error);
+    }
+    return max_error;
+  };
+  const double initial_error = solveError(solve.array);
+  double error = initial_error;
+  if (!(error > tolerance && error < kHighsInf)) return;
+  std::vector<double> refined = solve.array;
+  while (error > tolerance) {
+    HVector correction;
+    correction.setup(num_row);
+    double max_residual = 0.0;
+    for (HighsInt i = 0; i < num_row; i++)
+      max_residual = std::max(max_residual, std::fabs(double(residual[i])));
+    // Scaled, since tiny values are dropped
+    const double residual_scale = nearestPowerOfTwoScale(max_residual);
+    for (HighsInt i = 0; i < num_row; i++) {
+      if (!double(residual[i])) continue;
+      correction.array[i] = double(residual[i]) * residual_scale;
+      correction.index[correction.count++] = i;
+    }
+    const double expected_density = 1;
+    if (dual)
+      simplex_nla_.btran(correction, expected_density);
+    else
+      simplex_nla_.ftran(correction, expected_density);
+    for (HighsInt i = 0; i < num_row; i++)
+      refined[i] += correction.array[i] / residual_scale;
+    const double refined_error = solveError(refined);
+    // As in LAPACK, give up when a step doesn't at least halve the error. The
+    // factor is then no use, and values that are only better could pass for an
+    // optimal solution
+    if (!(refined_error <= 0.5 * error)) return;
+    error = refined_error;
+  }
+  highsLogDev(options_->log_options, HighsLogType::kInfo,
+              "Refined the %s values: largest error %g, was %g\n",
+              dual ? "dual" : "primal", error, initial_error);
+  solve.array = std::move(refined);
+  solve.count = -1;
+  solve.reIndex();
+}
+
 void HEkk::computePrimal() {
   analysis_.simplexTimerStart(ComputePrimalClock);
   const HighsInt num_row = lp_.num_row_;
@@ -3460,6 +3546,7 @@ void HEkk::computePrimal() {
       simplex_nla_.ftran(primal_col, info_.primal_col_density,
                          analysis_.pointer_serial_factor_clocks);
       reuse.local_density = (double)primal_col.count / num_row;
+      if (exact_lp_) refineSolve(false, reuse.rhs, primal_col);
     }
     updateOperationResultDensity(reuse.local_density,
                                  info_.primal_col_density);
@@ -3528,6 +3615,7 @@ void HEkk::computeDual() {
     } else {
       recordSolve(reuse, dual_rhs, dual_col, l_sparse, u_sparse);
       fullBtran(dual_col);
+      if (exact_lp_) refineSolve(true, reuse.rhs, dual_col);
       setupBufferForDim(dual_row, lp_.num_col_);
       fullPrice(dual_col, dual_row);
       reuse.local_density = (double)dual_col.count / num_row;

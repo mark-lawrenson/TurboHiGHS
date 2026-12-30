@@ -1869,6 +1869,73 @@ TEST_CASE("infeasibility-proof-perturbed-bounds", "[highs_lp_solver]") {
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
 }
 
+TEST_CASE("basis-factor-growth", "[highs_lp_solver]") {
+  // Each pivot of these bases passes the threshold, but the entries of the last
+  // column grow with each. In the first LP the duals missed the costs by 0.002,
+  // and in the second the values of the variables missed the rows by 1
+  struct Growth {
+    HighsInt n;
+    HighsInt coefficient;
+    HighsInt tail;
+    HighsInt data;
+  };
+  for (const Growth& growth : {Growth{19, 7, 3, 0}, Growth{20, 9, 2, 4}}) {
+    const HighsInt n = growth.n;
+    HighsLp lp;
+    lp.num_col_ = n;
+    lp.num_row_ = n;
+    lp.col_lower_.assign(n, -kHighsInf);
+    lp.col_upper_.assign(n, kHighsInf);
+    lp.row_lower_.assign(n, 0);
+    // The solution, and the duals of the rows
+    std::vector<double> value(n);
+    std::vector<double> dual(n);
+    for (HighsInt i = 0; i < n; i++) {
+      value[i] = ((7 + growth.data) * i) % 11 - 5;
+      dual[i] = ((5 + growth.data) * i) % 13 - 6;
+    }
+    double objective = 0;
+    for (HighsInt iCol = 0; iCol < n; iCol++) {
+      double cost = 0;
+      for (HighsInt iRow = 0; iRow < n; iRow++) {
+        double coefficient = 0;
+        if (iRow == iCol || iCol == n - 1) coefficient = 1;
+        if (iRow == iCol + 1) coefficient = growth.coefficient;
+        if (iRow == n - 1 && iCol == n - 1 - growth.tail) coefficient = 1;
+        if (!coefficient) continue;
+        lp.a_matrix_.index_.push_back(iRow);
+        lp.a_matrix_.value_.push_back(coefficient);
+        lp.row_lower_[iRow] += coefficient * value[iCol];
+        cost += coefficient * dual[iRow];
+      }
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+      lp.col_cost_.push_back(cost);
+      objective += cost * value[iCol];
+    }
+    lp.row_upper_ = lp.row_lower_;
+    HighsBasis basis;
+    basis.col_status.assign(n, HighsBasisStatus::kBasic);
+    basis.row_status.assign(n, HighsBasisStatus::kLower);
+    basis.valid = true;
+    for (const HighsInt strategy :
+         {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("presolve", kHighsOffString);
+      highs.setOptionValue("simplex_strategy", strategy);
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.setBasis(basis) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getObjectiveValue() - objective) < 1e-6);
+      for (HighsInt i = 0; i < n; i++) {
+        REQUIRE(std::fabs(highs.getSolution().col_value[i] - value[i]) < 1e-6);
+        REQUIRE(std::fabs(highs.getSolution().row_dual[i] - dual[i]) < 1e-6);
+      }
+    }
+  }
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where
