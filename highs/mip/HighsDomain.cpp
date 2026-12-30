@@ -2636,6 +2636,12 @@ void HighsDomain::setDomainChangeStack(
     const std::vector<HighsInt>& branchingPositions) {
   infeasible_ = false;
   mipsolver->mipdata_->debugSolution.resetDomain(*this);
+  // A column that was branched on twice is in the stack once, at the place of its
+  // last change, and what followed from the first branching comes before it. So
+  // the check has to know all branchings of the node first
+  for (const HighsInt pos : branchingPositions)
+    mipsolver->mipdata_->debugSolution.boundChangeAdded(
+        *this, domchgstack[pos], true);
   const bool noSymmetry = !mipsolver->mipdata_->detectSymmetries;
 
   if (!domchgstack_.empty()) {

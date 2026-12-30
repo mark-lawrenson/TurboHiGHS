@@ -465,6 +465,10 @@ bool HighsMipSolver::solveParts() {
   HighsOptions part_options = options;
   part_options.output_flag = false;
   part_options.mip_improving_solution_file = "";
+#ifdef HIGHS_DEBUGSOL
+  // The known solution has the names of all columns, and a part has none
+  part_options.mip_debug_solution_file = "";
+#endif
   part_options.mip_heuristic_run_early_search = false;
   part_options.mip_abs_gap = options.mip_abs_gap / num_parts;
   std::vector<std::unique_ptr<Solve>> solves(num_parts);
