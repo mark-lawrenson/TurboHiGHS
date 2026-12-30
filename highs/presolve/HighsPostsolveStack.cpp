@@ -128,14 +128,13 @@ static HighsBasisStatus computeStatus(double dual, HighsBasisStatus& status,
   return status;
 }
 
-static HighsBasisStatus computeStatus(double dual,
-                                      double dual_feasibility_tolerance) {
-  if (dual > dual_feasibility_tolerance)
-    return HighsBasisStatus::kLower;
-  else if (dual < -dual_feasibility_tolerance)
-    return HighsBasisStatus::kUpper;
-  else
-    return HighsBasisStatus::kBasic;
+// Without a basis only the dual's sign says which side it rests on. A dual
+// inside the tolerance still belongs to that side, and the side may exist only
+// on the removed row, so it must not count as basic.
+static HighsBasisStatus computeStatus(double dual) {
+  if (dual > 0) return HighsBasisStatus::kLower;
+  if (dual < 0) return HighsBasisStatus::kUpper;
+  return HighsBasisStatus::kBasic;
 }
 
 void HighsPostsolveStack::DoubletonEquation::undo(
@@ -152,8 +151,7 @@ void HighsPostsolveStack::DoubletonEquation::undo(
 
   const HighsBasisStatus colStatus =
       !basis.valid
-          ? computeStatus(solution.col_dual[col],
-                          options.dual_feasibility_tolerance)
+          ? computeStatus(solution.col_dual[col])
           : computeStatus(solution.col_dual[col], basis.col_status[col],
                           options.dual_feasibility_tolerance);
 
@@ -338,8 +336,7 @@ void HighsPostsolveStack::SingletonRow::undo(const HighsOptions& options,
 
   const HighsBasisStatus colStatus =
       !basis.valid
-          ? computeStatus(solution.col_dual[col],
-                          options.dual_feasibility_tolerance)
+          ? computeStatus(solution.col_dual[col])
           : computeStatus(solution.col_dual[col], basis.col_status[col],
                           options.dual_feasibility_tolerance);
 
@@ -506,8 +503,7 @@ void HighsPostsolveStack::DuplicateRow::undo(const HighsOptions& options,
 
   const HighsBasisStatus rowStatus =
       !basis.valid
-          ? computeStatus(solution.row_dual[row],
-                          options.dual_feasibility_tolerance)
+          ? computeStatus(solution.row_dual[row])
           : computeStatus(solution.row_dual[row], basis.row_status[row],
                           options.dual_feasibility_tolerance);
 

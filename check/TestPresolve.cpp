@@ -1442,6 +1442,47 @@ TEST_CASE("test-duplicate-row-postsolve", "[highs_test_presolve]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("postsolve-no-basis-tiny-dual-side", "[highs_test_presolve]") {
+  // Without a basis, a dual inside the dual feasibility tolerance still
+  // rests on the side its sign names. Here that side came from the removed
+  // row only, so undo must move the dual off the kept row or column.
+  HighsOptions options;
+  for (const double dual : {4.127280142479038e-8, -4.127280142479038e-8}) {
+    const bool lower = dual > 0;
+    for (int step = 0; step < 3; step++) {
+      presolve::HighsPostsolveStack stack;
+      stack.initializeIndexMaps(2, 2);
+      HighsSolution solution;
+      HighsBasis basis;
+      basis.valid = false;
+      solution.value_valid = true;
+      solution.dual_valid = true;
+      solution.col_value = {1, 1};
+      solution.row_value = {1, 1};
+      solution.col_dual = {0, 0};
+      solution.row_dual = {0, 0};
+      double* kept = &solution.col_dual[0];
+      if (step == 0) {
+        stack.duplicateRow(0, !lower, lower, 1, 1.0);
+        kept = &solution.row_dual[0];
+      } else if (step == 1) {
+        stack.singletonRow(1, 0, 1.0, lower, !lower);
+      } else {
+        // x1 = 2 - x0 gave column 0 the bounds of column 1
+        HighsMatrixSlice<HighsEmptySlice> none;
+        stack.doubletonEquation(
+            1, 1, 0, 1.0, 1.0, 2.0, 0, 5, 0.0, lower, !lower,
+            presolve::HighsPostsolveStack::RowType::kEq, none);
+      }
+      *kept = dual;
+      stack.undo(options, solution, basis);
+      INFO("step " << step << " dual " << dual);
+      REQUIRE(*kept == 0);
+      REQUIRE(solution.row_dual[1] != 0);
+    }
+  }
+}
+
 TEST_CASE("test-weakly-dominated-column-primal-dual-postsolve",
           "[highs_test_presolve]") {
   HighsLp lp;
