@@ -4237,9 +4237,8 @@ bool HighsMipSolverData::rootSeparationRound(
       getLp().getLpSolver().getSolution().col_value;
 
   if (mipsolver.submip || incumbent.empty()) {
-    heuristics.randomizedRounding(worker, solvals);
-    if (mipsolver.options_mip_->mip_heuristic_run_shifting)
-      heuristics.shifting(worker, solvals);
+    heuristics.run("randomized_rounding", worker, solvals);
+    heuristics.run("shifting", worker, solvals);
     heuristics.flushStatistics(mipsolver, worker);
     status = evaluateRootLp(worker);
     if (status == HighsLpRelaxation::Status::kInfeasible) return true;
@@ -4333,10 +4332,9 @@ HighsLpRelaxation::Status HighsMipSolverData::evaluateRootLp(
         return HighsLpRelaxation::Status::kInfeasible;
       }
 
-      if (status == HighsLpRelaxation::Status::kOptimal &&
-          mipsolver.options_mip_->mip_heuristic_run_zi_round)
-        heuristics.ziRound(worker,
-                           getLp().getLpSolver().getSolution().col_value);
+      if (status == HighsLpRelaxation::Status::kOptimal)
+        heuristics.run("zi_round", worker,
+                       getLp().getLpSolver().getSolution().col_value);
 
     } else
       status = getLp().getStatus();

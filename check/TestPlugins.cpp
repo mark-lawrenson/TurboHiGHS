@@ -483,7 +483,7 @@ TEST_CASE("plugin-models", "[highs_test_plugins]") {
 TEST_CASE("plugin-names", "[highs_test_plugins]") {
   Highs highs;
   highs.setOptionValue("output_flag", dev_run);
-  REQUIRE(highs.setOptionValue("mip_plugins", "path, -mod_k") ==
+  REQUIRE(highs.setOptionValue("mip_plugins", "path, -mod_k, -rens") ==
           HighsStatus::kOk);
   REQUIRE(highs.setOptionValue("mip_plugins", "path, -modk") ==
           HighsStatus::kError);

@@ -212,12 +212,10 @@ static bool optionMipPluginsOk(const HighsLogOptions& report_log_options,
                                const string& value) {
   const std::string unknown = unknownPlugin(value);
   if (unknown.empty()) return true;
-  std::vector<std::string> names;
-  for (const HighsSeparatorInfo& info : highsPlugins().separators)
-    names.push_back(info.name);
   highsLogUser(report_log_options, HighsLogType::kError,
                "Name \"%s\" in %s option is not one of %s\n", unknown.c_str(),
-               kMipPluginsString.c_str(), joinOptionValues(names).c_str());
+               kMipPluginsString.c_str(),
+               joinOptionValues(pluginNames()).c_str());
   return false;
 }
 

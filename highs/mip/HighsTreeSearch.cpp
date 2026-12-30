@@ -659,27 +659,24 @@ bool HighsTreeSearch::runHeuristics(const HighsInt i, bool& infeasible) {
   if (mipdata_->incumbent.empty()) {
     if (!mipdata_->parallelLockActive())
       profiling_->start(kMipClockDiveRandomizedRounding);
-    mipdata_->heuristics.randomizedRounding(
-        worker, worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+    mipdata_->heuristics.run(
+        "randomized_rounding", worker,
+        worker.getLpRelaxation().getLpSolver().getSolution().col_value);
     if (!mipdata_->parallelLockActive())
       profiling_->stop(kMipClockDiveRandomizedRounding);
   }
   if (mipdata_->incumbent.empty()) {
-    if (options_mip_->mip_heuristic_run_rens) {
-      if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRens);
-      mipdata_->heuristics.RENS(
-          worker,
-          worker.getLpRelaxation().getLpSolver().getSolution().col_value);
-      if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRens);
-    }
+    if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRens);
+    mipdata_->heuristics.run(
+        "rens", worker,
+        worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+    if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRens);
   } else {
-    if (options_mip_->mip_heuristic_run_rins) {
-      if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRins);
-      mipdata_->heuristics.RINS(
-          worker,
-          worker.getLpRelaxation().getLpSolver().getSolution().col_value);
-      if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRins);
-    }
+    if (!mipdata_->parallelLockActive()) profiling_->start(kMipClockDiveRins);
+    mipdata_->heuristics.run(
+        "rins", worker,
+        worker.getLpRelaxation().getLpSolver().getSolution().col_value);
+    if (!mipdata_->parallelLockActive()) profiling_->stop(kMipClockDiveRins);
   }
 
   if (!mipdata_->parallelLockActive())

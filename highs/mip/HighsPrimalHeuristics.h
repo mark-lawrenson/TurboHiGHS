@@ -31,6 +31,8 @@ class HighsPrimalHeuristics {
   HighsRandom randgen;
   // In a sub-MIP: a nested RENS or RINS sub-MIP has run and returned
   bool nestedLnsReturned = false;
+  // Which of those in highsPlugins() run
+  std::vector<bool> on;
 
   bool subMipShouldRetry(HighsMipWorker& worker, const HighsSearch& heur,
                          double fixingrate, double& maxfixingrate,
@@ -44,6 +46,13 @@ class HighsPrimalHeuristics {
 
   void setupIntCols();
 
+  bool isOn(const char* name) const;
+
+  // Runs one of those in highsPlugins() if it is on, and counts what the call
+  // has cost and brought. Most start from the given LP solution
+  void run(const char* name, HighsMipWorker& worker,
+           const std::vector<double>& relaxationsol);
+
   bool solveSubMip(HighsMipWorker& worker, const HighsLp& lp,
                    const HighsBasis& basis, double fixingRate,
                    std::vector<double> colLower, std::vector<double> colUpper,
@@ -52,7 +61,7 @@ class HighsPrimalHeuristics {
 
   double determineTargetFixingRate(HighsMipWorker& worker);
 
-  void rootReducedCost(HighsMipWorker& worker);
+  void rootReducedCost(HighsMipWorker& worker, const std::vector<double>&);
 
   // Fixes the integer columns that are whole at the root LP solution, and looks
   // in what is left for a solution that the lower bound proves within the gaps
@@ -63,9 +72,9 @@ class HighsPrimalHeuristics {
 
   void RINS(HighsMipWorker& worker, const std::vector<double>& relaxationsol);
 
-  void feasibilityPump(HighsMipWorker& worker);
+  void feasibilityPump(HighsMipWorker& worker, const std::vector<double>&);
 
-  void centralRounding(HighsMipWorker& worker);
+  void centralRounding(HighsMipWorker& worker, const std::vector<double>&);
 
   void flushStatistics(HighsMipSolver& mipsolver, HighsMipWorker& worker);
 

@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "lp_data/HighsOptions.h"
+#include "mip/HighsPrimalHeuristics.h"
 #include "mip/HighsSeparator.h"
 
 struct HighsSeparatorInfo {
@@ -30,8 +32,18 @@ struct HighsSeparatorInfo {
   bool whole_model;
 };
 
+struct HighsHeuristicInfo {
+  std::string name;
+  void (HighsPrimalHeuristics::*run)(HighsMipWorker& worker,
+                                     const std::vector<double>& relaxationsol);
+  /// The option that says whether it is on, unless mip_plugins says otherwise.
+  /// One without an option is on
+  bool HighsOptionsStruct::*option;
+};
+
 struct HighsPlugins {
   std::vector<HighsSeparatorInfo> separators;  // in the order in which they run
+  std::vector<HighsHeuristicInfo> heuristics;  // which the search runs by name
 };
 
 const HighsPlugins& highsPlugins();
@@ -46,6 +58,8 @@ const HighsPlugins& highsPlugins();
 /// minus sign before one switches it off. The last one that names the part
 /// decides
 bool pluginIsOn(const std::string& name, bool on, const std::string& option);
+
+std::vector<std::string> pluginNames();
 
 /// The first name in the option that no part has, or an empty string
 std::string unknownPlugin(const std::string& option);

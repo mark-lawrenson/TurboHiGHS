@@ -67,6 +67,22 @@ const HighsPlugins& highsPlugins() {
          false},
         {"network", true, atMainRoot<HighsNetworkCutSeparator>, false},
     };
+    list.heuristics = {
+        {"zi_round", &HighsPrimalHeuristics::ziRound,
+         &HighsOptionsStruct::mip_heuristic_run_zi_round},
+        {"randomized_rounding", &HighsPrimalHeuristics::randomizedRounding,
+         nullptr},
+        {"shifting", &HighsPrimalHeuristics::shifting,
+         &HighsOptionsStruct::mip_heuristic_run_shifting},
+        {"central_rounding", &HighsPrimalHeuristics::centralRounding, nullptr},
+        {"root_reduced_cost", &HighsPrimalHeuristics::rootReducedCost,
+         &HighsOptionsStruct::mip_heuristic_run_root_reduced_cost},
+        {"rens", &HighsPrimalHeuristics::RENS,
+         &HighsOptionsStruct::mip_heuristic_run_rens},
+        {"rins", &HighsPrimalHeuristics::RINS,
+         &HighsOptionsStruct::mip_heuristic_run_rins},
+        {"feasibility_pump", &HighsPrimalHeuristics::feasibilityPump, nullptr},
+    };
 #define HIGHS_ADD_PLUGIN(name) highsPlugin_##name(list);
     HIGHS_PLUGIN_LIST(HIGHS_ADD_PLUGIN)
     return list;
@@ -95,13 +111,19 @@ bool pluginIsOn(const std::string& name, bool on, const std::string& option) {
   return on;
 }
 
+std::vector<std::string> pluginNames() {
+  std::vector<std::string> names;
+  for (const HighsSeparatorInfo& info : highsPlugins().separators)
+    names.push_back(info.name);
+  for (const HighsHeuristicInfo& info : highsPlugins().heuristics)
+    names.push_back(info.name);
+  return names;
+}
+
 std::string unknownPlugin(const std::string& option) {
-  const std::vector<HighsSeparatorInfo>& known = highsPlugins().separators;
+  const std::vector<std::string> known = pluginNames();
   for (const auto& named : switches(option))
-    if (std::none_of(known.begin(), known.end(),
-                     [&](const HighsSeparatorInfo& info) {
-                       return info.name == named.first;
-                     }))
+    if (std::find(known.begin(), known.end(), named.first) == known.end())
       return named.first;
   return "";
 }

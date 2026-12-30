@@ -7,6 +7,7 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 #include "mip/HighsPrimalHeuristics.h"
 
+#include <chrono>
 #include <numeric>
 #include <unordered_set>
 
@@ -18,6 +19,7 @@
 #include "mip/HighsDomainChange.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsPlugins.h"
 #include "mip/MipTimer.h"
 #include "util/HighsHash.h"
 #include "util/HighsIntegers.h"
@@ -43,7 +45,41 @@ HighsPrimalHeuristics::HighsPrimalHeuristics(HighsMipSolver& mipsolver)
       numSuccessObservations(0),
       infeasObservations(0.0),
       numInfeasObservations(0),
-      randgen(mipsolver.options_mip_->random_seed) {}
+      randgen(mipsolver.options_mip_->random_seed) {
+  const HighsOptions& options = *mipsolver.options_mip_;
+  for (const HighsHeuristicInfo& info : highsPlugins().heuristics)
+    on.push_back(pluginIsOn(info.name, !info.option || options.*info.option,
+                            options.mip_plugins));
+}
+
+static size_t indexOf(const char* name) {
+  const std::vector<HighsHeuristicInfo>& list = highsPlugins().heuristics;
+  size_t i = 0;
+  while (i != list.size() && list[i].name != name) ++i;
+  assert(i != list.size());
+  return i;
+}
+
+bool HighsPrimalHeuristics::isOn(const char* name) const {
+  return on[indexOf(name)];
+}
+
+void HighsPrimalHeuristics::run(const char* name, HighsMipWorker& worker,
+                                const std::vector<double>& relaxationsol) {
+  const size_t i = indexOf(name);
+  if (!on[i]) return;
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point began = Clock::now();
+  const double upper_bound = worker.upper_bound;
+  const int64_t lp_iterations = worker.getHeurLpIterations();
+  (this->*highsPlugins().heuristics[i].run)(worker, relaxationsol);
+  HighsHeuristicCount call;
+  call.calls = 1;
+  call.paid = worker.upper_bound < upper_bound;
+  call.lp_iterations = worker.getHeurLpIterations() - lp_iterations;
+  call.seconds = std::chrono::duration<double>(Clock::now() - began).count();
+  worker.payoffs.heuristics[i].add(call);
+}
 
 bool HighsPrimalHeuristics::subMipShouldRetry(HighsMipWorker& worker,
                                               const HighsSearch& heur,
@@ -384,7 +420,8 @@ class HeuristicNeighbourhood {
   }
 };
 
-void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker) {
+void HighsPrimalHeuristics::rootReducedCost(HighsMipWorker& worker,
+                                            const std::vector<double>&) {
   std::vector<std::pair<double, HighsDomainChange>> lurkingBounds =
       mipsolver.mipdata_->redcostfixing.getLurkingBounds(
           mipsolver, worker.getGlobalDomain());
@@ -1682,7 +1719,8 @@ void HighsPrimalHeuristics::ziRound(HighsMipWorker& worker,
   trySolution(current_relax_solution, kSolutionSourceZiRound, worker);
 }
 
-void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
+void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker,
+                                            const std::vector<double>&) {
   // LP relaxation instantiation
   HighsLpRelaxation lprelax(worker.getLpRelaxation());
   lprelax.setMipWorker(worker);
@@ -1809,7 +1847,8 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
   }
 }
 
-void HighsPrimalHeuristics::centralRounding(HighsMipWorker& worker) {
+void HighsPrimalHeuristics::centralRounding(HighsMipWorker& worker,
+                                            const std::vector<double>&) {
   if (mipsolver.mipdata_->analyticCenter.size() !=
       static_cast<size_t>(mipsolver.numCol()))
     return;

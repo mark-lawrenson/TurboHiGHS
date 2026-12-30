@@ -198,13 +198,11 @@ HighsRootNode::Next HighsRootNode::roundFirstLp() {
   mipdata_->last_disptime = -kHighsInf;
   mipdata_->disptime = 0;
 
-  if (options_mip_->mip_heuristic_run_zi_round)
-    heuristics.ziRound(worker, mipdata_->firstlpsol);
+  heuristics.run("zi_round", worker, mipdata_->firstlpsol);
   profiling_->start(kMipClockRandomizedRounding);
-  heuristics.randomizedRounding(worker, mipdata_->firstlpsol);
+  heuristics.run("randomized_rounding", worker, mipdata_->firstlpsol);
   profiling_->stop(kMipClockRandomizedRounding);
-  if (options_mip_->mip_heuristic_run_shifting)
-    heuristics.shifting(worker, mipdata_->firstlpsol);
+  heuristics.run("shifting", worker, mipdata_->firstlpsol);
   heuristics.flushStatistics(mipsolver, worker);
 
   return solveLp() ? Next::kStep : Next::kNothing;
@@ -371,14 +369,9 @@ void HighsRootNode::measureProgress() {
 
 HighsRootNode::Next HighsRootNode::roundLastLp() {
   HighsPrimalHeuristics& heuristics = mipdata_->heuristics;
-  if (options_mip_->mip_heuristic_run_zi_round) {
-    heuristics.ziRound(worker, mipdata_->firstlpsol);
-    heuristics.flushStatistics(mipsolver, worker);
-  }
-  if (options_mip_->mip_heuristic_run_shifting) {
-    heuristics.shifting(worker, mipdata_->rootlpsol);
-    heuristics.flushStatistics(mipsolver, worker);
-  }
+  heuristics.run("zi_round", worker, mipdata_->firstlpsol);
+  heuristics.run("shifting", worker, mipdata_->rootlpsol);
+  heuristics.flushStatistics(mipsolver, worker);
   return Next::kStep;
 }
 
@@ -428,7 +421,7 @@ bool HighsRootNode::roundCentre(HighsInt finish_clock,
   profiling_->stop(finish_clock);
 
   profiling_->start(rounding_clock);
-  mipdata_->heuristics.centralRounding(worker);
+  mipdata_->heuristics.run("central_rounding", worker, mipdata_->firstlpsol);
   profiling_->stop(rounding_clock);
   mipdata_->heuristics.flushStatistics(mipsolver, worker);
   return !mipdata_->checkLimits();
@@ -457,9 +450,10 @@ HighsRootNode::Next HighsRootNode::solveSubMips() {
       (mipdata_->lanes || !mipdata_->moreHeuristicsAllowed(worker)))
     return Next::kStep;
 
-  if (options_mip_->mip_heuristic_run_root_reduced_cost) {
+  const std::vector<double>& rootlpsol = mipdata_->rootlpsol;
+  if (heuristics.isOn("root_reduced_cost")) {
     profiling_->start(kMipClockRootHeuristicsReducedCost);
-    beside([&]() { heuristics.rootReducedCost(worker); });
+    beside([&]() { heuristics.run("root_reduced_cost", worker, rootlpsol); });
     profiling_->stop(kMipClockRootHeuristicsReducedCost);
     heuristics.flushStatistics(mipsolver, worker);
   }
@@ -471,9 +465,9 @@ HighsRootNode::Next HighsRootNode::solveSubMips() {
     return Next::kStep;
 
   if (mipdata_->checkLimits()) return Next::kNothing;
-  if (options_mip_->mip_heuristic_run_rens) {
+  if (heuristics.isOn("rens")) {
     profiling_->start(kMipClockRootHeuristicsRens);
-    beside([&]() { heuristics.RENS(worker, mipdata_->rootlpsol); });
+    beside([&]() { heuristics.run("rens", worker, rootlpsol); });
     profiling_->stop(kMipClockRootHeuristicsRens);
     heuristics.flushStatistics(mipsolver, worker);
   }
@@ -488,7 +482,7 @@ HighsRootNode::Next HighsRootNode::solveSubMips() {
 
   if (mipdata_->checkLimits()) return Next::kNothing;
   profiling_->start(kMipClockRootFeasibilityPump);
-  heuristics.feasibilityPump(worker);
+  heuristics.run("feasibility_pump", worker, rootlpsol);
   profiling_->stop(kMipClockRootFeasibilityPump);
   heuristics.flushStatistics(mipsolver, worker);
   return !mipdata_->checkLimits() && solveLp() ? Next::kStep : Next::kNothing;

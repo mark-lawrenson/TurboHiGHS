@@ -73,6 +73,21 @@ struct HighsSeparatorCount {
   }
 };
 
+// The same of one heuristic
+struct HighsHeuristicCount {
+  int64_t calls = 0;
+  int64_t paid = 0;  // calls that brought a better solution
+  int64_t lp_iterations = 0;
+  double seconds = 0.0;
+
+  void add(const HighsHeuristicCount& later) {
+    calls += later.calls;
+    paid += later.paid;
+    lp_iterations += later.lp_iterations;
+    seconds += later.seconds;
+  }
+};
+
 struct HighsPayoffs {
   enum Part {
     kRootCuts,         // a cut round of the root; gains objective of its LP
@@ -86,8 +101,11 @@ struct HighsPayoffs {
   };
   std::array<HighsPayoff, kNumParts> parts;
   std::vector<HighsSeparatorCount> separators;  // as in highsPlugins()
+  std::vector<HighsHeuristicCount> heuristics;  // the same
 
-  HighsPayoffs() : separators(highsPlugins().separators.size()) {}
+  HighsPayoffs()
+      : separators(highsPlugins().separators.size()),
+        heuristics(highsPlugins().heuristics.size()) {}
 
   HighsPayoff& operator[](Part part) { return parts[part]; }
   const HighsPayoff& operator[](Part part) const { return parts[part]; }
@@ -95,6 +113,7 @@ struct HighsPayoffs {
   void clear() {
     parts.fill(HighsPayoff());
     separators.assign(separators.size(), HighsSeparatorCount());
+    heuristics.assign(heuristics.size(), HighsHeuristicCount());
   }
 
   // Adds calls that came after those counted here, and clears them there
@@ -102,6 +121,8 @@ struct HighsPayoffs {
     for (size_t i = 0; i != parts.size(); ++i) parts[i].add(later.parts[i]);
     for (size_t i = 0; i != separators.size(); ++i)
       separators[i].add(later.separators[i]);
+    for (size_t i = 0; i != heuristics.size(); ++i)
+      heuristics[i].add(later.heuristics[i]);
     later.clear();
   }
 };
@@ -202,11 +223,20 @@ class HighsSearchTelemetry {
     for (size_t i = 0; i != payoffs.separators.size(); ++i) {
       const HighsSeparatorCount& count = payoffs.separators[i];
       highsLogDev(log_options, HighsLogType::kInfo,
-                  "  Separator %-18s %lld calls, %lld paid, %lld cuts, %.3f "
+                  "  Separator %-19s %lld calls, %lld paid, %lld cuts, %.3f "
                   "seconds\n",
                   highsPlugins().separators[i].name.c_str(),
                   (long long)count.calls, (long long)count.paid,
                   (long long)count.cuts, count.seconds);
+    }
+    for (size_t i = 0; i != payoffs.heuristics.size(); ++i) {
+      const HighsHeuristicCount& count = payoffs.heuristics[i];
+      highsLogDev(log_options, HighsLogType::kInfo,
+                  "  Heuristic %-19s %lld calls, %lld paid, %lld LP "
+                  "iterations, %.3f seconds\n",
+                  highsPlugins().heuristics[i].name.c_str(),
+                  (long long)count.calls, (long long)count.paid,
+                  (long long)count.lp_iterations, count.seconds);
     }
   }
 
