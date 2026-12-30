@@ -88,34 +88,11 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
             iterate_->complementarity() > kDivergeTol * best_complementarity_;
         if (num_bad_iter_ >= 5 || diverged) {
             // No progress in reducing the complementarity gap.
-            // Check if model seems to be primal or dual infeasible. The
-            // objectives of a model with an optimum can be as far apart while
-            // its residuals still fall, so ask the iterate for a ray as well.
-            // Ask for less of one where the iterations end anyway.
+            // Ask for less evidence where the iterations end anyway.
             const bool ends = !initial &&
                 (diverged || num_iter_no_progress_ >= kMaxIterNoProgress);
-            const double min_ray_size = ends ? kMinRaySizeAtEnd : kMinRaySize;
-            bool dualized = iterate_->model().dualized();
-            double pobjective = iterate_->pobjective_after_postproc();
-            double dobjective = iterate_->dobjective_after_postproc();
-            if (iterate_->presidual() > iterate_->feasibility_tol() * (1.0 + model.norm_bounds()) &&
-                dobjective > std::max(10.0 * std::abs(pobjective), 1.0) &&
-                LeastPrimalSize() > min_ray_size * (1.0 + model.norm_bounds())) {
-                // Dual objective tends to positive infinity. Looks like the
-                // model is dual unbounded, i.e. primal infeasible.
-                info->status_ipm = dualized ?
-                    IPX_STATUS_dual_infeas : IPX_STATUS_primal_infeas;
+            if (FoundRay(ends ? kMinRaySizeAtEnd : kMinRaySize))
                 break;
-            }
-            if (iterate_->dresidual() > iterate_->feasibility_tol() * (1.0 + model.norm_c()) &&
-                pobjective < -std::max(10.0 * std::abs(dobjective), 1.0) &&
-                LeastDualSize() > min_ray_size * (1.0 + model.norm_c())) {
-                // Primal objective tends to negative infinity. Looks like the
-                // model is primal unbounded, i.e. dual infeasible.
-                info->status_ipm = dualized ?
-                    IPX_STATUS_primal_infeas : IPX_STATUS_dual_infeas;
-                break;
-            }
             // The iterations can still lead to the optimum or to a ray, but with
             // a gap that has diverged they often end in numbers too large to
             // compute with. The initial ones leave that to the better
@@ -178,6 +155,11 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
 	} else if (info->errflag == IPX_ERROR_time_interrupt) {
             info->errflag = 0;
             info->status_ipm = IPX_STATUS_time_limit;
+        } else if (!initial && FoundRay(kMinRaySize)) {
+            // Along a ray the numbers soon grow too large for the KKT solver.
+            // The iterate before that shows the ray. The KKT solver can fail
+            // on the way to an optimum as well, so ask for the larger size.
+            info->errflag = 0;
         } else {
             info->status_ipm = IPX_STATUS_failed;
         }
@@ -258,6 +240,37 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
       info->centring_tried = true;
     } // if (control_.runCentring() && info->status_ipm ==
       // IPX_STATUS_optimal && !info->centring_tried)
+}
+
+bool IPM::FoundRay(double min_ray_size) {
+    // The objectives of a model with an optimum can be far apart while its
+    // residuals still fall, so ask the iterate for a ray as well.
+    const Model& model = iterate_->model();
+    const double presidual_tol =
+        iterate_->feasibility_tol() * (1.0 + model.norm_bounds());
+    const double dresidual_tol =
+        iterate_->feasibility_tol() * (1.0 + model.norm_c());
+    const double pobjective = iterate_->pobjective_after_postproc();
+    const double dobjective = iterate_->dobjective_after_postproc();
+    if (iterate_->presidual() > presidual_tol &&
+        dobjective > std::max(10.0 * std::abs(pobjective), 1.0) &&
+        LeastPrimalSize() > min_ray_size * (1.0 + model.norm_bounds())) {
+        // Dual objective tends to positive infinity. Looks like the model is
+        // dual unbounded, i.e. primal infeasible.
+        info_->status_ipm = model.dualized() ?
+            IPX_STATUS_dual_infeas : IPX_STATUS_primal_infeas;
+        return true;
+    }
+    if (iterate_->dresidual() > dresidual_tol &&
+        pobjective < -std::max(10.0 * std::abs(dobjective), 1.0) &&
+        LeastDualSize() > min_ray_size * (1.0 + model.norm_c())) {
+        // Primal objective tends to negative infinity. Looks like the model is
+        // primal unbounded, i.e. dual infeasible.
+        info_->status_ipm = model.dualized() ?
+            IPX_STATUS_primal_infeas : IPX_STATUS_dual_infeas;
+        return true;
+    }
+    return false;
 }
 
 double IPM::LeastPrimalSize() const {

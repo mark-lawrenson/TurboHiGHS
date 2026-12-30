@@ -65,6 +65,9 @@ private:
     // The same where the main iterations end without an answer
     static constexpr double kMinRaySizeAtEnd = 1e5;
 
+    // Return whether the iterate has evidence that the model is primal or dual
+    // infeasible, and set status_ipm if so.
+    bool FoundRay(double min_ray_size);
     // Return a size that the largest entry of each primal solution x, or of the
     // y of each dual one, has at least, or 0 if the iterate proves none.
     double LeastPrimalSize() const;

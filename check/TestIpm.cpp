@@ -479,6 +479,23 @@ TEST_CASE("test-ipx-large-bounds-point", "[highs_ipm]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-ipx-ray-solve-failure", "[highs_ipm]") {
+  // An LP of 7 free columns and 64 rows without a point. IPX runs along the ray
+  // that proves it until the numbers are too large for its KKT solver, which
+  // gave a solve error
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/ipx-ray-solve-failure.mps");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-ipx-gap-crossing", "[highs_ipm]") {
   // An LP of 9 columns and 22 rows with an optimum of 1. The objectives cross
   // early, and one iterate has a gap of 2e-6 by chance. The gap of the next
