@@ -507,13 +507,14 @@ void Solver::refineWithIpx(double feasibility_tol) {
   info_.ipx_info = ipx_lps_.GetInfo();
 
   // IPX that stops without an iteration can do nothing from HiPO's point,
-  // which may be one HiPO's own directions broke down at. Loading the model
-  // again clears the point, so IPX then starts from its own
+  // which may be one HiPO's own directions broke down at. IPX can also take a
+  // few steps from such a point and then make no progress, as heat-sources-0
+  // does under some BLAS kernels, where IPX from its own point solves it.
+  // Loading the model again clears the point, so IPX then starts from its own
   const Int ipx_status = info_.ipx_info.status_ipm;
-  if (info_.ipx_info.iter == 0 &&
-      (ipx_status == IPX_STATUS_imprecise ||
-       ipx_status == IPX_STATUS_no_progress ||
-       ipx_status == IPX_STATUS_failed)) {
+  if (ipx_status == IPX_STATUS_no_progress ||
+      ipx_status == IPX_STATUS_failed ||
+      (info_.ipx_info.iter == 0 && ipx_status == IPX_STATUS_imprecise)) {
     logger_.printInfo(
         "IPX made no progress from HiPO's point, so start it from its own\n");
     if (prepareIpx(feasibility_tol)) return;
