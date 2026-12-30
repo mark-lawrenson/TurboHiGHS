@@ -3025,6 +3025,43 @@ static void checkOptimum(const HighsLp& lp, const double optimum) {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("doubleton-equation-rounded-coefficients",
+          "[highs_test_presolve]") {
+  // With f0 = -165539586841, f1 = -55179862282 and b = 10 all rows hold in the
+  // decimals below. As doubles the coefficients of f1 are off by up to 2.3e-13,
+  // and at that value a row then misses its side by more than the tolerance. So
+  // the equation of f0 and f1 proves nothing, although its side isn't a
+  // multiple of the coefficient of f0
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, -1};
+  lp.col_lower_ = {-331079173692, -110359724574, 0};
+  lp.col_upper_ = {331079173692, 110359724574, 10};
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {-533.95793357549128, -kHighsInf, 3641.2280279196308,
+                   -2392.1479765775000};
+  lp.row_upper_ = {kHighsInf, -387.69332684077718, 3641.2280279196308,
+                   -2392.1479765775000};
+  lp.a_matrix_.start_ = {0, 4, 8, 11};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 3};
+  lp.a_matrix_.value_ = {-100.7911452762,     -81.54077572788,
+                         728.2522271674,      -482.4295953155,
+                         302.37343582860004,  244.62232718363999,
+                         -2184.7566815021994, 1447.2887859465000,
+                         -3,                  2,
+                         2};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("mip_max_nodes", 1000);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  // the search needs about as many nodes as it may have here
+  REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("doubleton-equation-costs-cancel", "[highs_test_presolve]") {
   // The equations leave x2 a cost of -57481.195 - 125 + 57603 + 3.195 = 0. In
   // doubles it is 7.6e-12, and x2 has no bounds: the model looked unbounded

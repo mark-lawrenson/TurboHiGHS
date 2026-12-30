@@ -3315,11 +3315,23 @@ HPresolve::Result HPresolve::doubletonEq(HighsPostsolveStack& postsolve_stack,
     // the side must be a multiple of substcoef. if it misses one by no more
     // than what rounding the ratio hides over the bounds of the column, a point
     // of the row can still exist. the same goes for the errors of coefficients
-    // that presolve has computed
+    // that presolve has computed, and for the rounding of those in the model:
+    // two that are an exact multiple of each other as doubles need not be one
+    // in the file. one that is short as a double can hide digits as well, as
+    // 24.000000000000000008 does, if the reader has rounded any number
+    const bool short_is_exact =
+        mipsolver == nullptr ||
+        mipsolver->orig_model_->reading_remainders_.empty();
+    auto roundedTerm = [&](HighsInt pos) {
+      const double error = kRoundingShare * Aerror[pos];
+      if (error == 0.0 || (short_is_exact && isShort(Avalue[pos]))) return 0.0;
+      return error * std::max(std::fabs(model->col_lower_[Acol[pos]]),
+                              std::fabs(model->col_upper_[Acol[pos]]));
+    };
     const double roundRhs = std::round(rhs / substcoef) * substcoef;
     const double miss = std::fabs(rhs - roundRhs);
     const double hidden =
-        computedTerms(row) +
+        computedTerms(row) + roundedTerm(nzPos1) + roundedTerm(nzPos2) +
         (change == 0.0
              ? 0.0
              : std::fabs(change) *
