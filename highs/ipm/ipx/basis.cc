@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <tuple>
 
 #include "ipm/ipx/basiclu_kernel.h"
@@ -707,6 +708,20 @@ void Basis::CrashExchange(Int jb, Int jn, double tableau_entry, int sys,
     }
 }
 
+// Decides whether a combination of dependent columns or rows proves that the
+// model has no dual or no primal solution. Each solution s has miss's >= side
+// for it, so it needs an entry of at least side / miss. That has to be beyond
+// kMinRaySize. A model with an optimum can have a side from rounding alone. Each
+// of its terms is off by about 2e-16 of its size, the rounding of a double, and
+// the solve that gave the combination adds a multiple of that. So the side also
+// has to be above some thousand such roundings of the sum of the terms. The miss
+// has to include its own rounding, because the true one can be that large.
+static constexpr double kRounding = std::numeric_limits<double>::epsilon();
+static bool ProvesInconsistent(double side, double terms, double miss,
+                               double norm) {
+    return side > 1e-12 * terms && side > kMinRaySize * (1.0 + norm) * miss;
+}
+
 void Basis::PivotFreeVariablesIntoBasis(const double* colweights, Info* info) {
     const Int m = model_.rows();
     const Int n = model_.cols();
@@ -784,11 +799,34 @@ void Basis::PivotFreeVariablesIntoBasis(const double* colweights, Info* info) {
                     };
                     for_each_nonzero(ftran, update_delta_obj);
                     if (std::abs(delta_obj) > dependency_tol) {
-                        control_.Debug()
-                            << Textline(
-                                "Unbounded primal ray with objective change:")
-                            << sci2(delta_obj) << '\n';
-                        info->cols_inconsistent = true;
+                        double terms = std::abs(c[jn]);
+                        const SparseMatrix& AI = model_.AI();
+                        Vector miss(m);
+                        double rounding = 0.0;
+                        auto add_column = [&](Int j, double f) {
+                            for (Int p = AI.begin(j); p < AI.end(j); p++) {
+                                miss[AI.index(p)] += f * AI.value(p);
+                                rounding += kRounding * std::abs(f * AI.value(p));
+                            }
+                        };
+                        add_column(jn, 1.0);
+                        auto update_miss = [&](Int p, double f) {
+                            Int j = basis_[p];
+                            if (std::isinf(colweights[j])) {
+                                terms += std::abs(c[j] * f);
+                                add_column(j, -f);
+                            }
+                        };
+                        for_each_nonzero(ftran, update_miss);
+                        if (ProvesInconsistent(std::abs(delta_obj), terms,
+                                               Onenorm(miss) + rounding,
+                                               model_.norm_c())) {
+                            control_.Debug()
+                                << Textline("Unbounded primal ray with "
+                                            "objective change:")
+                                << sci2(delta_obj) << '\n';
+                            info->cols_inconsistent = true;
+                        }
                     }
                 }
                 info->dependent_cols++;
@@ -906,11 +944,45 @@ void Basis::PivotFixedVariablesOutOfBasis(const double* colweights, Info* info){
 		  // double delta_obj = Dot(btran, model_.b());
                     double delta_obj = Dot(btran, b_minus_fixed_columns);
                     if (std::abs(delta_obj) > dependency_tol) {
-                        control_.Debug()
-                            << Textline(
-                                "Unbounded dual ray with objective change:")
-                            << sci2(delta_obj) << '\n';
-                        info->rows_inconsistent = true;
+                        double terms = 0.0;
+                        for (Int i = 0; i < m; i++)
+                            terms += std::abs(btran[i] *
+                                              b_minus_fixed_columns[i]);
+                        // The bounds of x say how much of delta_obj the
+                        // nonfixed variables can make up for. Only one without
+                        // a bound that way can need a large entry.
+                        double side = std::abs(delta_obj);
+                        double miss = 0.0;
+                        for (Int j = 0; j < n+m; j++) {
+                            if (lb[j] == ub[j]) continue;
+                            double r = 0.0, rounding = 0.0;
+                            for (Int p = AI.begin(j); p < AI.end(j); p++) {
+                                const double term =
+                                    btran[AI.index(p)] * AI.value(p);
+                                r += term;
+                                rounding += kRounding * std::abs(term);
+                            }
+                            if (delta_obj < 0.0) r = -r;
+                            const double bound = r > 0.0 ? ub[j] : lb[j];
+                            const double range =
+                                std::max(std::abs(lb[j]), std::abs(ub[j]));
+                            if (std::isfinite(bound))
+                                side -= r * bound;
+                            else
+                                miss += std::abs(r);
+                            if (std::isfinite(range))
+                                side -= rounding * range;
+                            else
+                                miss += rounding;
+                        }
+                        if (ProvesInconsistent(side, terms, miss,
+                                               model_.norm_bounds())) {
+                            control_.Debug()
+                                << Textline("Unbounded dual ray with "
+                                            "objective change:")
+                                << sci2(delta_obj) << '\n';
+                            info->rows_inconsistent = true;
+                        }
                     }
                 }
                 info->dependent_rows++;

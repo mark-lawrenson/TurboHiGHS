@@ -85,6 +85,14 @@ static constexpr double kLuStabilityThreshold = 1e-12;
 // error in the new diagonal entry of U is larger than kFtDiagErrorTol.
 static constexpr double kFtDiagErrorTol = 1e-8;
 
+// A model counts as primal or dual infeasible only if an iterate, or the
+// dependent columns or rows of the starting basis, prove for each of its primal
+// or dual solutions an entry above this, in units of the largest bound or cost
+// of the scaled model. Long schedules and balances that compound have solutions
+// with entries of up to 1e5, and on the way to them the iterates look as if there
+// were none. So the iterations go on until there is little doubt.
+static constexpr double kMinRaySize = 1e6;
+
 }  // namespace ipx
 
 #endif // IPX_INTERNAL_H_

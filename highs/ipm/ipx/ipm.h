@@ -55,14 +55,7 @@ private:
     static constexpr Int kMaxPolish = 5;
     static constexpr double kPolishReduction = 0.1;
 
-    // A model counts as primal or dual infeasible only if the iterate proves for
-    // each of its primal or dual solutions an entry above this, in units of the
-    // largest bound or cost of the scaled model. Long schedules and balances
-    // that compound have solutions with entries of up to 1e5, and on the way to
-    // them the iterates look as if there were none. So the iterations go on
-    // until there is little doubt.
-    static constexpr double kMinRaySize = 1e6;
-    // The same where the main iterations end without an answer
+    // kMinRaySize where the main iterations end without an answer
     static constexpr double kMinRaySizeAtEnd = 1e5;
 
     // Return whether the iterate has evidence that the model is primal or dual
