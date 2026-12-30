@@ -296,22 +296,24 @@ void HFactor::buildFullPivots() {
   }
 }
 
+template <bool upper>
 static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
                        const HighsInt* h_pivot_index,
                        const double* h_pivot_value, const HighsInt* h_start,
                        const HighsInt* h_end, const HighsInt* h_index,
-                       const double* h_value, HVector* rhs) {
-  HighsInt rhs_count = rhs->count;
+                       const double* h_value, HVector* rhs,
+                       const HighsInt unit_end = 0) {
+  const HighsInt rhs_count = rhs->count;
   HighsInt* rhs_index = rhs->index.data();
   double* rhs_array = rhs->array.data();
 
-  // Take count
-
-  // Build list
+  // L lists pivot indices. In U, store known unit leaves as rows and other
+  // pivots as complemented indices. This keeps the DFS order without a
+  // second trip through U for each unit leaf.
   HighsBool* list_mark = rhs->cwork.data();
   HighsInt* list_index = rhs->iwork.data();
   HighsInt* list_stack = &rhs->iwork[h_size];
-  HighsInt list_count = 0;
+  HighsInt* list_end = list_index;
 
   HighsInt count_pivot = 0;
   HighsInt count_entry = 0;
@@ -325,83 +327,81 @@ static void solveHyper(const HighsInt h_size, const HighsInt* h_lookup,
     if (list_mark[i_row]) continue;
 
     HighsInt Hi = h_lookup[i_row];  // H matrix pivot index
-    HighsInt Hk = h_start[Hi];      // H matrix non zero position
-    HighsInt n_stack = -1;          // Usage of the stack (-1 not used)
+    size_t Hk = h_start[Hi];        // H matrix non zero position
+    HighsInt* top = list_stack;
 
     list_mark[i_row] = true;  // Mark this as touched
 
     for (;;) {
-      HighsInt end = h_end[Hi];
+      size_t end = h_end[Hi];
       while (Hk < end) {
         const HighsInt sub_row = h_index[Hk++];
         if (list_mark[sub_row]) continue;
         list_mark[sub_row] = true;  // Mark as touched
         const HighsInt Hi_sub = h_lookup[sub_row];
+        if (upper && Hi_sub < unit_end) {
+          // A leading unit column of U is a leaf. Keep its row in the
+          // usual postorder slot without looking up its empty column.
+          *list_end++ = sub_row;
+          continue;
+        }
         const HighsInt sub_start = h_start[Hi_sub];
         const HighsInt sub_end = h_end[Hi_sub];
-        if (Hi_sub >= h_size) {
+        if (upper && Hi_sub >= h_size) {
           count_pivot++;
           count_entry += sub_end - sub_start;
         }
         if (sub_start == sub_end) {
-          // A child without entries is finished as soon as it is reached
-          list_index[list_count++] = Hi_sub;
+          // A child without entries is finished as soon as it is reached.
+          *list_end++ = upper ? ~Hi_sub : Hi_sub;
           continue;
         }
-        list_stack[++n_stack] = Hi;  // Store current into stack
-        list_stack[++n_stack] = Hk;
+        *top++ = Hi;  // Store current into stack
+        *top++ = static_cast<HighsInt>(Hk);
         Hi = Hi_sub;  // Replace current with child
         Hk = sub_start;
         end = sub_end;
       }
-      list_index[list_count++] = Hi;
-      if (n_stack == -1)  // Quit on empty stack
-        break;
-      Hk = list_stack[n_stack--];  // Back to last in stack
-      Hi = list_stack[n_stack--];
+      *list_end++ = upper ? ~Hi : Hi;
+      if (top == list_stack) break;
+      Hk = *--top;
+      Hi = *--top;
     }
   }
 
   rhs->synthetic_tick += count_pivot * 20 + count_entry * 10;
 
   // Solve with list
-  if (h_pivot_value == 0) {
-    rhs_count = 0;
-    for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
-      HighsInt i = list_index[iList];
-      HighsInt pivotRow = h_pivot_index[i];
-      list_mark[pivotRow] = false;
-      double pivot_multiplier = rhs_array[pivotRow];
-      if (fabs(pivot_multiplier) > kHighsTiny) {
-        rhs_index[rhs_count++] = pivotRow;
-        const HighsInt start = h_start[i];
-        const HighsInt end = h_end[i];
-        for (HighsInt k = start; k < end; k++)
-          rhs_array[h_index[k]] -= pivot_multiplier * h_value[k];
-      } else
-        rhs_array[pivotRow] = 0;
+  size_t count = 0;
+  while (list_end != list_index) {
+    const HighsInt entry = *--list_end;
+    if (upper && entry >= 0) {
+      // All contributions are in now. A unit leaf only needs the tiny test.
+      list_mark[entry] = false;
+      if (fabs(rhs_array[entry]) > kHighsTiny)
+        rhs_index[count++] = entry;
+      else
+        rhs_array[entry] = 0;
+      continue;
     }
-    rhs->count = rhs_count;
-  } else {
-    rhs_count = 0;
-    for (HighsInt iList = list_count - 1; iList >= 0; iList--) {
-      HighsInt i = list_index[iList];
-      HighsInt pivotRow = h_pivot_index[i];
-      list_mark[pivotRow] = false;
-      double pivot_multiplier = rhs_array[pivotRow];
-      if (fabs(pivot_multiplier) > kHighsTiny) {
+    const HighsInt i = upper ? ~entry : entry;
+    const HighsInt pivotRow = h_pivot_index[i];
+    list_mark[pivotRow] = false;
+    double pivot_multiplier = rhs_array[pivotRow];
+    if (fabs(pivot_multiplier) > kHighsTiny) {
+      if (upper) {
         pivot_multiplier /= h_pivot_value[i];
         rhs_array[pivotRow] = pivot_multiplier;
-        rhs_index[rhs_count++] = pivotRow;
-        const HighsInt start = h_start[i];
-        const HighsInt end = h_end[i];
-        for (HighsInt k = start; k < end; k++)
-          rhs_array[h_index[k]] -= pivot_multiplier * h_value[k];
-      } else
-        rhs_array[pivotRow] = 0;
-    }
-    rhs->count = rhs_count;
+      }
+      rhs_index[count++] = pivotRow;
+      const HighsInt start = h_start[i];
+      const HighsInt end = h_end[i];
+      for (HighsInt k = start; k < end; k++)
+        rhs_array[h_index[k]] -= pivot_multiplier * h_value[k];
+    } else
+      rhs_array[pivotRow] = 0;
   }
+  rhs->count = static_cast<HighsInt>(count);
 }
 
 void HFactor::setup(const HighsSparseMatrix& a_matrix,
@@ -2024,8 +2024,9 @@ void HFactor::ftranL(HVector& rhs, const double expected_density,
     factor_timer.start(FactorFtranLowerHyper, factor_timer_clock_pointer);
     const HighsInt* l_index = this->l_index.data();
     const double* l_value = this->l_value.data();
-    solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
-               l_start.data(), &l_start[1], &l_index[0], &l_value[0], &rhs);
+    solveHyper<false>(num_row, l_pivot_lookup.data(), l_pivot_index.data(),
+                      nullptr, l_start.data(), &l_start[1], l_index, l_value,
+                      &rhs);
     factor_timer.stop(FactorFtranLowerHyper, factor_timer_clock_pointer);
   }
   factor_timer.stop(FactorFtranLower, factor_timer_clock_pointer);
@@ -2101,8 +2102,9 @@ bool HFactor::btranL(HVector& rhs, const double expected_density,
     factor_timer.start(FactorBtranLowerHyper, factor_timer_clock_pointer);
     const HighsInt* lr_index = this->lr_index.data();
     const double* lr_value = this->lr_value.data();
-    solveHyper(num_row, l_pivot_lookup.data(), l_pivot_index.data(), 0,
-               lr_start.data(), &lr_start[1], &lr_index[0], &lr_value[0], &rhs);
+    solveHyper<false>(num_row, l_pivot_lookup.data(), l_pivot_index.data(),
+                      nullptr, lr_start.data(), &lr_start[1], lr_index,
+                      lr_value, &rhs);
     factor_timer.stop(FactorBtranLowerHyper, factor_timer_clock_pointer);
   }
 
@@ -2217,9 +2219,13 @@ bool HFactor::ftranU(HVector& rhs, const double expected_density,
     factor_timer.start(use_clock, factor_timer_clock_pointer);
     const HighsInt* u_index = this->u_index.data();
     const double* u_value = this->u_value.data();
-    solveHyper(num_row, u_pivot_lookup.data(), u_pivot_index.data(),
-               u_pivot_value.data(), u_start.data(), u_last_p.data(),
-               &u_index[0], &u_value[0], &rhs);
+    // Before the first full pivot every live column is a unit. Updated
+    // pivots still have to contribute to the synthetic tick count.
+    const HighsInt unit_end =
+        u_full.empty() ? num_row : min(num_row, u_full.front());
+    solveHyper<true>(num_row, u_pivot_lookup.data(), u_pivot_index.data(),
+                     u_pivot_value.data(), u_start.data(), u_last_p.data(),
+                     u_index, u_value, &rhs, unit_end);
     factor_timer.stop(use_clock, factor_timer_clock_pointer);
   }
   if (update_method == kUpdateMethodPf) {
@@ -2309,9 +2315,9 @@ void HFactor::btranU(HVector& rhs, const double expected_density,
     factor_timer.stop(FactorBtranUpperSps, factor_timer_clock_pointer);
   } else {
     factor_timer.start(FactorBtranUpperHyper, factor_timer_clock_pointer);
-    solveHyper(num_row, u_pivot_lookup.data(), u_pivot_index.data(),
-               u_pivot_value.data(), &ur_start[0], ur_lastp.data(),
-               &ur_index[0], &ur_value[0], &rhs);
+    solveHyper<true>(num_row, u_pivot_lookup.data(), u_pivot_index.data(),
+                     u_pivot_value.data(), &ur_start[0], ur_lastp.data(),
+                     ur_index.data(), ur_value.data(), &rhs);
     factor_timer.stop(FactorBtranUpperHyper, factor_timer_clock_pointer);
   }
 
