@@ -520,7 +520,12 @@ class HPresolve {
 
   Result fastPresolveLoop(HighsPostsolveStack& postsolve_stack);
 
+  // In HPresolveMainLoop.cpp, with the list of the rules that take long
+  class MainLoop;
   Result presolve(HighsPostsolveStack& postsolve_stack);
+  // For an LP, before the data structures of the rules are set up
+  Result sweepLp(HighsPostsolveStack& postsolve_stack);
+  void dropSmallTerms();
 
   Result checkTimeLimit();
 
