@@ -1636,6 +1636,53 @@ TEST_CASE("infeasibility-proof-exact-coefficients", "[highs_lp_solver]") {
   REQUIRE(statusFrom(lp, basis) != HighsModelStatus::kInfeasible);
 }
 
+TEST_CASE("infeasibility-proof-infinite-bound", "[highs_lp_solver]") {
+  // Dual simplex proves that the LP is infeasible. The multipliers that primal
+  // simplex finds leave a coefficient of 1e-7 for a column without an upper
+  // bound, so its proof is refused. The LP wasn't solved again by the other
+  // algorithm, as after another refusal, and the status was kUnknown
+  HighsLp lp;
+  lp.num_col_ = 15;
+  lp.num_row_ = 14;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {0, -kHighsInf, 0, -kHighsInf, -kHighsInf, 0, 0, -kHighsInf,
+                   0, 0, 0, 0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {kHighsInf, 0, kHighsInf, 0, 0, kHighsInf, kHighsInf, 0,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf, 0, kHighsInf,
+                   kHighsInf};
+  lp.row_lower_ = {2508, -kHighsInf, -kHighsInf, 1622, 334, 296022, 146,
+                   -kHighsInf, 1896534, -kHighsInf, 1095, 1524752, 1729739,
+                   -kHighsInf};
+  lp.row_upper_ = {kHighsInf, 0, 0, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   0, kHighsInf, 0, kHighsInf, kHighsInf, kHighsInf, 43138706};
+  lp.a_matrix_.start_ = {0, 1, 3, 10, 17, 24, 31, 38, 45, 52, 55, 57, 60, 62,
+                         64, 66};
+  lp.a_matrix_.index_ = {13, 0, 13, 1, 2, 3, 4, 5, 6, 13, 1, 2, 3, 4, 5, 6, 13,
+                         1, 2, 3, 4, 5, 6, 13, 1, 2, 3, 4, 5, 6, 13, 1, 2, 3, 4,
+                         5, 6, 13, 1, 2, 3, 4, 5, 6, 13, 1, 2, 3, 4, 5, 6, 13,
+                         7, 8, 13, 7, 13, 9, 10, 13, 9, 13, 11, 13, 12, 13};
+  lp.a_matrix_.value_ = {8767907, -771, -858536, 2580, 1591, 1622, 334, 296022,
+                         146, 595352, -8427, -8102, -17649, -1686, -1669753,
+                         -1861, -3397059, -4698, -2629, -5293, -258, -519396,
+                         -516, -1053588, 14359, 9902, 17909, 801, 698954, 940,
+                         1443865, 16323, 15229, 19151, 2151, 1993124, 1131,
+                         4035295, -7521, -8553, -7587, -508, -450542, -485,
+                         -919719, 14702, 8961, 7708, 1009, 1946507, 2045,
+                         3915756, 7521, 450542, 4002458, -13286, 199183, 6806,
+                         1095, 8656067, 6806, -70108, 1095044, 5440978, 576387,
+                         2252526};
+  for (const HighsInt strategy :
+       {kSimplexStrategyPrimal, kSimplexStrategyDual}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue("simplex_strategy", strategy);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  }
+}
+
 TEST_CASE("objective-bound-nearly-singular-basis", "[highs_lp_solver]") {
   // The last two rows are nearly multiples of the first two. After a new bound
   // of the last column simplex gets to a basis that is nearly singular, where

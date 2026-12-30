@@ -153,7 +153,6 @@ void HEkk::clearEkkData() {
 
   this->proof_index_.clear();
   this->proof_value_.clear();
-  this->refused_infeasibility_ = false;
 
   this->clearRayRecords();
 
@@ -5042,9 +5041,6 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
           kInfeasibilityProofLargeValue * double(sumInf);
     const bool gap_ok =
         gap > tolerance * std::max(1.0, kInfeasibilityProofMargin * proof_size);
-    if (!infinite_implied_upper && !gap_ok &&
-        double(proof_lower - implied_upper) > tolerance)
-      refused_infeasibility_ = true;
     return !infinite_implied_upper && gap_ok;
   };
   bool proof_of_primal_infeasibility =
@@ -5086,9 +5082,7 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     // multipliers, which leaves about 1e-12. For a column without a bound this
     // is charged at the large value, which can be more than the gap. So can the
     // charge for a large bound, even if the coefficient is exactly zero. So
-    // take the rounding out. If the proof still fails, the LP is treated as it
-    // was
-    const bool refused_infeasibility = refused_infeasibility_;
+    // take the rounding out
     refineProofMultipliers(multiplier);
     proof_lower = 0.0;
     row_size = 0.0;
@@ -5135,8 +5129,8 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       rounding[iCol] *= kHighsMacheps * (num_term + 2);
     }
     proof_of_primal_infeasibility = gapIsProof(lp.col_lower_, lp.col_upper_);
-    refused_infeasibility_ = refused_infeasibility;
   }
+  if (!proof_of_primal_infeasibility) refused_infeasibility_ = true;
 
   const double local_report = false;
   if (!proof_of_primal_infeasibility && local_report) {

@@ -556,7 +556,6 @@ void HEkkPrimal::solvePhase1() {
         // The phase 1 duals don't prove infeasibility and there is no
         // basis change to make, so no definitive statement about the LP
         // can be made
-        ekk_instance_.refused_infeasibility_ = true;
         solve_phase = kSolvePhaseTabooBasis;
       }
     }

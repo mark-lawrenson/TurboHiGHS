@@ -310,9 +310,9 @@ class HEkk {
   vector<HighsInt> proof_index_;
   vector<double> proof_value_;
 
-  // Whether the last solve refused a claim of primal infeasibility because
-  // its proof is too weak for the size of its multipliers, or because
-  // primal simplex has no proof
+  // Whether the last solve refused a claim of primal infeasibility, for want
+  // of a proof. Data are cleared after a solve that fails, but this is kept,
+  // since the LP is then solved again
   bool refused_infeasibility_ = false;
 
   // Whether the LP is as the user passed it, and not from presolve
