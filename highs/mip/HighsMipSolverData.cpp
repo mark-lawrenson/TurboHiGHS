@@ -3519,6 +3519,9 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
       //   printf("repaired solution with value %g\n",
       //   original_space_objective_value);
       // store
+      if (!fileHasPoint && !unlimitedRemainder.empty() &&
+          mipsolver.haveFeasibleSolution())
+        fileHasPoint = meetsFile(mipsolver.solution_);
       mipsolver.row_violation_ = row_violation_;
       mipsolver.bound_violation_ = bound_violation_;
       mipsolver.integrality_violation_ = integrality_violation_;

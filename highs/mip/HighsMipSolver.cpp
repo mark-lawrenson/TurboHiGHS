@@ -1128,7 +1128,8 @@ void HighsMipSolver::cleanupSolve() {
   if (!submip &&
       (modelstatus_ == HighsModelStatus::kNotset ||
        modelstatus_ == HighsModelStatus::kOptimal) &&
-      haveFeasibleSolution() && mipdata_->meetsFile(solution_) &&
+      haveFeasibleSolution() &&
+      (mipdata_->fileHasPoint || mipdata_->meetsFile(solution_)) &&
       mipdata_->fileHasRay()) {
     modelstatus_ = HighsModelStatus::kUnbounded;
     mipdata_->lower_bound = -kHighsInf;

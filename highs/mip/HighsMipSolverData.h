@@ -458,6 +458,9 @@ struct HighsMipSolverData {
   // Whether it is proven that this solution, with its integers rounded, meets
   // the numbers of the file exactly, without any tolerance
   bool meetsFile(const std::vector<double>& solution) const;
+  // Whether a solution did that before a better one replaced it. The better one
+  // can use the tolerances, but the file still has the point of the other
+  bool fileHasPoint = false;
   bool knowsRemainders() const { return !rowLowerRemainder.empty(); }
 
   // The reading errors of the rows that the checks of a solution don't know
