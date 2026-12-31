@@ -101,6 +101,12 @@ void IPM::Driver(KKTSolver* kkt, Iterate* iterate, Info* info, bool initial) {
                 info->status_ipm = IPX_STATUS_no_progress;
                 break;
             }
+            // Keep the first feasible point where we used to stop. More steps
+            // can close the gap but lose primal feasibility after postsolve.
+            // A centring result belongs only to the point we centred.
+            if (!control_.runCentring() && control_.run_crossover() == 0 &&
+                !stalled_point && iterate->feasible())
+                stalled_point.reset(new Iterate(*iterate));
         }
         if (num_bad_iter_ >= control_.ipm_max_bad_iter()) {
             // The caller wants no more bad iterations.

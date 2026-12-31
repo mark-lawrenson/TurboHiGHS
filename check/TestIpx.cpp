@@ -1,6 +1,7 @@
 #include "HCheckConfig.h"
 #include "Highs.h"
 #include "catch.hpp"
+#include "ipm/IpxWrapper.h"
 #include "ipm/ipx/ipx_status.h"
 #include "ipm/ipx/lp_solver.h"
 #include "lp_data/HConst.h"
@@ -94,6 +95,43 @@ TEST_CASE("test-ipx", "[highs_ipx]") {
   // hack to reset scheduler
   Highs h;
   h.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-ipx-stalled-point-centring", "[highs_ipx]") {
+  // The HiGHS wrapper stops centring runs at five short steps. Use IPX
+  // directly to continue past that stall and assess the final point. The
+  // earlier point has a relative gap of 1.4e-7, the centred one 3.4e-8.
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                          "/check/instances/efficiency-analysis-0.mps") ==
+          HighsStatus::kOk);
+  highs::parallel::initialize_scheduler(1);
+  Int n, m;
+  double offset;
+  std::vector<Int> start, index;
+  std::vector<double> cost, lower, upper, value, rhs;
+  std::vector<char> sense;
+  fillInIpxData(highs.getLp(), n, m, offset, cost, lower, upper, start, index,
+                value, rhs, sense);
+  ipx::Parameters p;
+  p.display = dev_run;
+  p.time_limit = kHighsInf;
+  p.run_crossover = 0;
+  p.run_centring = 1;
+  p.ipm_feasibility_tol = 1e-7;
+  HighsCallback callback(nullptr);
+  ipx::LpSolver lps;
+  lps.SetParameters(p);
+  lps.SetCallback(&callback);
+  REQUIRE(lps.LoadModel(n, offset, cost.data(), lower.data(), upper.data(), m,
+                        start.data(), index.data(), value.data(), rhs.data(),
+                        sense.data()) == 0);
+  lps.Solve();
+  const ipx::Info info = lps.GetInfo();
+  highs.resetThreadScheduler(true);
+  REQUIRE(info.centring_success);
+  REQUIRE(std::abs(info.rel_objgap) < 1e-7);
 }
 
 TEST_CASE("test-ipx-no-progress", "[highs_ipx]") {

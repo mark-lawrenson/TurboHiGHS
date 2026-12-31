@@ -381,7 +381,8 @@ void LpSolver::InteriorPointSolve() {
     if (control_.run_crossover())
         iterate_->start_crossover_tol(control_.start_crossover_tol());
 
-    RunIPM();
+    IPM ipm(control_);
+    RunIPM(ipm);
 
     iterate_->Postprocess();
     iterate_->EvaluatePostsolved(&info_);
@@ -395,13 +396,28 @@ void LpSolver::InteriorPointSolve() {
             info_.status_ipm = IPX_STATUS_imprecise;
     }
 
+    // Without crossover, HiGHS can accept an imprecise point only if its
+    // absolute primal residual passes. Leave the optimality check to HiGHS.
+    if (ipm.stalled_point && info_.status_ipm == IPX_STATUS_imprecise &&
+        info_.abs_presidual > control_.ipm_feasibility_tol()) {
+        Info stalled = info_;
+        ipm.stalled_point->Postprocess();
+        ipm.stalled_point->EvaluatePostsolved(&stalled);
+        if (stalled.abs_presidual <= control_.ipm_feasibility_tol() &&
+            stalled.rel_presidual <= control_.ipm_feasibility_tol() &&
+            stalled.rel_dresidual <= control_.ipm_feasibility_tol() &&
+            std::isfinite(stalled.rel_objgap)) {
+            iterate_ = std::move(ipm.stalled_point);
+            info_ = stalled;
+        }
+    }
+
     // Assess the success of analytic centre calculation
     if (info_.centring_tried)
       info_.status_ipm = info_.centring_success ? IPX_STATUS_optimal : IPX_STATUS_imprecise;
 }
 
-void LpSolver::RunIPM() {
-    IPM ipm(control_);
+void LpSolver::RunIPM(IPM& ipm) {
     info_.centring_tried = false;
     info_.centring_success = false;
 

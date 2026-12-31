@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include <memory>
 #include "ipm/ipx/control.h"
 #include "ipm/ipx/kkt_solver.h"
 #include "ipm/ipx/iterate.h"
@@ -40,6 +41,7 @@ public:
     Int maxiter() const { return maxiter_; }
     void maxiter(Int i) { maxiter_ = i; }
     void PrintHeader();
+    std::unique_ptr<Iterate> stalled_point;
 
 private:
     struct Step;

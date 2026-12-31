@@ -507,6 +507,23 @@ TEST_CASE("test-ipx-large-bounds-point", "[highs_ipm]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-ipx-stalled-point", "[highs_ipm]") {
+  // After five short steps the point passes the original rows. Continuing
+  // closes the gap in the scaled LP but leaves r66 off by more than 1e-7.
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kIpxString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/efficiency-analysis-0.mps");
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getObjectiveValue()) < 1e-7);
+  REQUIRE(highs.getInfo().max_primal_residual_error <= 1e-7);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-ipx-ray-solve-failure", "[highs_ipm]") {
   // An LP of 7 free columns and 64 rows without a point. IPX runs along the ray
   // that proves it until the numbers are too large for its KKT solver, which

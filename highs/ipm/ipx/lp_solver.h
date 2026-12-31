@@ -169,7 +169,7 @@ public:
 private:
     void ClearSolution();
     void InteriorPointSolve();
-    void RunIPM();
+    void RunIPM(IPM& ipm);
     void MakeIPMStartingPointValid();
     void ComputeStartingPoint(IPM& ipm);
     void RunInitialIPM(IPM& ipm);
