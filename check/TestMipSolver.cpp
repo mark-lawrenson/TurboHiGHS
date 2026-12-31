@@ -22499,9 +22499,9 @@ TEST_CASE("mip-ray-of-file-after-rounded-solution",
           "[highs_test_mip_solver]") {
   // min -0.312 x + 0.144 y,  481 x = 222.000000000000003 y,  x and y >= 0, all
   // integer. (222000000000000003, 481000000000000000) is a ray of the file, and
-  // the search starts from the point 0, so there is no optimum. (942, 2041) is
+  // the start solution 0 meets the file, so there is no optimum. (942, 2041) is
   // better than 0 only by a rounding error, and misses the row by 6e-12. Once it
-  // had replaced 0, the model ended "Optimal"
+  // had replaced 0, the model ended "Optimal". That takes no search
   const std::string filename =
       Catch::getResultCapture().getCurrentTestName() + ".mps";
   for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
@@ -22509,18 +22509,18 @@ TEST_CASE("mip-ray-of-file-after-rounded-solution",
     fprintf(file, "%s",
             "NAME m\nROWS\n N obj\n E R0\nCOLUMNS\n A 'MARKER' 'INTORG'\n"
             " x obj -0.312\n x R0 -481\n y obj 0.144\n"
-            " y R0 222.000000000000003\n v0 obj -9\n v0 R0 2.5\n"
-            " v1 obj -1\n v1 R0 5\n v2 obj -3\n v2 R0 0.5\n"
-            " B 'MARKER' 'INTEND'\nRHS\nBOUNDS\n PL BND x\n PL BND y\n"
-            " UP BND v0 1\n UP BND v1 1\n UP BND v2 1\nENDATA\n");
+            " y R0 222.000000000000003\n B 'MARKER' 'INTEND'\nRHS\n"
+            "BOUNDS\n PL BND x\n PL BND y\nENDATA\n");
     fclose(file);
     Highs h;
     h.setOptionValue("output_flag", dev_run);
     h.setOptionValue("presolve", presolve);
     h.setOptionValue("threads", 1);
-    h.setOptionValue("mip_max_nodes", 5000);
     REQUIRE(h.readModel(filename) == HighsStatus::kOk);
     std::remove(filename.c_str());
+    HighsSolution start;
+    start.col_value = {0, 0};
+    REQUIRE(h.setSolution(start) == HighsStatus::kOk);
     bool given = false;
     REQUIRE(h.setCallback([&](int, const std::string&,
                               const HighsCallbackOutput* out,
@@ -22528,7 +22528,7 @@ TEST_CASE("mip-ray-of-file-after-rounded-solution",
       if (out->mip_primal_bound != 0) return;
       given = true;
       in->user_has_solution = true;
-      in->user_solution = {942, 2041, 0, 0, 0};
+      in->user_solution = {942, 2041};
     }) == HighsStatus::kOk);
     REQUIRE(h.startCallback(kCallbackMipUserSolution) == HighsStatus::kOk);
     h.run();
