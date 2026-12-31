@@ -451,6 +451,25 @@ struct HighsMipSolverData {
   bool integersRefuted(const std::vector<double>& solution,
                        const std::vector<HighsInt>* rows = nullptr) const;
 
+  // What a ray that refuted the integers of a solution says about others: if
+  // bound + sum_k value_k x_k - error_k |x_k| is positive for these integers x,
+  // then no point with them counts as feasible, whatever its other columns are
+  struct IntegerRay {
+    double bound;
+    std::vector<HighsInt> index;
+    std::vector<double> value;
+    std::vector<double> error;
+  };
+  // The last useful one is first. The search meets the same few contradictions
+  // at many of its solutions. There are no more of them than a pool may keep
+  std::vector<IntegerRay> integerRays;
+  // Whether one of them refutes the integers of this solution of the original
+  // model
+  bool refutedByRay(const std::vector<double>& solution);
+  // The same for the ray of an LP that has the rows of the original model. It
+  // is kept if it does
+  bool refutedByRayOf(Highs& solver, const std::vector<double>& solution);
+
   // Whether the proofs of the search count the reading errors of the original
   // model in full. For a column without a bound they only know the size of its
   // value in the LP, and a solution can have a much larger one

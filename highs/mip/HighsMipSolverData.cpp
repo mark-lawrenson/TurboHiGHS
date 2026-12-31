@@ -2448,6 +2448,7 @@ void HighsMipSolverData::giveBackTolerance() {
 bool HighsMipSolverData::repairSolution(HighsSolution& solution,
                                         const bool feasible,
                                         const bool polish) {
+  if (!feasible && refutedByRay(solution.col_value)) return false;
   const HighsLp& lp = *mipsolver.orig_model_;
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
   std::vector<double> col_value = solution.col_value;
@@ -2544,6 +2545,7 @@ bool HighsMipSolverData::repairSolution(HighsSolution& solution,
       total_repair_lp_feasible += repaired;
       return repaired;
     }
+    if (!feasible && refutedByRayOf(solver, solution.col_value)) return false;
   }
 
   // Simplex can stop short of the optimum, or of a feasible point, for two
@@ -2850,6 +2852,119 @@ bool HighsMipSolverData::integersRefuted(
              proveLp<HighsCDouble>(move_lp, repaired, nullptr, row_room.data(),
                                    columns, std::move(rest)),
              0.0);
+}
+
+static bool refutes(const HighsMipSolverData::IntegerRay& ray,
+                    const std::vector<double>& solution) {
+  double sum = ray.bound;
+  double size = std::fabs(ray.bound);
+  for (size_t k = 0; k != ray.index.size(); ++k) {
+    const double integer = std::round(solution[ray.index[k]]);
+    const double term = ray.value[k] * integer;
+    const double error = ray.error[k] * std::fabs(integer);
+    sum += term - error;
+    size += std::fabs(term) + error;
+  }
+  const HighsInt num_term = static_cast<HighsInt>(2 * ray.index.size());
+  return sum > HighsLpProofSum::reducedCostError(num_term, size);
+}
+
+bool HighsMipSolverData::refutedByRay(const std::vector<double>& solution) {
+  for (auto ray = integerRays.begin(); ray != integerRays.end(); ++ray) {
+    if (!refutes(*ray, solution)) continue;
+    std::rotate(integerRays.begin(), ray, ray + 1);
+    return true;
+  }
+  return false;
+}
+
+bool HighsMipSolverData::refutedByRayOf(Highs& solver,
+                                        const std::vector<double>& solution) {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  std::vector<double> multiplier(lp.num_row_);
+  bool has_ray = false;
+  if (solver.getModelStatus() != HighsModelStatus::kInfeasible ||
+      solver.getDualRay(has_ray, multiplier.data()) != HighsStatus::kOk ||
+      !has_ray)
+    return false;
+
+  // The part of the proof that has no integers. The other columns of a point
+  // can be much larger than those of the solution. So rounding errors count at
+  // the largest size that the bounds allow. If that is infinite in a row that
+  // the ray needs, then it says nothing
+  const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
+  HighsLp rest_lp = lp;
+  std::vector<double> largest(lp.num_col_, 0.0);
+  std::vector<double> col_room(lp.num_col_, 0.0);
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (lp.integrality_[i] == HighsVarType::kInteger) {
+      rest_lp.col_lower_[i] = rest_lp.col_upper_[i] = 0.0;
+      continue;
+    }
+    col_room[i] = tolerance;
+    largest[i] =
+        std::max(std::fabs(lp.col_lower_[i]), std::fabs(lp.col_upper_[i])) +
+        tolerance;
+  }
+  // The checks of a solution take the doubles of the model or the numbers of
+  // its file. So what the reader rounded away is an error too
+  auto valueError = [&](const HighsInt el) {
+    return kRowRoundingError * std::fabs(lp.a_matrix_.value_[el]) +
+           (knowsRemainders() ? std::fabs(valueRemainder[el]) : 0.0);
+  };
+  std::vector<double> row_room = unknownReadingErrors(largest);
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    row_room[i] += tolerance;
+    if (knowsRemainders())
+      row_room[i] +=
+          std::fabs(rowLowerRemainder[i]) + std::fabs(rowUpperRemainder[i]);
+    // As in mipRowFeasible()
+    for (const double side : {lp.row_lower_[i], lp.row_upper_[i]})
+      row_room[i] +=
+          std::min(1e-13 * std::max(1.0, std::fabs(side)), tolerance);
+  }
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el)
+      if (valueError(el) != 0.0)
+        row_room[lp.a_matrix_.index_[el]] += valueError(el) * largest[i];
+  const std::vector<double> no_size(lp.num_col_, 0.0);
+  const HighsLpProofColumns columns{rest_lp.col_lower_.data(),
+                                    rest_lp.col_upper_.data(), col_room.data(),
+                                    col_room.data(), no_size.data()};
+  std::vector<double> value(lp.num_col_);
+  const HighsLpProof proof =
+      proveLp<double>(rest_lp, multiplier, nullptr, row_room.data(), columns,
+                      {}, {}, {}, value.data());
+
+  // The reading errors of the integer columns are less than their rounding
+  // errors
+  IntegerRay ray;
+  ray.bound = proof.bound - proof.charge;
+  for (HighsInt i = 0; i != lp.num_col_; ++i) {
+    if (lp.integrality_[i] != HighsVarType::kInteger) continue;
+    double size = 0.0;
+    double error = 0.0;
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el) {
+      const double weight = std::fabs(multiplier[lp.a_matrix_.index_[el]]);
+      size += weight * std::fabs(lp.a_matrix_.value_[el]);
+      error += weight * 2 * valueError(el);
+    }
+    if (error == 0.0) continue;
+    ray.index.push_back(i);
+    ray.value.push_back(value[i]);
+    ray.error.push_back(error + HighsLpProofSum::reducedCostError(
+                                    lp.a_matrix_.start_[i + 1] -
+                                        lp.a_matrix_.start_[i],
+                                    size));
+  }
+  if (!refutes(ray, solution)) return false;
+  if (static_cast<HighsInt>(integerRays.size()) ==
+      mipsolver.options_mip_->mip_pool_soft_limit)
+    integerRays.pop_back();
+  integerRays.insert(integerRays.begin(), std::move(ray));
+  return true;
 }
 
 bool HighsMipSolverData::proofsCountReadingErrors() const {
@@ -3820,6 +3935,7 @@ bool HighsMipSolverData::needsRoom(const std::vector<double>& solution,
 double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
                                      std::vector<double>* point) {
   if (!needsRoom(solution)) return 0;
+  if (refutedByRay(solution)) return kHighsInf;
 
   const HighsLp& lp = *mipsolver.orig_model_;
   const double tolerance = mipsolver.options_mip_->mip_feasibility_tolerance;
@@ -3888,7 +4004,10 @@ double HighsMipSolverData::roomPrice(const std::vector<double>& solution,
     solver.clear();
     total_repair_lp_iterations += solveLpOfModel(move_lp, solver, lp_tolerance);
     if (solver.getNumCol() != lp.num_col_) return kHighsInf;
-    if (!moveCounts(counted_errors)) return kHighsInf;
+    if (!moveCounts(counted_errors)) {
+      refutedByRayOf(solver, solution);
+      return kHighsInf;
+    }
   }
   const std::vector<double>& move = solver.getSolution().col_value;
 
