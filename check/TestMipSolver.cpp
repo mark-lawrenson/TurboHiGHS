@@ -19509,7 +19509,9 @@ TEST_CASE("mip-clique-merging-time-limit", "[highs_test_mip_solver]") {
   const double seconds =
       static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC;
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kTimeLimit);
-  REQUIRE(seconds < time_limit + 1);
+  // It ends after 2.2 s at most on a slow server. Without a clock in the merging
+  // it takes 7 s and more
+  REQUIRE(seconds < time_limit + 2);
   highs.resetThreadScheduler(true);
 }
 
