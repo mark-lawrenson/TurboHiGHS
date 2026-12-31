@@ -796,38 +796,10 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
       hipo_info.ipx_info.status_crossover == IPX_STATUS_imprecise;
 
   if (have_basic_solution) {
-    IpxSolution hipo_solution;
-    hipo_solution.num_col = num_col;
-    hipo_solution.num_row = num_row;
-    hipo_solution.ipx_col_value.resize(num_col);
-    hipo_solution.ipx_row_value.resize(num_row);
-    hipo_solution.ipx_col_dual.resize(num_col);
-    hipo_solution.ipx_row_dual.resize(num_row);
-    hipo_solution.ipx_row_status.resize(num_row);
-    hipo_solution.ipx_col_status.resize(num_col);
-
-    hipo::Int errflag = hipo.getBasicSolution(
-        hipo_solution.ipx_col_value, hipo_solution.ipx_row_value,
-        hipo_solution.ipx_row_dual, hipo_solution.ipx_col_dual,
-        hipo_solution.ipx_row_status.data(),
-        hipo_solution.ipx_col_status.data());
-
-    if (errflag) {
-      highsLogUser(options.log_options, HighsLogType::kError,
-                   "IPX crossover getting basic solution: flag = %d\n",
-                   (int)errflag);
+    if (getHipoVertexSolution(options, lp, num_col, num_row, rhs, constraints,
+                              hipo, highs_basis,
+                              highs_solution) != HighsStatus::kOk)
       return HighsStatus::kError;
-    }
-    // Convert the IPX basic solution to a HiGHS basic solution
-    HighsStatus status = ipxBasicSolutionToHighsBasicSolution(
-        options.log_options, lp, rhs, constraints, hipo_solution, highs_basis,
-        highs_solution);
-    if (status != HighsStatus::kOk) {
-      highsLogUser(
-          options.log_options, HighsLogType::kError,
-          "Failed to convert IPX basic solution to Highs basic solution\n");
-      return HighsStatus::kError;
-    }
   } else {
     const HighsModelStatus local_model_status =
         imprecise_solution ? HighsModelStatus::kUnknown
@@ -1381,6 +1353,49 @@ void getHipoNonVertexSolution(const HighsOptions& options, const HighsLp& lp,
   hipo.getInteriorSolution(x, xl, xu, slack, y, zl, zu);
   ipxSolutionToHighsSolution(options, lp, rhs, constraint_type, num_col,
                              num_row, x, slack, y, zl, zu, highs_solution);
+}
+
+HighsStatus getHipoVertexSolution(const HighsOptions& options,
+                                  const HighsLp& lp, const hipo::Int num_col,
+                                  const hipo::Int num_row,
+                                  const std::vector<double>& rhs,
+                                  const std::vector<char>& constraint_type,
+                                  const hipo::Solver& hipo,
+                                  HighsBasis& highs_basis,
+                                  HighsSolution& highs_solution) {
+  IpxSolution hipo_solution;
+  hipo_solution.num_col = num_col;
+  hipo_solution.num_row = num_row;
+  hipo_solution.ipx_col_value.resize(num_col);
+  hipo_solution.ipx_row_value.resize(num_row);
+  hipo_solution.ipx_col_dual.resize(num_col);
+  hipo_solution.ipx_row_dual.resize(num_row);
+  hipo_solution.ipx_row_status.resize(num_row);
+  hipo_solution.ipx_col_status.resize(num_col);
+
+  hipo::Int errflag = hipo.getBasicSolution(
+      hipo_solution.ipx_col_value, hipo_solution.ipx_row_value,
+      hipo_solution.ipx_row_dual, hipo_solution.ipx_col_dual,
+      hipo_solution.ipx_row_status.data(),
+      hipo_solution.ipx_col_status.data());
+
+  if (errflag) {
+    highsLogUser(options.log_options, HighsLogType::kError,
+                 "IPX crossover getting basic solution: flag = %d\n",
+                 (int)errflag);
+    return HighsStatus::kError;
+  }
+  // Convert the IPX basic solution to a HiGHS basic solution
+  HighsStatus status = ipxBasicSolutionToHighsBasicSolution(
+      options.log_options, lp, rhs, constraint_type, hipo_solution, highs_basis,
+      highs_solution);
+  if (status != HighsStatus::kOk) {
+    highsLogUser(
+        options.log_options, HighsLogType::kError,
+        "Failed to convert IPX basic solution to Highs basic solution\n");
+    return HighsStatus::kError;
+  }
+  return HighsStatus::kOk;
 }
 
 void reportSolveData(const HighsLogOptions& log_options,

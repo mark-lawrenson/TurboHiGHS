@@ -56,6 +56,15 @@ void getHipoNonVertexSolution(const HighsOptions& options, const HighsLp& lp,
                               const HighsModelStatus model_status,
                               HighsSolution& highs_solution);
 
+HighsStatus getHipoVertexSolution(const HighsOptions& options,
+                                  const HighsLp& lp, const hipo::Int num_col,
+                                  const hipo::Int num_row,
+                                  const std::vector<double>& rhs,
+                                  const std::vector<char>& constraint_type,
+                                  const hipo::Solver& hipo,
+                                  HighsBasis& highs_basis,
+                                  HighsSolution& highs_solution);
+
 void fillInIpxData(const HighsLp& lp, ipx::Int& num_col, ipx::Int& num_row,
                    double& offset, std::vector<double>& obj,
                    std::vector<double>& col_lb, std::vector<double>& col_ub,
