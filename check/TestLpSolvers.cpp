@@ -2570,6 +2570,44 @@ TEST_CASE("folded-lp-equal-codes", "[highs_lp_solver]") {
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 10) < 1e-6);
 }
 
+TEST_CASE("folded-lp-slightly-infeasible", "[highs_lp_solver]") {
+  // Six blocks with x = -3, y <= 0 and -x - y <= 11 share a row
+  //   sum x + 64 sum y - 4096 sum z >= -40978 + 2^-15  with five z = 2
+  // that misses its side by at least 2^-15. That is above the tolerance, but
+  // only 1e-9 of the terms of the row. Presolve sees it in the LP as it is, and
+  // the answer has to be the same if the LP folds
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  std::vector<HighsInt> index;
+  std::vector<double> value;
+  auto addCol = [&](double cost, double lower, double upper, double entry) {
+    index.push_back(h.getNumCol());
+    value.push_back(entry);
+    REQUIRE(h.addCol(cost, lower, upper, 0, nullptr, nullptr) ==
+            HighsStatus::kOk);
+  };
+  const std::vector<double> ones = {-1, -1};
+  for (HighsInt block = 0; block < 6; block++) {
+    addCol(0, -3, -3, 1);
+    addCol(-1, -kHighsInf, 0, 64);
+    REQUIRE(h.addRow(-kHighsInf, 11, 2, index.data() + 2 * block,
+                     ones.data()) == HighsStatus::kOk);
+  }
+  for (HighsInt k = 0; k < 5; k++) addCol(1, 2, 2, -4096);
+  REQUIRE(h.addRow(-40978 + std::ldexp(1.0, -15), kHighsInf, index.size(),
+                   index.data(), value.data()) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("solver", kIpmString) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("run_crossover", kHighsOffString) ==
+          HighsStatus::kOk);
+  for (const bool folding : {false, true}) {
+    REQUIRE(h.clearSolver() == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("lp_folding", folding) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+    REQUIRE(h.getInfo().objective_function_value == 0);
+  }
+}
+
 TEST_CASE("folded-lp-after-simplex", "[highs_lp_solver]") {
   // Four copies of an LP that presolve doesn't reduce. Simplex solves the LP
   // itself first. A new solve without a basis folds it, and mustn't start from

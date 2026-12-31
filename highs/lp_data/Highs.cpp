@@ -2587,20 +2587,29 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
   const bool want_basis = options_.run_crossover == kHighsOnString ||
                           (basis_.valid && !ipm_without_crossover);
   basis_.clear();
+  auto atLimit = [&]() {
+    return model_status_ == HighsModelStatus::kTimeLimit ||
+           model_status_ == HighsModelStatus::kIterationLimit ||
+           model_status_ == HighsModelStatus::kInterrupt;
+  };
   if (!stopped && model_status_ == HighsModelStatus::kOptimal) {
     merging.unfold(solution_);
     if (!want_basis) {
       // The point has to pass the checks of one that IPM finds for the
-      // incumbent LP
+      // incumbent LP. These are relative, so an LP that presolve finds to be
+      // infeasible can pass them. Hence no violation may be above the tolerance
       if (maxScaledViolation(incumbent_lp, solution_.col_value) <=
           options_.primal_feasibility_tolerance)
         callLpKktCheck(incumbent_lp, "After unfolding");
       else
         model_status_ = HighsModelStatus::kUnknown;
-      if (model_status_ == HighsModelStatus::kOptimal) {
+      if (model_status_ == HighsModelStatus::kOptimal &&
+          info_.max_primal_infeasibility <=
+              options_.primal_feasibility_tolerance) {
         lpFinish(context, incumbent_lp);
         return true;
       }
+      model_status_ = HighsModelStatus::kUnknown;
     } else {
       options_undo.set(options_.time_limit,
                        std::max(options_.time_limit - timer_.read(), 0.0));
@@ -2612,26 +2621,30 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
     }
     if (basis_.valid) {
       context.lp_state.postsolve_recovered_basis = true;
-      if (!lpCleanupOriginal(context, incumbent_lp))
-        lpFinish(context, incumbent_lp);
-      return true;
+      const bool cleanup_stopped = lpCleanupOriginal(context, incumbent_lp);
+      if (model_status_ == HighsModelStatus::kOptimal || atLimit()) {
+        if (!cleanup_stopped) lpFinish(context, incumbent_lp);
+        return true;
+      }
+      // Simplex can fail from this basis although the LP has an optimum
+      context.lp_state = lp_state;
+      context.status = HighsStatus::kOk;
+      clearSimplexData();
     }
   }
-  const bool limit = model_status_ == HighsModelStatus::kTimeLimit ||
-                     model_status_ == HighsModelStatus::kIterationLimit ||
-                     model_status_ == HighsModelStatus::kInterrupt;
-  if (limit) {
+  if (atLimit()) {
     setHighsModelStatusAndClearSolutionAndBasis(model_status_);
     context.lp_state.no_incumbent_lp_solution_or_basis = true;
     lpFinish(context, incumbent_lp);
     return true;
   }
   model_status_ = HighsModelStatus::kNotset;
+  invalidateInfo();
+  zeroIterationCounts();
   invalidateSolution();
   invalidateBasis();
   highsLogUser(options_.log_options, HighsLogType::kInfo,
-               "The folded LP has no solution to unfold, so solve the LP "
-               "itself\n");
+               "The folded LP gives no answer, so solve the LP itself\n");
   return false;
 }
 
