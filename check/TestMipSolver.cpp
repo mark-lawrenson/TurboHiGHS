@@ -23226,3 +23226,42 @@ TEST_CASE("mip-report-has-returned-status", "[highs_test_mip_solver]") {
   REQUIRE(reported[1] == h.modelStatusToString(h.getModelStatus()) + "\n");
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("small-tree-objective-of-original-model", "[highs_test_mip_solver]") {
+  // Presolve leaves room for the errors of a column with a bound of 9e11. So
+  // the reduced model takes s = 5 for better than s = 6, by 0.13 in 1.7e8, and
+  // the original one makes it worse by 0.41. The small tree had closed the side
+  // of s = 6 by the objective of s = 5 in the reduced model
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.offset_ = -2;
+  lp.col_cost_ = {12, 6.773, 279700};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {4, 13, 9e11};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {661718.9375, 1890.3266875};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-0.09375, 0.03125, 0.01278125, 1093.75, 3.125};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  // The loss is more than the second gap. The third allows s = 5, but not a
+  // bound below the optimum
+  const double optimum = 169218586.638;
+  for (const double gap : {0.0, 0.3, 1.0}) {
+    highs.setOptionValue("mip_abs_gap", gap);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    const HighsInfo& info = highs.getInfo();
+    REQUIRE(info.objective_function_value > optimum - gap - 1e-4);
+    REQUIRE(info.objective_function_value < optimum + 1e-4);
+    REQUIRE(info.mip_dual_bound > optimum - 1e-4);
+    REQUIRE(info.mip_dual_bound < info.objective_function_value + gap + 1e-4);
+  }
+}

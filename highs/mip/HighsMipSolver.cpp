@@ -445,20 +445,25 @@ bool HighsMipSolver::solveSmallTree() {
   HighsSmallTree tree(*this);
   const HighsSmallTree::Outcome outcome = tree.solve();
   if (outcome == HighsSmallTree::Outcome::kGaveUp) return false;
+  double bound = std::min(tree.bound(), tree.objective());
   if (outcome == HighsSmallTree::Outcome::kInfeasible) {
     modelstatus_ = HighsModelStatus::kInfeasible;
   } else {
     // Only the search has rules for a solution that the model before presolve
-    // makes worse, or that needs the room for rounding errors there
-    if (!mipdata_->meetsOriginalModel(tree.solution(), tree.objective()))
+    // makes worse, or that needs the room for rounding errors there. The tree
+    // closed nodes by the objective in the reduced model, so a solution between
+    // the two can be lost. The room that presolve gave the rows is no excuse for
+    // that: it is what makes the difference
+    if (!mipdata_->meetsOriginalModel(tree.solution(), tree.objective(), bound))
       return false;
     mipdata_->addIncumbent(tree.solution(), tree.objective(),
                            kSolutionSourceEvaluateNode);
+    assert(bound <= mipdata_->upper_bound + mipdata_->leastGain());
   }
   mipdata_->num_nodes += tree.numNodes();
   mipdata_->total_lp_iterations += tree.numPivots();
   mipdata_->pruned_treeweight = 1.0;
-  mipdata_->updateLowerBound(std::min(tree.bound(), mipdata_->upper_bound));
+  mipdata_->updateLowerBound(std::min(bound, mipdata_->upper_bound));
   return true;
 }
 
