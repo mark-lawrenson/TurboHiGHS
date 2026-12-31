@@ -23010,3 +23010,61 @@ TEST_CASE("mip-substitution-with-large-side", "[highs_test_mip_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-root-bound-just-above-limit", "[highs_test_mip_solver]") {
+  // The objective is a multiple of the step. The bound of the root LP is one
+  // rounding error above such a multiple and the tolerance, so it excludes that
+  // multiple, and the search ends. But the model ended as "Unknown". With a step
+  // of 0.5 the rounding is exact, so there the bound must only not be too high
+  struct Case {
+    double step;
+    double shift;  // of the second integer column, for a negative objective
+    double row1;
+    double row2;
+  };
+  for (const Case& c :
+       {Case{3, 0, 17.000008, 9.000008}, Case{1.5, 0, 17.000008, 9.000008},
+        Case{0.5, 0, 17.000016, 9.000016},
+        Case{2.5, 6, -36.99999199999999, -44.99999199999999}}) {
+    for (const int sense : {1, -1}) {
+      HighsLp lp;
+      lp.num_col_ = 4;
+      lp.num_row_ = 4;
+      lp.sense_ = sense == 1 ? ObjSense::kMinimize : ObjSense::kMaximize;
+      lp.col_cost_ = {0, 0, sense * 3 * c.step, sense * c.step};
+      lp.col_lower_ = {0, 0, 0, -c.shift};
+      lp.col_upper_ = {9, 9, 1, 3 - c.shift};
+      lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kContinuous,
+                         HighsVarType::kInteger, HighsVarType::kInteger};
+      lp.row_lower_ = {-kHighsInf, c.row1, c.row2, -kHighsInf};
+      lp.row_upper_ = {9 - c.shift, kHighsInf, kHighsInf, 0};
+      lp.a_matrix_.format_ = MatrixFormat::kColwise;
+      lp.a_matrix_.start_ = {0, 2, 4, 7, 10};
+      lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 0, 1, 2};
+      lp.a_matrix_.value_ = {1, 1, 1, 1, 2, 6, 7, 1, 9, 9};
+      const double optimum = c.step * (2 - c.shift);
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", kHighsOffString);
+      h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+      // The small tree solves this model before the root
+      h.setOptionValue("mip_small_tree", false);
+      h.setOptionValue("mip_rel_gap", 0.0);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      // With the largest gap the search can end at a worse solution
+      for (const double steps : {0.0, 0.7, 2.4}) {
+        const double gap = steps * c.step;
+        h.setOptionValue("mip_abs_gap", gap);
+        REQUIRE(h.clearSolver() == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        const double objective = sense * h.getInfo().objective_function_value;
+        const double bound = sense * h.getInfo().mip_dual_bound;
+        REQUIRE(objective >= optimum - 1e-5);
+        REQUIRE(bound <= optimum + 1e-5);
+        REQUIRE(objective - bound <= gap + 1e-5);
+      }
+      h.resetThreadScheduler(true);
+    }
+  }
+}

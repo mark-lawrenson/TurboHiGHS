@@ -1237,11 +1237,15 @@ void HighsMipSolver::cleanupSolve() {
   if (mipdata_->objectiveFunction.isIntegral() &&
       modelstatus_ != HighsModelStatus::kSolveError &&
       modelstatus_ != HighsModelStatus::kPresolveError) {
+    const double scale = mipdata_->objectiveFunction.integralScale();
+    const double tolerance = mipdata_->integralObjectiveTolerance();
     double rounded_lower_bound =
-        std::ceil(
-            (mipdata_->lower_bound - mipdata_->integralObjectiveTolerance()) *
-            mipdata_->objectiveFunction.integralScale()) /
-        mipdata_->objectiveFunction.integralScale();
+        std::ceil((mipdata_->lower_bound - tolerance) * scale) / scale;
+    // The search ends if the bound is above a multiple and the tolerance. One
+    // rounding error above that, the difference can round to the multiple
+    // itself, but the bound has excluded it
+    if (mipdata_->lower_bound > rounded_lower_bound + tolerance)
+      rounded_lower_bound += 1.0 / scale;
     dual_bound_ = std::max(dual_bound_, rounded_lower_bound);
   }
   dual_bound_ += model_->offset_;
