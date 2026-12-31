@@ -24,6 +24,15 @@ const double kFrozenMinStep = 0.5;
 const double kFrozenTol = 1e-3;
 const double kDivergeTol = 1e3;
 const double kRayResidualTol = 1e-6;
+// A ray has to lower the objective by kRayMargin times what the bounds that it
+// misses explain, and rounding, which is kRayRounding of the terms it is the
+// sum of
+const double kRayMargin = 10.0;
+const double kRayRounding = 1e-15;
+// A vertex may miss the bounds of the LP that looks for a ray by rounding only
+const double kRayVertexTol = 1e-12;
+// Larger costs are scaled down before HiPO looks for a ray
+const double kRayMaxCost = 1e6;
 
 // parameters for correctors
 const double kGammaCorrector = 0.1;

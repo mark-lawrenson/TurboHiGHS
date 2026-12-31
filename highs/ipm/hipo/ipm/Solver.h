@@ -71,6 +71,11 @@ class Solver {
   bool restarted_on_augmented_ = false;
   // HiPO gave up improving a point that is already optimal
   bool stopped_at_optimal_ = false;
+  // A search for a ray of the LP found none. It does not depend on the iterate,
+  // so it runs only once
+  bool has_no_ray_ = false;
+  // That search could not tell whether the LP has a ray
+  bool ray_is_unclear_ = false;
 
   // Whether the last KKT check found every row, and every column, within the
   // tolerance relative to its own size
@@ -311,7 +316,8 @@ class Solver {
   shouldTerminate checkTermination();
   isSuccess checkTerminationKkt(bool strict = false);
   isSuccess certifyPrimalInfeasible() const;
-  isSuccess solveAuxiliary(const HighsLp& lp, HighsSolution& solution);
+  isSuccess solveAuxiliary(const HighsLp& lp, HighsSolution& solution,
+                           bool vertex = false);
   isSuccess certifyDualInfeasible();
   isSuccess certifyPrimalInfeasibleElastic();
 

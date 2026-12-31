@@ -601,6 +601,82 @@ TEST_CASE("test-hipo-far-ray", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-bounded-no-ray", "[highs_hipo]") {
+  // HiPO took a primal objective that falls far below the dual one for a ray,
+  // and HiGHS called these bounded LPs unbounded. In the first every column has
+  // finite bounds and every feasible point has an objective of 0, in which
+  // terms of 4e17 cancel, so near the optimum rounding sets the primal
+  // objective to -56. In the second, columns of at most 8 bound the others
+  // through rows with factors of up to 1000
+  const std::vector<std::pair<std::string, double>> models = {
+      {"hipo-bounded-no-ray", 0.0}, {"hipo-chain-no-ray", -177952170.057}};
+  for (const auto& model : models) {
+    for (const std::string crossover : {kHighsOnString, kHighsOffString}) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("solver", kHipoString);
+      highs.setOptionValue("threads", 1);
+      highs.setOptionValue("presolve", kHighsOffString);
+      highs.setOptionValue("allow_unbounded_or_infeasible", true);
+      highs.setOptionValue(kRunCrossoverString, crossover);
+      highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" +
+                      model.first + ".lp");
+      REQUIRE(highs.run() != HighsStatus::kError);
+      const HighsModelStatus status = highs.getModelStatus();
+      // Without crossover rounding can leave the gap above its tolerance
+      if (crossover == kHighsOffString && status == HighsModelStatus::kUnknown)
+        continue;
+      REQUIRE(status == HighsModelStatus::kOptimal);
+      REQUIRE(std::abs(highs.getInfo().objective_function_value -
+                       model.second) < 1e2);
+      highs.resetThreadScheduler(true);
+    }
+  }
+}
+
+TEST_CASE("test-hipo-finds-ray", "[highs_hipo]") {
+  // HiPO calls an LP unbounded only when it finds a ray. Along that of the
+  // first LP the objective falls by 0.01 for each unit, where the costs are
+  // 1e6. The costs of gas11 go up to 2e10. The LP that looks for the ray of the
+  // third is solved only by IPX, and not from HiPO's point. Along the ray of
+  // the last the objective falls by 1e-8 of its terms. Bounds that HiPO misses
+  // within the tolerance explain as much, so it takes a vertex
+  for (const std::string model :
+       {"hipo-shallow-ray.lp", "gas11.mps", "hipo-ray-by-ipx.lp",
+        "hipo-parallel-rows-ray.lp"}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", kHipoString);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.setOptionValue("allow_unbounded_or_infeasible", true);
+    highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" + model);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    const HighsModelStatus status = highs.getModelStatus();
+    REQUIRE((status == HighsModelStatus::kUnbounded ||
+             status == HighsModelStatus::kUnboundedOrInfeasible));
+    highs.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("test-hipo-unclear-ray", "[highs_hipo]") {
+  // This LP is unbounded, and HiPO's iterate runs off. Where neither HiPO nor
+  // crossover shows the ray, the LP has no answer. IPX has a point whose dual
+  // residual is 1e-5, which it calls optimal next to costs of 1e4
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-unclear-ray.lp");
+  REQUIRE(highs.run() != HighsStatus::kError);
+  REQUIRE(highs.getModelStatus() != HighsModelStatus::kOptimal);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-gap-of-rounding", "[highs_hipo]") {
   // Every feasible point of this LP has an objective of 0, in which terms of
   // 1e13 cancel. Rounding keeps the gap above its tolerance and changes it from

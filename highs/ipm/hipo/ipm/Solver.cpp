@@ -74,6 +74,44 @@ bool farkasCertifies(const HighsLp& lp, const std::vector<double>& row_dual,
   }
   return false;
 }
+
+// Whether the solution d of the LP that looks for a ray is one. In exact
+// arithmetic any decrease of the objective would do. But d comes from an
+// interior point method, so it misses the bounds of that LP by a little, and
+// each miss lowers the objective by its size times the multiplier of the bound.
+// In an LP without a ray the misses and rounding make up the whole decrease, so
+// ask for many times as much.
+bool rayCertifies(const HighsLp& ray, const HighsSolution& solution,
+                  const double tol) {
+  const std::vector<double>& d = solution.col_value;
+  if (!solution.dual_valid || !(maxScaledViolation(ray, d) <= tol))
+    return false;
+
+  const auto miss = [](double value, double lower, double upper) {
+    return std::max(0.0, std::max(lower - value, value - upper));
+  };
+  HighsSparseMatrix A = ray.a_matrix_;
+  A.ensureColwise();
+  double decrease = 0.0, from_misses = 0.0, terms = 0.0;
+  std::vector<double> activity(ray.num_row_, 0.0);
+  for (Int j = 0; j < ray.num_col_; ++j) {
+    const double cost = ray.col_cost_[j] * d[j];
+    decrease -= static_cast<double>(ray.sense_) * cost;
+    terms += std::abs(cost);
+    from_misses += std::abs(solution.col_dual[j]) *
+                   miss(d[j], ray.col_lower_[j], ray.col_upper_[j]);
+    for (Int el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+      const Int i = A.index_[el];
+      const double term = A.value_[el] * d[j];
+      activity[i] += term;
+      terms += std::abs(solution.row_dual[i] * term);
+    }
+  }
+  for (Int i = 0; i < ray.num_row_; ++i)
+    from_misses += std::abs(solution.row_dual[i]) *
+                   miss(activity[i], ray.row_lower_[i], ray.row_upper_[i]);
+  return decrease > kRayMargin * (from_misses + kRayRounding * terms);
+}
 }  // namespace
 
 Int Solver::load(const HighsLp& lp, const HighsHessian& Q) {
@@ -215,6 +253,8 @@ void Solver::reset() {
   stopped_at_optimal_ = false;
   rows_hold_ = true;
   columns_hold_ = true;
+  has_no_ray_ = false;
+  ray_is_unclear_ = false;
 
   LS_.reset();
   it_.reset();
@@ -518,12 +558,15 @@ void Solver::refineWithIpx(double feasibility_tol) {
   // IPX that stops without an iteration can do nothing from HiPO's point,
   // which may be one HiPO's own directions broke down at. IPX can also take a
   // few steps from such a point and then make no progress, as heat-sources-0
-  // does under some BLAS kernels, where IPX from its own point solves it.
-  // Loading the model again clears the point, so IPX then starts from its own
+  // does under some BLAS kernels, where IPX from its own point solves it. An
+  // imprecise answer is no use for an auxiliary LP, so there IPX tries again
+  // after one too, which hipo-ray-by-ipx needs. Loading the model again clears
+  // the point, so IPX then starts from its own
   const Int ipx_status = info_.ipx_info.status_ipm;
   if (ipx_status == IPX_STATUS_no_progress ||
       ipx_status == IPX_STATUS_failed ||
-      (info_.ipx_info.iter == 0 && ipx_status == IPX_STATUS_imprecise)) {
+      (ipx_status == IPX_STATUS_imprecise &&
+       (info_.ipx_info.iter == 0 || solving_auxiliary_))) {
     logger_.printInfo(
         "IPX made no progress from HiPO's point, so start it from its own\n");
     if (prepareIpx(feasibility_tol)) return;
@@ -586,12 +629,21 @@ void Solver::crossoverWithIpx() {
 }
 
 bool Solver::ipxClaimStands() {
-  // IPX's dual iterate can diverge as HiPO's can, here from HiPO's own
-  // primal-dual feasible point, and IPX then calls a feasible LP primal
-  // infeasible. As for HiPO, that claim stands only when the row multipliers,
-  // here IPX's, certify it on the LP. Otherwise IPX's answer is left out, as
-  // when IPX fails
-  if (info_.ipx_info.status_ipm != IPX_STATUS_primal_infeas) return true;
+  // IPX's iterates can diverge as HiPO's can, here from HiPO's own primal-dual
+  // feasible point, and IPX then calls a feasible LP primal infeasible, or a
+  // bounded one dual infeasible. As for HiPO, the first claim stands only when
+  // the row multipliers, here IPX's, certify it on the LP, and the second only
+  // when the LP has a ray. Otherwise IPX's answer is left out, as when IPX
+  // fails
+  const Int ipx_status = info_.ipx_info.status_ipm;
+  if (ipx_status == IPX_STATUS_dual_infeas) return certifyDualInfeasible();
+  // IPX divides its dual residual by the largest cost, which can hide a ray
+  // along which the objective falls by little. If the LP may have one, hold the
+  // residual itself to the tolerance. With crossover on, the vertex shows it
+  if (ipx_status == IPX_STATUS_optimal || ipx_status == IPX_STATUS_imprecise)
+    return !ray_is_unclear_ || crossoverIsOn() ||
+           info_.ipx_info.abs_dresidual <= options_.feasibility_tol;
+  if (ipx_status != IPX_STATUS_primal_infeas) return true;
   info_.ipx_used = true;
   const bool certified = certifyPrimalInfeasible();
   info_.ipx_used = false;
@@ -1392,6 +1444,10 @@ shouldTerminate Solver::checkBadIter() {
     if (dobj_is_larger)
       dobj_is_larger =
           model_.qp() ? dual_is_feasible : certifyPrimalInfeasible();
+    // Nor does a diverging primal objective. The iterate can run off on a
+    // bounded LP too, so claim dual infeasibility only when the LP has a ray
+    if (pobj_is_larger && !model_.qp())
+      pobj_is_larger = certifyDualInfeasible();
 
     if (pobj_is_larger) {
       // problem is likely to be primal unbounded, i.e. dual infeasible
@@ -1479,20 +1535,37 @@ isSuccess Solver::certifyPrimalInfeasible() const {
   return true;
 }
 
-isSuccess Solver::solveAuxiliary(const HighsLp& lp, HighsSolution& solution) {
-  // An LP that answers a question about this one, solved by HiPO without
-  // crossover. Only an optimal solution is returned
+isSuccess Solver::solveAuxiliary(const HighsLp& lp, HighsSolution& solution,
+                                 bool vertex) {
+  // An LP that answers a question about this one, solved by HiPO, with
+  // crossover if it takes a vertex. Returns whether the solution is optimal.
+  // Another one is given only if it is a vertex
   HighsOptions options = Hoptions_;
-  options.run_crossover = kHighsOffString;
+  options.run_crossover = vertex ? kHighsOnString : kHighsOffString;
   options.output_flag = logger_.debug(2);
   Solver solver;
   solver.solving_auxiliary_ = true;
   solver.setOptions(options);
-  if (control_.timer()) solver.setTimer(*control_.timer());
+  if (control_.timer()) {
+    solver.setTimer(*control_.timer());
+    solver.setIpxTimerOffset(control_.elapsed());
+  }
   if (control_.callback()) solver.setCallback(*control_.callback());
   if (solver.load(lp, HighsHessian{})) return false;
   solver.solve();
   info_.ipm_iter += solver.getInfo().ipm_iter;
+  if (vertex) {
+    const Int crossover_status = solver.getInfo().ipx_info.status_crossover;
+    HighsBasis basis;
+    return (crossover_status == IPX_STATUS_optimal ||
+            crossover_status == IPX_STATUS_imprecise) &&
+           getHipoVertexSolution(options, lp, solver.model_.n_orig(),
+                                 solver.model_.m_orig(),
+                                 solver.model_.rhsOrig(),
+                                 solver.model_.constraintsOrig(), solver, basis,
+                                 solution) == HighsStatus::kOk &&
+           crossover_status == IPX_STATUS_optimal;
+  }
   if (solver.getInfo().status != kStatusOptimal) return false;
   getHipoNonVertexSolution(options, lp, solver.model_.n_orig(),
                            solver.model_.m_orig(), solver.model_.rhsOrig(),
@@ -1508,7 +1581,7 @@ isSuccess Solver::certifyDualInfeasible() {
   // a cone; minimise c^T d over it within the box |d_j| <= 1. The optimum is
   // 0 unless the LP has a ray.
   const HighsLp* lp = model_.lpOrig();
-  if (!lp || model_.qp() || solving_auxiliary_) return false;
+  if (!lp || model_.qp() || solving_auxiliary_ || has_no_ray_) return false;
 
   HighsLp ray;
   ray.num_col_ = lp->num_col_;
@@ -1529,24 +1602,35 @@ isSuccess Solver::certifyDualInfeasible() {
     ray.row_upper_[i] = std::isfinite(lp->row_upper_[i]) ? 0.0 : kHighsInf;
   }
 
-  logger_.printInfo("Looking for a ray\n");
-  HighsSolution solution;
-  if (!solveAuxiliary(ray, solution)) return false;
+  // The dual residuals of a point are held to an absolute tolerance, and with
+  // large costs rounding alone exceeds it. The size of the costs does not
+  // matter here, and a power of two changes none of their digits
+  const double norm_cost = infNorm(ray.col_cost_);
+  if (norm_cost > kRayMaxCost)
+    for (double& cost : ray.col_cost_)
+      cost = std::ldexp(cost, -std::ilogb(norm_cost / kRayMaxCost) - 1);
 
-  // Check the direction itself: within the cone, and a decrease of the
-  // objective clearly above the tolerance
+  // HiPO's solution misses bounds of that LP by up to the tolerance. With large
+  // costs such misses can lower the objective by as much as a ray does. Then
+  // ask crossover for a vertex, which misses no bound but for rounding. If the
+  // objective falls by no more than the tolerance, the LP is dual feasible
+  // within it, so there is no ray to look for
+  logger_.printInfo("Looking for a ray\n");
   const double tol = options_.feasibility_tol;
-  double decrease = 0.0, norm_c = 1.0;
-  for (Int j = 0; j < ray.num_col_; ++j) {
-    decrease -= static_cast<double>(ray.sense_) * ray.col_cost_[j] *
-                solution.col_value[j];
-    norm_c = std::max(norm_c, std::abs(ray.col_cost_[j]));
+  for (const bool vertex : {false, true}) {
+    HighsSolution solution;
+    const bool optimal = solveAuxiliary(ray, solution, vertex);
+    if (solution.value_valid &&
+        rayCertifies(ray, solution, vertex ? kRayVertexTol : tol))
+      return true;
+    has_no_ray_ = true;
+    ray_is_unclear_ =
+        !optimal || static_cast<double>(ray.sense_) *
+                            ray.objectiveValue(solution.col_value) <
+                        -tol;
+    if (!ray_is_unclear_) break;
   }
-  if (maxScaledViolation(ray, solution.col_value) > tol ||
-      decrease <= tol * norm_c)
-    return false;
-  logger_.printInfo("A ray decreases the objective by %g\n", decrease);
-  return true;
+  return false;
 }
 
 isSuccess Solver::certifyPrimalInfeasibleElastic() {
