@@ -24675,3 +24675,195 @@ TEST_CASE("mip-pump-repeats-no-failure", "[highs_test_mip_solver]") {
   REQUIRE(work < 5);
   highs.resetThreadScheduler(true);
 }
+
+TEST_CASE("mip-proof-needs-small-pivot", "[highs_test_mip_solver]") {
+  // In the second solve, which keeps the smallest matrix value, the bound of
+  // the only LP needs a pivot of the size of that value. A basis solve returns
+  // it as zero, so there was no bound, and the MIP ended "Unknown"
+  auto solve = [](const HighsLp& lp, const double optimum) {
+    // Cases before this one can leave a scheduler with more threads
+    Highs::resetThreadScheduler(true);
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("time_limit", 10);
+    REQUIRE(h.passModel(lp) != HighsStatus::kError);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - optimum) < 1e-6);
+    h.resetThreadScheduler(true);
+  };
+  HighsLp lp;
+  lp.num_col_ = 6;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {0, 0, 0, -1, 1, 0};
+  lp.col_lower_.assign(lp.num_col_, -kHighsInf);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.col_lower_[0] = 0;
+  lp.col_upper_[0] = 1;
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, 0, 0, -kHighsInf};
+  lp.row_upper_ = {0, 0, 0, 0.5};
+  lp.a_matrix_.start_ = {0, 0, 2, 4, 7, 9, 11};
+  lp.a_matrix_.index_ = {0, 3, 0, 1, 1, 2, 3, 0, 2, 0, 1};
+  // The multipliers (0, 0, 1, 0) prove 0. The columns other than the second one
+  // allow (t, t, 1 + t, 0) for any t
+  for (const double small : {1e-14, 1e-13, -1e-13}) {
+    lp.a_matrix_.value_ = {small, 1, 1, -1, 1, -1, 1, -1, 1, 1, -1};
+    solve(lp, 0);
+  }
+}
+
+TEST_CASE("mip-proof-pivot-is-rounding-error", "[highs_test_mip_solver]") {
+  // These models are unbounded. Each has a ray with coefficients that are no
+  // doubles, such as 0.2, and the doubles miss it by about 1e-17. The repair
+  // that seeks small pivots took that for one and proved a bound, so the MIPs
+  // ended as optimal
+  auto solve = [](const HighsLp& lp) {
+    for (const std::string& presolve : {kHighsChooseString, kHighsOffString}) {
+      Highs::resetThreadScheduler(true);
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("threads", 1);
+      h.setOptionValue("presolve", presolve);
+      h.setOptionValue("mip_rel_gap", 0.0);
+      h.setOptionValue("mip_abs_gap", 0.0);
+      h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+      h.setOptionValue("time_limit", 10);
+      REQUIRE(h.passModel(lp) != HighsStatus::kError);
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+      h.resetThreadScheduler(true);
+    }
+  };
+  HighsLp lp;
+  // Which model to solve, so that a failure of one doesn't hide the others
+  const int model = GENERATE(0, 1, 2, 3, 4, 5, 6);
+  CAPTURE(model);
+  // x3 can grow by 10 and x0 by 1 without end, at a cost of -9e-9 for each unit
+  // of x3
+  lp.num_col_ = 4;
+  lp.num_row_ = 3;
+  lp.col_cost_ = {0, 5, 0, -9e-9};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 1, kHighsInf};
+  lp.integrality_.assign(4, HighsVarType::kContinuous);
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.row_lower_ = {-10.000000056, 25, 5.4e-13};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 2, 4, 5, 7};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 2, 0, 1};
+  lp.a_matrix_.value_ = {2, -5, -5.6e-9, 5.4e-14, 2, -0.2, 0.5};
+  if (model == 0) return solve(lp);
+
+  // The same after the block of mip-proof-needs-small-pivot, whose free columns
+  // do need a small pivot. So the repair starts for one of them, and must not
+  // pivot on the error of the ray later
+  lp.num_col_ = 10;
+  lp.num_row_ = 7;
+  lp.col_cost_ = {0, 0, 0, -1, 1, 0, 0, 5, 0, -9e-9};
+  lp.col_lower_.assign(7, -kHighsInf);
+  lp.col_lower_[0] = 0;
+  lp.col_lower_.insert(lp.col_lower_.end(), {0, 0, 0});
+  lp.col_upper_.assign(10, kHighsInf);
+  lp.col_upper_[0] = 1;
+  lp.col_upper_[8] = 1;
+  lp.integrality_.assign(10, HighsVarType::kContinuous);
+  lp.integrality_[0] = HighsVarType::kInteger;
+  lp.integrality_[8] = HighsVarType::kInteger;
+  lp.row_lower_ = {0, 0, 0, -kHighsInf, -10.000000056, 25, 5.4e-13};
+  lp.row_upper_ = {0, 0, 0, 0.5, -10.000000056, 25, 5.4e-13};
+  lp.a_matrix_.start_ = {0, 0, 2, 4, 7, 9, 11, 13, 15, 16, 18};
+  lp.a_matrix_.index_ = {0, 3, 0, 1, 1, 2, 3, 0, 2, 0, 1, 4, 5, 4, 6, 6, 4, 5};
+  lp.a_matrix_.value_ = {1e-14, 1, 1, -1,      1,       -1, 1,    -1, 1,
+                         1,     -1, 2, -5, -5.6e-9, 5.4e-14, 2,  -0.2, 0.5};
+  if (model == 1) return solve(lp);
+
+  // Here the repair doesn't see that nothing stops the ray, and the pivot is
+  // 5e-20
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-0.01, 3.39999999, -0.7, 4.99999999999999901, -2};
+  lp.col_lower_ = {-kHighsInf, -kHighsInf, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, 1};
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {512.497, 0, 14.01, -1024.8};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 10, 11};
+  lp.a_matrix_.index_ = {0, 2, 3, 0, 2, 3, 0, 2, 3, 2, 2};
+  lp.a_matrix_.value_ = {12.497, 0.01, -25, -0.03, -3.4, -0.05,
+                         25,     0.7,  -49.99, 9.9e-16, 2};
+  if (model == 2) return solve(lp);
+
+  // Two rows are almost parallel, and the multipliers of the basis are large.
+  // Their rounding hid the gain of the ray, and the value of x3 in the LP stood
+  // in for the bound that it lacks
+  lp.num_col_ = 6;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {0, 5, 0, -3e-8, 0, 0};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0, -kHighsInf, -kHighsInf};
+  lp.col_upper_.assign(6, kHighsInf);
+  lp.col_upper_[2] = 1;
+  lp.integrality_.assign(6, HighsVarType::kContinuous);
+  lp.integrality_[2] = HighsVarType::kInteger;
+  lp.row_lower_ = {-17.0000056, 24.64, 4.9e-11, 0.3000000001,
+                   3.00000000000014};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 2, 5, 6, 10, 13, 16};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 3, 2, 0, 1, 3, 4, 1, 3, 4, 0, 3, 4};
+  lp.a_matrix_.value_ = {3,     -4.9,  -5.6e-7, 4.9e-12,
+                         1e-11, 14,    -1.75,   3.115,
+                         0.025, 0.24999999999999125, 0.14, 0.1,
+                         1,     -1,    0.1,     1.00000000000007};
+  if (model == 3) return solve(lp);
+
+  // Here a small pivot is no error, but it makes the multipliers 1e9. The
+  // rounding of the coefficients of x3 then hides that x3 can grow at a gain
+  lp.col_cost_ = {0, 5, 0, -3e-9, 0, 0};
+  lp.row_lower_ = {-105.000000392, 75, 2.1e-10, 3e-7, 0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 2, 5, 6, 9, 11, 13};
+  lp.a_matrix_.index_ = {0, 1, 0, 2, 3, 2, 0, 1, 4, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {21, -15, -3.92e-8, 2.1e-11, 3e-8, 60, 1.05, -0.75,
+                         3e-16, 1, 1, 1, 1.000000000000003};
+  if (model == 4) return solve(lp);
+
+  // The same, but only after presolve
+  lp.col_cost_ = {0, 5, 0, -3e-8, 0, 0};
+  lp.row_lower_ = {-5.50000009, 1950, 3.78e-12, 0.75000003, 78.00000000000078};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 6, 7, 11, 13, 15};
+  lp.a_matrix_.index_ = {0, 1, 3, 0, 2, 3, 2, 0, 1, 3, 4, 3, 4, 3, 4};
+  lp.a_matrix_.value_ = {1.1, -390, 0.21, -9e-9, 3.78e-13, 3e-9, 1.4, -0.6875,
+                         243.75, -0.13125, 9.75e-14, 0.3, 13, 0.3,
+                         13.00000000000039};
+  if (model == 5) return solve(lp);
+
+  // Presolve substitutes the last three columns. What should cancel then leaves
+  // a coefficient that is an error, and its size doesn't show it
+  lp.num_col_ = 9;
+  lp.num_row_ = 8;
+  lp.col_cost_ = {0, 5, 0, -9e-9, 0, 0, 0, 0, 0};
+  lp.col_lower_.resize(9, -kHighsInf);
+  lp.col_upper_.resize(9, kHighsInf);
+  lp.integrality_.resize(9, HighsVarType::kContinuous);
+  lp.row_lower_ = {-390.000093, 1.5, 5.4e-13, 1.000000003, 3, 0, 0, 0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 6, 9, 10, 16, 23, 26, 30, 36, 40};
+  lp.a_matrix_.index_ = {0, 1, 3, 5, 6, 7, 0, 2, 3, 2, 0, 1, 2, 3, 4, 5, 0, 1,
+                         2, 3, 4, 5, 6, 0, 3, 4, 1, 2, 4, 5, 0, 1, 3, 5, 6, 7,
+                         1, 5, 6, 7};
+  lp.a_matrix_.value_ = {89.98, -0.37, 0.11, -0.007, -1.01, -0.1, -9.3e-6,
+                         5.4e-14, 3e-10, 2, -102, 0.12, -0.018, -0.2,
+                         -0.6179999999999982, -0.2, 60.006, -0.117, -0.0117,
+                         0.967, 2.9883, -0.13, 0.3, 60, 1, 3.000000000000009,
+                         0.9, 0.09, 0.09, 1, 0.02, -1.4, -0.11, -0.14, 0.8, -2,
+                         0.7, 0.07, 0.1, 1};
+  solve(lp);
+}

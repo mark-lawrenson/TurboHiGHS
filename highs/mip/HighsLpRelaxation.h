@@ -201,9 +201,13 @@ class HighsLpRelaxation {
   // The same in extended precision and with repaired multipliers, after a proof
   // in doubles that is not enough. For row_values, see repairMultipliers(). If
   // the bound misses the objective of the LP after a step inside the dual, then
-  // a repair without one is tried too, and the better bound counts
+  // a repair without one is tried too, and the better bound counts. has_bound
+  // is whether the proof in doubles has a finite one
   HighsLpProof proveAgain(std::vector<double>& multipliers, bool ray,
-                          std::vector<double>& row_values);
+                          std::vector<double>& row_values, bool has_bound);
+  // Whether each coefficient of the LP is the one of the input, but for its
+  // sign and for powers of two that scale the columns and rows
+  bool hasCoefficientsOfInput() const;
   // Seeks the point inside the dual that such a repair can step to, once for
   // the model, at the first wrong sign in an LP before there are workers. They
   // only read it
@@ -507,6 +511,14 @@ class HighsLpRelaxation {
   //
   // value_rest is what the coefficients of the LP lack of those of the model
   //
+  // A basis solve returns an entry below kHighsTiny as zero, and it can be the
+  // only pivot that leads to a proof. If needs_exact is given and false, then
+  // it is set to whether nothing could leave in favour of a variable without a
+  // bound. A caller without any bound can then start again with it true: the
+  // columns are refined in extended precision, and small entries count. Then it
+  // is set to whether the rounding of the numbers can change the sign of a
+  // reduced cost, in which case the multipliers prove nothing
+  //
   // Returns what a double doesn't hold of each multiplier, or nothing if there
   // is no basis
   using InnerDuals = std::function<const HighsInnerDuals*()>;
@@ -516,7 +528,7 @@ class HighsLpRelaxation {
       std::vector<double>& multipliers, std::vector<double>& row_values,
       const std::vector<double>& cost_errors = {},
       const std::vector<double>& value_rest = {},
-      const InnerDuals& inner_duals = {});
+      const InnerDuals& inner_duals = {}, bool* needs_exact = nullptr);
 
   // The part of an objective of this size that doesn't matter
   double objectiveTolerance(double obj) const;

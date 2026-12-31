@@ -2168,12 +2168,46 @@ double HighsLpRelaxation::negligibleCharge(const double obj) const {
          std::max(1.0, std::fabs(obj + mipsolver.model_->offset_));
 }
 
+// Solves a system for the variables that have entered a basis, or for their
+// steps. Variable k of them has columns[k] in terms of that basis, and takes
+// the place leaving[k]
+template <typename Real>
+static bool solveForEntered(
+    const std::vector<std::vector<HighsCDouble>>& columns,
+    const std::vector<HighsInt>& leaving, const bool transpose,
+    std::vector<Real>& x) {
+  const size_t num = columns.size();
+  auto size = [](const Real& v) { return std::fabs(static_cast<double>(v)); };
+  std::vector<std::vector<Real>> system(num, std::vector<Real>(num));
+  for (size_t i = 0; i != num; ++i)
+    for (size_t k = 0; k != num; ++k)
+      system[i][k] = static_cast<Real>(transpose ? columns[i][leaving[k]]
+                                                 : columns[k][leaving[i]]);
+  for (size_t k = 0; k != num; ++k) {
+    size_t pivot = k;
+    for (size_t i = k + 1; i != num; ++i)
+      if (size(system[i][k]) > size(system[pivot][k])) pivot = i;
+    if (size(system[pivot][k]) == 0.0) return false;
+    std::swap(system[k], system[pivot]);
+    std::swap(x[k], x[pivot]);
+    for (size_t i = 0; i != num; ++i) {
+      const Real factor = system[i][k] / system[k][k];
+      if (i == k || size(factor) == 0.0) continue;
+      for (size_t l = k; l != num; ++l) system[i][l] -= factor * system[k][l];
+      x[i] -= factor * x[k];
+    }
+  }
+  for (size_t k = 0; k != num; ++k) x[k] /= system[k][k];
+  return true;
+}
+
 std::vector<double> HighsLpRelaxation::repairMultipliers(
     const HighsMipSolver& mip, Highs& solver, std::vector<double>& col_lower,
     std::vector<double>& col_upper, const double max_loss, const bool ray,
     std::vector<double>& multipliers, std::vector<double>& row_values,
     const std::vector<double>& cost_errors,
-    const std::vector<double>& value_rest, const InnerDuals& inner_duals) {
+    const std::vector<double>& value_rest, const InnerDuals& inner_duals,
+    bool* needs_exact) {
   const HighsLp& lp = solver.getLp();
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   assert(matrix.isColwise());
@@ -2244,38 +2278,15 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   const HighsInt max_exchanges = 50;
   std::vector<HighsInt> entering;
   std::vector<HighsInt> leaving;
-  std::vector<std::vector<double>> columns;
+  std::vector<std::vector<HighsCDouble>> columns;
   std::vector<bool> left(num_row);
   std::vector<bool> is_basic(num_var);
   for (const HighsInt var : basic) is_basic[var] = true;
   // The infeasible variable of a ray keeps its place, and its reduced cost of
   // one or minus one
   HighsInt infeasible = -1;
-  // Solves a system for the variables that have entered, or for their steps
-  auto solve = [&](const bool transpose, std::vector<double>& x) {
-    const size_t num = entering.size();
-    std::vector<std::vector<double>> system(num, std::vector<double>(num));
-    for (size_t i = 0; i != num; ++i)
-      for (size_t k = 0; k != num; ++k)
-        system[i][k] =
-            transpose ? columns[i][leaving[k]] : columns[k][leaving[i]];
-    for (size_t k = 0; k != num; ++k) {
-      size_t pivot = k;
-      for (size_t i = k + 1; i != num; ++i)
-        if (std::fabs(system[i][k]) > std::fabs(system[pivot][k])) pivot = i;
-      if (system[pivot][k] == 0.0) return false;
-      std::swap(system[k], system[pivot]);
-      std::swap(x[k], x[pivot]);
-      for (size_t i = 0; i != num; ++i) {
-        const double factor = system[i][k] / system[k][k];
-        if (i == k || factor == 0.0) continue;
-        for (size_t l = k; l != num; ++l) system[i][l] -= factor * system[k][l];
-        x[i] -= factor * x[k];
-      }
-    }
-    for (size_t k = 0; k != num; ++k) x[k] /= system[k][k];
-    return true;
-  };
+  const bool exact = needs_exact && *needs_exact;
+  if (needs_exact) *needs_exact = false;
   // The sign of a row variable's column in the basis is that of a column
   auto sign = [&](const HighsInt var) { return isCol(var) ? 1.0 : -1.0; };
   // Steps of iterative refinement, until the basic variables have reduced costs
@@ -2301,17 +2312,30 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
                                                     reducedCost(basic[i])))
                                               : 0.0);
       std::vector<double> steps(entering.size());
+      std::vector<HighsCDouble> exact_steps(exact ? entering.size() : 0);
       for (size_t k = 0; k != entering.size(); ++k) {
         steps[k] = residual(entering[k], 0.0);
-        for (HighsInt i = 0; i != num_row; ++i)
-          if (!left[i]) steps[k] -= columns[k][i] * rhs[i];
+        if (exact) exact_steps[k] = steps[k];
+        for (HighsInt i = 0; i != num_row; ++i) {
+          if (left[i]) continue;
+          if (exact)
+            exact_steps[k] -= columns[k][i] * rhs[i];
+          else
+            steps[k] -= static_cast<double>(columns[k][i]) * rhs[i];
+        }
       }
       if (done) return true;
-      if (!solve(true, steps)) return false;
+      if (!(exact ? solveForEntered(columns, leaving, true, exact_steps)
+                  : solveForEntered(columns, leaving, true, steps)))
+        return false;
+      for (size_t k = 0; k != exact_steps.size(); ++k)
+        steps[k] = static_cast<double>(exact_steps[k]);
       double largest = 0.0;
       for (size_t k = 0; k != entering.size(); ++k) rhs[leaving[k]] = steps[k];
-      for (const double entry : rhs)
+      for (const double entry : rhs) {
+        if (exact && !std::isfinite(entry)) return false;
         largest = std::max(largest, std::fabs(entry));
+      }
       if (largest == 0.0 || !std::isfinite(largest)) return false;
       // The solve takes values below kHighsTiny as zero, so scale them up. The
       // scale of a denormal value would be infinite
@@ -2346,7 +2370,11 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
     for (HighsInt i = 0; i != num_row; ++i)
       if (std::fabs(static_cast<double>(reducedCost(basic[i]))) > 0.5)
         infeasible = i;
-  if (!refine()) return {};
+  if (!refine()) {
+    // The signs of these multipliers were not checked
+    if (exact) *needs_exact = true;
+    return {};
+  }
 
   // The largest reduced cost with which a variable can move without end against
   // its sign, together with the basic variables, in a model whose numbers are
@@ -2504,6 +2532,9 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   bool seek = static_cast<bool>(inner_duals);
   const HighsInnerDuals* point = nullptr;
 
+  // Set below, since it needs the columns in the basis
+  std::function<bool()> hasClearSigns;
+
   // The proof leaves out a multiplier on a side that is not there. This changes
   // the reduced costs of the columns in the row, and a row that loses its value
   // can have such a multiplier
@@ -2528,7 +2559,187 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
       dropStandIns();
       changed = changed || stand_ins.size() != num_stand_in;
     }
+    // With value_rest the numbers are those of the model
+    if (exact && value_rest.empty() && !hasClearSigns()) *needs_exact = true;
     return rest;
+  };
+
+  // Refines a variable's column in terms of the basis of the solver, until it
+  // misses the column of the LP by an error of the second order
+  auto refineColumn = [&](const HighsInt var, std::vector<HighsCDouble>& x) {
+    std::vector<double> step(num_row);
+    for (int round = 0; round != 5; ++round) {
+      std::vector<HighsCDouble> miss(num_row);
+      std::vector<double> size(num_row);
+      std::vector<HighsInt> num_term(num_row);
+      auto add = [&](const HighsInt v, const HighsCDouble& factor) {
+        const double factor_size = std::fabs(static_cast<double>(factor));
+        if (factor_size == 0.0) return;
+        auto addTerm = [&](const HighsInt row, const HighsCDouble& entry) {
+          miss[row] += entry * factor;
+          size[row] += std::fabs(static_cast<double>(entry)) * factor_size;
+          ++num_term[row];
+        };
+        if (!isCol(v)) return addTerm(v - lp.num_col_, 1.0);
+        for (HighsInt el = matrix.start_[v]; el != matrix.start_[v + 1]; ++el) {
+          HighsCDouble coefficient = matrix.value_[el];
+          if (!value_rest.empty()) coefficient += value_rest[el];
+          addTerm(matrix.index_[el], coefficient);
+        }
+      };
+      add(var, 1.0);
+      for (HighsInt i = 0; i != num_row; ++i) add(basic[i], -x[i]);
+      double largest = 0.0;
+      for (HighsInt i = 0; i != num_row; ++i) {
+        rhs[i] = static_cast<double>(miss[i]);
+        if (!std::isfinite(rhs[i])) return false;
+        if (std::fabs(rhs[i]) <=
+            HighsLpProofSum::kSecondOrder *
+                HighsLpProofSum::reducedCostError(num_term[i], size[i]))
+          rhs[i] = 0.0;
+        largest = std::max(largest, std::fabs(rhs[i]));
+      }
+      if (largest == 0.0) return true;
+      const double scale = std::exp2(std::min(-std::ilogb(largest), 1023));
+      for (double& entry : rhs) entry *= scale;
+      if (solver.getBasisSolve(rhs.data(), step.data()) != HighsStatus::kOk)
+        return false;
+      for (HighsInt i = 0; i != num_row; ++i) x[i] += step[i] / scale;
+    }
+    return false;
+  };
+
+  // Whether the entry for a basic variable, in the column of one that is to
+  // enter, can be an error of the numbers of the LP. The closest double to 0.2
+  // misses it by 1e-17, and a ray of the model then has an entry of that size
+  // where it has none. A pivot on it would prove a bound of an unbounded model.
+  // The row of the inverse of the current basis says how much the errors of
+  // each row count
+  auto canBeError = [&](const HighsInt var, const HighsInt place,
+                        const std::vector<double>& column,
+                        const std::vector<double>& entered) {
+    const size_t num = entering.size();
+    std::vector<HighsCDouble> steps(num);
+    for (size_t k = 0; k != num; ++k)
+      if (place < num_row)
+        steps[k] = -columns[k][place];
+      else if (place == num_row + static_cast<HighsInt>(k))
+        steps[k] = 1.0;
+    if (!solveForEntered(columns, leaving, true, steps)) return true;
+    std::vector<HighsCDouble> target(num_row);
+    if (place < num_row) target[place] = 1.0;
+    for (size_t k = 0; k != num; ++k) target[leaving[k]] = steps[k];
+    // One solve can make the weights far too small if the basis is close to
+    // singular. So they are refined until no double changes
+    std::vector<HighsCDouble> weight(num_row);
+    std::vector<double> step(num_row);
+    for (int round = 0;; ++round) {
+      double largest = 0.0;
+      for (HighsInt i = 0; i != num_row; ++i) {
+        HighsCDouble miss = target[i];
+        const HighsInt v = basic[i];
+        if (!isCol(v))
+          miss -= weight[v - lp.num_col_];
+        else
+          for (HighsInt el = matrix.start_[v]; el != matrix.start_[v + 1]; ++el)
+            miss -= weight[matrix.index_[el]] * matrix.value_[el];
+        rhs[i] = static_cast<double>(miss);
+        if (!std::isfinite(rhs[i])) return true;
+        largest = std::max(largest, std::fabs(rhs[i]));
+      }
+      if (largest == 0.0) break;
+      // For the scale, see refine()
+      const double scale = std::exp2(std::min(-std::ilogb(largest), 1023));
+      for (double& entry : rhs) entry *= scale;
+      if (round == 5 ||
+          solver.getBasisTransposeSolve(rhs.data(), step.data()) !=
+              HighsStatus::kOk)
+        return true;
+      bool changed = false;
+      for (HighsInt i = 0; i != num_row; ++i) {
+        const double last = static_cast<double>(weight[i]);
+        weight[i] += step[i] / scale;
+        changed = changed || static_cast<double>(weight[i]) != last;
+      }
+      if (!changed) break;
+    }
+    std::vector<double> size(num_row);
+    std::vector<HighsInt> num_term(num_row);
+    auto add = [&](const HighsInt v, const double factor) {
+      if (!isCol(v) || factor == 0.0) return;
+      for (HighsInt el = matrix.start_[v]; el != matrix.start_[v + 1]; ++el) {
+        size[matrix.index_[el]] += std::fabs(matrix.value_[el] * factor);
+        ++num_term[matrix.index_[el]];
+      }
+    };
+    add(var, 1.0);
+    for (HighsInt i = 0; i != num_row; ++i)
+      if (!left[i]) add(basic[i], column[i]);
+    for (size_t k = 0; k != num; ++k) add(entering[k], entered[k]);
+    double error = 0.0;
+    for (HighsInt i = 0; i != num_row; ++i)
+      error += std::fabs(static_cast<double>(weight[i])) *
+               HighsLpProofSum::reducedCostError(num_term[i], size[i]);
+    const double entry =
+        place < num_row ? column[place] : entered[place - num_row];
+    return !(std::fabs(entry) > error);
+  };
+
+  // Whether the reduced costs of the variables with one bound have their signs
+  // also in a model whose numbers are those of the LP up to their rounding. A
+  // small pivot can make the multipliers 1e9 and more, and the rounding of 1.05
+  // times that hides the gain of a ray. A reduced cost of zero is a tie of the
+  // model, as elsewhere. At a basis the reduced costs of the basic variables
+  // stay zero, so their errors count as well, by their entries in the column
+  hasClearSigns = [&]() {
+    auto modelError = [&](const HighsInt var) {
+      const bool has_cost = !ray && isCol(var) && !cost_errors.empty();
+      return error(var) + (has_cost ? cost_errors[var] : 0.0);
+    };
+    auto isZero = [&](const HighsInt var, const double d) {
+      return std::fabs(d) <= negligible(var);
+    };
+    std::vector<HighsInt> unsure;
+    for (HighsInt var = 0; var != num_var; ++var) {
+      const bool has_lower = lower(var) > -kHighsInf;
+      const bool has_upper = upper(var) < kHighsInf;
+      if (is_basic[var] || (has_lower && has_upper)) continue;
+      const double d = static_cast<double>(reducedCost(var));
+      if (isZero(var, d)) continue;
+      // There is no proof anyway
+      if (d > 0 ? !has_lower : !has_upper) return true;
+      if (std::fabs(d) <= modelError(var)) return false;
+      unsure.push_back(var);
+    }
+    std::vector<double> solved(num_row);
+    for (const HighsInt var : unsure) {
+      if (mip.timer_.read() >= mip.options_mip_->time_limit ||
+          (isCol(var) ? solver.getReducedColumn(var, solved.data())
+                      : solver.getBasisInverseCol(var - lp.num_col_,
+                                                  solved.data())) !=
+              HighsStatus::kOk)
+        return false;
+      std::vector<HighsCDouble> column(solved.begin(), solved.end());
+      if (!refineColumn(var, column)) return false;
+      std::vector<HighsCDouble> entered(entering.size());
+      for (size_t k = 0; k != entering.size(); ++k)
+        entered[k] = column[leaving[k]];
+      if (!solveForEntered(columns, leaving, false, entered)) return false;
+      double limit = modelError(var);
+      for (size_t k = 0; k != entering.size(); ++k) {
+        limit += std::fabs(static_cast<double>(entered[k])) *
+                 modelError(entering[k]);
+        for (HighsInt i = 0; i != num_row; ++i)
+          column[i] -= entered[k] * columns[k][i];
+      }
+      for (HighsInt i = 0; i != num_row; ++i)
+        if (!left[i])
+          limit += std::fabs(static_cast<double>(column[i])) *
+                   modelError(basic[i]);
+      if (!(std::fabs(static_cast<double>(reducedCost(var))) > limit))
+        return false;
+    }
+    return true;
   };
 
   // A variable that has left has a price that was accepted, unless its bound
@@ -2561,21 +2772,46 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
               HighsStatus::kOk)
         return finish();
       // In terms of the current basis
-      std::vector<double> full_column = column;
+      std::vector<HighsCDouble> full_column(column.begin(), column.end());
       std::vector<double> entered(entering.size());
-      for (size_t k = 0; k != entering.size(); ++k)
-        entered[k] = column[leaving[k]];
-      if (!solve(false, entered)) return finish();
-      for (size_t k = 0; k != entering.size(); ++k)
-        for (HighsInt i = 0; i != num_row; ++i)
-          column[i] -= entered[k] * columns[k][i];
+      double least_pivot = kHighsTiny;
+      if (exact) {
+        if (!refineColumn(var, full_column)) return finish();
+        std::vector<HighsCDouble> current = full_column;
+        std::vector<HighsCDouble> exact_entered(entering.size());
+        for (size_t k = 0; k != entering.size(); ++k)
+          exact_entered[k] = current[leaving[k]];
+        if (!solveForEntered(columns, leaving, false, exact_entered))
+          return finish();
+        double largest = 0.0;
+        for (size_t k = 0; k != entering.size(); ++k) {
+          for (HighsInt i = 0; i != num_row; ++i)
+            current[i] -= exact_entered[k] * columns[k][i];
+          entered[k] = static_cast<double>(exact_entered[k]);
+        }
+        for (HighsInt i = 0; i != num_row; ++i) {
+          column[i] = static_cast<double>(current[i]);
+          largest = std::max(largest,
+                             std::fabs(static_cast<double>(full_column[i])));
+        }
+        least_pivot = HighsLpProofSum::kSecondOrder *
+                      HighsLpProofSum::reducedCostError(num_row, largest);
+      } else {
+        for (size_t k = 0; k != entering.size(); ++k)
+          entered[k] = column[leaving[k]];
+        if (!solveForEntered(columns, leaving, false, entered)) return finish();
+        for (size_t k = 0; k != entering.size(); ++k)
+          for (HighsInt i = 0; i != num_row; ++i)
+            column[i] -= entered[k] * static_cast<double>(columns[k][i]);
+      }
       // Take the basic variable whose bound costs least. One that violates its
       // bound even helps
-      double least = kHighsInf;
-      HighsInt best = -1;
+      double least;
+      HighsInt best;
+      std::vector<bool> is_error(num_row + entering.size());
       auto consider = [&](const HighsInt basic_var, const double entry,
                           const HighsInt place) {
-        if (std::fabs(entry) <= kHighsTiny) return;
+        if (std::fabs(entry) <= least_pivot || is_error[place]) return;
         const double step = -d * sign(var) / entry * sign(basic_var);
         const double limit = step > 0 ? lower(basic_var) : upper(basic_var);
         const double loss = step * (value(basic_var) - limit);
@@ -2583,13 +2819,29 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
         least = loss;
         best = place;
       };
-      for (HighsInt i = 0; i != num_row; ++i)
-        if (!left[i] && i != infeasible) consider(basic[i], column[i], i);
-      for (size_t k = 0; k != entering.size(); ++k)
-        consider(entering[k], entered[k], num_row + static_cast<HighsInt>(k));
+      while (true) {
+        least = kHighsInf;
+        best = -1;
+        for (HighsInt i = 0; i != num_row; ++i)
+          if (!left[i] && i != infeasible) consider(basic[i], column[i], i);
+        for (size_t k = 0; k != entering.size(); ++k)
+          consider(entering[k], entered[k], num_row + static_cast<HighsInt>(k));
+        // With value_rest the numbers are those of the model
+        if (best == -1 || !exact || !value_rest.empty() ||
+            !canBeError(var, best, column, entered))
+          break;
+        is_error[best] = true;
+      }
       if (best == -1) {
-        const double largest = ray ? -1.0 : freeSlope(var, d, column, entered);
-        if (!(std::fabs(d) <= largest)) return finish();
+        // After an exchange on a small pivot the multipliers can be 1e14. Their
+        // rounding then hides a real gain, so there is no stand-in
+        const double largest =
+            ray || exact ? -1.0 : freeSlope(var, d, column, entered);
+        if (!(std::fabs(d) <= largest)) {
+          if (needs_exact && !exact && std::fabs(bound) >= kHighsInf)
+            *needs_exact = true;
+          return finish();
+        }
         addStandIn(var, d, largest);
         continue;
       }
@@ -2616,24 +2868,118 @@ std::vector<double> HighsLpRelaxation::repairMultipliers(
   return finish();
 }
 
+bool HighsLpRelaxation::hasCoefficientsOfInput() const {
+  const HighsLp& lp = lpsolver.getLp();
+  const HighsSparseMatrix& matrix = lp.a_matrix_;
+  const HighsSparseMatrix& input = mipsolver.orig_model_->a_matrix_;
+  assert(matrix.isColwise() && input.isColwise());
+  if (lp.num_row_ != mipsolver.numRow()) return false;
+  const presolve::HighsPostsolveStack& stack =
+      mipsolver.mipdata_->postSolveStack;
+  std::vector<HighsInt> reduced_row(mipsolver.orig_model_->num_row_, -1);
+  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+    const HighsInt row = stack.getOrigRowIndex(i);
+    if (row >= mipsolver.orig_model_->num_row_) return false;
+    reduced_row[row] = i;
+  }
+  // The scales of the columns and rows are powers of two. Each entry ties that
+  // of its column to that of its row. parent leads to the representative of all
+  // that are tied, and exponent is the scale in terms of that of the parent. It
+  // is negated for a row, so that an entry is scaled by the difference
+  const HighsInt num_scale = lp.num_col_ + lp.num_row_;
+  std::vector<HighsInt> parent(num_scale);
+  std::iota(parent.begin(), parent.end(), 0);
+  std::vector<int> exponent(num_scale);
+  auto find = [&](HighsInt k, int& sum) {
+    sum = 0;
+    while (parent[k] != k) {
+      const HighsInt next = parent[k];
+      exponent[k] += exponent[next];
+      parent[k] = parent[next];
+      sum += exponent[k];
+      k = parent[k];
+    }
+    return k;
+  };
+  std::vector<double> value(lp.num_row_);
+  for (HighsInt col = 0; col != lp.num_col_; ++col) {
+    const HighsInt input_col = stack.getOrigColIndex(col);
+    if (input_col >= mipsolver.orig_model_->num_col_) return false;
+    HighsInt num_entry = 0;
+    for (HighsInt el = input.start_[input_col];
+         el != input.start_[input_col + 1]; ++el) {
+      const HighsInt row = reduced_row[input.index_[el]];
+      if (row == -1 || input.value_[el] == 0.0) continue;
+      value[row] = input.value_[el];
+      ++num_entry;
+    }
+    for (HighsInt el = matrix.start_[col]; el != matrix.start_[col + 1]; ++el) {
+      if (matrix.value_[el] == 0.0) continue;
+      const HighsInt row = matrix.index_[el];
+      int input_exponent;
+      int lp_exponent;
+      if (std::fabs(std::frexp(value[row], &input_exponent)) !=
+          std::fabs(std::frexp(matrix.value_[el], &lp_exponent)))
+        return false;
+      value[row] = 0.0;
+      --num_entry;
+      int col_scale;
+      int row_scale;
+      const HighsInt col_root = find(col, col_scale);
+      const HighsInt row_root = find(lp.num_col_ + row, row_scale);
+      const int scale = lp_exponent - input_exponent;
+      if (col_root != row_root) {
+        parent[col_root] = row_root;
+        exponent[col_root] = scale + row_scale - col_scale;
+      } else if (col_scale - row_scale != scale) {
+        return false;
+      }
+    }
+    if (num_entry != 0) return false;
+  }
+  return true;
+}
+
 HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
                                            const bool ray,
-                                           std::vector<double>& row_values) {
+                                           std::vector<double>& row_values,
+                                           const bool has_bound) {
   std::vector<double> cost_errors(lpsolver.getNumCol());
   for (size_t i = 0; i != cost_errors.size(); ++i)
     cost_errors[i] = mipsolver.mipdata_->costRoundingError(i);
+  bool needs_exact = false;
   auto repair = [&](const InnerDuals& inner_duals) {
     std::vector<double> rest =
         repairMultipliers(mipsolver, lpsolver, proof_col_lower, proof_col_upper,
                           std::numeric_limits<double>::max(), ray, multipliers,
-                          row_values, cost_errors, {}, inner_duals);
+                          row_values, cost_errors, {}, inner_duals,
+                          &needs_exact);
     return prove<HighsCDouble>(multipliers, ray, std::move(rest), row_values);
+  };
+  const std::vector<double> unrepaired = multipliers;
+  // Only where no other proof has a bound, that of the kernel included. And
+  // only if presolve has computed no coefficient: a zero can then be 1e-17, and
+  // its size doesn't show that it is an error. The proof in doubles is for the
+  // bounds of the columns, which a repair replaces
+  auto repairExactly = [&](const HighsLpProof& proof) {
+    if (!needs_exact || has_bound || proof.bound != -kHighsInf ||
+        (!ray && nodeLpSolved && nodeLp->bound != -kHighsInf) ||
+        !hasCoefficientsOfInput())
+      return proof;
+    std::vector<double> last = multipliers;
+    std::vector<double> last_values = row_values;
+    multipliers = unrepaired;
+    prove<double>(multipliers, ray);
+    const HighsLpProof exact = repair({});
+    if (exact.bound != -kHighsInf && !needs_exact) return exact;
+    multipliers = std::move(last);
+    row_values = std::move(last_values);
+    return proof;
   };
   // The point is one for the costs of the model. A ray has none, and an LP of
   // the feasibility pump has others
   if (ray || lpsolver.getLp().col_cost_ != mipsolver.model_->col_cost_)
-    return repair({});
-  const std::vector<double> unrepaired = multipliers;
+    return repairExactly(repair({}));
   bool has_point = false;
   const HighsLpProof proof = repair([&]() {
     seekInnerDuals();
@@ -2642,8 +2988,8 @@ HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
     return has_point ? &point : nullptr;
   });
   const double objective = lpsolver.getInfo().objective_function_value;
-  if (!has_point || proof.bound >= objective - objectiveTolerance(objective))
-    return proof;
+  if (!has_point) return repairExactly(proof);
+  if (proof.bound >= objective - objectiveTolerance(objective)) return proof;
   // The bound pays for the step. Where that is too much, exchanges alone can
   // still reach the objective, or end without a bound. The proof in doubles is
   // for the bounds of the columns, which the first repair may have replaced
@@ -2651,8 +2997,13 @@ HighsLpProof HighsLpRelaxation::proveAgain(std::vector<double>& multipliers,
   std::vector<double> stepped_values = std::move(row_values);
   multipliers = unrepaired;
   prove<double>(multipliers, false);
+  const bool stepped_needs_exact = needs_exact;
+  needs_exact = false;
   const HighsLpProof exchanged = repair({});
-  if (exchanged.bound >= proof.bound) return exchanged;
+  if (exchanged.bound >= proof.bound) {
+    needs_exact = needs_exact || stepped_needs_exact;
+    return repairExactly(exchanged);
+  }
   multipliers = std::move(stepped);
   row_values = std::move(stepped_values);
   return proof;
@@ -2792,7 +3143,9 @@ double HighsLpRelaxation::computeObjectiveBound(const double lp_objective) {
   std::vector<double> row_values;
   if (bound < lp_objective - tolerance &&
       (bound == -kHighsInf || proof.rounding > tolerance))
-    bound = proveAgain(multipliers, false, row_values).lowerBound(negligible);
+    bound = proveAgain(multipliers, false, row_values,
+                       proof.bound != -kHighsInf)
+                .lowerBound(negligible);
   const bool reached = bound >= lp_objective - tolerance;
   // A bound that decides nothing stays that of the kernel, with its duals
   if (nodeLpSolved && !reached && !(bound > objective_limit)) return known;
@@ -2812,8 +3165,8 @@ bool HighsLpRelaxation::limitProven() {
     return false;
   std::vector<double> multipliers = solution.row_dual;
   std::vector<double> row_values;
-  return proveAgain(multipliers, false, row_values).lowerBound(negligible) >
-         objective_limit;
+  return proveAgain(multipliers, false, row_values, proof.bound != -kHighsInf)
+             .lowerBound(negligible) > objective_limit;
 }
 
 bool HighsLpRelaxation::infeasibilityProven() {
@@ -2841,7 +3194,8 @@ bool HighsLpRelaxation::infeasibilityProven() {
   const HighsLpProof proof = prove<double>(ray, true);
   if (provesInfeasible(proof, tolerance)) return true;
   std::vector<double> row_values;
-  return provesInfeasible(proveAgain(ray, true, row_values), tolerance);
+  return provesInfeasible(
+      proveAgain(ray, true, row_values, proof.bound != -kHighsInf), tolerance);
 }
 
 void HighsLpRelaxation::storeUnprovenRayCols() {

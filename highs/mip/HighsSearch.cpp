@@ -1180,7 +1180,9 @@ double HighsSearch::boundOfOwnModel() {
         mipsolver.orig_model_->has_rounded_numbers_ ? proof_moves : row_moves;
     // A column without a bound can be so far out that its reduced cost counts,
     // however small it is
-    auto payForZeros = [&](HighsLpProof proof, const std::vector<double>& rest) {
+    auto payForZeros = [&](HighsLpProof proof,
+                           const std::vector<double>& multipliers,
+                           const std::vector<double>& rest) {
       if (proof.bound == -kHighsInf) return proof;
       if (cost == nullptr)
         unpaid_bound = std::max(unpaid_bound, proof.bound - proof.charge);
@@ -1192,19 +1194,30 @@ double HighsSearch::boundOfOwnModel() {
     const HighsLpProof proof = payForZeros(
         proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns, {},
                               {}, value_rest),
-        {});
+        multipliers, {});
     if (cost == nullptr && provesInfeasible(proof, 0.0)) return proof;
-    std::vector<double> row_values;
-    std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
-        mipsolver, solver, col_lower, col_upper, 0.0, cost == nullptr,
-        multipliers, row_values, {},
-        has_all_terms ? value_rest : std::vector<double>());
-    // The bounds and sides that it has put where there are none hold only for
-    // the LP in doubles
-    const HighsLpProof repaired = payForZeros(
-        proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns,
-                              rest, {}, value_rest),
-        rest);
+    bool needs_exact = false;
+    auto repair = [&](std::vector<double> col_lower,
+                      std::vector<double> col_upper,
+                      std::vector<double> multipliers) {
+      std::vector<double> row_values;
+      const std::vector<double> rest = HighsLpRelaxation::repairMultipliers(
+          mipsolver, solver, col_lower, col_upper, 0.0, cost == nullptr,
+          multipliers, row_values, {},
+          has_all_terms ? value_rest : std::vector<double>(), {}, &needs_exact);
+      // The bounds and sides that it has put where there are none hold only for
+      // the LP in doubles
+      return payForZeros(
+          proveLp<HighsCDouble>(lp, multipliers, cost, moves.data(), columns,
+                                rest, {}, value_rest),
+          multipliers, rest);
+    };
+    HighsLpProof repaired = repair(col_lower, col_upper, multipliers);
+    if (needs_exact && proof.bound == -kHighsInf &&
+        repaired.bound == -kHighsInf) {
+      repaired = repair(col_lower, col_upper, multipliers);
+      if (needs_exact) repaired = HighsLpProof();
+    }
     return repaired.bound - repaired.charge > proof.bound - proof.charge
                ? repaired
                : proof;
