@@ -2551,6 +2551,14 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
                int(incumbent_lp.numNz()), int(folded_lp.numNz()));
 
   const LpState lp_state = context.lp_state;
+  // The simplex data is for one LP only, and an earlier solve can leave that of
+  // the incumbent LP
+  auto clearSimplexData = [&]() {
+    cleared_simplex_work_ += ekk_instance_.cumulative_synthetic_tick_ +
+                             ekk_instance_.total_synthetic_tick_;
+    ekk_instance_.clear();
+  };
+  clearSimplexData();
   HighsUndoStack options_undo;
   // Whether the LP is unbounded or infeasible is for the incumbent LP to tell,
   // since the numbers of the folded LP may be rounded
@@ -2567,9 +2575,7 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
   // Nothing else that belongs to the folded LP can be used from here on
   context.lp_state = lp_state;
   context.status = HighsStatus::kOk;
-  cleared_simplex_work_ += ekk_instance_.cumulative_synthetic_tick_ +
-                           ekk_instance_.total_synthetic_tick_;
-  ekk_instance_.clear();
+  clearSimplexData();
   clearPresolve();
   basis_.clear();
   if (!stopped && model_status_ == HighsModelStatus::kOptimal) {

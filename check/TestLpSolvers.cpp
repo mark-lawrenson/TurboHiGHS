@@ -2385,3 +2385,43 @@ TEST_CASE("folded-lp-equal-codes", "[highs_lp_solver]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(std::fabs(h.getInfo().objective_function_value + 10) < 1e-6);
 }
+
+TEST_CASE("folded-lp-after-simplex", "[highs_lp_solver]") {
+  // Four copies of an LP that presolve doesn't reduce. Simplex solves the LP
+  // itself first. A new solve without a basis folds it, and mustn't start from
+  // the factor of the larger LP
+  const HighsInt num_copy = 4;
+  const std::vector<double> value = {3, 1, 2, 2, 3, 1, 1, 2, 3};
+  HighsLp lp;
+  for (HighsInt copy = 0; copy < num_copy; copy++) {
+    lp.col_cost_.insert(lp.col_cost_.end(), {-4, -5, -6});
+    lp.row_upper_.insert(lp.row_upper_.end(), {10, 12, 11});
+    for (HighsInt col = 0; col < 3; col++) {
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(),
+                                 {3 * copy, 3 * copy + 1, 3 * copy + 2});
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), value.begin(),
+                               value.end());
+  }
+  lp.num_col_ = 3 * num_copy;
+  lp.num_row_ = 3 * num_copy;
+  lp.col_lower_.assign(lp.num_col_, 0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.row_lower_.assign(lp.num_row_, -kHighsInf);
+  // Each copy is optimal at (7, 13, 13) / 6
+  const double optimal_objective = num_copy * -28.5;
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("solver", kSimplexString) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  // This drops the solution, but not the simplex data
+  REQUIRE(h.changeColCost(0, lp.col_cost_[0]) == HighsStatus::kOk);
+  REQUIRE(h.setBasis() == HighsStatus::kOk);
+  REQUIRE(h.setOptionValue("solver", kHighsChooseString) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - optimal_objective) <
+          1e-6);
+}
