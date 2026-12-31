@@ -3769,6 +3769,24 @@ HighsLpRelaxation::Status HighsLpRelaxation::run(bool resolve_on_error) {
       return Status::kError;
     }
     case HighsModelStatus::kUnbounded:
+      // Presolve of the LP can drop an equation as dependent although a small
+      // entry of it fixes a column. Then only the presolved LP is unbounded,
+      // and without a basis there is no ray to check. So solve the LP from
+      // scratch without presolve
+      if (info.basis_validity == kBasisValidityInvalid &&
+          lpsolver.getOptions().presolve != kHighsOffString) {
+        const std::string presolve = lpsolver.getOptions().presolve;
+        const bool was_retrying = retrying_after_error;
+        lpsolver.setOptionValue("presolve", kHighsOffString);
+        retrying_after_error = true;
+        lpsolver.clearSolver();
+        const Status status_without_presolve = run(false);
+        retrying_after_error = was_retrying;
+        lpsolver.setOptionValue("presolve", presolve);
+        // An error, such as at a limit, says nothing: the first result stands
+        if (status_without_presolve != Status::kError)
+          return status_without_presolve;
+      }
       // If unboundedness is detected in the presolved LP, then
       // postsolve cannot be run, so there is no basis. Returning
       // Status::kError as a result yielded #1962, where the root node

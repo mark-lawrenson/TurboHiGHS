@@ -24867,3 +24867,48 @@ TEST_CASE("mip-proof-pivot-is-rounding-error", "[highs_test_mip_solver]") {
                          0.7, 0.07, 0.1, 1};
   solve(lp);
 }
+
+TEST_CASE("mip-lp-unbounded-only-after-presolve", "[highs_test_mip_solver]") {
+  // The equations add up to 1.99e-13 z = 3.18e-12, so z is 16. In the second
+  // solve, which keeps the smallest matrix values, LP presolve took one of them
+  // for dependent and dropped it. The LP without it is unbounded, and the MIP
+  // ended "Unknown"
+  HighsLp lp;
+  lp.num_col_ = 9;
+  lp.num_row_ = 7;
+  // The columns are j, s, k, t, u, q, g, z and a
+  lp.col_cost_ = {0, 0, -1, 0, 0, 1, 0, 0, 0};
+  lp.col_lower_.assign(lp.num_col_, -kHighsInf);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  for (const HighsInt col : {3, 4, 5, 6}) lp.col_lower_[col] = 0;
+  lp.col_upper_[4] = 1;
+  lp.integrality_.assign(lp.num_col_, HighsVarType::kContinuous);
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {-9.16, 17.8000000000032, 14.12999999999998544, 16.43,
+                   -0.71, -38.49,           0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.row_upper_[6] = kHighsInf;
+  lp.a_matrix_.start_ = {0, 2, 4, 6, 8, 8, 10, 13, 16, 18};
+  lp.a_matrix_.index_ = {0, 3, 2, 4, 0, 4, 4, 5, 1, 3, 1, 3, 6, 1, 2, 6, 0, 5};
+  lp.a_matrix_.value_ = {1,  -1, 1, -1, -1,    1,        1, -1, 1,
+                         -1, -1, 1, 1,  2e-13, -9.1e-16, 1, -1, 1};
+  // q = 17.8 + g is at least 17.8, and k = 13.42 - t at most 13.42
+  const double optimum = 17.8 - 13.42;
+  // Cases before this one can leave a scheduler with more threads
+  Highs::resetThreadScheduler(true);
+  for (const HighsInt seed : {0, 1, 2, 3, 4}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("threads", 1);
+    h.setOptionValue("random_seed", seed);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+    h.setOptionValue("time_limit", 10);
+    REQUIRE(h.passModel(lp) != HighsStatus::kError);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
+    REQUIRE(std::fabs(h.getInfo().mip_dual_bound - optimum) < 1e-6);
+    h.resetThreadScheduler(true);
+  }
+}
