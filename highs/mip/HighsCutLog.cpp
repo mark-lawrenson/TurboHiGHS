@@ -57,6 +57,7 @@ void HighsCutLog::add(const HighsMipSolver& mipsolver,
   for (const HighsMipWorker& worker : mipdata.workers)
     if (&worker.getCutPool() == &cutpool)
       cutoff = std::min(cutoff, worker.upper_limit);
+  if (cutpool.holds_at_any_cost) cutoff = kHighsInf;
 
   std::lock_guard<std::mutex> lock(mutex_);
   if (!sameModel(model_, *mipsolver.model_)) {

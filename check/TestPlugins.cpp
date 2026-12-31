@@ -191,8 +191,8 @@ TEST_CASE("row-to-presolved-space", "[highs_test_plugins]") {
 // Solves the model, and tests the cuts in the log one by one: no solution that
 // costs no more than the cutoff may violate one. A solver without cuts looks
 // for a solution that does. If a plug-in is given, tests only its cuts, which
-// have to hold for every solution. Returns the number of different cuts from
-// each source
+// have to hold at any cost. Returns the number of different cuts from each
+// source
 static std::map<std::string, HighsInt> testCuts(
     const HighsLp& lp, const std::string& plugins, const double objective,
     const std::string& plugin = "") {
@@ -202,6 +202,11 @@ static std::map<std::string, HighsInt> testCuts(
   highs.setOptionValue("mip_plugins", plugins);
   highs.setOptionValue("mip_cut_log_file", file_name);
   highs.setOptionValue("mip_small_tree", false);  // it adds no cuts
+  if (plugin.empty()) {
+    // These can cut off solutions on purpose, as HighsCutLog says
+    highs.setOptionValue("presolve_rule_off", 1 << kPresolveRuleDualFixProbing);
+    highs.setOptionValue("mip_detect_symmetry", false);
+  }
   REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
   REQUIRE(highs.run() == HighsStatus::kOk);
   REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
@@ -261,6 +266,7 @@ static std::map<std::string, HighsInt> testCuts(
       if (!seen.insert(line).second) continue;
       num_cut[source]++;
       if (!plugin.empty() && source != plugin) continue;
+      if (!plugin.empty()) REQUIRE(cutoff == kHighsInf);
 
       HighsLp ask = model;
       ask.setMatrixDimensions();
@@ -276,7 +282,7 @@ static std::map<std::string, HighsInt> testCuts(
       judge.setOptionValue("mip_root_sepa_rounds_factor", 0.0);
       judge.setOptionValue("mip_allow_cut_separation_at_nodes", false);
       REQUIRE(judge.passModel(ask) == HighsStatus::kOk);
-      if (plugin.empty() && cutoff < kHighsInf) {
+      if (cutoff < kHighsInf) {
         std::vector<HighsInt> cost_index;
         std::vector<double> cost_value;
         for (HighsInt col = 0; col < model.num_col_; col++) {

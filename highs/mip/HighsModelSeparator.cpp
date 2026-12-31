@@ -39,9 +39,9 @@ bool HighsModelSeparatorRunner::separateFirst(
   HighsModelRows offered;
   separator_->separate(solution.col_value, offered);
 
-  const HighsDomain& domain = mipsolver.mipdata_->getDomain();
   HighsInt num_formless = 0;
   HighsInt num_added = 0;
+  cutpool.holds_at_any_cost = true;
   for (HighsModelRows::Row& row : offered.rows_) {
     if (!mipdata.postSolveStack.transformRowToPresolvedSpace(row.col, row.value,
                                                              row.upper)) {
@@ -49,7 +49,8 @@ bool HighsModelSeparatorRunner::separateFirst(
       continue;
     }
     // Leave out coefficients that are rounding errors, at the bound of the
-    // column where the term is smallest
+    // column where the term is smallest. The bounds are those of the model,
+    // because the cutoff can have tightened those of the domain
     bool integral = true;
     bool usable = true;
     double activity = 0.0;
@@ -58,8 +59,8 @@ bool HighsModelSeparatorRunner::separateFirst(
       const HighsInt col = row.col[i];
       const double value = row.value[i];
       if (std::fabs(value) <= mipdata.epsilon) {
-        const double bound =
-            value > 0 ? domain.col_lower_[col] : domain.col_upper_[col];
+        const double bound = value > 0 ? mipsolver.model_->col_lower_[col]
+                                       : mipsolver.model_->col_upper_[col];
         usable = usable && std::fabs(bound) != kHighsInf;
         row.upper -= value * bound;
         continue;
@@ -77,6 +78,7 @@ bool HighsModelSeparatorRunner::separateFirst(
     cutpool.addCut(mipsolver, row.col.data(), row.value.data(),
                    static_cast<HighsInt>(len), row.upper, integral);
   }
+  cutpool.holds_at_any_cost = false;
   highsLogDev(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
               "Plug-in %s: %d rows offered, %d added, %d that the presolved "
               "model has no form of\n",

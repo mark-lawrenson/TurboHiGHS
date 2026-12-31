@@ -129,7 +129,10 @@ class HighsCutPool {
 
  public:
   HighsInt index_;
-  const char* source = "other";  // who adds cuts now, for the log of them
+  // For the log of the cuts: who adds them now, and whether they hold for every
+  // solution of the model, also for those that cost more than the cutoff
+  const char* source = "other";
+  bool holds_at_any_cost = false;
 
   HighsCutPool(HighsInt ncols, HighsInt agelim, HighsInt softlimit,
                HighsInt index)

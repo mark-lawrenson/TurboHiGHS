@@ -29,7 +29,11 @@ class HighsMipSolver;
 ///  - `C source cutoff upper column:value ...`: a cut that a pool was offered
 ///
 /// Every solution of the model that costs no more than the cutoff has to
-/// satisfy the cut. For a cut of a HighsModelSeparator the cost doesn't matter.
+/// satisfy the cut, if kPresolveRuleDualFixProbing and symmetry detection are
+/// off (`presolve_rule_off = 1048576`, `mip_detect_symmetry = false`). With
+/// them the solver keeps one best solution and can cut off others on purpose. A
+/// cut of a HighsModelSeparator has to hold at any cost and with any options,
+/// so its cutoff is always `inf`.
 /// The model is the presolved one, without its offset. A column is its number,
 /// and doubles have all their digits. The same cut can come more than once.
 /// Cuts of sub-MIPs are left out.
