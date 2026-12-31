@@ -1517,6 +1517,11 @@ HighsStatus Highs::calledOptimizeModel(OptimizeModelContext& context) {
   optimize_model_running_ = true;
 
   if (!optimizeModelPrepare(context)) {
+    if (callback_.callbackActive(kCallbackMipDefineLazyConstraints) &&
+        (!model_.isMip() || options_.solve_relaxation))
+      highsLogUser(options_.log_options, HighsLogType::kWarning,
+                   "The callback for lazy constraints is only called for a "
+                   "MIP\n");
     if (model_.isQp())
       optimizeModelQp(context);
     else if (model_.isMip())
@@ -4876,7 +4881,9 @@ HighsStatus Highs::callSolveMip(HighsLp& lp, const std::string& message) {
   solver_object.setProfiling(this->profiling_);
 
   // Solve the MIP
-  return_status = solveMip(solver_object, message);
+  return_status = callback_.callbackActive(kCallbackMipDefineLazyConstraints)
+                      ? solveMipWithLazyRows(solver_object, message)
+                      : solveMip(solver_object, message);
   // Extract the model status
   model_status_ = solver_object.model_status_;
 

@@ -61,11 +61,22 @@ struct HighsCallbackOutput {
   operator HighsCallbackDataOut() const;
 };
 
+/**
+ * A row that kCallbackMipDefineLazyConstraints adds to the MIP
+ */
+struct HighsLazyRow {
+  double lower;
+  double upper;
+  std::vector<HighsInt> index;
+  std::vector<double> value;
+};
+
 struct HighsCallbackInput {
   Highs* highs = nullptr;
   bool user_interrupt = false;
   bool user_has_solution = false;
   std::vector<double> user_solution;
+  std::vector<HighsLazyRow> user_lazy_rows;
 
   HighsStatus setSolution(HighsInt num_entries, const double* value);
 
@@ -73,6 +84,11 @@ struct HighsCallbackInput {
                           const double* value);
 
   HighsStatus repairSolution();
+
+  // For kCallbackMipDefineLazyConstraints: adds a row that every solution of
+  // the MIP has to satisfy. The columns are those of the model
+  HighsStatus addLazyRow(double lower, double upper, HighsInt num_nz,
+                         const HighsInt* index, const double* value);
 
   operator HighsCallbackDataIn() const;
   HighsCallbackInput& operator=(const HighsCallbackDataIn& data_in);

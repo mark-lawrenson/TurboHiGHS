@@ -1502,6 +1502,32 @@ class TestHighsPy(unittest.TestCase):
         self.assertRaises(HighsError, lambda: h.__setattr__("cbMipGetCutPool", None))
         self.assertRaises(HighsError, lambda: h.__setattr__("cbMipDefineLazyConstraints", None))
 
+    def test_lazy_constraints(self):
+        h = highspy.Highs()
+        h.silent()
+        x = h.addIntegral(ub=4)
+        y = h.addIntegral(ub=4)
+        num_rows = h.getNumRow()
+        calls = [0]
+
+        def at_most_three(e):
+            calls[0] += 1
+            if e.val(x) + e.val(y) > 3.5:
+                e.addLazyConstr(x + y + y <= 3 + y)
+                self.assertRaises(highspy.HighsStatusError, lambda: e.addLazyConstr(1e-12 * x <= 3))
+                self.assertRaises(HighsError, lambda: e.addLazyConstr(x + y))
+
+        h.cbMipDefineLazyConstraints += at_most_three
+        h.maximize(x + y)
+        self.assertEqual(h.getModelStatus(), highspy.HighsModelStatus.kOptimal)
+        self.assertAlmostEqual(h.getObjectiveValue(), 3)
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(h.getNumRow(), num_rows)
+
+        h.cbMipDefineLazyConstraints -= at_most_three
+        h.maximize(x + y)
+        self.assertAlmostEqual(h.getObjectiveValue(), 8)
+
     def test_usercallbacks(self):
         N = 8
         h = highspy.Highs()

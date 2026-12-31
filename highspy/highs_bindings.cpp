@@ -981,6 +981,18 @@ HighsStatus highs_setcbSparseSolution(HighsCallbackInput* cb,
     return HighsStatus::kError;
 }
 
+HighsStatus highs_addcbLazyRow(HighsCallbackInput* cb, const double lower,
+                               const double upper,
+                               const dense_array_t<HighsInt> index,
+                               const dense_array_t<double> value) {
+  py::buffer_info index_info = index.request();
+  py::buffer_info value_info = value.request();
+  if (index_info.size != value_info.size) return HighsStatus::kError;
+  return cb->addLazyRow(lower, upper, index_info.size,
+                        static_cast<HighsInt*>(index_info.ptr),
+                        static_cast<double*>(value_info.ptr));
+}
+
 std::string highs_locatePythonPackage(const std::string module_name) {
   py::gil_scoped_acquire gil;
 
@@ -1893,5 +1905,6 @@ PYBIND11_MODULE(_core, m, py::mod_gil_not_used()) {
           make_readonly_ptr(&HighsCallbackInput::user_solution))
       .def("setSolution", highs_setcbSolution)
       .def("setSolution", highs_setcbSparseSolution)
-      .def("repairSolution", &HighsCallbackInput::repairSolution);
+      .def("repairSolution", &HighsCallbackInput::repairSolution)
+      .def("addLazyRow", highs_addcbLazyRow);
 }

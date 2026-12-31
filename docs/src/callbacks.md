@@ -168,6 +168,46 @@ Values outside a column's bounds, or fractional values for integer
 columns, are stored with a warning. The MIP solver uses the solution
 only if it is feasible.
 
+### MIP lazy constraints callback
+
+Some models have too many rows to write down, such as those that forbid
+subtours. Leave them out, and let this callback add the ones that a solution
+violates. Its callback type is a cast of `kCallbackMipDefineLazyConstraints` in
+the C++ enum `HighsCallbackType`, and the
+`kHighsCallbackMipDefineLazyConstraints` constant in C.
+
+HiGHS calls it with each solution that it would return, in the `mip_solution`
+member of the `HighsCallbackDataOut` struct. If the callback adds no row, the
+solution stands. Otherwise HiGHS solves the MIP again with the new rows, and asks
+again. To add a row, call `addLazyRow(lower, upper, num_nz, index, value)` on
+`data_in` in C++, `Highs_addCallbackLazyRow` in C, or `addLazyConstr(expr)` on
+the event in Python:
+
+```python
+def forbid_subtours(e):
+    for nodes in subtours(e.val(x)):
+        e.addLazyConstr(h.qsum(x[i, j] for i in nodes for j in nodes if i < j) <= len(nodes) - 1)
+
+h.cbMipDefineLazyConstraints += forbid_subtours
+```
+
+* Add every row that a solution violates, not only one. That saves solves.
+* The callback has to add a row for each solution that it doesn't allow. HiGHS
+  can't know otherwise.
+* A solution that violates the new rows only within `mip_feasibility_tolerance`
+  stands.
+* The rows are not added to the model, so `getNumRow` and the row values of the
+  solution are as without them. The next call of `run` starts without them.
+* If a limit ends the solve before a solution is allowed, HiGHS returns none.
+  The dual bound is valid. `time_limit` and `mip_max_nodes` count for all solves
+  together, and the other limits for each one.
+* The callbacks for improving solutions report those of each solve, which can
+  violate rows that are missing.
+* The columns need bounds that keep the MIP without these rows bounded. If it is
+  unbounded, the model status is `kUnknown`.
+* It is only called for a MIP, and not if `solve_relaxation` is set.
+  `user_bound_scale` can't be used with it.
+
 ### MIP cut pool callback
 
 The MIP cut pool callback is called after generating cuts at the root

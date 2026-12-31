@@ -12,9 +12,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <string>
 #include <utility>
 
 #include "Highs.h"
+#include "io/HighsIO.h"
 #include "lp_data/HighsStatus.h"
 #include "util/HighsIntegers.h"
 
@@ -50,6 +53,7 @@ void HighsCallback::clearHighsCallbackInput() {
 
   this->data_in.user_interrupt = false;
   this->data_in.user_has_solution = false;
+  this->data_in.user_lazy_rows.clear();
 }
 
 void HighsCallback::clear() {
@@ -205,6 +209,50 @@ HighsStatus HighsCallbackInput::setSolution(HighsInt num_entries,
 
   user_has_solution = true;
   return return_status;
+}
+
+HighsStatus HighsCallbackInput::addLazyRow(const double lower,
+                                           const double upper,
+                                           const HighsInt num_nz,
+                                           const HighsInt* index,
+                                           const double* value) {
+  if (num_nz > 0 && !index)
+    return highs->nullArgumentError("addLazyRow", "index");
+  if (num_nz > 0 && !value)
+    return highs->nullArgumentError("addLazyRow", "value");
+  const HighsOptions& options = highs->getOptions();
+  auto refuse = [&](const std::string& reason) {
+    highsLogUser(options.log_options, HighsLogType::kError,
+                 "addLazyRow: %s. The row is not added\n", reason.c_str());
+    return HighsStatus::kError;
+  };
+  if (num_nz < 0) return refuse("The number of entries is negative");
+  // This also refuses a NaN
+  if (!(lower <= upper) || lower == kHighsInf || upper == -kHighsInf)
+    return refuse("No value is between its sides");
+  std::vector<HighsInt> sorted(index, index + num_nz);
+  std::sort(sorted.begin(), sorted.end());
+  if (num_nz > 0 && (sorted.front() < 0 || sorted.back() >= highs->getNumCol()))
+    return refuse("A column is not in the model");
+  if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+    return refuse("A column is in the row twice");
+  HighsLazyRow row{lower, upper, {}, {}};
+  for (HighsInt i = 0; i != num_nz; ++i) {
+    if (value[i] == 0) continue;
+    // The solver drops a coefficient that is too small, and then the row would
+    // be another one
+    const double size = std::fabs(value[i]);
+    if (!(size > options.small_matrix_value &&
+          size < options.large_matrix_value))
+      return refuse(highsFormatToString(
+          "The coefficient %g is outside of small_matrix_value to "
+          "large_matrix_value",
+          value[i]));
+    row.index.push_back(index[i]);
+    row.value.push_back(value[i]);
+  }
+  user_lazy_rows.push_back(std::move(row));
+  return HighsStatus::kOk;
 }
 
 HighsStatus HighsCallbackInput::repairSolution() {

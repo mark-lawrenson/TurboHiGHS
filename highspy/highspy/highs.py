@@ -1682,6 +1682,22 @@ class HighsCallbackEvent:
         """
         return Highs.internal_get_value(self.data_out.mip_solution, var_expr)
 
+    def addLazyConstr(self, expr: highs_linear_expression):
+        """
+        Adds a constraint that the solution of a cbMipDefineLazyConstraints event violates.  HiGHS then solves the MIP again with it.
+
+        Args:
+            expr: A highs_linear_expression with a comparison, as for Highs.addConstr.
+        """
+        if self.data_in is None or self.callback_type != cb.HighsCallbackType.kCallbackMipDefineLazyConstraints:
+            raise HighsError("Lazy constraints can only be added in a cbMipDefineLazyConstraints callback.")
+        if expr.bounds is None:
+            raise HighsError("Constraint bounds must be set via comparison (>=,==,<=).")
+        idxs, vals = expr.unique_elements()
+        status = self.data_in.addLazyRow(expr.bounds[0], expr.bounds[1], idxs, vals)
+        if status != HighsStatus.kOk:
+            raise HighsStatusError("Error adding lazy constraint.", status)
+
     def cut(self, index: int):
         """
         Gets the cut pool for the given index.

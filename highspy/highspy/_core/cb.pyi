@@ -40,6 +40,13 @@ class HighsCallbackInput:
         self, index: np.ndarray[typing.Any, np.dtype[np.integer]], value: np.ndarray[typing.Any, np.dtype[np.float64]]
     ) -> highspy.HighsStatus: ...
     def repairSolution(self) -> highspy.HighsStatus: ...
+    def addLazyRow(
+        self,
+        lower: float,
+        upper: float,
+        index: np.ndarray[typing.Any, np.dtype[np.integer]],
+        value: np.ndarray[typing.Any, np.dtype[np.float64]],
+    ) -> highspy.HighsStatus: ...
 
 class HighsCallbackOutput:
     ipm_iteration_count: int

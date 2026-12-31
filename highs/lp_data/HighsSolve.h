@@ -19,6 +19,12 @@ HighsStatus solveLp(HighsLpSolverObject& solver_object,
                     const std::string& message);
 HighsStatus solveMip(HighsMipSolverObject& solver_object,
                      const std::string& message);
+// Asks the user about each solution before it counts, with
+// kCallbackMipDefineLazyConstraints, and solves the MIP again with the rows
+// that the solution violates. All rows of a solve are there from its start, so
+// every reduction of the MIP solver stays valid
+HighsStatus solveMipWithLazyRows(HighsMipSolverObject& solver_object,
+                                 const std::string& message);
 HighsStatus solveQp(HighsQpSolverObject& solver_object,
                     const std::string& message);
 

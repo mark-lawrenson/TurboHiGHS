@@ -2696,6 +2696,30 @@ HighsInt Highs_setCallbackSparseSolution(HighsCallbackDataIn* data_in,
 HighsInt Highs_repairCallbackSolution(HighsCallbackDataIn* data_in);
 
 /**
+ * Add a row to the MIP that the solution of the callback violates, within a
+ * callback of type `kHighsCallbackMipDefineLazyConstraints`.
+ *
+ * HiGHS calls it with each solution that it would return, in
+ * `data_out->mip_solution`. If the callback adds no row, then the solution
+ * stands. Otherwise HiGHS solves the MIP again with the rows. The rows are not
+ * added to the model.
+ *
+ * @param data_in A pointer to the callback input data instance.
+ * @param lower   The lower side of the row, or -infinity.
+ * @param upper   The upper side of the row, or infinity.
+ * @param num_nz  The number of entries of the row.
+ * @param index   An array of length [num_nz] with the columns of the entries.
+ * @param value   An array of length [num_nz] with their values.
+ *
+ * @returns A `kHighsStatus` constant indicating whether the call succeeded. If
+ *          it is `kHighsStatusError`, the row is not added.
+ */
+HighsInt Highs_addCallbackLazyRow(HighsCallbackDataIn* data_in,
+                                  const double lower, const double upper,
+                                  const HighsInt num_nz, const HighsInt* index,
+                                  const double* value);
+
+/**
  * @brief Initialize optional extras and cache the result.
  *
  * @param directory Directory containing the extras library, UTF-8 encoded.

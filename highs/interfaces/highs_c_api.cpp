@@ -1643,6 +1643,15 @@ HighsInt Highs_setCallbackSparseSolution(HighsCallbackDataIn* data_in,
   });
 }
 
+HighsInt Highs_addCallbackLazyRow(HighsCallbackDataIn* data_in,
+                                  const double lower, const double upper,
+                                  const HighsInt num_nz, const HighsInt* index,
+                                  const double* value) {
+  return callbackInputCall(data_in, [&](HighsCallbackInput& obj) {
+    return obj.addLazyRow(lower, upper, num_nz, index, value);
+  });
+}
+
 HighsInt Highs_repairCallbackSolution(HighsCallbackDataIn* data_in) {
   return callbackInputCall(
       data_in, [](HighsCallbackInput& obj) { return obj.repairSolution(); });
