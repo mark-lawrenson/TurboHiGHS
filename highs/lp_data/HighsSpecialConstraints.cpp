@@ -16,6 +16,7 @@
 #include <numeric>
 #include <utility>
 
+#include "Highs.h"
 #include "io/HighsIO.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
@@ -94,6 +95,15 @@ std::vector<HighsInt> orderedCols(const HighsSos& set) {
   return place;
 }
 
+// Gray code: the codes of neighbours differ in one digit
+HighsInt codeOfPair(const HighsInt pair) { return pair ^ (pair >> 1); }
+
+HighsInt numDigits(const HighsInt num_pair) {
+  HighsInt num_digit = 0;
+  while ((HighsInt{1} << num_digit) < num_pair) ++num_digit;
+  return num_digit;
+}
+
 // The model with binary columns and rows in the place of the special
 // constraints. The columns and rows of the user come first
 class PlainModel {
@@ -113,14 +123,19 @@ class PlainModel {
  private:
   const HighsLp& user_lp_;
   const double tolerance_;
-  // Its matrix by rows, if it has indicators: a look for a row in the columns
-  // would read all of them, and there can be an indicator for each row
+  // Its matrix by rows: a look for a row in the columns would read all of them,
+  // and there can be an indicator for each row
   HighsSparseMatrix by_row_;
+  // The values that each column can have in a solution, by its bounds and the
+  // rows that always hold
+  std::vector<std::pair<double, double>> range_;
   // The new binary that says that a column of a set of type 1 is nonzero, or -1
   std::vector<HighsInt> nonzero_col_;
   struct Pairs {
     std::vector<HighsInt> col;  // in their order
     HighsInt first_pair;  // the binary for the first two of them, and so on
+    // The binaries are the digits of the code of the pair instead
+    bool coded;
   };
   std::vector<Pairs> pairs_;
   // The rows of the model, with those of the user first
@@ -133,6 +148,16 @@ class PlainModel {
   std::vector<Row> new_rows_;
   HighsInt num_new_col_ = 0;
 
+  void findRanges();
+  // What each row leaves of its upper and of its lower side for some of its
+  // columns, if the others take the least that they can and these can be zero.
+  // Infinite if that has no limit
+  std::vector<double> rest_upper_;
+  std::vector<double> rest_lower_;
+  // The matrix with the rows of each column in order
+  HighsSparseMatrix by_col_;
+  void findRests();
+  bool addCodedSet(const std::vector<HighsInt>& cols);
   HighsInt addBinary() { return user_lp_.num_col_ + num_new_col_++; }
   // col is only nonzero if the sum of the binaries is one, and not zero
   void linkToBinaries(HighsInt col, const std::vector<HighsInt>& binaries);
@@ -141,9 +166,177 @@ class PlainModel {
   bool switchRow(const HighsIndicator& indicator, std::string& error);
 };
 
+void PlainModel::findRanges() {
+  range_.resize(user_lp_.num_col_);
+  for (HighsInt col = 0; col != user_lp_.num_col_; ++col)
+    range_[col] = range(user_lp_, col);
+  // A round costs one look at the matrix. Two rows that push each other could
+  // go on for ever
+  const HighsInt max_round = 10;
+  bool changed = true;
+  for (HighsInt round = 0; changed && round != max_round; ++round) {
+    changed = false;
+    for (HighsInt row = 0; row != user_lp_.num_row_; ++row) {
+      if (user_lp_.hasIndicator(row)) continue;
+      const HighsInt begin = by_row_.start_[row];
+      const HighsInt end = by_row_.start_[row + 1];
+      for (const bool is_upper : {true, false}) {
+        // For a lower side all signs change, so that it is an upper one
+        const double sign = is_upper ? 1.0 : -1.0;
+        const double side =
+            sign * (is_upper ? user_lp_.row_upper_ : user_lp_.row_lower_)[row];
+        if (side >= kHighsInf) continue;
+        // The least that the terms with a finite end add up to
+        double least = 0.0;
+        double size = std::fabs(side);
+        HighsInt num_infinite = 0;
+        auto leastOfTerm = [&](const HighsInt el) {
+          const double value = sign * by_row_.value_[el];
+          const std::pair<double, double>& bounds = range_[by_row_.index_[el]];
+          return value == 0
+                     ? 0.0
+                     : value * (value > 0 ? bounds.first : bounds.second);
+        };
+        for (HighsInt el = begin; el != end; ++el) {
+          const double term = leastOfTerm(el);
+          if (term <= -kHighsInf) {
+            ++num_infinite;
+          } else {
+            least += term;
+            size += std::fabs(term);
+          }
+        }
+        if (num_infinite > 1) continue;
+        for (HighsInt el = begin; el != end; ++el) {
+          const HighsInt col = by_row_.index_[el];
+          const double value = sign * by_row_.value_[el];
+          const HighsVarType type = user_lp_.integrality_[col];
+          if (std::fabs(value) < 1e-6 ||
+              type == HighsVarType::kSemiContinuous ||
+              type == HighsVarType::kSemiInteger)
+            continue;
+          const double term = leastOfTerm(el);
+          const bool infinite = term <= -kHighsInf;
+          if (num_infinite != HighsInt{infinite}) continue;
+          // A solution can miss the row by the tolerance, and the sum is
+          // rounded once for each term
+          const double room = 2 * tolerance_ + 1e-15 * (end - begin + 9) * size;
+          double bound =
+              (side - (infinite ? least : least - term) + room) / value;
+          if (type == HighsVarType::kInteger)
+            bound = value > 0 ? std::floor(bound) : std::ceil(bound);
+          std::pair<double, double>& own = range_[col];
+          double& old = value > 0 ? own.second : own.first;
+          // If the row allows no value there is no solution. Any range is right
+          // then, and a finite one lets the solver find that out
+          bound = value > 0 ? std::max(bound, own.first)
+                            : std::min(bound, own.second);
+          const double gain = value > 0 ? old - bound : bound - old;
+          const bool enough =
+              std::fabs(old) == kHighsInf
+                  ? std::fabs(bound) < 1e15
+                  : gain > std::max(1e-6, 1e-3 * std::fabs(old));
+          if (!enough) continue;
+          // The sum is out of date from here on, but no larger than it can be
+          old = bound;
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+void PlainModel::findRests() {
+  by_col_.createColwise(by_row_);
+  for (const bool is_upper : {true, false}) {
+    std::vector<double>& rests = is_upper ? rest_upper_ : rest_lower_;
+    rests.assign(user_lp_.num_row_, kHighsInf);
+    for (HighsInt row = 0; row != user_lp_.num_row_; ++row) {
+      const double side =
+          (is_upper ? user_lp_.row_upper_ : user_lp_.row_lower_)[row];
+      bool finite = std::fabs(side) < kHighsInf && !user_lp_.hasIndicator(row);
+      HighsCDouble rest = side;
+      for (HighsInt el = by_row_.start_[row];
+           finite && el != by_row_.start_[row + 1]; ++el) {
+        const double value = by_row_.value_[el];
+        if (value == 0) continue;
+        const std::pair<double, double>& bounds = range_[by_row_.index_[el]];
+        const double bound =
+            (value > 0) == is_upper ? bounds.first : bounds.second;
+        finite = std::fabs(bound) < kHighsInf;
+        if (finite) rest -= HighsCDouble::product(value, bound);
+      }
+      if (finite) rests[row] = roundOutwards(rest, is_upper);
+    }
+  }
+}
+
+// The usual set of a piecewise linear function: a row bounds the sum of its
+// columns, and none can be negative. A binary for each digit of the code of the
+// pair that can be nonzero is enough then. For each digit, the columns whose
+// pairs all have it at 1 are zero if the binary is 0, and the other way round.
+// This has fewer binaries than one for each pair, and its relaxation is as
+// tight as it can be: Vielma and Nemhauser, Mathematical Programming 128 (2011)
+bool PlainModel::addCodedSet(const std::vector<HighsInt>& cols) {
+  // The rows add these up to zero, so a bound just above zero, which counts as
+  // zero, would leave no solution
+  for (const HighsInt col : cols)
+    if (range_[col].first != 0) return false;
+  // Only a row of the shortest column can have them all
+  const std::vector<HighsInt>& start = by_col_.start_;
+  const HighsInt shortest = *std::min_element(
+      cols.begin(), cols.end(), [&](const HighsInt a, const HighsInt b) {
+        return start[a + 1] - start[a] < start[b + 1] - start[b];
+      });
+  auto hasEntry = [&](const HighsInt col, const HighsInt row,
+                      const double value) {
+    const auto first = by_col_.index_.begin() + start[col];
+    const auto last = by_col_.index_.begin() + start[col + 1];
+    const auto at = std::lower_bound(first, last, row);
+    return at != last && *at == row &&
+           by_col_.value_[at - by_col_.index_.begin()] == value;
+  };
+  // The most that the columns can add up to
+  double most = kHighsInf;
+  for (HighsInt el = start[shortest]; el != start[shortest + 1]; ++el) {
+    const HighsInt row = by_col_.index_[el];
+    const double value = by_col_.value_[el];
+    if (value == 0) continue;
+    const double rest = (value > 0 ? rest_upper_ : rest_lower_)[row];
+    if (rest < kHighsInf &&
+        std::all_of(cols.begin(), cols.end(), [&](const HighsInt col) {
+          return hasEntry(col, row, value);
+        }))
+      most = std::min(most, roundOutwards(HighsCDouble(rest) / value, true));
+  }
+  if (!(most > kSpecialNonzero && most <= kMaxReach)) return false;
+  const HighsInt num_pair = static_cast<HighsInt>(cols.size()) - 1;
+  pairs_.push_back({cols, user_lp_.num_col_ + num_new_col_, true});
+  for (HighsInt digit = 0; digit != numDigits(num_pair); ++digit) {
+    const HighsInt binary = addBinary();
+    for (const HighsInt value : {0, 1}) {
+      auto hasValue = [&](const HighsInt pair) {
+        return pair < 0 || pair >= num_pair ||
+               (codeOfPair(pair) >> digit & 1) == value;
+      };
+      // These add up to zero unless the binary has the value
+      Row row{{}, {}, -kHighsInf, value ? 0.0 : most};
+      for (HighsInt k = 0; k <= num_pair; ++k) {
+        if (!hasValue(k - 1) || !hasValue(k)) continue;
+        row.col.push_back(cols[k]);
+        row.value.push_back(1.0);
+      }
+      row.col.push_back(binary);
+      row.value.push_back(value ? -most : most);
+      new_rows_.push_back(std::move(row));
+    }
+  }
+  return true;
+}
+
 void PlainModel::linkToBinaries(const HighsInt col,
                                 const std::vector<HighsInt>& binaries) {
-  const std::pair<double, double> bounds = range(user_lp_, col);
+  const std::pair<double, double> bounds = range_[col];
   // Its value if it counts as zero
   const double zero = std::min(std::max(0.0, bounds.first), bounds.second);
   for (const bool is_upper : {true, false}) {
@@ -166,7 +359,7 @@ void PlainModel::addSetOfTypeOne(const std::vector<HighsInt>& cols) {
   // At most one of the columns that can be nonzero
   Row row{{}, {}, -kHighsInf, 1.0};
   for (const HighsInt col : cols) {
-    const std::pair<double, double> bounds = range(user_lp_, col);
+    const std::pair<double, double> bounds = range_[col];
     if (!isNonzero(bounds.first) && !isNonzero(bounds.second)) continue;
     if (bounds.first > kSpecialNonzero || bounds.second < -kSpecialNonzero) {
       row.upper -= 1.0;  // it always is
@@ -189,8 +382,8 @@ void PlainModel::addSetOfTypeOne(const std::vector<HighsInt>& cols) {
 void PlainModel::addSetOfTypeTwo(const std::vector<HighsInt>& cols) {
   // One pair of neighbours can be nonzero, and there is a binary for each pair
   const HighsInt num_pair = static_cast<HighsInt>(cols.size()) - 1;
-  if (num_pair < 2) return;
-  Pairs pairs{cols, user_lp_.num_col_ + num_new_col_};
+  if (num_pair < 2 || addCodedSet(cols)) return;
+  Pairs pairs{cols, user_lp_.num_col_ + num_new_col_, false};
   Row row{{}, {}, 1.0, 1.0};
   for (HighsInt k = 0; k != num_pair; ++k) {
     row.col.push_back(addBinary());
@@ -201,7 +394,7 @@ void PlainModel::addSetOfTypeTwo(const std::vector<HighsInt>& cols) {
     std::vector<HighsInt> own;
     if (k > 0) own.push_back(row.col[k - 1]);
     if (k < num_pair) own.push_back(row.col[k]);
-    const std::pair<double, double> bounds = range(user_lp_, cols[k]);
+    const std::pair<double, double> bounds = range_[cols[k]];
     if (bounds.first > kSpecialNonzero || bounds.second < -kSpecialNonzero)
       // It always is nonzero
       new_rows_.push_back(
@@ -224,7 +417,7 @@ bool PlainModel::switchRow(const HighsIndicator& indicator,
     const HighsInt col = by_row_.index_[el];
     const double value = by_row_.value_[el];
     if (value == 0) continue;
-    std::pair<double, double> bounds = range(user_lp_, col);
+    std::pair<double, double> bounds = range_[col];
     if (col == indicator.col) {
       bounds.first = bounds.second = indicator.value ? 0.0 : 1.0;
       own_value = value;
@@ -302,15 +495,15 @@ bool PlainModel::build(std::string& error) {
   lp.sos_.clear();
   lp.indicators_.clear();
   // The remainders say what the reader has rounded away from the sides
-  if (!user_lp_.indicators_.empty()) {
-    lp.forgetReading();
-    by_row_.createRowwise(user_lp_.a_matrix_);
-  }
+  if (!user_lp_.indicators_.empty()) lp.forgetReading();
+  by_row_.createRowwise(user_lp_.a_matrix_);
+  findRanges();
+  findRests();
   nonzero_col_.assign(user_lp_.num_col_, -1);
   for (size_t k = 0; k != user_lp_.sos_.size(); ++k) {
     const HighsSos& set = user_lp_.sos_[k];
     for (const HighsInt col : set.col) {
-      const std::pair<double, double> bounds = range(user_lp_, col);
+      const std::pair<double, double> bounds = range_[col];
       const double reach = std::max(bounds.second, -bounds.first);
       if (reach <= kMaxReach) continue;
       error = setName(user_lp_, k) + " " +
@@ -373,7 +566,11 @@ void PlainModel::addNewValues(std::vector<double>& col_value) const {
     HighsInt first = 0;
     while (first < num_pair - 1 && !isNonzero(col_value[pairs.col[first]]))
       ++first;
-    col_value[pairs.first_pair + first] = 1.0;
+    if (pairs.coded)
+      for (HighsInt digit = 0; digit != numDigits(num_pair); ++digit)
+        col_value[pairs.first_pair + digit] = codeOfPair(first) >> digit & 1;
+    else
+      col_value[pairs.first_pair + first] = 1.0;
   }
 }
 
@@ -445,6 +642,67 @@ static bool satisfiesRows(const HighsLp& in_force, const double tolerance,
 }
 
 namespace {
+
+// The best solution with the choices of this one: the values of the integer
+// columns, and the columns of each set that can be nonzero. False if there is
+// none, or no LP solution of it
+bool solveWithSameChoices(const HighsLp& user_lp, const HighsOptions& options,
+                          const double time_limit,
+                          const std::vector<double>& col_value,
+                          HighsSolution& solution) {
+  HighsLp fixed = withRowsInForce(user_lp, col_value);
+  for (HighsInt col = 0; col != fixed.num_col_; ++col) {
+    double& lower = fixed.col_lower_[col];
+    double& upper = fixed.col_upper_[col];
+    const HighsVarType type = fixed.integrality_[col];
+    const bool semi = type == HighsVarType::kSemiContinuous ||
+                      type == HighsVarType::kSemiInteger;
+    if (semi && !isNonzero(col_value[col])) {
+      lower = upper = 0.0;
+    } else if (type == HighsVarType::kInteger ||
+               type == HighsVarType::kSemiInteger) {
+      const double value = std::round(col_value[col]);
+      if (value < lower || value > upper) return false;
+      lower = upper = value;
+    }
+  }
+  fixed.integrality_.clear();
+  for (const HighsSos& set : user_lp.sos_) {
+    // The neighbours that are the furthest from zero together
+    const std::vector<HighsInt> cols = orderedCols(set);
+    const HighsInt num_col = cols.size();
+    HighsInt first = 0;
+    double largest = -1.0;
+    for (HighsInt k = 0; k == 0 || k + set.type <= num_col; ++k) {
+      double sum = 0.0;
+      for (HighsInt i = k; i != std::min(k + set.type, num_col); ++i)
+        sum += std::fabs(col_value[cols[i]]);
+      if (sum <= largest) continue;
+      largest = sum;
+      first = k;
+    }
+    for (HighsInt k = 0; k != num_col; ++k) {
+      if (k >= first && k < first + set.type) continue;
+      const HighsInt col = cols[k];
+      const std::pair<double, double> bounds = range(user_lp, col);
+      const double zero = std::min(std::max(0.0, bounds.first), bounds.second);
+      if (isNonzero(zero)) return false;
+      fixed.col_lower_[col] = fixed.col_upper_[col] = zero;
+    }
+  }
+  Highs solver;
+  solver.setOptionValue("output_flag", false);
+  solver.setOptionValue("solver", kSimplexString);
+  solver.setOptionValue("time_limit", time_limit);
+  solver.setOptionValue("primal_feasibility_tolerance",
+                        options.mip_feasibility_tolerance);
+  if (solver.passModel(std::move(fixed)) == HighsStatus::kError ||
+      solver.run() != HighsStatus::kOk ||
+      solver.getModelStatus() != HighsModelStatus::kOptimal)
+    return false;
+  solution.col_value = solver.getSolution().col_value;
+  return true;
+}
 
 // Gives the user's callback back, and leaves only the user's columns and rows
 // in the solutions, once it goes out of scope. The callback can throw
@@ -543,22 +801,65 @@ HighsStatus solveMipWithSpecialConstraints(HighsMipSolverObject& solver_object,
 
   // A column that a set leaves at zero can be off by the tolerance. Make it
   // zero if the rows still hold then. Nobody can say whether lazy rows do
-  const HighsLp in_force = withRowsInForce(user_lp, solution.col_value);
   const double tolerance = options.mip_feasibility_tolerance;
-  std::vector<double> at_zero_value = solution.col_value;
-  std::vector<HighsInt> at_zero;
-  bool holds = true;
-  for (const HighsSos& set : user_lp.sos_)
-    holds = columnsAtZero(set, solution.col_value, at_zero) && holds;
-  for (const HighsInt col : at_zero) at_zero_value[col] = 0.0;
-  if (!callback.callbackActive(kCallbackMipDefineLazyConstraints) &&
-      satisfiesRows(in_force, tolerance, at_zero_value, solution.row_value))
-    solution.col_value = std::move(at_zero_value);
-  else
-    holds = satisfiesRows(in_force, tolerance, solution.col_value,
-                          solution.row_value) &&
-            holds;
+  const bool lazy = callback.callbackActive(kCallbackMipDefineLazyConstraints);
+  HighsLp in_force = withRowsInForce(user_lp, solution.col_value);
+  auto setsAndRowsHold = [&]() {
+    std::vector<double> at_zero_value = solution.col_value;
+    std::vector<HighsInt> at_zero;
+    bool sets_hold = true;
+    for (const HighsSos& set : user_lp.sos_)
+      sets_hold = columnsAtZero(set, solution.col_value, at_zero) && sets_hold;
+    for (const HighsInt col : at_zero) at_zero_value[col] = 0.0;
+    if (sets_hold && !lazy &&
+        satisfiesRows(in_force, tolerance, at_zero_value, solution.row_value)) {
+      solution.col_value = std::move(at_zero_value);
+      return true;
+    }
+    return satisfiesRows(in_force, tolerance, solution.col_value,
+                         solution.row_value) &&
+           sets_hold;
+  };
+  bool holds = setsAndRowsHold();
+  bool repaired = false;
+  if (!holds && !lazy) {
+    // A binary was off by the tolerance, and so a constraint by more
+    HighsSolution exact = solution;
+    const double time_limit =
+        std::max(options.time_limit - solver_object.timer_.read(), 0.1);
+    if (solveWithSameChoices(user_lp, options, time_limit, solution.col_value,
+                             exact)) {
+      std::swap(solution, exact);
+      in_force = withRowsInForce(user_lp, solution.col_value);
+      const double sense = double(user_lp.sense_);
+      const double old_objective =
+          sense * user_lp.objectiveValue(exact.col_value);
+      const double objective =
+          sense * user_lp.objectiveValue(solution.col_value);
+      // It has to be as good as the status says
+      const HighsModelStatus model_status = solver_object.model_status_;
+      const bool good_enough =
+          model_status == HighsModelStatus::kOptimal
+              ? objective - old_objective <=
+                    tolerance * std::max(1.0, std::fabs(old_objective))
+          : model_status == HighsModelStatus::kObjectiveTarget
+              ? objective < sense * options.objective_target
+              : true;
+      holds = setsAndRowsHold() && good_enough;
+      repaired = holds;
+      if (!holds) {
+        std::swap(solution, exact);
+        in_force = withRowsInForce(user_lp, solution.col_value);
+      }
+    }
+  }
   info.objective_function_value = user_lp.objectiveValue(solution.col_value);
+  if (repaired) {
+    const double primal = std::fabs(info.objective_function_value);
+    const double gap =
+        std::fabs(info.objective_function_value - info.mip_dual_bound);
+    info.mip_gap = primal > 0 ? gap / primal : gap > 0 ? kHighsInf : 0.0;
+  }
   const double max_integrality_violation = info.max_integrality_violation;
   options_undo.set(options.primal_feasibility_tolerance, tolerance);
   getLpKktFailures(options, in_force, solution, HighsBasis(), info);

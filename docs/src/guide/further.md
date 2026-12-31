@@ -91,6 +91,8 @@ HiGHS solves the model with more binary variables and rows in their place. These
 * Each variable of a set needs a lower and an upper bound.
 * The row of an indicator constraint needs bounds on its variables that limit how far it can be violated.
 
+A bound can also follow from a row of the model that always holds: `x + y <= 1` bounds both variables if neither can be negative.
+
 Without them the model status is `kModelError`, and the log names the variable or row. The same happens if a variable of a set can be further than ``10^9`` from zero, or if a row can be violated by more than ``10^9`` when it is switched off, since HiGHS could then give a wrong answer. For a row that the value 1 switches on, the limit is lower in proportion if `mip_feasibility_tolerance` is below ``10^{-6}``. Use bounds that are as tight as you know, since large ones make the model slow to solve and less accurate. With bounds of about ``10^8`` and more, HiGHS sometimes finds that its solution violates one of these constraints, and then the model status is `kSolveError`. For sets, a `mip_feasibility_tolerance` of ``10^{-9}`` can help. A value counts as nonzero if it is more than ``10^{-6}`` from zero.
 
 The solution, the callbacks and the information about the model only have the variables and rows of the model. Presolve as a separate step, irreducible infeasible subsystems, the feasibility relaxation, `getFixedLp`, `getStandardFormLp`, rays, quadratic objectives and `solve_relaxation` are not available for a model with these constraints, and `mip_improving_solution_file` is ignored.

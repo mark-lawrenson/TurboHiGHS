@@ -17,12 +17,16 @@ const bool dev_run = false;
 // Small models with special ordered sets and indicator constraints of all
 // kinds: bounds on both sides of zero and away from it, integer, binary and
 // continuous columns, sets that share columns, two-sided rows
-static HighsLp drawModel(std::mt19937& random, const double scale) {
+// If sum is true, a row bounds the sum of the columns of a set of type 2, as in
+// a piecewise linear function, and most of them have no upper bound of their
+// own
+static HighsLp drawModel(std::mt19937& random, const double scale,
+                         const bool sum) {
   auto draw = [&](int from, int to) {
     return std::uniform_int_distribution<int>(from, to)(random);
   };
   HighsLp lp;
-  lp.num_col_ = draw(4, 7);
+  lp.num_col_ = sum ? draw(6, 9) : draw(4, 7);
   lp.num_row_ = draw(2, 4);
   lp.sense_ = draw(0, 1) ? ObjSense::kMaximize : ObjSense::kMinimize;
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
@@ -57,8 +61,35 @@ static HighsLp drawModel(std::mt19937& random, const double scale) {
     lp.row_lower_.push_back(kind == 0 ? -kHighsInf : side - 2 * scale * kind);
     lp.row_upper_.push_back(kind == 1 ? kHighsInf : side);
   }
+  if (sum) {
+    HighsSos set;
+    set.type = 2;
+    const double value = draw(0, 1) ? 1.0 : -0.5 * draw(1, 5);
+    for (HighsInt i = 2; i != lp.num_col_; ++i) {
+      lp.col_lower_[i] = std::max(lp.col_lower_[i], 0.0);
+      if (lp.col_lower_[i] == 0 && draw(0, 3)) lp.col_upper_[i] = kHighsInf;
+      lp.a_matrix_.index_.push_back(i);
+      lp.a_matrix_.value_.push_back(value);
+      set.col.push_back(i);
+      set.weight.push_back(100 * draw(0, 9) + i);
+    }
+    // Sometimes a binary column says whether they can be nonzero
+    const double most = value * scale * draw(1, 5);
+    const bool switched = draw(0, 1);
+    if (switched) {
+      lp.a_matrix_.index_.push_back(1);
+      lp.a_matrix_.value_.push_back(-most);
+    }
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    const double side = switched ? 0.0 : most;
+    const bool equation = draw(0, 1);
+    lp.row_lower_.push_back(equation || value < 0 ? side : -kHighsInf);
+    lp.row_upper_.push_back(equation || value > 0 ? side : kHighsInf);
+    ++lp.num_row_;
+    lp.sos_.push_back(set);
+  }
   lp.setMatrixDimensions();
-  const int num_set = draw(0, 2);
+  const int num_set = sum ? 0 : draw(0, 2);
   for (int k = 0; k != num_set; ++k) {
     HighsSos set;
     set.type = draw(1, 2);
@@ -70,7 +101,7 @@ static HighsLp drawModel(std::mt19937& random, const double scale) {
     set.name = "set" + std::to_string(k);
     lp.sos_.push_back(set);
   }
-  for (HighsInt i = 0; i != lp.num_row_; ++i)
+  for (HighsInt i = 0; i != lp.num_row_ - sum; ++i)
     if (draw(0, 1) || (num_set == 0 && i == 0))
       lp.indicators_.push_back({i, draw(0, 1), draw(0, 1) == 1});
   return lp;
@@ -169,10 +200,10 @@ TEST_CASE("special-constraints-drawn", "[highs_special_constraints]") {
   int num_feasible = 0;
   int num_infeasible = 0;
   int num_that_count = 0;
-  for (int k = 0; k != 300; ++k) {
+  for (int k = 0; k != 450; ++k) {
     CAPTURE(k);
     const double scale = k % 3 == 2 ? 1000 : 1;
-    const HighsLp lp = drawModel(random, scale);
+    const HighsLp lp = drawModel(random, scale, k >= 300);
     double optimum;
     const bool feasible = solveByCases(lp, optimum);
     Highs highs;
@@ -234,7 +265,7 @@ TEST_CASE("special-constraints-files", "[highs_special_constraints]") {
   const std::string test_name = Catch::getResultCapture().getCurrentTestName();
   for (int k = 0; k != 40; ++k) {
     CAPTURE(k);
-    const HighsLp lp = drawModel(random, 1);
+    const HighsLp lp = drawModel(random, 1, false);
     Highs highs;
     highs.setOptionValue("output_flag", dev_run);
     highs.passModel(lp);
@@ -689,4 +720,73 @@ TEST_CASE("special-constraints-callback-throws",
   REQUIRE(highs.getInfo().objective_function_value == -12);
   REQUIRE(highs.getOptions().mip_improving_solution_file == file);
   REQUIRE(std::remove(file.c_str()) != 0);
+}
+
+TEST_CASE("special-constraints-binary-off", "[highs_special_constraints]") {
+  // From this start the search ends with a new binary at 6.5e-7, which leaves a
+  // column of a set further from zero than the tolerance. The same choices also
+  // have a solution without that
+  const std::string file =
+      std::string(HIGHS_DIR) + "/check/instances/special-binary-off.mps";
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", "off");
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  highs.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(highs.readModel(file) == HighsStatus::kOk);
+  HighsSolution start;
+  start.col_value = {0, 0, 0, 0, 2, 0, 1.6000000000000001};
+  REQUIRE(highs.setSolution(start) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - 24.4) < 1e-5);
+  checkSolution(highs.getLp(), highs.getSolution().col_value);
+}
+
+TEST_CASE("special-constraints-bound-above-zero",
+          "[highs_special_constraints]") {
+  // A column at a lower bound of at most 1e-6 counts as zero. The rows for a
+  // set whose sum is bounded must not ask for zero itself
+  auto solveSet = [&](const std::vector<double>& cost,
+                      const std::vector<double>& lower) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.changeObjectiveSense(ObjSense::kMaximize);
+    std::vector<HighsInt> index;
+    std::vector<double> weight;
+    for (size_t i = 0; i != cost.size(); ++i) {
+      highs.addCol(cost[i], lower[i], 1, 0, nullptr, nullptr);
+      index.push_back(i);
+      weight.push_back(i);
+    }
+    const std::vector<double> value(cost.size(), 1.0);
+    highs.addRow(-kHighsInf, 0.1, index.size(), index.data(), value.data());
+    REQUIRE(highs.addSos(2, index.size(), index.data(), weight.data()) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    return highs.getInfo().objective_function_value;
+  };
+  REQUIRE(std::fabs(solveSet({1, 1, 1, 1, 2}, {1e-7, 1e-7, 1e-7, 1e-7, 1e-7}) -
+                    0.1999996) < 1e-5);
+  REQUIRE(std::fabs(solveSet({1, 0, 0, 5}, {1e-6, 0, 0, 0}) - 0.499996) < 1e-5);
+}
+
+TEST_CASE("special-constraints-objective-target",
+          "[highs_special_constraints]") {
+  // The solution that reaches the target breaks the set by more than the
+  // tolerance. One with the same choices is worse by 3e-5, and still meets it
+  const std::string file =
+      std::string(HIGHS_DIR) + "/check/instances/special-objective-target.mps";
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", "off");
+  highs.setOptionValue("mip_small_tree", false);
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  highs.setOptionValue("objective_target", -97.85);
+  REQUIRE(highs.readModel(file) == HighsStatus::kOk);
+  highs.run();
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kObjectiveTarget);
+  REQUIRE(highs.getInfo().objective_function_value < -97.85);
+  checkSolution(highs.getLp(), highs.getSolution().col_value);
 }
