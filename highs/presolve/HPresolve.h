@@ -79,6 +79,10 @@ class HPresolve {
   std::vector<double> rowShrinkage;
   // bound on the absolute error of the cost of each column, as in Aerror
   std::vector<double> costError;
+  // the largest absolute value among the terms that the cost of each column has
+  // been summed from, also in the columns that were substituted. valid only for
+  // an LP: unlike costError, a restart of the MIP solver doesn't keep it
+  std::vector<double> costMagnitude;
   // bounds on the absolute errors of the bounds of each column. such an error
   // counts in a row only where the bound is used there, see termErrors. a row
   // takes it for good if the column is fixed at the bound
@@ -602,6 +606,12 @@ class HPresolve {
   // the size of a rounding, for each kCoefficientError in an error bound
   static constexpr double kRoundingShare = 2.220446049250313e-16 / 1e-14;
 
+  // what is left of a sum in an LP can be a rounding error only up to this share
+  // of the largest term that cancelled. this assumes that the costs of an LP are
+  // accurate to nine digits, so a cost that is smaller than that beside the ones
+  // that cancel is lost
+  static constexpr double kCancelledShare = 1e-9;
+
   // rounded is whether value stands for a rounding error of the sides
   void increaseRowMagnitude(HighsInt row, double value, bool rounded = true) {
     if (std::abs(value) == kHighsInf) return;
@@ -752,7 +762,9 @@ class HPresolve {
 
   // adds a term with an error bound to the cost of a column. what may only be
   // the rounding error of the costs that cancelled is dropped
-  void addToCost(HighsInt col, const HighsCDouble& val, double error);
+  // magnitude is the costMagnitude of the column that val comes from, scaled
+  void addToCost(HighsInt col, const HighsCDouble& val, double error,
+                 double magnitude);
 
   // a coefficient and its error bound
   using Coefficient = std::pair<double, double>;

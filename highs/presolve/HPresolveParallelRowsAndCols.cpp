@@ -505,6 +505,9 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
               costError[col],
               (costError[duplicateCol] + std::abs(objDiff) / kRoundingShare) /
                   std::abs(colScale));
+          costMagnitude[col] =
+              std::max(costMagnitude[col],
+                       costMagnitude[duplicateCol] / std::abs(colScale));
           // set cost to zero
           model->col_cost_[duplicateCol] = 0;
           delCol = duplicateCol;

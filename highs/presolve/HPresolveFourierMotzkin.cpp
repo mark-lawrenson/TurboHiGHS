@@ -467,6 +467,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     // extend model vectors
     model->col_cost_.push_back(1.0);
     costError.push_back(static_cast<double>(kCoefficientError));
+    costMagnitude.push_back(1.0);
     colLowerError.push_back(0.0);
     colUpperError.push_back(0.0);
     colLowerValueError.push_back(0.0);
@@ -520,6 +521,7 @@ HPresolve::Result HPresolve::fourierMotzkin(
     for (HighsInt j = 0; j < zCol; ++j) {
       model->col_cost_[j] = 0.0;
       costError[j] = 0.0;
+      costMagnitude[j] = 0.0;
     }
     model->offset_ = 0.0;
 

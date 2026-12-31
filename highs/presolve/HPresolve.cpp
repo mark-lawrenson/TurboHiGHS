@@ -152,6 +152,9 @@ bool HPresolve::okSetupPresolveDataStructures() {
     for (HighsInt col = static_cast<HighsInt>(costError.size());
          col < model->num_col_; ++col)
       costError.push_back(kCoefficientError * std::abs(model->col_cost_[col]));
+    for (HighsInt col = static_cast<HighsInt>(costMagnitude.size());
+         col < model->num_col_; ++col)
+      costMagnitude.push_back(std::abs(model->col_cost_[col]));
     if (!okResize(colLowerError, model->num_col_, 0.0)) return false;
     if (!okResize(colUpperError, model->num_col_, 0.0)) return false;
     if (!okResize(colLowerValueError, model->num_col_, 0.0)) return false;
@@ -1039,7 +1042,8 @@ double HPresolve::errorOfProduct(const Coefficient& coef,
                     other.second / std::abs(other.first));
 }
 
-void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error) {
+void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error,
+                          double magnitude) {
   // an error bound counts kCoefficientError for each rounding. that leaves room
   // for coefficients. a cost that is not zero can add up over the range of its
   // column however small it is, and one that should be zero makes a column
@@ -1052,7 +1056,15 @@ void HPresolve::addToCost(HighsInt col, const HighsCDouble& val, double error) {
   cost = static_cast<double>(cost + val);
   if (!exact) error += kCoefficientError * std::abs(cost);
   costError[col] = error;
-  if (std::abs(cost) <= kRoundingShare * error) cost = 0.0;
+  costMagnitude[col] =
+      std::max(costMagnitude[col], std::max(std::abs(term), magnitude));
+  if (std::abs(cost) > kRoundingShare * error) return;
+  // an LP takes every substitution, and over a long chain of them the error
+  // bound can grow far beyond the cost. so there most of the cost has to cancel
+  if (mipsolver == nullptr &&
+      std::abs(cost) > kCancelledShare * costMagnitude[col])
+    return;
+  cost = 0.0;
 }
 
 // the error that a new bound of a column has. one that is less than what
@@ -1657,6 +1669,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
       if (newColIndex[i] < i) {
         model->col_cost_[newColIndex[i]] = model->col_cost_[i];
         costError[newColIndex[i]] = costError[i];
+        costMagnitude[newColIndex[i]] = costMagnitude[i];
         colLowerError[newColIndex[i]] = colLowerError[i];
         colUpperError[newColIndex[i]] = colUpperError[i];
         colLowerValueError[newColIndex[i]] = colLowerValueError[i];
@@ -1771,6 +1784,7 @@ void HPresolve::shrinkProblem(HighsPostsolveStack& postsolve_stack) {
   model->row_lower_.resize(model->num_row_);
   model->row_upper_.resize(model->num_row_);
   costError.resize(model->num_col_);
+  costMagnitude.resize(model->num_col_);
   colLowerError.resize(model->num_col_);
   colUpperError.resize(model->num_col_);
   colLowerValueError.resize(model->num_col_);
@@ -1903,6 +1917,7 @@ void HPresolve::mergeColumns(HighsPostsolveStack& postsolve_stack) {
   HighsColumnMerging merging(*model);
   if (!merging.findClasses(kMinReduction, options->small_matrix_value)) return;
   merging.mergeModel(*model, rowMagnitude, costError);
+  costMagnitude = merging.mergeBoundErrors(costMagnitude);
   mipsolver->mipdata_->rowSideMagnitude = rowMagnitude;
   mipsolver->mipdata_->rowCoefError.assign(model->num_row_, 0.0);
   for (HighsInt row = 0; row != num_row; ++row)
@@ -2984,6 +2999,7 @@ HPresolve::Result HPresolve::transformColumn(
       isExactProduct(scale, model->col_cost_[col]);
   model->col_cost_[col] *= scale;
   costError[col] *= std::abs(scale);
+  costMagnitude[col] *= std::abs(scale);
   if (!exactCost)
     costError[col] += kCoefficientError * std::abs(model->col_cost_[col]);
 
@@ -6237,7 +6253,8 @@ HPresolve::Result HPresolve::substitute(HighsInt substcol, HighsInt staycol,
     const double cost = model->col_cost_[substcol];
     const double error =
         errorOfScaled({cost, costError[substcol]}, scale, scaleError);
-    addToCost(staycol, unroundedMultiple(scale, cost, error), error);
+    addToCost(staycol, unroundedMultiple(scale, cost, error), error,
+              std::abs(scale) * costMagnitude[substcol]);
     model->col_cost_[substcol] = 0.0;
   }
 

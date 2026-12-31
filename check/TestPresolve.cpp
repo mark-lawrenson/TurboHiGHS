@@ -3009,13 +3009,15 @@ TEST_CASE("doubleton-equation-tolerances", "[highs_test_presolve]") {
   h.resetThreadScheduler(true);
 }
 
-static void checkOptimum(const HighsLp& lp, const double optimum) {
+static void checkOptimum(const HighsLp& lp, const double optimum,
+                         const std::vector<std::string>& presolve_options = {
+                             kHighsOnString, kHighsOffString}) {
   Highs h;
   h.setOptionValue("output_flag", dev_run);
   h.setOptionValue("mip_rel_gap", 0.0);
   h.setOptionValue("mip_abs_gap", 0.0);
   h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
-  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+  for (const std::string& presolve : presolve_options) {
     h.setOptionValue("presolve", presolve);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
@@ -3080,6 +3082,46 @@ TEST_CASE("doubleton-equation-costs-cancel", "[highs_test_presolve]") {
   lp.a_matrix_.index_ = {0, 1, 2, 2, 3, 2, 4, 0, 1};
   lp.a_matrix_.value_ = {2, -3, 1, -13, 1, 0.1, 1, 0.4, 1e-5};
   checkOptimum(lp, 119390.39);
+
+  lp.integrality_.clear();
+  checkOptimum(lp, 119390.39);
+}
+
+TEST_CASE("lp-small-cost-cancels-last", "[highs_test_presolve]") {
+  // As in doubleton-equation-costs-cancel, but the costs of x2 are -57481.195 -
+  // 125 + 57603 + 3.19 + 0.005 = 0. If 0.005 is added last, what is left in
+  // doubles is more than 1e-9 of it. So try each order of the equations
+  std::vector<HighsInt> order = {0, 1, 2, 3};
+  const HighsInt other[] = {1, 3, 4, 5};
+  const double coef[] = {-3, 1, 1, 1};
+  const double coef2[] = {1, -13, 0.1, 0.1};
+  const double side[] = {2, 1, 0, 0};
+  do {
+    HighsLp lp;
+    lp.num_col_ = 6;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {-3, -172443.585, -125, 4431, -31.9, -0.05};
+    lp.col_lower_.assign(6, -kHighsInf);
+    lp.col_upper_.assign(6, kHighsInf);
+    lp.col_lower_[0] = 0;
+    lp.col_upper_[0] = 1;
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    lp.a_matrix_.start_ = {0};
+    for (const HighsInt i : order) {
+      lp.row_lower_.push_back(side[i]);
+      lp.row_upper_.push_back(side[i]);
+      lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {2, other[i]});
+      lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(),
+                                 {coef2[i], coef[i]});
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    }
+    lp.row_lower_.push_back(-kHighsInf);
+    lp.row_upper_.push_back(1);
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {0, 1});
+    lp.a_matrix_.value_.insert(lp.a_matrix_.value_.end(), {0.4, 1e-5});
+    lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+    checkOptimum(lp, 119390.39);
+  } while (std::next_permutation(order.begin(), order.end()));
 }
 
 TEST_CASE("doubleton-equation-small-cost-stays", "[highs_test_presolve]") {
@@ -3101,6 +3143,11 @@ TEST_CASE("doubleton-equation-small-cost-stays", "[highs_test_presolve]") {
   lp.a_matrix_.index_ = {1, 2, 1, 3};
   lp.a_matrix_.value_ = {-1, 1, 1, 1};
   checkOptimum(lp, -15.2286000376936);
+
+  // the cost of x1 is within the dual feasibility tolerance, so without presolve
+  // simplex may leave x1 where it is
+  lp.integrality_.clear();
+  checkOptimum(lp, -15.2286000376936, {kHighsOnString});
 }
 
 TEST_CASE("aggregator-small-costs", "[highs_test_presolve]") {
@@ -5491,4 +5538,45 @@ TEST_CASE("doubleton-equation-crossing-of-inexact-bound",
     REQUIRE(std::fabs(sign * x[3] - 1) < 1e-6);
     REQUIRE(std::fabs(sign * x[4] - 1e10) < 1e-4);
   }
+}
+
+TEST_CASE("lp-costs-after-many-substitutions", "[highs_test_presolve]") {
+  // min 0.039 f; g_i <= a_i f for each hour i; f, g >= 0
+  //
+  // Presolve puts g_1 / a_1 in the place of f, then g_2 / a_2 in that of g_1,
+  // and so on. Its error bounds grow with each step, and it took the costs of
+  // the last hours as rounding errors. The interior point methods then found a
+  // point with f and g far from zero, which has no duals
+  const std::vector<double> a = {0.05, 0.18, 0.36, 0.54, 0.68, 0.76, 0.78,
+                                 0.74, 0.63, 0.47, 0.28, 0.1,  0.01};
+  const HighsInt num_hour = 60;
+  HighsLp lp;
+  lp.num_col_ = num_hour + 1;
+  lp.num_row_ = num_hour;
+  lp.col_cost_.assign(lp.num_col_, 0.0);
+  lp.col_cost_[0] = 0.039;
+  lp.col_lower_.assign(lp.num_col_, 0.0);
+  lp.col_upper_.assign(lp.num_col_, kHighsInf);
+  lp.row_lower_.assign(num_hour, -kHighsInf);
+  lp.row_upper_.assign(num_hour, 0.0);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt i = 0; i < num_hour; i++) {
+    lp.a_matrix_.index_.push_back(0);
+    lp.a_matrix_.value_.push_back(-a[i % a.size()]);
+    lp.a_matrix_.index_.push_back(i + 1);
+    lp.a_matrix_.value_.push_back(1.0);
+    lp.a_matrix_.start_.push_back(2 * (i + 1));
+  }
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue(kSolverString, kIpxString);
+  h.setOptionValue("run_crossover", kHighsOffString);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+
+  h.resetThreadScheduler(true);
 }

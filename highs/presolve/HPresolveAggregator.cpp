@@ -392,7 +392,8 @@ void HPresolve::substitute(HighsInt row, HighsInt col, double rhs,
       // double(model->col_cost_[Acol[rowiter]] + objscale * Avalue[rowiter]),
       // model->col_cost_[Acol[rowiter]], double(objscale), Avalue[rowiter]);
       addToCost(Acol[rowiter], objscale * Avalue[rowiter],
-                errorOfProduct(cost, pivot, getCoefficient(rowiter)));
+                errorOfProduct(cost, pivot, getCoefficient(rowiter)),
+                std::abs(substrowscale * Avalue[rowiter]) * costMagnitude[col]);
     }
     assert(std::abs(model->col_cost_[col]) <=
            std::max(options->dual_feasibility_tolerance,
