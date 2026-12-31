@@ -2092,6 +2092,98 @@ TEST_CASE("dual-of-wrong-sign-fallback", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("dual-of-wrong-sign-without-side", "[highs_lp_solver]") {
+  // The cost of x is within the dual feasibility tolerance of zero, and x has no
+  // upper bound, so simplex stopped with x at zero. The row lets x rise only as
+  // far as y - so by 0 or 1 at first - but y can follow it to 1e6, where the
+  // objective is -0.05
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-5e-8, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, 1e6};
+  lp.row_lower_ = {-kHighsInf};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, -1};
+  for (const double first_step : {0.0, 1.0}) {
+    lp.row_upper_ = {first_step};
+    for (const HighsInt strategy :
+         {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+      Highs highs;
+      highs.setOptionValue("output_flag", dev_run);
+      highs.setOptionValue("presolve", kHighsOffString);
+      highs.setOptionValue("solver", kSimplexString);
+      highs.setOptionValue("simplex_strategy", strategy);
+      REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getInfo().objective_function_value +
+                        5e-8 * (1e6 + first_step)) < 1e-9);
+
+      highs.resetGlobalScheduler(true);
+    }
+  }
+}
+
+TEST_CASE("dual-of-wrong-sign-on-ray", "[highs_lp_solver]") {
+  // As above, but y has no upper bound, so the LP is unbounded. Its ray gains
+  // less than the dual feasibility tolerance, and HiGHS still answers with the
+  // first solution, x at zero. That is a known limit, so the status isn't
+  // checked. Going on must not claim that there is no solution, and it must give
+  // the iteration limit back
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 1;
+  lp.col_cost_ = {-5e-8, 0};
+  lp.col_lower_ = {0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.row_lower_ = {-kHighsInf};
+  lp.row_upper_ = {1};
+  lp.a_matrix_.start_ = {0, 1, 2};
+  lp.a_matrix_.index_ = {0, 0};
+  lp.a_matrix_.value_ = {1, -1};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() != HighsModelStatus::kInfeasible);
+  REQUIRE(highs.getOptions().simplex_iteration_limit == kHighsIInf);
+
+  highs.resetGlobalScheduler(true);
+}
+
+TEST_CASE("dual-of-wrong-sign-after-folding", "[highs_lp_solver]") {
+  // Both LPs fold. The simplex solve from the unfolded solution stopped with a
+  // dual of the wrong sign where the side that it needs is missing: at -3.77073
+  // for the first LP, and at -37.907 for the second
+  const std::vector<std::pair<std::string, double>> models = {
+      {"wrong-sign-folded", -3.7705624764}, {"wrong-sign-hipo", -1277.7549496}};
+  for (const auto& model : models) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    REQUIRE(highs.readModel(std::string(HIGHS_DIR) + "/check/instances/" +
+                            model.first + ".mps") == HighsStatus::kOk);
+    std::vector<std::string> solvers = {kHighsChooseString, kSimplexString,
+                                        kIpxString};
+#ifdef HIPO
+    solvers.push_back(kHipoString);
+#endif
+    for (const std::string& solver : solvers) {
+      REQUIRE(highs.setOptionValue("solver", solver) == HighsStatus::kOk);
+      REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+      REQUIRE(highs.run() == HighsStatus::kOk);
+      REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(highs.getInfo().objective_function_value -
+                        model.second) < 1e-6 * std::fabs(model.second));
+    }
+    highs.resetGlobalScheduler(true);
+  }
+}
+
 TEST_CASE("basic-slack-large-coefficients", "[highs_lp_solver]") {
   // The slack of the first row enters the basis in the only iteration. The
   // factor is updated for it, and a solve with that left a multiplier of about

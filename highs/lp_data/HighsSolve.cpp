@@ -208,8 +208,9 @@ static HighsStatus solveWithOtherSimplex(HighsLpSolverObject& solver_object,
 // What the duals of the wrong sign add to the objective. Each is within the
 // dual feasibility tolerance, but the dual objective takes it times the side
 // that its sign asks for. So it is worth its product with the distance to that
-// side, or with the value where there is no such side. Also gives the largest
-// such dual
+// side. Where there is no such side nothing limits what it is worth, however
+// short the first step along it, unless it is too small for any dual
+// feasibility tolerance to see. Also gives the largest such dual
 static double worthOfWrongSigns(const HighsLp& lp,
                                 const HighsSolution& solution,
                                 double& largest_dual) {
@@ -224,8 +225,8 @@ static double worthOfWrongSigns(const HighsLp& lp,
     const bool no_side = highs_isInfinity(std::fabs(side));
     if (!no_side && std::fabs(value - side) <= std::fabs(value - other_side))
       return;
-    const double distance = std::fabs(no_side ? value : value - side);
-    if (!distance) return;
+    if (no_side && std::fabs(dual) <= kMinimumKktTolerance) return;
+    const double distance = no_side ? kHighsInf : std::fabs(value - side);
     worth += std::fabs(dual) * distance;
     largest_dual = std::max(largest_dual, std::fabs(dual));
   };
@@ -242,7 +243,8 @@ static double worthOfWrongSigns(const HighsLp& lp,
 // the optimality tolerance, go on from its basis with a dual feasibility
 // tolerance that is smaller than the largest of them by as much. Keep the first
 // solution unless this gives an optimal one that is worth less and has no error
-// that is both larger and above the user's tolerance
+// that is both larger and above the user's tolerance. Going on may take 100
+// iterations: few are needed where it helps, and each can be slow
 static void solveOnForDualSigns(HighsLpSolverObject& solver_object) {
   HighsOptions& options = solver_object.options_;
   HEkk& ekk_instance = solver_object.ekk_instance_;
@@ -279,6 +281,11 @@ static void solveOnForDualSigns(HighsLpSolverObject& solver_object) {
     HighsUndoStack undo;
     undo.set(options.simplex_strategy, kSimplexStrategyPrimal);
     undo.set(options.dual_feasibility_tolerance, tolerance);
+    undo.set(options.simplex_iteration_limit,
+             info.simplex_iteration_count +
+                 std::min(options.simplex_iteration_limit -
+                              info.simplex_iteration_count,
+                          HighsInt{100}));
     undo.set(ekk_instance.user_dual_tolerance_, user_tolerance);
     call_status = simplex();
   }

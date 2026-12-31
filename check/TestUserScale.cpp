@@ -142,13 +142,15 @@ TEST_CASE("user-small-cost-scale", "[highs_user_scale]") {
   REQUIRE(solution.col_value[0] == 40);
   REQUIRE(solution.col_value[1] == 20);
 
+  // The scaled costs are within the dual feasibility tolerance of zero, but the
+  // columns have no upper bound. So simplex must not stop at zero
   REQUIRE(highs.setOptionValue("user_objective_scale", -30) ==
           HighsStatus::kOk);
   highs.clearSolver();
   highs.run();
   if (dev_run) highs.writeSolution("", 1);
-  REQUIRE(solution.col_value[0] == 0);
-  REQUIRE(solution.col_value[1] == 0);
+  REQUIRE(solution.col_value[0] == 40);
+  REQUIRE(solution.col_value[1] == 20);
 
   REQUIRE(highs.setOptionValue("user_objective_scale", 0) == HighsStatus::kOk);
 

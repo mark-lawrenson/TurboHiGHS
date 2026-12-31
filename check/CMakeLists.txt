@@ -213,7 +213,7 @@ if ((NOT FAST_BUILD OR ALL_TESTS) AND NOT (BUILD_EXTRA_UNIT_ONLY))
       "80bau3b\;3686\; 9.8722419241\;"
       "adlittle\;74\; 2.2549496316\;"
       "afiro\;22\;-4.6475314286\;"
-      "etamacro\;532\;-7.5571523330\;"
+      "etamacro\;537\;-7.5571523337\;"
       "greenbea\;5109\;-7.2555248130\;"
       "shell\;623\; 1.2088253460\;"
       "stair\;529\;-2.5126695119\;"
