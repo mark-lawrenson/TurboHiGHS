@@ -1334,7 +1334,8 @@ shouldTerminate Solver::checkIterate() {
 
 shouldTerminate Solver::checkStagnation() {
   std::stringstream log_stream;
-  bool stagnation = it_->stagnation(log_stream, alpha_primal_, alpha_dual_);
+  bool stagnation = it_->stagnation(log_stream, alpha_primal_, alpha_dual_,
+                                    options_.feasibility_tol);
   logger_.printInfo(log_stream.str().c_str());
   return stagnation;
 }

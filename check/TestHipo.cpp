@@ -601,6 +601,24 @@ TEST_CASE("test-hipo-far-ray", "[highs_hipo]") {
   highs.resetThreadScheduler(true);
 }
 
+TEST_CASE("test-hipo-gap-of-rounding", "[highs_hipo]") {
+  // Every feasible point of this LP has an objective of 0, in which terms of
+  // 1e13 cancel. Rounding keeps the gap above its tolerance and changes it from
+  // one iteration to the next, all steps are full, and HiPO went on without end
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kHipoString);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("ipm_iteration_limit", 3000);
+  highs.readModel(std::string(HIGHS_DIR) +
+                  "/check/instances/hipo-gap-of-rounding.lp");
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::abs(highs.getInfo().objective_function_value) < 1e-1);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-hipo-blown-direction-step", "[highs_hipo]") {
   // Near the optimum of this LP, of 32.125, one direction blew up and HiPO
   // took almost no step along it. The next, good step looked tiny next to

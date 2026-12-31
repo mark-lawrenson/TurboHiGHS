@@ -9,6 +9,11 @@ namespace hipo {
 const Int kMaxIterDefault = 200;
 const double kIpmTolDefault = 1e-8;
 const Int kMaxBadIter = 5;
+// HiPO ends after this many iterations in a row without progress, which is a
+// measure that falls to this fraction of its smallest value. IPX has the same
+// rule and values
+const Int kMaxNoProgressIter = 50;
+const double kProgressReduction = 0.9;
 // iterations without a better point after which HiPO crosses over from a point
 // that is already optimal
 const Int kMaxStallOptimal = 3;

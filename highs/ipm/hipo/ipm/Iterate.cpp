@@ -808,10 +808,12 @@ void Iterate::resetStagnation() {
   largest_dy_y_ = 0;
   largest_step_dx_x_ = 0;
   largest_step_dy_y_ = 0;
+  no_progress_iter_ = 0;
+  best_progress_.fill(kHighsInf);
 }
 
 bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
-                         double alpha_dual) {
+                         double alpha_dual, double feas_tol) {
   // too many iterations in a row with small stepsize
   bool stagnation = (bad_iter_ >= kMaxBadIter);
   only_direction_stagnated_ = false;
@@ -894,6 +896,25 @@ bool Iterate::stagnation(std::stringstream& log_stream, double alpha_primal,
     stagnation = true;
     only_direction_stagnated_ = false;
     log_stream << "Scaling overflowed, mu " << sci(mu, 0, 1) << "\n";
+  }
+
+  // The steps can also stay full while rounding keeps the gap above its
+  // tolerance and changes it from one iteration to the next. None of the tests
+  // above sees that. An infeasibility within its tolerance need not get any
+  // better
+  const std::array<double, 4> progress = {
+      std::max(pinf, feas_tol), std::max(dinf, feas_tol), mu, pdgap};
+  ++no_progress_iter_;
+  for (size_t i = 0; i < progress.size(); ++i) {
+    if (progress[i] < kProgressReduction * best_progress_[i]) {
+      best_progress_[i] = progress[i];
+      no_progress_iter_ = 0;
+    }
+  }
+  if (no_progress_iter_ >= kMaxNoProgressIter) {
+    stagnation = true;
+    only_direction_stagnated_ = false;
+    log_stream << "No progress in " << no_progress_iter_ << " iterations\n";
   }
 
   return stagnation;

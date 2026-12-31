@@ -63,6 +63,11 @@ struct Iterate {
   double largest_step_dx_x_{}, largest_step_dy_y_{};
   bool only_direction_stagnated_{};
   double best_pinf_ = kHighsInf, best_dinf_ = kHighsInf;
+  // iterations without progress in pinf, dinf, mu and pdgap, and the smallest
+  // value of each
+  Int no_progress_iter_{};
+  std::array<double, 4> best_progress_{
+      {kHighsInf, kHighsInf, kHighsInf, kHighsInf}};
 
   double best_violation = kHighsInf;
   // max(pinf, dinf) / feas_tol of the best iterate
@@ -188,7 +193,7 @@ struct Iterate {
   bool resetBest(Int iter);
 
   bool stagnation(std::stringstream& log_stream, double alpha_primal,
-                  double alpha_dual);
+                  double alpha_dual, double feas_tol);
   void resetStagnation();
 
   void getReg(LinearSolver& LS, const std::string& nla);
