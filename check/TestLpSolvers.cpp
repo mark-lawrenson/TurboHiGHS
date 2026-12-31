@@ -2608,6 +2608,34 @@ TEST_CASE("folded-lp-slightly-infeasible", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("folded-lp-bad-finish", "[highs_lp_solver]") {
+  // Both LPs fold, and the simplex solve from the unfolded solution went wrong.
+  // It ended as optimal at -1.8 for the first and as infeasible for the second,
+  // so the LP itself has to be solved. The first has its optimum where every
+  // column with a cost is at its bound
+  for (const std::string& model :
+       {"folded-lp-wrong-optimum", "folded-lp-no-optimum"}) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    REQUIRE(h.readModel(std::string(HIGHS_DIR) + "/check/instances/" + model +
+                        ".mps") == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("lp_folding", false) == HighsStatus::kOk);
+    REQUIRE(h.run() == HighsStatus::kOk);
+    const double objective = h.getInfo().objective_function_value;
+    if (model == "folded-lp-wrong-optimum")
+      REQUIRE(std::fabs(objective + 5) < 1e-6);
+    REQUIRE(h.setOptionValue("lp_folding", true) == HighsStatus::kOk);
+    for (const std::string& solver : {kHighsChooseString, kIpxString}) {
+      REQUIRE(h.setOptionValue("solver", solver) == HighsStatus::kOk);
+      REQUIRE(h.clearSolver() == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - objective) <=
+              1e-6 * std::fabs(objective));
+    }
+  }
+}
+
 TEST_CASE("folded-lp-after-simplex", "[highs_lp_solver]") {
   // Four copies of an LP that presolve doesn't reduce. Simplex solves the LP
   // itself first. A new solve without a basis folds it, and mustn't start from

@@ -2590,9 +2590,23 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
   auto atLimit = [&]() {
     return model_status_ == HighsModelStatus::kTimeLimit ||
            model_status_ == HighsModelStatus::kIterationLimit ||
-           model_status_ == HighsModelStatus::kInterrupt;
+           model_status_ == HighsModelStatus::kInterrupt ||
+           model_status_ == HighsModelStatus::kObjectiveBound ||
+           model_status_ == HighsModelStatus::kObjectiveTarget;
   };
   if (!stopped && model_status_ == HighsModelStatus::kOptimal) {
+    const double folded_objective =
+        folded_lp.objectiveValue(solution_.col_value);
+    // The optimal objective value of the incumbent LP is that of the folded LP,
+    // so a point with another value isn't optimal, whatever its solve says
+    auto sameOptimum = [&]() {
+      return model_status_ == HighsModelStatus::kOptimal &&
+             std::fabs(incumbent_lp.objectiveValue(solution_.col_value) -
+                       folded_objective) <=
+                 options_.optimality_tolerance *
+                     std::max(1.0,
+                              std::fabs(folded_objective - folded_lp.offset_));
+    };
     merging.unfold(solution_);
     if (!want_basis) {
       // The point has to pass the checks of one that IPM finds for the
@@ -2603,9 +2617,8 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
         callLpKktCheck(incumbent_lp, "After unfolding");
       else
         model_status_ = HighsModelStatus::kUnknown;
-      if (model_status_ == HighsModelStatus::kOptimal &&
-          info_.max_primal_infeasibility <=
-              options_.primal_feasibility_tolerance) {
+      if (sameOptimum() && info_.max_primal_infeasibility <=
+                               options_.primal_feasibility_tolerance) {
         lpFinish(context, incumbent_lp);
         return true;
       }
@@ -2622,25 +2635,31 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
     if (basis_.valid) {
       context.lp_state.postsolve_recovered_basis = true;
       const bool cleanup_stopped = lpCleanupOriginal(context, incumbent_lp);
-      if (model_status_ == HighsModelStatus::kOptimal || atLimit()) {
+      if (sameOptimum() || atLimit()) {
         if (!cleanup_stopped) lpFinish(context, incumbent_lp);
         return true;
       }
-      // Simplex can fail from this basis although the LP has an optimum
+      // Simplex has gone wrong from this basis
+      if (context.status == HighsStatus::kError)
+        highsLogUser(options_.log_options, HighsLogType::kWarning,
+                     "Error in the solve from the unfolded solution\n");
       context.lp_state = lp_state;
       context.status = HighsStatus::kOk;
       clearSimplexData();
     }
   }
   if (atLimit()) {
+    // The solve stopped, perhaps at the objective bound or target, before there
+    // was a basis of the incumbent LP. Hence there is no point to return
     setHighsModelStatusAndClearSolutionAndBasis(model_status_);
     context.lp_state.no_incumbent_lp_solution_or_basis = true;
     lpFinish(context, incumbent_lp);
     return true;
   }
   model_status_ = HighsModelStatus::kNotset;
-  invalidateInfo();
-  zeroIterationCounts();
+  // The iteration limits cover both solves, so keep the iteration counts
+  info_.objective_function_value = 0;
+  info_.invalidateKkt();
   invalidateSolution();
   invalidateBasis();
   highsLogUser(options_.log_options, HighsLogType::kInfo,
