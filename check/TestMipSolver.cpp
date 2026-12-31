@@ -22707,6 +22707,48 @@ TEST_CASE("mip-ray-of-file-with-rounded-remainders",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-sum-with-more-decimals-than-the-file",
+          "[highs_test_mip_solver]") {
+  // The reader rounds 0.1, 0.3 and 0.7, so the search counts in tenths. But
+  // 0.375 is a double and no whole number of tenths. HiGHS refuted the equation
+  // with 0.4 instead
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n E r0\n E r1\n G r2\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n"
+          " x0 obj 3\n x0 r0 0.375\n x0 r1 2.75\n x0 r2 0.3\n"
+          " x1 obj 17\n x1 r0 0.125\n x1 r1 2.25\n x1 r2 0.7\n"
+          " x2 obj 11\n x2 r0 0.875\n x2 r1 2.75\n x2 r2 0.3\n"
+          " x3 obj 13\n x3 r0 1.375\n x3 r1 0.875\n x3 r2 0.1\n"
+          " M 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r0 106.5\n RHS r1 294.625\n RHS r2 52.8\nBOUNDS\n"
+          " PL BND x0\n PL BND x1\n PL BND x2\n PL BND x3\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  // All solutions: r0 gives x1 and limits x3, and r1 limits x0 and x2. The rows
+  // are multiplied by 8, 8 and 10
+  HighsInt optimum = kHighsIInf;
+  for (HighsInt x0 = 0; x0 <= 107; ++x0)
+    for (HighsInt x2 = 0; x2 <= 107; ++x2)
+      for (HighsInt x3 = 0; x3 <= 77; ++x3) {
+        const HighsInt x1 = 852 - 3 * x0 - 7 * x2 - 11 * x3;
+        if (x1 >= 0 && 22 * x0 + 18 * x1 + 22 * x2 + 7 * x3 == 2357 &&
+            3 * x0 + 7 * x1 + 3 * x2 + x3 >= 528)
+          optimum = std::min(optimum, 3 * x0 + 17 * x1 + 11 * x2 + 13 * x3);
+      }
+  REQUIRE(optimum == 1794);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(optimum));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-infeasible-only-if-file-is", "[highs_test_mip_solver]") {
   // The proofs of the search are about the doubles. If a column has no bound,
   // then a model can have solutions far away that the doubles don't have

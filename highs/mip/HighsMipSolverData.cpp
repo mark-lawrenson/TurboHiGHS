@@ -2388,6 +2388,18 @@ void HighsMipSolverData::takeReadingRemainders() {
   }
 }
 
+// How many digits a double has after the decimal point: as many as binary ones
+static double numDecimals(const double value) {
+  if (value == 0.0) return 0.0;
+  int exponent;
+  const double mantissa = std::ldexp(std::frexp(value, &exponent), 53);
+  int zeros = 0;
+  for (uint64_t digits = static_cast<uint64_t>(std::fabs(mantissa));
+       digits % 2 == 0; digits /= 2)
+    ++zeros;
+  return std::max(53 - exponent - zeros, 0);
+}
+
 void HighsMipSolverData::setupFileSums() {
   const HighsLp& lp = *mipsolver.orig_model_;
   // Powers of ten are doubles up to this one, and nobody knows what was rounded
@@ -2404,9 +2416,14 @@ void HighsMipSolverData::setupFileSums() {
       const double units = std::round(static_cast<double>(
           (HighsCDouble(lp.a_matrix_.value_[el]) + unlimitedRemainder[el]) *
           fileUnits));
-      // Below 2^53 the rounded number is the one in the file
+      // Below 2^53 the rounded number is the one in the file. But the reader
+      // counts only the decimals of the numbers that it has rounded. One that
+      // is a double, or that no reader has seen, can have more of them, and
+      // then it is no whole number of units
       if (lp.integrality_[i] != HighsVarType::kInteger ||
-          std::fabs(units) >= 9007199254740992.0)
+          std::fabs(units) >= 9007199254740992.0 ||
+          (unlimitedRemainder[el] == 0.0 &&
+           numDecimals(lp.a_matrix_.value_[el]) > lp.reading_decimals_))
         usable[row] = false;
       terms[row].emplace_back(i, units);
     }
@@ -2453,18 +2470,6 @@ void HighsMipSolverData::setupFileSums() {
     file_sum.upper = sides.second * fileUnits;
     fileSums.push_back(std::move(file_sum));
   }
-}
-
-// How many digits a double has after the decimal point: as many as binary ones
-static double numDecimals(const double value) {
-  if (value == 0.0) return 0.0;
-  int exponent;
-  const double mantissa = std::ldexp(std::frexp(value, &exponent), 53);
-  int zeros = 0;
-  for (uint64_t digits = static_cast<uint64_t>(std::fabs(mantissa));
-       digits % 2 == 0; digits /= 2)
-    ++zeros;
-  return std::max(53 - exponent - zeros, 0);
 }
 
 bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {

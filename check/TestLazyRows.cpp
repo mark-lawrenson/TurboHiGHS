@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <random>
 #include <vector>
@@ -307,6 +308,48 @@ TEST_CASE("lazy-rows-refused", "[highs_lazy_rows]") {
   REQUIRE(called);
   // No row was added
   REQUIRE(highs.getInfo().objective_function_value == 8);
+}
+
+TEST_CASE("lazy-rows-with-more-decimals-than-the-file", "[highs_lazy_rows]") {
+  // The reader rounds 0.1, 0.3 and 0.7, so the search counts in tenths there.
+  // The coefficients of the lazy rows are no whole numbers of tenths, and HiGHS
+  // ended "Infeasible". The case mip-sum-with-more-decimals-than-the-file has
+  // the same rows, and finds the optimum of 1794 by enumeration
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n G r2\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+          " x0 obj 3\n x0 r2 0.3\n x1 obj 17\n x1 r2 0.7\n"
+          " x2 obj 11\n x2 r2 0.3\n x3 obj 13\n x3 r2 0.1\n"
+          " M 'MARKER' 'INTEND'\nRHS\n RHS r2 52.8\nBOUNDS\n"
+          " PL BND x0\n PL BND x1\n PL BND x2\n PL BND x3\nENDATA\n");
+  fclose(file);
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  REQUIRE(highs.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  highs.setCallback([](int type, const std::string&,
+                       const HighsCallbackOutput* out, HighsCallbackInput* in,
+                       void*) {
+    if (type != kCallbackMipDefineLazyConstraints) return;
+    const HighsInt index[] = {0, 1, 2, 3};
+    const double value[2][4] = {{0.375, 0.125, 0.875, 1.375},
+                                {2.75, 2.25, 2.75, 0.875}};
+    const double side[] = {106.5, 294.625};
+    for (int i = 0; i != 2; ++i) {
+      double activity = 0;
+      for (int j = 0; j != 4; ++j)
+        activity += value[i][j] * out->mip_solution[j];
+      if (std::fabs(activity - side[i]) > 1e-6)
+        in->addLazyRow(side[i], side[i], 4, index, value[i]);
+    }
+  });
+  highs.startCallback(kCallbackMipDefineLazyConstraints);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value - 1794) < 1e-5);
 }
 
 static void atMostThree(int type, const char*, const HighsCallbackDataOut* out,
