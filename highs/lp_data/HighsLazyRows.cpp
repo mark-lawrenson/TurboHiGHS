@@ -17,6 +17,7 @@
 #include "lp_data/HighsModelUtils.h"
 #include "lp_data/HighsSolution.h"
 #include "lp_data/HighsSolve.h"
+#include "util/HighsUndoStack.h"
 #include "util/HighsUtils.h"
 
 // Asks the user for rows that this solution violates, and adds them to the LP.
@@ -108,6 +109,9 @@ HighsStatus solveMipWithLazyRows(HighsMipSolverObject& solver_object,
                              options, solver_object.timer_);
   round.setProfiling(solver_object.profiling_);
   const HighsInt max_nodes = options.mip_max_nodes;
+  // Also if a callback throws
+  HighsUndoStack options_undo;
+  options_undo.save(options.mip_max_nodes);
   const bool limits_nodes = max_nodes != kHighsIInf ||
                             options.mip_max_leaves != kHighsIInf ||
                             options.mip_max_stall_nodes != kHighsIInf;
@@ -157,7 +161,7 @@ HighsStatus solveMipWithLazyRows(HighsMipSolverObject& solver_object,
       options.mip_max_nodes =
           HighsInt(std::max(int64_t{0}, max_nodes - num_nodes));
   }
-  options.mip_max_nodes = max_nodes;
+  options_undo.reset();
   solver_object.model_status_ = round.model_status_;
 
   if (has_solution) {

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "HCheckConfig.h"
@@ -371,4 +372,25 @@ TEST_CASE("lazy-rows-c-api", "[highs_lazy_rows]") {
   REQUIRE(highs.getInfo().objective_function_value == 3);
   REQUIRE(Highs_addCallbackLazyRow(nullptr, 0, 1, 0, nullptr, nullptr) ==
           kHighsStatusError);
+}
+
+TEST_CASE("lazy-rows-callback-throws", "[highs_lazy_rows]") {
+  Highs highs;
+  passSmallMip(highs);
+  highs.setOptionValue("mip_small_tree", false);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("mip_max_nodes", 100);
+  int num_calls = 0;
+  highs.setCallback([&](int, const std::string&, const HighsCallbackOutput*,
+                        HighsCallbackInput* in, void*) {
+    if (++num_calls == 2) throw std::runtime_error("from the user");
+    const HighsInt index[2] = {0, 1};
+    const double value[2] = {1, 1};
+    in->addLazyRow(-kHighsInf, 3, 2, index, value);
+  });
+  highs.startCallback(kCallbackMipDefineLazyConstraints);
+  REQUIRE(highs.run() == HighsStatus::kError);
+  REQUIRE(num_calls == 2);
+  // The nodes of the first solve are no longer taken off
+  REQUIRE(highs.getOptions().mip_max_nodes == 100);
 }
