@@ -9906,7 +9906,8 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   // reduced model misses by 5e-7, stored at a quarter of its size, so the model
   // misses it by 2e-6. That happens after a restart, where HiGHS used to ignore
   // that the solution violates the model. It then ended as optimal at an
-  // incumbent of 4.149996, with a bound of 1.749996
+  // incumbent of 4.149996, with a bound of 1.749996. The start solution makes
+  // the root find that incumbent and restart
   HighsLp lp;
   lp.num_col_ = 9;
   lp.num_row_ = 2;
@@ -9923,6 +9924,8 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
   lp.a_matrix_.value_ = {-6,         7,  6,  -6, 5, -9, 4.999999,
                          -17.999995, 20.9999999999, 18.0000000002, 2.9999999993,
                          -8,         15, 9,  -5};
+  HighsSolution start;
+  start.col_value = {0, 0, 1, 1, 0, 0, 0, 0, 0};
   // The second solve can find 1.75 within the tolerances, with an integer
   // column that is off by 7e-7
   {
@@ -9930,6 +9933,7 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
     h.setOptionValue("output_flag", dev_run);
     REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setSolution(start) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(h.getInfo().mip_solved_again == 1);
@@ -9975,6 +9979,7 @@ TEST_CASE("restart-reduces-to-violating-solution", "[highs_test_mip_solver]") {
               nullptr) == HighsStatus::kOk);
   REQUIRE(h.startCallback(kCallbackMipLogging) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.setSolution(start) == HighsStatus::kOk);
   REQUIRE(h.run() == HighsStatus::kOk);
   REQUIRE(h.getInfo().mip_solved_again == 1);
   REQUIRE(largest_dual_bound < -6.2500036 + 1e-6);
@@ -10266,25 +10271,27 @@ TEST_CASE("mip-solve-again-from-start", "[highs_test_mip_solver]") {
 
 TEST_CASE("mip-dropped-solution-ties", "[highs_test_mip_solver]") {
   // The two rows of the last test, and
-  // min x + y + 5 a + b + 3 c
-  // x - y + 8 a + 7 b + 3 c >= 9,  -2 x + y + 4 a + 5 b + 7 c >= 8
+  // min x + y + 5 a + b - 3 c + 3
+  // x - y + 8 a + 7 b - 3 c >= 6,  -2 x + y + 4 a + 5 b - 7 c >= 1
   // a, b, c binary
-  // The solution that violates the model, with x = 0 and y = 1, is no better
-  // than the optimum of 5. So the model is not solved again
+  // Feasibility Jump goes from zero to the solution that violates the model,
+  // with x = 0 and y = 1. That is no better than the optimum of 5. So the model
+  // is not solved again
   HighsLp lp;
   lp.num_col_ = 5;
   lp.num_row_ = 4;
-  lp.col_cost_ = {1, 1, 5, 1, 3};
+  lp.offset_ = 3;
+  lp.col_cost_ = {1, 1, 5, 1, -3};
   lp.col_lower_.assign(5, 0);
   lp.col_upper_ = {1, 2, 1, 1, 1};
   lp.integrality_.assign(5, HighsVarType::kInteger);
-  lp.row_lower_ = {13.0000006, 26.0000012, 9, 8};
+  lp.row_lower_ = {13.0000006, 26.0000012, 6, 1};
   lp.row_upper_ = {13.0000006, 26.0000012, kHighsInf, kHighsInf};
   lp.a_matrix_.format_ = MatrixFormat::kRowwise;
   lp.a_matrix_.start_ = {0, 2, 4, 9, 14};
   lp.a_matrix_.index_ = {0, 1, 0, 1, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4};
   lp.a_matrix_.value_ = {13.0000006, 13, 26.0000012, 26, 1, -1, 8,
-                         7,          3,  -2,         1,  4, 5,  7};
+                         7,          -3, -2,         1,  4, 5,  -7};
   Highs h;
   h.setOptionValue("log_to_console", dev_run);
   bool dropped = false;
@@ -10343,7 +10350,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
   // solved again. Presolve knows that s = 1, because the other coefficients are
   // even. Without it, the search takes thousands of nodes to find that no
   // solution has s = 0. It gave up after 100, so that was not proven. The first
-  // solve finds z = 0 at seed 1, but not at every seed
+  // solve need not find z = 0 if Feasibility Jump finds the optimum before it
   HighsLp lp;
   lp.num_col_ = 16;
   lp.num_row_ = 2;
@@ -10365,7 +10372,7 @@ TEST_CASE("mip-solve-again-gives-up", "[highs_test_mip_solver]") {
                          66, 126, 32,     124, 152, 100, 146, 182};
   Highs h;
   h.setOptionValue("output_flag", dev_run);
-  h.setOptionValue("random_seed", 1);
+  h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
   REQUIRE(h.setOptionValue("mip_rel_gap", 0) == HighsStatus::kOk);
   REQUIRE(h.setOptionValue("mip_small_tree", false) == HighsStatus::kOk);
   REQUIRE(h.passModel(lp) == HighsStatus::kOk);
@@ -11387,8 +11394,9 @@ TEST_CASE("bound-of-lp-with-unknown-status", "[highs_test_mip_solver]") {
 TEST_CASE("mip-warns-of-better-dropped-solution", "[highs_test_mip_solver]") {
   // min 1.005 x + 1.002 y + 400000 z,  x + y + 100000 z >= 1.05
   // x and y binary,  z <= 1.  The optimum is 1.202, with y = 1 and z = 5e-7
-  // The search scales the row, and finds z = 0 as well, which misses the row by
-  // 0.05. That is better by 0.2, so the user has to know that it was dropped
+  // The search starts there. It scales the row, and finds z = 0 as well, which
+  // misses the row by 0.05. That is better by 0.2, so the user has to know that
+  // it was dropped
   HighsLp lp;
   lp.num_col_ = 3;
   lp.num_row_ = 1;
@@ -11415,9 +11423,12 @@ TEST_CASE("mip-warns-of-better-dropped-solution", "[highs_test_mip_solver]") {
       ++num_warning;
   });
   REQUIRE(h.startCallback(kCallbackLogging) == HighsStatus::kOk);
+  HighsSolution start;
+  start.col_value = {0, 1, 5e-7};
   auto solve = [&](const double optimum) {
     num_warning = 0;
     REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setSolution(start) == HighsStatus::kOk);
     REQUIRE(h.run() == HighsStatus::kOk);
     REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
     REQUIRE(std::fabs(h.getInfo().objective_function_value - optimum) < 1e-6);
@@ -21215,8 +21226,8 @@ PolicyRun solveWithPolicy(const std::string& model, HighsInt threads,
 
 TEST_CASE("mip-search-policy", "[highs_test_mip_solver]") {
   using Hook = OneHookPolicy::Hook;
-  // The model restarts its root. At one thread its search asks at every hook,
-  // and at eight it plunges without cuts if a policy refuses them
+  // The model restarts its root. At one thread its search asks at every hook
+  // but two, and at eight it plunges without cuts if a policy refuses them
   const std::string model = "lseu";
   const double optimum = 1120;
 
@@ -21234,13 +21245,22 @@ TEST_CASE("mip-search-policy", "[highs_test_mip_solver]") {
   SECTION("each hook changes the search and not the optimum") {
     for (HighsInt hook = 0; hook != Hook::kNumHooks; ++hook) {
       const HighsInt threads = hook == Hook::kNodeCuts ? 8 : 1;
-      const PolicyRun none = solveWithPolicy(model, threads, nullptr);
       const OneHookPolicy policy(hook);
-      const PolicyRun run = solveWithPolicy(model, threads, &policy);
+      // These two need a larger tree
+      const bool large =
+          hook == Hook::kNodeCutRound || hook == Hook::kSubMipRefused;
+      if (large) {
+        solveWithPolicy(model, threads, &policy);
+        REQUIRE(policy.asked[hook] == 0);
+      }
+      const std::string name = large ? "bell5" : model;
+      const PolicyRun none = solveWithPolicy(name, threads, nullptr);
+      const PolicyRun run = solveWithPolicy(name, threads, &policy);
       REQUIRE(policy.asked[hook] > 0);
       REQUIRE(run.lp_iterations != none.lp_iterations);
       REQUIRE(run.status == HighsModelStatus::kOptimal);
-      REQUIRE(std::fabs(run.objective - optimum) < 1e-6);
+      REQUIRE(std::fabs(run.objective - (large ? 8966406.49152 : optimum)) <
+              1e-6);
       using Payoffs = HighsPayoffs;
       if (hook == Hook::kRootRestart)
         REQUIRE(run.telemetry.root_passes.size() == 1);
@@ -22925,7 +22945,7 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
         " x6\n"
         "end\n",
         HighsModelStatus::kUnboundedOrInfeasible);
-  // The same with x0 = -1 and x1 = 4
+  // The same with x0 = -1 and x1 = 4. (0, 0, 8, 7, 0) meets this one
   check("lp",
         "min\n"
         " 12 x0 + 2.9999995 x1 + 6 x2 + 8.1999852e-10 x3\n"
@@ -22940,7 +22960,7 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
         "binary\n"
         " x4\n"
         "end\n",
-        HighsModelStatus::kUnboundedOrInfeasible);
+        HighsModelStatus::kUnboundedOrInfeasible, true);
 
   // The models of solve-again-proves-no-unbounded-model. Without the check they
   // end with a finite bound. (5, 16, 8, 11, 0, 11, 0) meets the first

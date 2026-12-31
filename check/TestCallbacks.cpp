@@ -835,6 +835,42 @@ TEST_CASE("highs-callback-mip-heuristic-limits", "[highs_callback]") {
   }
 }
 
+TEST_CASE("highs-callback-mip-jump-first-solution", "[highs_callback]") {
+  // Feasibility Jump polls the limits at each solution that it finds. It ends
+  // with the first one, and doesn't start if the user gives a solution
+  HighsInt num_polls = 0;
+  HighsInt num_solutions = 0;
+  Highs highs;
+  // The callback needs output_flag
+  highs.setOptionValue("log_to_console", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
+  highs.setCallback([&](int, const std::string& message,
+                        const HighsCallbackOutput*, HighsCallbackInput*,
+                        void*) {
+    if (message == "MIP feasibility jump") ++num_polls;
+    // The line that the log has for a solution starts with its source
+    if (message.compare(0, 3, " J ") == 0) ++num_solutions;
+  });
+  highs.startCallback(kCallbackMipInterrupt);
+  highs.startCallback(kCallbackLogging);
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                          "/check/instances/egout.mps") == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(num_solutions == 1);
+  REQUIRE(num_polls == 1);
+
+  const HighsSolution solution = highs.getSolution();
+  num_polls = 0;
+  num_solutions = 0;
+  REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+  REQUIRE(highs.setSolution(solution) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(num_polls == 0);
+  REQUIRE(num_solutions == 0);
+
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("highs-callback-mip-improving", "[highs_callback]") {
   std::string filename = std::string(HIGHS_DIR) + "/check/instances/egout.mps";
   Highs highs;

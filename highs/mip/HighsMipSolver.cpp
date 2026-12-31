@@ -322,9 +322,9 @@ bool HighsMipSolver::runStartHeuristics() {
     return false;
   }
   // Apply the feasibility jump heuristic (if enabled). It knows no cutoff, so
-  // a sub-MIP that has one goes without
+  // it only looks for a first solution
   if (options_mip_->mip_heuristic_run_feasibility_jump &&
-      !(submip && mipdata_->upper_limit != kHighsInf)) {
+      mipdata_->upper_limit == kHighsInf) {
     profiling_->start(kMipClockFeasibilityJump);
     HighsModelStatus returned_model_status = mipdata_->feasibilityJump();
     profiling_->stop(kMipClockFeasibilityJump);
