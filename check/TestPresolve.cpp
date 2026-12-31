@@ -3825,6 +3825,56 @@ TEST_CASE("merge-columns-lp", "[highs_test_presolve]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("merge-columns-lp-equal-codes", "[highs_test_presolve]") {
+  // The classes are found with codes modulo 2^61 - 1, in which 2^-20 and 2^41
+  // are the same. Rows or columns that differ in that mustn't be merged
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 4;
+  lp.col_cost_.assign(4, 1);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, 10);
+  lp.row_lower_.assign(4, 1);
+  lp.row_upper_.assign(4, kHighsInf);
+  lp.a_matrix_.start_ = {0, 1, 2, 3, 4};
+  lp.a_matrix_.index_ = {0, 1, 2, 3};
+  lp.a_matrix_.value_.assign(4, std::ldexp(1.0, -20));
+  REQUIRE(presolve::HighsColumnMerging(lp, true).findLpClasses(0.5, 1e-9));
+  lp.a_matrix_.value_[3] = std::ldexp(1.0, 41);
+  REQUIRE(!presolve::HighsColumnMerging(lp, true).findLpClasses(0.5, 1e-9));
+
+  // Two columns in all rows: the rows are alike, and only the columns differ
+  lp.num_col_ = 2;
+  lp.col_cost_.resize(2);
+  lp.col_lower_.resize(2);
+  lp.col_upper_.resize(2);
+  lp.a_matrix_.start_ = {0, 4, 8};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_.assign(8, std::ldexp(1.0, -20));
+  REQUIRE(presolve::HighsColumnMerging(lp, true).findLpClasses(0.5, 1e-9));
+  std::fill(lp.a_matrix_.value_.begin() + 4, lp.a_matrix_.value_.end(),
+            std::ldexp(1.0, 41));
+  REQUIRE(!presolve::HighsColumnMerging(lp, true).findLpClasses(0.5, 1e-9));
+
+  // Each row and column has the same four numbers, but for one 2^41 that is
+  // 2^-20. The sums of the four are too long to be exact, so they can't tell
+  const double p = std::ldexp(1.0, 49);
+  const double q = std::ldexp(1.0, -4);
+  const double s = std::ldexp(1.0 + std::ldexp(1.0, -52), -29);
+  const double u = std::ldexp(1.0, 41);
+  const double v = std::ldexp(1.0, -20);
+  lp.num_col_ = 4;
+  lp.col_cost_.assign(4, -1);
+  lp.col_lower_.assign(4, 0);
+  lp.col_upper_.assign(4, 10);
+  lp.row_lower_.assign(4, -kHighsInf);
+  lp.row_upper_.assign(4, p);
+  lp.a_matrix_.start_ = {0, 4, 8, 12, 16};
+  lp.a_matrix_.index_ = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+  lp.a_matrix_.value_ = {u, p, q, s, p, q, s, v, q, s, u, p, s, u, p, q};
+  REQUIRE(!presolve::HighsColumnMerging(lp, true).findLpClasses(0.5, 1e-9));
+}
+
 TEST_CASE("merge-columns-solve", "[highs_test_presolve]") {
   const HighsLp lp = itemsInBins();
   const double optimal_objective = 76;

@@ -115,6 +115,7 @@ class HighsColumnMerging {
   void dissolve(HighsInt cell);
   bool dissolveUnsplittable();
   bool dissolveInexact(double small_matrix_value, bool& equitable);
+  bool isLpPartition() const;
 
   const HighsLp& lp_;
   const bool as_lp_;

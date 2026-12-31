@@ -2354,3 +2354,34 @@ TEST_CASE("folded-lp", "[highs_lp_solver]") {
   }
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("folded-lp-equal-codes", "[highs_lp_solver]") {
+  // The search for classes takes 2^-19 and 2^42 as the same number. This LP was
+  // folded to one row and one column, and ended as optimal at 0
+  const double tiny = std::ldexp(1.0, -19);
+  const double huge = std::ldexp(1.0, 42);
+  HighsLp lp;
+  lp.num_col_ = 5;
+  lp.num_row_ = 10;
+  lp.col_cost_.assign(5, -2);
+  lp.col_lower_.assign(5, 0);
+  lp.col_upper_.assign(5, 5);
+  lp.row_lower_.assign(10, -kHighsInf);
+  lp.row_upper_.assign(10, 1);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  // Five of the rows are empty
+  lp.a_matrix_.start_ = {0, 5, 10, 15, 15, 20, 20, 25, 25, 25, 25};
+  for (HighsInt row = 0; row < 5; row++)
+    lp.a_matrix_.index_.insert(lp.a_matrix_.index_.end(), {0, 1, 2, 3, 4});
+  lp.a_matrix_.value_ = {-tiny, tiny,  tiny,  huge,  tiny,   // row 0
+                         huge,  tiny,  tiny,  -tiny, huge,   // row 1
+                         tiny,  tiny,  huge,  tiny,  -tiny,  // row 2
+                         huge,  -huge, huge,  tiny,  tiny,   // row 4
+                         tiny,  tiny,  -tiny, tiny,  tiny};  // row 6
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value + 10) < 1e-6);
+}

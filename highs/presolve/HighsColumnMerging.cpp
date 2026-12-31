@@ -749,12 +749,60 @@ bool HighsColumnMerging::findLpClasses(double max_share,
 
   setupCells(key);
   setupRows();
-  if (stable) return true;
+  if (stable) return isLpPartition();
   // the columns of a cell agree in their sums over the cells of rows, so that
   // only the cells of columns, which come first, can split others
   queue_.resize(num_col_cell);
   std::fill(queued_.begin() + num_col_cell, queued_.end(), false);
-  return refine(max_num_cell);
+  return refine(max_num_cell) && isLpPartition();
+}
+
+bool HighsColumnMerging::isLpPartition() const {
+  // whether the members of each class have the same cost and bounds, and the
+  // same sums over each class of rows or columns. they do unless two different
+  // numbers have the same code, which doesn't happen in practice. a sum that
+  // can't be held exactly counts as different
+  CellSums first_sums(numCells());
+  CellSums sums(numCells());
+  auto agree = [&](const std::vector<HighsInt>& cells) {
+    for (HighsInt cell : cells) {
+      const ExactSum& a = first_sums.sum[cell];
+      const ExactSum& b = sums.sum[cell];
+      // a rounded sum can hide a difference
+      if (!a.exact || !b.exact || !(a == b)) return false;
+    }
+    return true;
+  };
+  for (HighsInt cell = 0; cell != numCells(); ++cell) {
+    if (cell_size_[cell] == 1) continue;
+    const HighsInt first = element_[cell_start_[cell]];
+    for (HighsInt k = 0; k != cell_size_[cell]; ++k) {
+      const HighsInt element = element_[cell_start_[cell] + k];
+      CellSums& own_sums = k == 0 ? first_sums : sums;
+      if (first < num_col_) {
+        if (lp_.col_cost_[element] != lp_.col_cost_[first] ||
+            lp_.col_lower_[element] != lp_.col_lower_[first] ||
+            lp_.col_upper_[element] != lp_.col_upper_[first])
+          return false;
+        for (HighsInt el = lp_.a_matrix_.start_[element];
+             el != lp_.a_matrix_.start_[element + 1]; ++el)
+          own_sums.add(cell_[num_col_ + lp_.a_matrix_.index_[el]],
+                       lp_.a_matrix_.value_[el]);
+      } else {
+        const HighsInt row = element - num_col_;
+        if (lp_.row_lower_[row] != lp_.row_lower_[first - num_col_] ||
+            lp_.row_upper_[row] != lp_.row_upper_[first - num_col_])
+          return false;
+        for (HighsInt el = ar_start_[row]; el != ar_start_[row + 1]; ++el)
+          own_sums.add(cell_[ar_index_[el]], ar_value_[el]);
+      }
+      if (k == 0) continue;
+      if (!agree(first_sums.cells) || !agree(sums.cells)) return false;
+      sums.clear();
+    }
+    first_sums.clear();
+  }
+  return true;
 }
 
 void HighsColumnMerging::unfold(HighsSolution& solution) const {
