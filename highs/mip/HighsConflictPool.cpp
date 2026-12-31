@@ -9,6 +9,7 @@
 #include "mip/HighsConflictPool.h"
 
 #include <algorithm>
+#include <cassert>
 
 #include "mip/HighsDomain.h"
 
@@ -236,6 +237,8 @@ void HighsConflictPool::removeConflict(HighsInt conflict) {
 }
 
 void HighsConflictPool::DropImplied::deleteImplied() {
+  // Other threads may read the conflicts while the pool is locked
+  assert(!pool_.age_lock_);
   // One conflict can be there twice
   for (const HighsInt conflict : pool_.implied_)
     if (pool_.ages_[conflict] >= 0) pool_.removeConflict(conflict);
