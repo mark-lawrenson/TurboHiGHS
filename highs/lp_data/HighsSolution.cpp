@@ -2729,16 +2729,20 @@ void HighsBasis::clear() {
 
 // The largest violation of a bound of the LP by the point x, each relative to
 // the size of what it bounds: max(1, |bound|, largest |a_ij x_j|) for the
-// activity of a row, and max(1, |bound|) for a column.
+// activity of a row, and max(1, |bound|) for a column. It is infinite if a
+// value or an activity is not finite, which no comparison would show.
 double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x) {
   const auto violation = [](double value, double lower, double upper,
                             double size) {
+    if (!std::isfinite(value)) return kHighsInf;
     if (value < lower) return (lower - value) / std::max(size, std::abs(lower));
     if (value > upper) return (value - upper) / std::max(size, std::abs(upper));
     return 0.0;
   };
-  HighsSparseMatrix A = lp.a_matrix_;
-  A.ensureColwise();
+  HighsSparseMatrix colwise;
+  if (!lp.a_matrix_.isColwise()) colwise = lp.a_matrix_.getColwise();
+  const HighsSparseMatrix& A =
+      lp.a_matrix_.isColwise() ? lp.a_matrix_ : colwise;
   std::vector<double> activity(lp.num_row_, 0.0), size(lp.num_row_, 1.0);
   double worst = 0.0;
   for (HighsInt j = 0; j < lp.num_col_; ++j) {
@@ -2753,5 +2757,34 @@ double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x) {
   for (HighsInt i = 0; i < lp.num_row_; ++i)
     worst = std::max(worst, violation(activity[i], lp.row_lower_[i],
                                       lp.row_upper_[i], size[i]));
+  return worst;
+}
+
+// The largest error of c - A^T y = z over the columns, each relative to the
+// size of its terms: max(1, |c_j|, |z_j|, largest |a_ij y_i|). It is infinite
+// if a dual or an error is not finite.
+double maxScaledDualResidual(const HighsLp& lp, const HighsSolution& solution) {
+  HighsSparseMatrix colwise;
+  if (!lp.a_matrix_.isColwise()) colwise = lp.a_matrix_.getColwise();
+  const HighsSparseMatrix& A =
+      lp.a_matrix_.isColwise() ? lp.a_matrix_ : colwise;
+  // No column sees the dual of an empty row
+  for (const double dual : solution.row_dual)
+    if (!std::isfinite(dual)) return kHighsInf;
+  double worst = 0.0;
+  for (HighsInt j = 0; j < lp.num_col_; ++j) {
+    const double cost = lp.col_cost_[j];
+    const double dual = solution.col_dual[j];
+    HighsCDouble residual = HighsCDouble(cost) - dual;
+    double size = std::max({1.0, std::abs(cost), std::abs(dual)});
+    for (HighsInt el = A.start_[j]; el < A.start_[j + 1]; ++el) {
+      const double term = A.value_[el] * solution.row_dual[A.index_[el]];
+      residual -= term;
+      size = std::max(size, std::abs(term));
+    }
+    const double error = std::abs(double(residual)) / size;
+    if (!std::isfinite(error)) return kHighsInf;
+    worst = std::max(worst, error);
+  }
   return worst;
 }

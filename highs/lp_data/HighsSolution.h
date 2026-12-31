@@ -128,6 +128,8 @@ double computeObjectiveValue(const HighsLp& lp, const HighsSolution& solution);
 
 double maxScaledViolation(const HighsLp& lp, const std::vector<double>& x);
 
+double maxScaledDualResidual(const HighsLp& lp, const HighsSolution& solution);
+
 void refineBasis(const HighsLp& lp, const HighsSolution& solution,
                  HighsBasis& basis);
 

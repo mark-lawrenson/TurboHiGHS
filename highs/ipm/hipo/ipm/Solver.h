@@ -72,6 +72,11 @@ class Solver {
   // HiPO gave up improving a point that is already optimal
   bool stopped_at_optimal_ = false;
 
+  // Whether the last KKT check found every row, and every column, within the
+  // tolerance relative to its own size
+  bool rows_hold_ = true;
+  bool columns_hold_ = true;
+
  public:
   // ===================================================================================
   // Load an LP or QP:

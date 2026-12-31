@@ -1,5 +1,6 @@
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "HCheckConfig.h"
@@ -315,6 +316,76 @@ TEST_CASE("test-hipo-small-row-feasible", "[highs_hipo]") {
     REQUIRE(activity <= lp.row_upper_[i] + 1e-7 * size);
   }
   highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-small-cost-column", "[highs_hipo]") {
+  // An LP with optimum 765 and costs up to 84. On the augmented system HiPO
+  // used to stop at a point where the column a9954, whose terms are at most 4,
+  // missed c - A^T y = z by 5.8e-6: the KKT check divides the residual by the
+  // largest active cost. Every column of the point returned as optimal must
+  // hold to the tolerance
+  Highs highs;
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue(kHipoSystemString, kHipoAugmentedString);
+  highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+  runHipoTest(highs, "hipo-small-cost-column.mps", 765,
+              HighsModelStatus::kOptimal, kHighsOffString);
+  double dual_feasibility_tolerance;
+  highs.getOptionValue("dual_feasibility_tolerance",
+                       dual_feasibility_tolerance);
+  REQUIRE(maxScaledDualResidual(highs.getLp(), highs.getSolution()) <=
+          dual_feasibility_tolerance);
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("test-hipo-scaled-errors", "[highs_hipo]") {
+  // min x0 + 3 x1  s.t.  x0 = 2, an empty free row, and x1 in no row. With the
+  // row dual 1 and the reduced costs (0, 3) both errors are zero
+  HighsLp lp;
+  lp.num_col_ = 2;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {1.0, 3.0};
+  lp.col_lower_ = {-kHighsInf, 0.0};
+  lp.col_upper_ = {kHighsInf, kHighsInf};
+  lp.row_lower_ = {2.0, -kHighsInf};
+  lp.row_upper_ = {2.0, kHighsInf};
+  lp.a_matrix_.num_col_ = 2;
+  lp.a_matrix_.num_row_ = 2;
+  lp.a_matrix_.start_ = {0, 1, 1};
+  lp.a_matrix_.index_ = {0};
+  lp.a_matrix_.value_ = {1.0};
+  HighsLp rowwise = lp;
+  rowwise.a_matrix_.ensureRowwise();
+  HighsSolution right;
+  right.col_value = {2.0, 0.0};
+  right.row_dual = {1.0, 0.0};
+  right.col_dual = {0.0, 3.0};
+
+  for (const HighsLp* model : {&lp, &rowwise}) {
+    REQUIRE(maxScaledViolation(*model, right.col_value) == 0.0);
+    REQUIRE(maxScaledDualResidual(*model, right) == 0.0);
+
+    // The column without entries misses its cost of 3 by all of it
+    HighsSolution wrong = right;
+    wrong.col_dual[1] = 0.0;
+    REQUIRE(maxScaledDualResidual(*model, wrong) == 1.0);
+
+    for (const double bad :
+         {std::numeric_limits<double>::quiet_NaN(), kHighsInf, -kHighsInf}) {
+      for (HighsInt k = 0; k < 2; ++k) {
+        std::vector<double> x = right.col_value;
+        x[k] = bad;
+        REQUIRE(maxScaledViolation(*model, x) == kHighsInf);
+        wrong = right;
+        wrong.col_dual[k] = bad;
+        REQUIRE(maxScaledDualResidual(*model, wrong) == kHighsInf);
+        // Row 1 is empty, so no column sees its dual
+        wrong = right;
+        wrong.row_dual[k] = bad;
+        REQUIRE(maxScaledDualResidual(*model, wrong) == kHighsInf);
+      }
+    }
+  }
 }
 
 TEST_CASE("test-hipo-empty-ranged-row-infeas", "[highs_hipo]") {

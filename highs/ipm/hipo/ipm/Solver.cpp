@@ -213,6 +213,8 @@ void Solver::reset() {
   augmented_from_violation_ = -1;
   restarted_on_augmented_ = false;
   stopped_at_optimal_ = false;
+  rows_hold_ = true;
+  columns_hold_ = true;
 
   LS_.reset();
   it_.reset();
@@ -480,22 +482,31 @@ void Solver::refineWithIpx() {
   if (getStatus1() != kStatusOptimal || crossoverIsOn()) return;
 
   // IPX accepts a residual up to its tolerance times 1 + the norm of the
-  // bounds, so a row with small bounds can be violated by far more than the
-  // tolerance. Without crossover IPX's point is the answer, so if it fails a
-  // row, solve again from HiPO's point with the tolerance made absolute, and
-  // claim nothing if that fails too
+  // bounds, or of the costs for a column, so a row with small bounds or a
+  // column with a small cost can be violated by far more than the tolerance.
+  // Without crossover IPX's point is the answer, so if it fails a row or a
+  // column, solve again from HiPO's point with the tolerance made absolute,
+  // and claim nothing if that fails too
   if (checkTerminationKkt()) return;
   const HighsLp* lp = model_.lpOrig();
-  double norm_bounds = 0.0;
-  for (const std::vector<double>* bounds :
-       {&lp->col_lower_, &lp->col_upper_, &lp->row_lower_, &lp->row_upper_})
-    for (const double bound : *bounds)
-      if (std::isfinite(bound))
-        norm_bounds = std::max(norm_bounds, std::abs(bound));
-  logger_.printInfo("Refining again with IPX to hold every row\n");
+  double norm = 0.0;
+  const auto include = [&norm](const std::vector<double>& values) {
+    for (const double value : values)
+      if (std::isfinite(value)) norm = std::max(norm, std::abs(value));
+  };
+  // IPX has one tolerance for both, so count the costs only if a column fails:
+  // large ones ask for more of the rows than IPX can reach
+  if (!columns_hold_) include(lp->col_cost_);
+  if (!rows_hold_ || columns_hold_) {
+    include(lp->col_lower_);
+    include(lp->col_upper_);
+    include(lp->row_lower_);
+    include(lp->row_upper_);
+  }
+  logger_.printInfo("Refining again with IPX to hold every row and column\n");
   info_.ipx_used = false;
   setStatus1(kStatusNoProgress);
-  refineWithIpx(options_.feasibility_tol / (1.0 + norm_bounds));
+  refineWithIpx(options_.feasibility_tol / (1.0 + norm));
   if (getStatus1() == kStatusOptimal && !checkTerminationKkt())
     setStatus1(kStatusImprecise);
 }
@@ -1631,12 +1642,22 @@ isSuccess Solver::checkTerminationKkt(bool strict) {
         Hoptions_.kkt_tolerance != kDefaultKktTolerance
             ? Hoptions_.kkt_tolerance
             : Hoptions_.primal_feasibility_tolerance;
-    const bool rows_feasible =
+    rows_hold_ =
         maxScaledViolation(*model_.lpOrig(), highs_solution.col_value) <=
         feasibility_tolerance;
 
-    if (model_status == HighsModelStatus::kOptimal && rows_feasible &&
-        (!strict || within_tolerances)) {
+    // It divides the dual residual of a column by the largest active cost of
+    // the whole LP too, so hold every column to the size of its own terms
+    const double dual_feasibility_tolerance =
+        Hoptions_.kkt_tolerance != kDefaultKktTolerance
+            ? Hoptions_.kkt_tolerance
+            : Hoptions_.dual_feasibility_tolerance;
+    columns_hold_ =
+        maxScaledDualResidual(*model_.lpOrig(), highs_solution) <=
+        dual_feasibility_tolerance;
+
+    if (model_status == HighsModelStatus::kOptimal && rows_hold_ &&
+        columns_hold_ && (!strict || within_tolerances)) {
       logger_.printInfo("Check successful\n");
       return true;
     } else
