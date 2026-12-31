@@ -333,6 +333,24 @@ HighsStatus solveLpIpx(const HighsOptions& options, HighsTimer& timer,
       return HighsStatus::kError;
     }
   }
+  // IPX can fail on an ill-conditioned basis, in IPM or in crossover. That says
+  // nothing about the LP. If crossover is allowed, simplex cleans up from an
+  // unknown status. Otherwise the point would be the answer, and it can be NaN
+  if (options.run_crossover != kHighsOffString && !options.run_centring &&
+      solve_status == IPX_STATUS_stopped &&
+      (ipx_info.status_ipm == IPX_STATUS_failed ||
+       ipx_info.status_crossover == IPX_STATUS_failed)) {
+    highsLogUser(
+        options.log_options, HighsLogType::kWarning,
+        "Ipx: %s failed with error %d\n",
+        ipx_info.status_ipm == IPX_STATUS_failed ? "IPM" : "Crossover",
+        (int)ipx_info.errflag);
+    model_status = HighsModelStatus::kUnknown;
+    getHighsNonVertexSolution(options, lp, num_col, num_row, rhs,
+                              constraint_type, lps, model_status,
+                              highs_solution);
+    return HighsStatus::kWarning;
+  }
   bool ipm_status = true;
   const HighsStatus ipm_return_status =
       reportIpxIpmCrossoverStatus(options, ipx_info.status_ipm, ipm_status);
@@ -675,6 +693,19 @@ HighsStatus solveHipo(const HighsOptions& options, HighsTimer& timer,
   if (solve_return_status == HighsStatus::kError) {
     model_status = HighsModelStatus::kSolveError;
     return HighsStatus::kError;
+  }
+
+  // As for IPX, simplex can clean up if only crossover has failed
+  if (hipo.solved() && solve_status != hipo::kStatusPrimalInfeasible &&
+      solve_status != hipo::kStatusDualInfeasible &&
+      hipo_info.ipx_info.status_crossover == IPX_STATUS_failed) {
+    highsLogUser(options.log_options, HighsLogType::kWarning,
+                 "Hipo: Crossover failed with error %d\n",
+                 (int)hipo_info.ipx_info.errflag);
+    model_status = HighsModelStatus::kUnknown;
+    getHipoNonVertexSolution(options, lp, num_col, num_row, rhs, constraints,
+                             hipo, model_status, highs_solution);
+    return HighsStatus::kWarning;
   }
 
   // Report crossover status

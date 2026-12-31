@@ -239,6 +239,68 @@ TEST_CASE("test-ipx-no-progress", "[highs_ipx]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("ipx-numerical-failure-leaves-it-to-simplex", "[highs_ipx]") {
+  // IPX's iterates run along a ray until its KKT solver fails, which was a
+  // solve error. The LP is the dual of a cost-sharing LP, and unbounded
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-6743, -2211, -2014, -4627, -4723, -5866, 40500};
+  lp.col_lower_.assign(7, -kHighsInf);
+  lp.col_upper_ = {kHighsInf, 0, 0, 0, 0, 0, 0};
+  lp.row_lower_ = {-6, -6, -6, 0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 5, 7, 10, 12, 15, 18};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 3, 1, 3, 1, 2, 3, 2, 3, 1, 2, 3, 0, 1, 2};
+  lp.a_matrix_.value_ = {1, 1,    1, 1, 2211, 1, 2014, 1,  1,
+                         4627, 1, 4723, 1, 1, 5866, -6, -6, -6};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", "off");
+  h.setOptionValue("solver", "ipx");
+  h.setOptionValue("run_crossover", "on");
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  h.resetThreadScheduler(true);
+}
+
+TEST_CASE("ipx-numerical-failure-returns-no-nan", "[highs_ipx]") {
+  // IPX fails on this unbounded LP with a point of NaNs. Without crossover
+  // simplex can't take over, and the point must not come back as an answer
+  HighsLp lp;
+  lp.num_col_ = 4;
+  lp.num_row_ = 2;
+  lp.offset_ = 3;
+  lp.col_cost_ = {1, -1, 8, 5};
+  lp.col_lower_ = {-kHighsInf, 3, -5, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, -3, 10};
+  lp.row_lower_ = {3.625, -kHighsInf};
+  lp.row_upper_ = {3.625, -16.875};
+  lp.a_matrix_.start_ = {0, 1, 1, 2, 2};
+  lp.a_matrix_.index_ = {1, 0};
+  lp.a_matrix_.value_ = {-9, -1};
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", "off");
+  h.setOptionValue("solver", "ipx");
+  h.setOptionValue("run_crossover", "off");
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  if (h.getModelStatus() == HighsModelStatus::kSolveError) {
+    REQUIRE(!h.getSolution().value_valid);
+  } else {
+    for (double value : h.getSolution().col_value)
+      REQUIRE(std::isfinite(value));
+    REQUIRE(std::isfinite(h.getInfo().objective_function_value));
+  }
+  h.setOptionValue("run_crossover", "on");
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kUnbounded);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("ipx-only-free-rows", "[highs_ipx]") {
   // max x0 + 2 x1, x in [0, 1], with rows that have entries but no side.
   // IPX drops free rows, so it saw an LP without rows and failed before
