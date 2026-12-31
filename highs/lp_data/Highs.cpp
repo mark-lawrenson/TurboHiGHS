@@ -61,6 +61,10 @@ struct Highs::LpState {
   // solver is hot-started on the original LP
   bool postsolve_recovered_basis = false;
 
+  // Presolve found the LP unbounded or infeasible, and simplex stopped
+  // before it could tell which
+  bool unresolved_presolve_status = false;
+
   double initial_time = -1;
   double presolve_time = -1;
   double solve_presolved_lp_time = -1;
@@ -2109,14 +2113,17 @@ void Highs::lpResolveUnboundedOrInfeasible(OptimizeModelContext& context,
          model_status_ == HighsModelStatus::kUnbounded ||
          model_status_ == HighsModelStatus::kTimeLimit ||
          model_status_ == HighsModelStatus::kIterationLimit ||
-         model_status_ == HighsModelStatus::kInterrupt);
+         model_status_ == HighsModelStatus::kInterrupt ||
+         model_status_ == HighsModelStatus::kMemoryLimit ||
+         model_status_ == HighsModelStatus::kSolveError ||
+         model_status_ == HighsModelStatus::kUnknown);
   const bool resolved = model_status_ == HighsModelStatus::kInfeasible ||
                         model_status_ == HighsModelStatus::kUnbounded;
   if (resolved) {
     info_.valid = true;
   } else {
-    // Unresolved, so return with result from presolve
-    highsLogUser(options_.log_options, HighsLogType::kInfo,
+    // Unresolved, so return with result from presolve, and a warning
+    highsLogUser(options_.log_options, HighsLogType::kWarning,
                  "Unable to resolve whether LP is unbounded or "
                  "infeasible: primal simplex yields model status of %s\n",
                  modelStatusToString(model_status_).c_str());
@@ -2124,6 +2131,8 @@ void Highs::lpResolveUnboundedOrInfeasible(OptimizeModelContext& context,
     model_status_ = HighsModelStatus::kUnboundedOrInfeasible;
     setHighsModelStatusAndClearSolutionAndBasis(
         HighsModelStatus::kUnboundedOrInfeasible);
+    lp_state.unresolved_presolve_status = true;
+    context.status = HighsStatus::kWarning;
   }
 }
 
@@ -5406,7 +5415,10 @@ HighsStatus Highs::returnFromWriteSolution(FILE* file,
 // Applies checks before returning from optimizeModel()
 HighsStatus Highs::returnFromOptimizeModel(OptimizeModelContext& context) {
   const HighsStatus run_return_status = context.status;
-  HighsStatus return_status = highsStatusFromHighsModelStatus(model_status_);
+  HighsStatus return_status =
+      context.lp_state.unresolved_presolve_status
+          ? HighsStatus::kWarning
+          : highsStatusFromHighsModelStatus(model_status_);
   if (return_status != run_return_status) {
     highsLogDev(
         options_.log_options, HighsLogType::kError,
@@ -5472,20 +5484,18 @@ HighsStatus Highs::returnFromOptimizeModel(OptimizeModelContext& context) {
       break;
 
     case HighsModelStatus::kUnboundedOrInfeasible:
-      if (options_.allow_unbounded_or_infeasible ||
-          (useIpm(options_.solver) &&
-           options_.run_crossover == kHighsOnString) ||
-          (options_.solver == kPdlpString) || model_.isMip()) {
-        assert(return_status == HighsStatus::kOk);
+      if (options_.allow_unbounded_or_infeasible || useIpm(options_.solver) ||
+          options_.solver == kPdlpString || model_.isMip()) {
+        assert(return_status != HighsStatus::kError);
       } else {
-        // This model status is not permitted unless IPM is run
-        // without crossover, if PDLP is used, or if the problem is a
-        // MIP. This latter qualification was introduced in the case
-        // where MIP presolve identifies kUnboundedOrInfeasible and
-        // the problem is not then solved to resolve the model
-        // status. However, as exposed by #3383, it's possible that a
-        // LP relaxation yields kUnboundedOrInfeasible because the
-        // simplex iteration limit is zero.
+        // This model status is not permitted unless the user chose IPM
+        // or PDLP, or if the problem is a MIP. Without crossover IPM
+        // can't always tell the two apart. The latter qualification was
+        // introduced in the case where MIP presolve identifies
+        // kUnboundedOrInfeasible and the problem is not then solved to
+        // resolve the model status. However, as exposed by #3383, it's
+        // possible that a LP relaxation yields kUnboundedOrInfeasible
+        // because the simplex iteration limit is zero.
         highsLogUser(
             options_.log_options, HighsLogType::kError,
             "returnFromHighs: HighsModelStatus::kUnboundedOrInfeasible is not "

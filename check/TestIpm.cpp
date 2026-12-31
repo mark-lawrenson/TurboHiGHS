@@ -360,6 +360,34 @@ TEST_CASE("test-ipx-short-steps", "[highs_ipm]") {
   }
 }
 
+TEST_CASE("test-ipm-unbounded-or-infeasible", "[highs_ipm]") {
+  // gas11 is unbounded. Without crossover IPM can't tell that from infeasible,
+  // and with no simplex to settle it, that is its answer and not an error
+  std::vector<std::string> solvers = {kIpxString};
+#ifdef HIPO
+  solvers.push_back(kHipoString);
+#endif
+  for (const std::string& solver : solvers) {
+    INFO(solver);
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    highs.setOptionValue("solver", solver);
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("presolve", kHighsOffString);
+    highs.setOptionValue(kRunCrossoverString, kHighsOffString);
+    highs.readModel(std::string(HIGHS_DIR) + "/check/instances/gas11.mps");
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+    // Presolve finds the same, and simplex is stopped before it can settle it
+    highs.setOptionValue("presolve", kHighsOnString);
+    highs.setOptionValue("simplex_iteration_limit", 0);
+    highs.clearSolver();
+    REQUIRE(highs.run() == HighsStatus::kWarning);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnboundedOrInfeasible);
+    highs.resetThreadScheduler(true);
+  }
+}
+
 TEST_CASE("test-ipx-compounding-stock", "[highs_ipm]") {
   // A stock triples in each of 12 periods, up to 1 is bought in each, and the
   // last stock is sold. It is 265720, far above every bound, and on the way
