@@ -6216,6 +6216,10 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
   cutinds.reserve(model->num_col_);
   cutvals.reserve(model->num_col_);
   HighsInt numcuts = 0;
+  // The matrix of the model and the objective limit are still those of before
+  // the restart. HighsMipSolverData::performRestart() logs these cuts later
+  HighsCutPool& cutpool = mipsolver->mipdata_->getCutPool();
+  cutpool.source = nullptr;
   for (HighsInt i : postsolve_stack.getCutRows()) {
     ++numcuts;
     storeRow(i);
@@ -6236,15 +6240,13 @@ void HPresolve::moveCutsToPool(HighsPostsolveStack& postsolve_stack) {
       if (integral) rhs = std::floor(rhs + primal_feastol);
     }
 
-    if (mipsolver != nullptr) {
-      mipsolver->mipdata_->getCutPool().addCut(
-          *mipsolver, cutinds.data(), cutvals.data(), cutinds.size(), rhs,
-          integral, true, false, false);
-    }
+    cutpool.addCut(*mipsolver, cutinds.data(), cutvals.data(), cutinds.size(),
+                   rhs, integral, true, false, false);
 
     markRowDeleted(i);
     for (HighsInt j : rowpositions) unlink(j);
   }
+  cutpool.source = "other";
 
   if (numcuts == 0) return;
 

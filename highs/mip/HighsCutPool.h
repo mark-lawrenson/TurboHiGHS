@@ -130,7 +130,8 @@ class HighsCutPool {
  public:
   HighsInt index_;
   // For the log of the cuts: who adds them now, and whether they hold for every
-  // solution of the model, also for those that cost more than the cutoff
+  // solution of the model, also for those that cost more than the cutoff. If
+  // the source is null the log leaves them out
   const char* source = "other";
   bool holds_at_any_cost = false;
 

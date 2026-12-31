@@ -577,7 +577,7 @@ HighsInt HighsCutPool::addCut(const HighsMipSolver& mipsolver, HighsInt* Rindex,
                               bool extractCliques, bool isConflict,
                               std::pair<HighsInt, HighsInt>* duplicate) {
   mipsolver.mipdata_->debugSolution.checkCut(Rindex, Rvalue, Rlen, rhs);
-  if (mipsolver.cut_log_)
+  if (mipsolver.cut_log_ && source)
     mipsolver.cut_log_->add(mipsolver, *this, isConflict ? "conflict" : source,
                             Rindex, Rvalue, Rlen, rhs);
 

@@ -16,6 +16,7 @@
 #include "../extern/pdqsort/pdqsort.h"
 #include "lp_data/HighsLpUtils.h"
 #include "lp_data/HighsModelUtils.h"
+#include "mip/HighsCutLog.h"
 #include "mip/HighsLanes.h"
 #include "mip/HighsPseudocost.h"
 #include "mip/HighsRedcostFixing.h"
@@ -3789,6 +3790,20 @@ void HighsMipSolverData::performRestart() {
     workers[0].upper_bound = upper_bound;
     workers[0].upper_limit = upper_limit;
     workers[0].optimality_limit = optimality_limit;
+  }
+
+  // Log the cuts that presolve kept. Only now do the model, its offset and the
+  // objective limit belong together
+  if (mipsolver.cut_log_) {
+    const HighsCutPool& cutpool = getCutPool();
+    for (HighsInt cut = 0; cut != cutpool.getNumCuts(); ++cut) {
+      HighsInt len;
+      const HighsInt* index;
+      const double* value;
+      cutpool.getCut(cut, len, index, value);
+      mipsolver.cut_log_->add(mipsolver, cutpool, "restart", index, value, len,
+                              cutpool.getRhs()[cut]);
+    }
   }
 
   // remove the pointer into the stack-space of this function
