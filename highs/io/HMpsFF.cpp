@@ -34,9 +34,14 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
                  "Quadratic rows not supported by HiGHS\n");
     return FreeFormatParserReturnCode::kParserError;
   }
-  if (!sos_entries.empty()) {
+  // The indicators can come before the bounds
+  for (const HighsIndicator& indicator : indicators_) {
+    if (col_integrality[indicator.col] == HighsVarType::kInteger &&
+        col_lower[indicator.col] >= 0 && col_upper[indicator.col] <= 1)
+      continue;
     highsLogUser(log_options_, HighsLogType::kError,
-                 "SOS not supported by HiGHS\n");
+                 "Column \"%s\" in the INDICATORS section is not binary\n",
+                 col_names[indicator.col].c_str());
     return FreeFormatParserReturnCode::kParserError;
   }
   if (!cone_entries.empty()) {
@@ -115,6 +120,17 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
     }
   }
   if (is_mip) lp.integrality_ = std::move(col_integrality);
+  for (size_t k = 0; k != sos_entries.size(); ++k) {
+    HighsSos set{sos_type[k], {}, {}, sos_name[k]};
+    for (const std::pair<HighsInt, double>& entry : sos_entries[k]) {
+      set.col.push_back(entry.first);
+      set.weight.push_back(entry.second);
+    }
+    lp.sos_.push_back(std::move(set));
+  }
+  lp.indicators_ = std::move(indicators_);
+  if (!lp.okSpecialConstraints(log_options_))
+    return FreeFormatParserReturnCode::kParserError;
 
   hessian.dim_ = q_dim;
   hessian.format_ = q_format;
@@ -342,6 +358,9 @@ FreeFormatParserReturnCode HMpsFF::parse(const std::string& filename) {
         case HMpsFF::Parsekey::kSos:
           keyword = parseSos(f, keyword);
           break;
+        case HMpsFF::Parsekey::kIndicators:
+          keyword = parseIndicators(f);
+          break;
         case HMpsFF::Parsekey::kFail:
           f.close();
           return FreeFormatParserReturnCode::kParserError;
@@ -397,10 +416,6 @@ bool HMpsFF::cannotParseSection(const HMpsFF::Parsekey keyword) const {
     case HMpsFF::Parsekey::kUsercuts:
       highsLogUser(log_options_, HighsLogType::kError,
                    "MPS file reader cannot parse USERCUTS section\n");
-      break;
-    case HMpsFF::Parsekey::kIndicators:
-      highsLogUser(log_options_, HighsLogType::kError,
-                   "MPS file reader cannot parse INDICATORS section\n");
       break;
     case HMpsFF::Parsekey::kGencons:
       highsLogUser(log_options_, HighsLogType::kError,
@@ -2124,6 +2139,15 @@ typename HMpsFF::Parsekey HMpsFF::parseSos(std::istream& file,
 
     if (word == "S1" || word == "S2") {
       /* a new SOS is starting */
+      const bool add_if_new = false;
+      if (getColIdx(word, add_if_new) >= 0) {
+        // The line can also be about that column
+        highsLogUser(log_options_, HighsLogType::kError,
+                     "A model with a SOS can't have a column with the name "
+                     "\"%s\", which is also that of a type\n",
+                     word.c_str());
+        return HMpsFF::Parsekey::kFail;
+      }
       std::string sosname = first_word(strline, end);
 
       if (sosname.empty()) {
@@ -2177,8 +2201,15 @@ typename HMpsFF::Parsekey HMpsFF::parseSos(std::istream& file,
     }
 
     // colname -> colidx
-    HighsInt colidx = getColIdx(colname);
-    assert(colidx >= 0);
+    const bool add_if_new = false;
+    HighsInt colidx = getColIdx(colname, add_if_new);
+    if (colidx < 0) {
+      highsLogUser(
+          log_options_, HighsLogType::kError,
+          "Column \"%s\" of SOS \"%s\" is not in the COLUMNS section\n",
+          colname.c_str(), sos_name.back().c_str());
+      return HMpsFF::Parsekey::kFail;
+    }
     assert(colidx < num_col);
 
     // last word is weight, allow to omit
@@ -2198,6 +2229,43 @@ typename HMpsFF::Parsekey HMpsFF::parseSos(std::istream& file,
   }
 
   return failureInSection("SOS");
+}
+
+// Each line is " IF row column value"
+HMpsFF::Parsekey HMpsFF::parseIndicators(std::istream& file) {
+  std::string strline;
+  bool skip;
+  while (getMpsLine(file, strline, skip)) {
+    if (skip) continue;
+    if (timeout()) return HMpsFF::Parsekey::kTimeout;
+    size_t begin, end;
+    std::string word;
+    const HMpsFF::Parsekey key = checkFirstWord(strline, begin, end, word);
+    if (key != HMpsFF::Parsekey::kNone) {
+      highsLogDev(log_options_, HighsLogType::kInfo,
+                  "readMPS: Read INDICATORS OK\n");
+      return key;
+    }
+    std::vector<std::string> words;
+    while (!is_end(strline, end)) {
+      words.push_back(first_word(strline, end));
+      end = first_word_end(strline, end);
+    }
+    const bool ok = word == "IF" && words.size() == 3 &&
+                    (words[2] == "0" || words[2] == "1");
+    const auto row = ok ? rowname2idx.find(words[0]) : rowname2idx.end();
+    const HighsInt col = ok ? getColIdx(words[1], false) : -1;
+    // The objective and the other free rows have negative indices
+    if (row == rowname2idx.end() || row->second < 0 || col < 0) {
+      highsLogUser(log_options_, HighsLogType::kError,
+                   "The INDICATORS section needs lines with IF, a row, a "
+                   "binary column and 0 or 1, but has \"%s\"\n",
+                   strline.c_str());
+      return HMpsFF::Parsekey::kFail;
+    }
+    indicators_.push_back({row->second, col, words[2] == "1"});
+  }
+  return failureInSection("INDICATORS");
 }
 
 bool HMpsFF::allZeroed(const std::vector<double>& value) {

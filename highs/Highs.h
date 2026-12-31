@@ -1014,7 +1014,7 @@ class Highs {
    * @brief Clear the integrality of all columns
    */
   HighsStatus clearIntegrality() {
-    this->model_.lp_.integrality_.clear();
+    this->model_.lp_.clearIntegrality();
     return HighsStatus::kOk;
   }
 
@@ -1142,6 +1142,22 @@ class Highs {
    */
   HighsStatus addVars(const HighsInt num_new_var, const double* lower,
                       const double* upper);
+
+  /**
+   * @brief Adds a special ordered set. Of its columns, at most one can be
+   * nonzero for type 1. For type 2 at most two can be, and those are next to
+   * each other in the order of the weights. All columns need finite bounds
+   */
+  HighsStatus addSos(const HighsInt type, const HighsInt num_entries,
+                     const HighsInt* index, const double* weight,
+                     const std::string& name = "");
+
+  /**
+   * @brief Makes a row an indicator constraint: it only has to hold if the
+   * binary column has the value. The columns of the row need finite bounds
+   */
+  HighsStatus addIndicator(const HighsInt row, const HighsInt col,
+                           const bool value);
 
   /**
    * @brief Add a row to the incumbent model, without the matrix coefficients if
@@ -1901,6 +1917,10 @@ class Highs {
                                const double* ext_ar_value);
 
   void deleteColsInterface(HighsIndexCollection& index_collection);
+  // These log an error if they return true
+  bool deletesColOfIndicator(
+      const HighsIndexCollection& index_collection) const;
+  bool refusesSpecialConstraints(const char* method) const;
 
   void deleteRowsInterface(HighsIndexCollection& index_collection);
 

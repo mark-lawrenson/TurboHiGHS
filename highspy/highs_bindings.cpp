@@ -496,6 +496,18 @@ HighsStatus highs_addRow(Highs* h, double lower, double upper,
   return h->addRow(lower, upper, num_new_nz, indices_ptr, values_ptr);
 }
 
+HighsStatus highs_addSos(Highs* h, HighsInt type,
+                         dense_array_t<HighsInt> indices,
+                         dense_array_t<double> weights,
+                         const std::string& name) {
+  py::buffer_info indices_info = indices.request();
+  py::buffer_info weights_info = weights.request();
+  if (indices_info.size != weights_info.size) return HighsStatus::kError;
+  return h->addSos(type, indices_info.size,
+                   static_cast<HighsInt*>(indices_info.ptr),
+                   static_cast<double*>(weights_info.ptr), name);
+}
+
 HighsStatus highs_addRows(Highs* h, HighsInt num_row,
                           dense_array_t<double> lower,
                           dense_array_t<double> upper, HighsInt num_new_nz,
@@ -1568,6 +1580,9 @@ PYBIND11_MODULE(_core, m, py::mod_gil_not_used()) {
       .def("changeCoeff", &Highs::changeCoeff)
       .def("addRows", &highs_addRows)
       .def("addRow", &highs_addRow)
+      .def("addSos", &highs_addSos, py::arg("type"), py::arg("indices"),
+           py::arg("weights"), py::arg("name") = "")
+      .def("addIndicator", &Highs::addIndicator)
       .def("addCol", &highs_addCol)
       .def("addCols", &highs_addCols)
       .def("addVar", &highs_addVar)

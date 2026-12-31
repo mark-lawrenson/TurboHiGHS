@@ -66,7 +66,10 @@ HighsStatus writeMps(
     const vector<HighsInt>& q_index, const vector<double>& q_value,
     const vector<HighsVarType>& integrality, const std::string& objective_name,
     const vector<std::string>& col_names, const vector<std::string>& row_names,
-    const bool use_free_format = true);
+    const bool use_free_format = true,
+    const std::vector<HighsSos>& sos = std::vector<HighsSos>(),
+    const std::vector<HighsIndicator>& indicators =
+        std::vector<HighsIndicator>());
 
 bool load_mpsLine(std::istream& file, HighsVarType& integerVar, HighsInt lmax,
                   char* line, char* flag, double* data);

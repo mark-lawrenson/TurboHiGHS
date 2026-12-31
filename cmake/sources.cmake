@@ -374,6 +374,7 @@ set(highs_sources
     lp_data/HighsSolution.cpp
     lp_data/HighsSolutionDebug.cpp
     lp_data/HighsSolve.cpp
+    lp_data/HighsSpecialConstraints.cpp
     lp_data/HighsStatus.cpp
     mip/HighsBranching.cpp
     mip/HighsCliqueTable.cpp
@@ -536,6 +537,7 @@ set(highs_headers
     lp_data/HighsSolution.h
     lp_data/HighsSolutionDebug.h
     lp_data/HighsSolve.h
+    lp_data/HighsSpecialConstraints.h
     lp_data/HighsStatus.h
     lp_data/HStruct.h
     mip/feasibilityjump.hh

@@ -127,19 +127,32 @@ TEST_CASE("lp-file-format-errors", "[LpFileFormat]") {
            "  | ^^^ second objective section\n"
            "  |\n"
            "  = help: the first objective section is on line 1\n"},
-      {"sos-section",
+      {"sos-type",
        "min\n"
        " x\n"
        "sos\n"
-       " s1: S1:: x:1 y:2\n"
+       " s1: S3:: x:1 y:2\n"
        "end\n",
-       "ERROR:   SOS constraints are not supported by HiGHS\n"
+       "ERROR:   expected `S1 ::` or `S2 ::`, found `S3`\n"
        " --> " +
            filename +
-           ":3:1\n"
+           ":4:6\n"
            "  |\n"
-           "3 | sos\n"
-           "  | ^^^ SOS section\n"},
+           "4 |  s1: S3:: x:1 y:2\n"
+           "  |      ^^ expected the type of the set\n"},
+      {"sos-weight",
+       "min\n"
+       " x\n"
+       "sos\n"
+       " s1: S1:: x y:2\n"
+       "end\n",
+       "ERROR:   expected `:`, found `y`\n"
+       " --> " +
+           filename +
+           ":4:13\n"
+           "  |\n"
+           "4 |  s1: S1:: x y:2\n"
+           "  |             ^ expected `:` and the weight of the variable\n"},
       {"content-after-end",
        "min\n"
        " x\n"
@@ -465,39 +478,39 @@ TEST_CASE("lp-file-format-errors", "[LpFileFormat]") {
        "st\n"
        " S1:: x:1 y:2\n"
        "end\n",
-       "ERROR:   SOS constraints are not supported by HiGHS\n"
+       "ERROR:   a set must be in a section that starts with `sos`\n"
        " --> " +
            filename +
            ":4:2\n"
            "  |\n"
            "4 |  S1:: x:1 y:2\n"
-           "  |  ^^ SOS constraint\n"},
+           "  |  ^^ set among the constraints\n"},
       {"sos-constraint-named",
        "min\n"
        " x\n"
        "st\n"
        " c: S1:: x:1 y:2\n"
        "end\n",
-       "ERROR:   SOS constraints are not supported by HiGHS\n"
+       "ERROR:   a set must be in a section that starts with `sos`\n"
        " --> " +
            filename +
            ":4:5\n"
            "  |\n"
            "4 |  c: S1:: x:1 y:2\n"
-           "  |     ^^ SOS constraint\n"},
-      {"indicator-constraint",
+           "  |     ^^ set among the constraints\n"},
+      {"indicator-value",
        "min\n"
        " x\n"
        "st\n"
-       " c: z = 1 -> x >= 1\n"
+       " c: z = 2 -> x >= 1\n"
        "end\n",
-       "ERROR:   indicator constraints are not supported by HiGHS\n"
+       "ERROR:   expected 0 or 1, found `2`\n"
        " --> " +
            filename +
-           ":4:11\n"
+           ":4:9\n"
            "  |\n"
-           "4 |  c: z = 1 -> x >= 1\n"
-           "  |           ^^ indicator constraint\n"},
+           "4 |  c: z = 2 -> x >= 1\n"
+           "  |         ^ a binary variable has no other value\n"},
       {"missing-comparison-keyword",
        "min\n"
        " x\n"

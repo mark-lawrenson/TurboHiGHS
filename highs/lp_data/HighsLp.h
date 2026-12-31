@@ -14,7 +14,13 @@
 #include <string>
 
 #include "lp_data/HStruct.h"
+#include "lp_data/HighsSpecialConstraints.h"
 #include "util/HighsSparseMatrix.h"
+
+struct HighsIndexCollection;
+// Where each column or row is once those of the collection are deleted, or -1
+std::vector<HighsInt> indicesAfterDeletion(
+    HighsInt dimension, const HighsIndexCollection& index_collection);
 
 class HighsLp {
  public:
@@ -95,6 +101,29 @@ class HighsLp {
   // This model is made from the numbers of the other one
   void copyReading(const HighsLp& other);
   HighsLpMods mods_;
+  // Constraints that are no rows. A row in indicators_ is one of the rows, but
+  // doesn't always have to hold
+  std::vector<HighsSos> sos_;
+  std::vector<HighsIndicator> indicators_;
+  bool hasSpecialConstraints() const {
+    return !sos_.empty() || !indicators_.empty();
+  }
+  // Whether they are about columns and rows that the model has. A model with
+  // them is a MIP, so it has a type for each column from then on
+  bool okSpecialConstraints(const HighsLogOptions& log_options);
+  // Add one if it is right, as a user can add many
+  bool addSos(const HighsLogOptions& log_options, HighsSos set);
+  bool addIndicator(const HighsLogOptions& log_options,
+                    HighsIndicator indicator);
+  // All columns are continuous. A model with special constraints still has a
+  // type for each
+  void clearIntegrality();
+  bool hasIndicator(const HighsInt row) const {
+    return static_cast<size_t>(row) < has_indicator_.size() &&
+           has_indicator_[row];
+  }
+  // For each row whether it is in indicators_. Rows that aren't here are not
+  std::vector<bool> has_indicator_;
 
   bool operator==(const HighsLp& lp) const;
   bool equalButForNames(const HighsLp& lp) const;

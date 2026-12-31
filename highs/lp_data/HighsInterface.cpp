@@ -3858,7 +3858,8 @@ bool Highs::processedBoundsFindsInfeasibility() {
   // integer variable
   performed_inward_integer_rounding = false;
   for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
-    if (lp.row_lower_[iRow] > lp.row_upper_[iRow])
+    // An indicator constraint that can't hold can still be off
+    if (lp.row_lower_[iRow] > lp.row_upper_[iRow] && !lp.hasIndicator(iRow))
       infeasibleBoundOk("Row", iRow, lp.row_lower_[iRow], lp.row_upper_[iRow]);
   }
   if (num_ok_infeasible_bound > 0)

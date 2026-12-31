@@ -10,12 +10,15 @@
  */
 #include "lp_data/HighsLp.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 
 #include "lp_data/HighsLpUtils.h"
 #include "util/HighsMatrixUtils.h"
 
 bool HighsLp::isMip() const {
+  if (this->hasSpecialConstraints()) return true;
   size_t integrality_size = this->integrality_.size();
   if (integrality_size) {
     assert(static_cast<HighsInt>(integrality_size) == this->num_col_);
@@ -92,6 +95,8 @@ bool HighsLp::equalVectors(const HighsLp& lp) const {
   equal_vectors = this->col_lower_ == lp.col_lower_ && equal_vectors;
   equal_vectors = this->row_upper_ == lp.row_upper_ && equal_vectors;
   equal_vectors = this->row_lower_ == lp.row_lower_ && equal_vectors;
+  equal_vectors = this->sos_ == lp.sos_ && equal_vectors;
+  equal_vectors = this->indicators_ == lp.indicators_ && equal_vectors;
 #ifndef NDEBUG
   if (!equal_vectors) printf("HighsLp::equalButForNames: Unequal vectors\n");
 #endif
@@ -234,6 +239,81 @@ void HighsLp::clear() {
   this->fme_obj_col_ = -1;
   this->forgetReading();
   this->mods_.clear();
+  this->sos_.clear();
+  this->indicators_.clear();
+  this->has_indicator_.clear();
+}
+
+static bool refuseSpecial(const HighsLogOptions& log_options, const char* what,
+                          const size_t k, const char* reason) {
+  highsLogUser(log_options, HighsLogType::kError, "%s %d %s\n", what, int(k),
+               reason);
+  return false;
+}
+
+bool HighsLp::addSos(const HighsLogOptions& log_options, HighsSos set) {
+  auto refuse = [&](const char* reason) {
+    return refuseSpecial(log_options, "Special ordered set", this->sos_.size(),
+                         reason);
+  };
+  if (set.type != 1 && set.type != 2) return refuse("is not of type 1 or 2");
+  if (set.col.size() != set.weight.size())
+    return refuse("does not have one weight for each column");
+  std::vector<HighsInt> col = set.col;
+  std::sort(col.begin(), col.end());
+  if (!col.empty() && (col.front() < 0 || col.back() >= this->num_col_))
+    return refuse("has a column that is not in the model");
+  if (std::adjacent_find(col.begin(), col.end()) != col.end())
+    return refuse("has a column twice");
+  std::vector<double> weight = set.weight;
+  for (const double w : weight)
+    if (!std::isfinite(w)) return refuse("has an infinite weight");
+  std::sort(weight.begin(), weight.end());
+  // Without an order nobody knows which columns are neighbours
+  if (set.type == 2 &&
+      std::adjacent_find(weight.begin(), weight.end()) != weight.end())
+    return refuse("is of type 2 and has two equal weights");
+  this->sos_.push_back(std::move(set));
+  if (this->integrality_.empty()) this->clearIntegrality();
+  return true;
+}
+
+bool HighsLp::addIndicator(const HighsLogOptions& log_options,
+                           const HighsIndicator indicator) {
+  auto refuse = [&](const char* reason) {
+    return refuseSpecial(log_options, "Indicator constraint",
+                         this->indicators_.size(), reason);
+  };
+  if (indicator.row < 0 || indicator.row >= this->num_row_)
+    return refuse("has a row that is not in the model");
+  if (indicator.col < 0 || indicator.col >= this->num_col_)
+    return refuse("has a column that is not in the model");
+  this->has_indicator_.resize(this->num_row_, false);
+  if (this->has_indicator_[indicator.row])
+    return refuse("is the second one for its row");
+  this->has_indicator_[indicator.row] = true;
+  this->indicators_.push_back(indicator);
+  if (this->integrality_.empty()) this->clearIntegrality();
+  return true;
+}
+
+bool HighsLp::okSpecialConstraints(const HighsLogOptions& log_options) {
+  std::vector<HighsSos> sos;
+  std::vector<HighsIndicator> indicators;
+  sos.swap(this->sos_);
+  indicators.swap(this->indicators_);
+  this->has_indicator_.clear();
+  for (HighsSos& set : sos)
+    if (!this->addSos(log_options, std::move(set))) return false;
+  for (const HighsIndicator& indicator : indicators)
+    if (!this->addIndicator(log_options, indicator)) return false;
+  return true;
+}
+
+void HighsLp::clearIntegrality() {
+  this->integrality_.clear();
+  if (this->hasSpecialConstraints())
+    this->integrality_.assign(this->num_col_, HighsVarType::kContinuous);
 }
 
 void HighsLp::forgetReading() {
@@ -447,8 +527,44 @@ void HighsLp::deleteRowsFromVectors(
   if (have_names) this->row_names_.resize(new_num_row);
 }
 
+std::vector<HighsInt> indicesAfterDeletion(
+    const HighsInt dimension, const HighsIndexCollection& index_collection) {
+  std::vector<bool> deleted(dimension, false);
+  HighsInt from_k;
+  HighsInt to_k;
+  limits(index_collection, from_k, to_k);
+  for (HighsInt k = from_k; k <= to_k; k++) {
+    if (index_collection.is_set_)
+      deleted[index_collection.set_[k]] = true;
+    else if (!index_collection.is_mask_ || index_collection.mask_[k])
+      deleted[k] = true;
+  }
+  std::vector<HighsInt> new_index(dimension, -1);
+  HighsInt num_kept = 0;
+  for (HighsInt i = 0; i != dimension; ++i)
+    if (!deleted[i]) new_index[i] = num_kept++;
+  return new_index;
+}
+
 void HighsLp::deleteCols(const HighsIndexCollection& index_collection) {
   HighsInt new_num_col;
+  if (this->hasSpecialConstraints()) {
+    const std::vector<HighsInt> new_col =
+        indicesAfterDeletion(this->num_col_, index_collection);
+    for (HighsSos& set : this->sos_) {
+      size_t num_kept = 0;
+      for (size_t k = 0; k != set.col.size(); ++k) {
+        if (new_col[set.col[k]] == -1) continue;
+        set.col[num_kept] = new_col[set.col[k]];
+        set.weight[num_kept++] = set.weight[k];
+      }
+      set.col.resize(num_kept);
+      set.weight.resize(num_kept);
+    }
+    // A caller has refused to delete a column that switches a row
+    for (HighsIndicator& indicator : this->indicators_)
+      indicator.col = new_col[indicator.col];
+  }
   this->deleteColsFromVectors(new_num_col, index_collection);
   this->a_matrix_.deleteCols(index_collection);
   this->num_col_ = new_num_col;
@@ -456,6 +572,19 @@ void HighsLp::deleteCols(const HighsIndexCollection& index_collection) {
 
 void HighsLp::deleteRows(const HighsIndexCollection& index_collection) {
   HighsInt new_num_row;
+  if (!this->indicators_.empty()) {
+    const std::vector<HighsInt> new_row =
+        indicesAfterDeletion(this->num_row_, index_collection);
+    std::vector<HighsIndicator> kept;
+    this->has_indicator_.assign(this->num_row_, false);
+    for (HighsIndicator indicator : this->indicators_) {
+      indicator.row = new_row[indicator.row];
+      if (indicator.row == -1) continue;
+      this->has_indicator_[indicator.row] = true;
+      kept.push_back(indicator);
+    }
+    this->indicators_ = std::move(kept);
+  }
   this->deleteRowsFromVectors(new_num_row, index_collection);
   this->a_matrix_.deleteRows(index_collection);
   this->num_row_ = new_num_row;

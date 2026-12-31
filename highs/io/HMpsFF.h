@@ -191,6 +191,7 @@ class HMpsFF {
   std::vector<std::string> sos_name;
   std::vector<short> sos_type;
   std::vector<std::vector<std::pair<HighsInt, double>>> sos_entries;
+  std::vector<HighsIndicator> indicators_;
 
   std::vector<std::string> cone_name;
   std::vector<ConeType> cone_type;
@@ -233,6 +234,7 @@ class HMpsFF {
 
   HMpsFF::Parsekey parseCones(std::istream& file);
   HMpsFF::Parsekey parseSos(std::istream& file, const HMpsFF::Parsekey keyword);
+  HMpsFF::Parsekey parseIndicators(std::istream& file);
 
   bool cannotParseSection(const HMpsFF::Parsekey keyword) const;
   HMpsFF::Parsekey failureInSection(const std::string& section) const;

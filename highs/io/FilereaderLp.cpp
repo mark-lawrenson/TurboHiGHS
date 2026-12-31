@@ -141,11 +141,19 @@ HighsStatus FilereaderLp::writeModelToFile(const HighsOptions& options,
   // each
   this->writeToFile(file, "st");
   this->writeToFileLineEnd(file);
+  std::vector<const HighsIndicator*> indicator(lp.num_row_, nullptr);
+  for (const HighsIndicator& i : lp.indicators_) indicator[i.row] = &i;
+  auto writeIndicator = [&](const HighsInt row) {
+    if (!indicator[row]) return;
+    this->writeToFileVar(file, lp.col_names_[indicator[row]->col]);
+    this->writeToFile(file, indicator[row]->value ? " = 1 ->" : " = 0 ->");
+  };
   for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
     if (lp.row_lower_[iRow] == lp.row_upper_[iRow]) {
       // Equality constraint
       this->writeToFileVar(file, lp.row_names_[iRow]);
       this->writeToFile(file, ":");
+      writeIndicator(iRow);
       this->writeToFileMatrixRow(file, iRow, ar_matrix, lp.col_names_);
       this->writeToFile(file, " =");
       this->writeToFileValue(file, lp.row_lower_[iRow], true);
@@ -163,6 +171,7 @@ HighsStatus FilereaderLp::writeModelToFile(const HighsOptions& options,
         } else {
           this->writeToFile(file, ":");
         }
+        writeIndicator(iRow);
         this->writeToFileMatrixRow(file, iRow, ar_matrix, lp.col_names_);
         this->writeToFile(file, " >=");
         this->writeToFileValue(file, lp.row_lower_[iRow], true);
@@ -176,6 +185,7 @@ HighsStatus FilereaderLp::writeModelToFile(const HighsOptions& options,
         } else {
           this->writeToFile(file, ":");
         }
+        writeIndicator(iRow);
         this->writeToFileMatrixRow(file, iRow, ar_matrix, lp.col_names_);
         this->writeToFile(file, " <=");
         this->writeToFileValue(file, lp.row_upper_[iRow], true);
@@ -254,6 +264,19 @@ HighsStatus FilereaderLp::writeModelToFile(const HighsOptions& options,
         this->writeToFileVar(file, lp.col_names_[iCol]);
         this->writeToFileLineEnd(file);
       }
+    }
+  }
+  if (!lp.sos_.empty()) {
+    this->writeToFile(file, "sos");
+    this->writeToFileLineEnd(file);
+    for (size_t k = 0; k != lp.sos_.size(); ++k) {
+      const HighsSos& set = lp.sos_[k];
+      this->writeToFile(file, " %s: S%d ::", sosName(lp.sos_, k).c_str(),
+                        int(set.type));
+      for (size_t i = 0; i != set.col.size(); ++i)
+        this->writeToFile(file, " %s:%.17g", lp.col_names_[set.col[i]].c_str(),
+                          set.weight[i]);
+      this->writeToFileLineEnd(file);
     }
   }
   // write end

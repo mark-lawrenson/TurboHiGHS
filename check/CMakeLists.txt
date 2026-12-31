@@ -33,6 +33,7 @@ if ((NOT FAST_BUILD OR ALL_TESTS) AND NOT (BUILD_EXTRA_UNIT_ONLY))
       TestBasisSolves.cpp
       TestCallbacks.cpp
       TestLazyRows.cpp
+      TestSpecialConstraints.cpp
       TestCheckSolution.cpp
       TestCrossover.cpp
       TestDualize.cpp

@@ -1528,6 +1528,29 @@ class TestHighsPy(unittest.TestCase):
         h.maximize(x + y)
         self.assertAlmostEqual(h.getObjectiveValue(), 8)
 
+    def test_special_constraints(self):
+        def model():
+            h = highspy.Highs()
+            h.silent()
+            b = h.addBinary()
+            x = [h.addVariable(ub=4) for _ in range(3)]
+            return h, b, x
+
+        # Only one of them is nonzero
+        h, b, x = model()
+        self.assertEqual(h.addSos(1, np.array([1, 2, 3]), np.array([1.0, 2.0, 3.0])), highspy.HighsStatus.kOk)
+        self.assertEqual(h.addSos(1, np.array([1, 2]), np.array([1.0])), highspy.HighsStatus.kError)
+        h.maximize(x[0] + 2 * x[1] + 3 * x[2])
+        self.assertAlmostEqual(h.getObjectiveValue(), 12)
+
+        # The row holds if b is 1, which is worth 1
+        h, b, x = model()
+        row = h.addConstr(x[0] + x[1] + x[2] <= 6)
+        self.assertEqual(h.addIndicator(row.index, b.index, True), highspy.HighsStatus.kOk)
+        h.maximize(b + x[0] + x[1] + x[2])
+        self.assertAlmostEqual(h.getObjectiveValue(), 12)
+        self.assertAlmostEqual(h.val(b), 0)
+
     def test_usercallbacks(self):
         N = 8
         h = highspy.Highs()

@@ -16,15 +16,20 @@
  *
  *   <file>          := { <section> } "end" | <empty>
  *   <section>       := <objective> | <constraints> | <bounds> | <integers>
- *                    | <binaries> | <semis>
+ *                    | <binaries> | <semis> | <sets>
  *   <objective>     := ("minimize" | "maximize") [<name>] <expression>
  *   <constraints>   := "subject to" { <constraint> }
  *   <bounds>        := "bounds" { <bound> }
  *   <integers>      := "general" { <identifier> }
  *   <binaries>      := "binary" { <identifier> }
  *   <semis>         := "semi-continuous" { <identifier> }
+ *   <sets>          := "sos" { <set> }
  *
- *   <constraint>    := [<name>] <expression> <comparison> <number> <newline>
+ *   <constraint>    := [<name>] [<indicator>] <expression> <comparison>
+ *                      <number> <newline>
+ *   <indicator>     := <identifier> "=" ("0" | "1") "->"
+ *   <set>           := [<name>] ("S1" | "S2") ":" ":"
+ *                      { <identifier> ":" <number> }
  *   <bound>         := <identifier> "free" <newline>
  *                    | <identifier> <comparison> <number> <newline>
  *                    | <number> <comparison> <identifier>
@@ -60,8 +65,7 @@
  *    bracketed terms are doubled.
  *
  * Some things are syntactically valid, but are not supported by HiGHS, and
- * are reported as errors: quadratic constraints, SOS constraints, and
- * indicator constraints.
+ * are reported as errors: quadratic constraints.
  *
  * For backwards compatibility, a constant on the left-hand side of a
  * constraint is ignored with a warning, rather than being moved to the
@@ -544,7 +548,7 @@ class Parser {
   void parse();
 
   // Complete the model after parse() has succeeded
-  void finish(const HighsLogOptions& log_options);
+  bool finish(const HighsLogOptions& log_options);
 
   // The first kMaxWarnings warnings, in order of their location
   const std::vector<Diagnostic>& warnings() const { return warnings_; }
@@ -608,7 +612,9 @@ class Parser {
   void addHessianEntry(HighsInt col1, HighsInt col2, double coef);
   void finishRow(std::string& name, double lower, double upper);
   void checkNewLine(const std::string& label, const std::string& help);
-  void checkUnsupportedConstraint();
+  bool startsSos(size_t i);
+  void parseSos();
+  bool parseIndicator();
 
   Section keywordAt(size_t i, size_t& num_tokens);
   bool atKeyword() {
@@ -841,8 +847,8 @@ void Parser::parse() {
         parseVariableList(section);
         break;
       case Section::kSos:
-        error(token, "SOS constraints are not supported by HiGHS",
-              "SOS section");
+        while (!atSectionEnd()) parseSos();
+        break;
       default: {
         // Section::kEnd
         const Token& after = lexer_.peek();
@@ -1124,30 +1130,73 @@ void Parser::addHessianEntry(HighsInt col1, HighsInt col2, double coef) {
   }
 }
 
-// Report constraints that are valid LP syntax, but not supported by HiGHS
-void Parser::checkUnsupportedConstraint() {
-  const Token& token = lexer_.peek(0);
-  // <name> S1:: x1:1 x2:2
-  if ((token.kind == TokenKind::kIdentifier ||
-       token.kind == TokenKind::kNumber) &&
-      lexer_.peek(1).kind == TokenKind::kColon &&
-      lexer_.peek(2).kind == TokenKind::kColon)
-    error(token, "SOS constraints are not supported by HiGHS",
-          "SOS constraint");
-  // z = 1 -> x + y <= 1
-  if (token.kind == TokenKind::kIdentifier &&
-      lexer_.peek(1).kind == TokenKind::kEqual &&
-      lexer_.peek(2).kind == TokenKind::kNumber &&
-      lexer_.peek(3).kind == TokenKind::kImplies)
-    error(lexer_.peek(3), "indicator constraints are not supported by HiGHS",
-          "indicator constraint");
+// Whether the next tokens are "S1 ::" or "S2 ::", from position i on
+bool Parser::startsSos(size_t i) {
+  return lexer_.peek(i).kind == TokenKind::kIdentifier &&
+         (equalsIgnoreCase(lexer_.peek(i), "s1") ||
+          equalsIgnoreCase(lexer_.peek(i), "s2")) &&
+         lexer_.peek(i + 1).kind == TokenKind::kColon &&
+         lexer_.peek(i + 2).kind == TokenKind::kColon;
 }
 
-// <constraint> := [<name>] <expression> <comparison> <number> <newline>
+// <set> := [<name>] ("S1" | "S2") ":" ":" { <identifier> ":" <number> }
+void Parser::parseSos() {
+  HighsSos set;
+  if (!startsSos(0) && !parseName(set.name))
+    error(lexer_.peek(), "expected a set, found " + describe(lexer_.peek()),
+          "expected `S1 ::` or `S2 ::`, with or without a name before it");
+  if (!startsSos(0))
+    error(lexer_.peek(),
+          "expected `S1 ::` or `S2 ::`, found " + describe(lexer_.peek()),
+          "expected the type of the set");
+  set.type = equalsIgnoreCase(lexer_.next(), "s1") ? 1 : 2;
+  lexer_.next();  // :
+  lexer_.next();  // :
+  // A name and a type start the next set
+  while (!atSectionEnd() && !startsSos(0) &&
+         !(lexer_.peek(1).kind == TokenKind::kColon && startsSos(2))) {
+    set.col.push_back(parseVariable("expected a variable of the set"));
+    const Token colon = lexer_.peek();
+    if (colon.kind != TokenKind::kColon)
+      error(colon, "expected `:`, found " + describe(colon),
+            "expected `:` and the weight of the variable");
+    lexer_.next();
+    set.weight.push_back(parseNumber("expected the weight of the variable"));
+  }
+  lp_.sos_.push_back(std::move(set));
+}
+
+// <indicator> := <identifier> "=" ("0" | "1") "->"
+// Returns whether the constraint starts with one, which is about the row that
+// comes next
+bool Parser::parseIndicator() {
+  if (lexer_.peek(0).kind != TokenKind::kIdentifier ||
+      lexer_.peek(1).kind != TokenKind::kEqual ||
+      lexer_.peek(2).kind != TokenKind::kNumber ||
+      lexer_.peek(3).kind != TokenKind::kImplies)
+    return false;
+  const HighsInt col = getColumn(lexer_.next());
+  lexer_.next();  // =
+  const Token value = lexer_.next();
+  if (value.value != 0 && value.value != 1)
+    error(value, "expected 0 or 1, found " + describe(value),
+          "a binary variable has no other value");
+  lexer_.next();  // ->
+  const HighsInt row = static_cast<HighsInt>(lp_.row_lower_.size());
+  lp_.indicators_.push_back({row, col, value.value == 1});
+  return true;
+}
+
+// <constraint> := [<name>] [<indicator>] <expression> <comparison> <number>
+//                 <newline>
 void Parser::parseConstraint() {
-  checkUnsupportedConstraint();
+  for (const size_t i : {size_t{0}, size_t{2}})
+    if (startsSos(i) && (i == 0 || lexer_.peek(1).kind == TokenKind::kColon))
+      error(lexer_.peek(i), "a set must be in a section that starts with `sos`",
+            "set among the constraints");
   std::string name;
-  if (parseName(name)) checkUnsupportedConstraint();
+  parseName(name);
+  parseIndicator();
   row_has_constant_ = false;
   parseExpression(false);
   const Token comparison = lexer_.peek();
@@ -1297,9 +1346,19 @@ void Parser::parseVariableList(Section section) {
   }
 }
 
-void Parser::finish(const HighsLogOptions& log_options) {
+bool Parser::finish(const HighsLogOptions& log_options) {
   for (const HighsInt col : binary_cols_)
     if (lp_.col_upper_[col] == kHighsInf) lp_.col_upper_[col] = 1;
+  for (const HighsIndicator& indicator : lp_.indicators_)
+    if (lp_.integrality_[indicator.col] != HighsVarType::kInteger ||
+        lp_.col_lower_[indicator.col] < 0 ||
+        lp_.col_upper_[indicator.col] > 1) {
+      highsLogUser(log_options, HighsLogType::kError,
+                   "The variable \"%s\" of an indicator constraint is not "
+                   "binary\n",
+                   lp_.col_names_[indicator.col].c_str());
+      return false;
+    }
   if (!has_integrality_) lp_.integrality_.clear();
   if (lexer_.hasRoundedInteger()) lp_.has_rounded_integer_ = true;
   if (lexer_.hasRoundedNumbers()) lp_.has_rounded_numbers_ = true;
@@ -1310,12 +1369,10 @@ void Parser::finish(const HighsLogOptions& log_options) {
       lp_.reading_remainders_.push_back(
           {HighsLp::kObjectiveRow, static_cast<HighsInt>(col),
            lp_.col_cost_[col], cost_remainder_[col]});
-  std::stable_sort(lp_.reading_remainders_.begin(),
-                   lp_.reading_remainders_.end(),
-                   [](const HighsLp::ReadingRemainder& a,
-                      const HighsLp::ReadingRemainder& b) {
-                     return a.col < b.col;
-                   });
+  std::stable_sort(
+      lp_.reading_remainders_.begin(), lp_.reading_remainders_.end(),
+      [](const HighsLp::ReadingRemainder& a,
+         const HighsLp::ReadingRemainder& b) { return a.col < b.col; });
 
   if (used_prefix_ && !prefix_ok_) {
     lp_.row_names_.clear();
@@ -1358,6 +1415,7 @@ void Parser::finish(const HighsLogOptions& log_options) {
       hessian_.start_.push_back(static_cast<HighsInt>(hessian_.index_.size()));
     hessian_.format_ = HessianFormat::kSquare;
   }
+  return true;
 }
 
 }  // namespace lp_reader
@@ -1382,7 +1440,7 @@ FilereaderRetcode readLpFile(const HighsLogOptions& log_options,
     return FilereaderRetcode::kParserError;
   }
   file.reset();
-  parser.finish(log_options);
+  if (!parser.finish(log_options)) return FilereaderRetcode::kParserError;
   for (const std::string& warning :
        lp_reader::renderDiagnostics(filename, parser.warnings()))
     highsLogUser(log_options, HighsLogType::kWarning, "%s", warning.c_str());

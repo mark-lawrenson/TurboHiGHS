@@ -843,6 +843,14 @@ class _Highs:
         indices: HighsIntArrayType,
         values: HighsFloatArrayType,
     ) -> HighsStatus: ...
+    def addSos(
+        self,
+        type: int,
+        indices: np.ndarray[typing.Any, np.dtype[np.integer]],
+        weights: np.ndarray[typing.Any, np.dtype[np.float64]],
+        name: str = "",
+    ) -> HighsStatus: ...
+    def addIndicator(self, row: int, col: int, value: bool) -> HighsStatus: ...
     def addRow(
         self,
         lower_bound: float,

@@ -77,6 +77,47 @@ is [changeRowsBounds](@ref Modify-model-data). An individual matrix coefficient
 is changed by passing its row index, column index and new value to
 [changeCoeff](@ref Modify-model-data).
 
+## [Special ordered sets and indicator constraints](@id guide-special-constraints)
+
+A MIP can have two kinds of constraint that are not linear.
+
+* A __special ordered set__ limits which of its variables can be nonzero. In a set of type 1 at most one can be. In a set of type 2 at most two can be, and they must be next to each other in the order of the weights. The method `addSos` takes the type, the indices of the variables and their weights.
+* An __indicator constraint__ is a row that only has to hold if a binary variable has a given value, 0 or 1. The method `addIndicator` turns a row of the model into one, and takes the indices of the row and the variable, and the value. A row can have one such variable.
+
+In C the methods are `Highs_addSos` and `Highs_addIndicator`.
+
+HiGHS solves the model with more binary variables and rows in their place. These need finite bounds:
+
+* Each variable of a set needs a lower and an upper bound.
+* The row of an indicator constraint needs bounds on its variables that limit how far it can be violated.
+
+Without them the model status is `kModelError`, and the log names the variable or row. The same happens if a variable of a set can be further than ``10^9`` from zero, or if a row can be violated by more than ``10^9`` when it is switched off, since HiGHS could then give a wrong answer. For a row that the value 1 switches on, the limit is lower in proportion if `mip_feasibility_tolerance` is below ``10^{-6}``. Use bounds that are as tight as you know, since large ones make the model slow to solve and less accurate. With bounds of about ``10^8`` and more, HiGHS sometimes finds that its solution violates one of these constraints, and then the model status is `kSolveError`. For sets, a `mip_feasibility_tolerance` of ``10^{-9}`` can help. A value counts as nonzero if it is more than ``10^{-6}`` from zero.
+
+The solution, the callbacks and the information about the model only have the variables and rows of the model. Presolve as a separate step, irreducible infeasible subsystems, the feasibility relaxation, `getFixedLp`, `getStandardFormLp`, rays, quadratic objectives and `solve_relaxation` are not available for a model with these constraints, and `mip_improving_solution_file` is ignored.
+
+### In files
+
+An LP file has the usual forms:
+
+```
+Subject To
+ limit: b = 1 -> x + y <= 6
+SOS
+ one: S1:: x:1 y:2 z:3
+```
+
+An MPS file has them after its bounds. A line with a set starts with its type, and a line with a variable and its weight follows for each variable. An indicator line has the row, the binary variable and the value:
+
+```
+SOS
+ S1 one
+    x  1
+    y  2
+    z  3
+INDICATORS
+ IF limit b 1
+```
+
 ## [Hot start](@id hot-start)
 
 It may be possible for HiGHS to start solving a model using data

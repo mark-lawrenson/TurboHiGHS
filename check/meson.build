@@ -18,6 +18,7 @@ test_array = [
   ['test_TestBasisSolves', 'TestBasisSolves.cpp'],
   ['test_TestCallbacks', 'TestCallbacks.cpp'],
   ['test_TestLazyRows', 'TestLazyRows.cpp'],
+  ['test_TestSpecialConstraints', 'TestSpecialConstraints.cpp'],
   ['test_TestCheckSolution', 'TestCheckSolution.cpp'],
   ['test_TestCrossover', 'TestCrossover.cpp'],
   ['test_TestDualize', 'TestDualize.cpp'],

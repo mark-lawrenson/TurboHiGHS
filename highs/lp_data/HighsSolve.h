@@ -25,6 +25,17 @@ HighsStatus solveMip(HighsMipSolverObject& solver_object,
 // every reduction of the MIP solver stays valid
 HighsStatus solveMipWithLazyRows(HighsMipSolverObject& solver_object,
                                  const std::string& message);
+// Solves a MIP with special ordered sets or indicator constraints as one with
+// more binary columns and rows, which it passes to solve
+typedef HighsStatus (*HighsMipSolve)(HighsMipSolverObject&, const std::string&);
+HighsStatus solveMipWithSpecialConstraints(HighsMipSolverObject& solver_object,
+                                           const std::string& message,
+                                           HighsMipSolve solve);
+// The model without the sets and with the rows that no indicator switches off
+// in this solution
+HighsLp withRowsInForce(const HighsLp& lp,
+                        const std::vector<double>& col_value);
+bool satisfiesSets(const HighsLp& lp, const std::vector<double>& col_value);
 HighsStatus solveQp(HighsQpSolverObject& solver_object,
                     const std::string& message);
 

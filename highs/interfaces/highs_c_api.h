@@ -1534,6 +1534,37 @@ HighsInt Highs_addVars(void* highs, const HighsInt num_new_var,
                        const double* lower, const double* upper);
 
 /**
+ * Add a special ordered set to the model.
+ *
+ * @param highs       A pointer to the Highs instance.
+ * @param type        1 if at most one of the columns can be nonzero, or 2 if at
+ *                    most two can be, next to each other in the order of the
+ *                    weights.
+ * @param num_entries The number of columns in the set. They need finite bounds.
+ * @param index       An array of length [num_entries] with the columns.
+ * @param weight      An array of length [num_entries] with their weights.
+ *
+ * @returns A `kHighsStatus` constant indicating whether the call succeeded.
+ */
+HighsInt Highs_addSos(void* highs, const HighsInt type,
+                      const HighsInt num_entries, const HighsInt* index,
+                      const double* weight);
+
+/**
+ * Make a row of the model an indicator constraint, which only has to hold if a
+ * binary column has the given value.
+ *
+ * @param highs A pointer to the Highs instance.
+ * @param row   The row. Its columns need finite bounds.
+ * @param col   The binary column.
+ * @param value The value, 0 or 1.
+ *
+ * @returns A `kHighsStatus` constant indicating whether the call succeeded.
+ */
+HighsInt Highs_addIndicator(void* highs, const HighsInt row, const HighsInt col,
+                            const HighsInt value);
+
+/**
  * Add a new row (a linear constraint) to the model.
  *
  * @param highs         A pointer to the Highs instance.

@@ -807,6 +807,18 @@ HighsInt Highs_addVars(void* highs, const HighsInt num_new_var,
   return (HighsInt)((Highs*)highs)->addVars(num_new_var, lower, upper);
 }
 
+HighsInt Highs_addSos(void* highs, const HighsInt type,
+                      const HighsInt num_entries, const HighsInt* index,
+                      const double* weight) {
+  return (HighsInt)((Highs*)highs)->addSos(type, num_entries, index, weight);
+}
+
+HighsInt Highs_addIndicator(void* highs, const HighsInt row, const HighsInt col,
+                            const HighsInt value) {
+  if (value != 0 && value != 1) return kHighsStatusError;
+  return (HighsInt)((Highs*)highs)->addIndicator(row, col, value == 1);
+}
+
 HighsInt Highs_addRow(void* highs, const double lower, const double upper,
                       const HighsInt num_new_nz, const HighsInt* index,
                       const double* value) {

@@ -620,6 +620,16 @@ HighsStatus writeModelAsMps(const HighsOptions& options,
 
   const HighsHessian& hessian = model.hessian_;
 
+  // A range would swap the sides of such a row, which can be switched off
+  for (const HighsIndicator& indicator : lp.indicators_)
+    if (lp.row_lower_[indicator.row] > lp.row_upper_[indicator.row]) {
+      highsLogUser(options.log_options, HighsLogType::kError,
+                   "An MPS file can't have row %d, an indicator constraint "
+                   "whose lower side is above its upper side. An LP file can\n",
+                   int(indicator.row));
+      return HighsStatus::kError;
+    }
+
   HighsInt max_name_length = maxNameLength(lp);
   bool use_free_format = free_format;
   if (!free_format) {
@@ -646,7 +656,7 @@ HighsStatus writeModelAsMps(const HighsOptions& options,
       lp.col_upper_, lp.row_lower_, lp.row_upper_, lp.a_matrix_.start_,
       lp.a_matrix_.index_, lp.a_matrix_.value_, hessian.start_, hessian.index_,
       hessian.value_, lp.integrality_, local_objective_name, lp.col_names_,
-      lp.row_names_, use_free_format);
+      lp.row_names_, use_free_format, lp.sos_, lp.indicators_);
   if (write_status == HighsStatus::kOk && warning_found)
     return HighsStatus::kWarning;
   return write_status;
@@ -664,7 +674,8 @@ HighsStatus writeMps(
     const vector<HighsInt>& q_index, const vector<double>& q_value,
     const vector<HighsVarType>& integrality, const std::string& objective_name,
     const vector<std::string>& col_names, const vector<std::string>& row_names,
-    const bool use_free_format) {
+    const bool use_free_format, const std::vector<HighsSos>& sos,
+    const std::vector<HighsIndicator>& indicators) {
   HighsInt num_no_cost_zero_columns = 0;
   HighsInt num_no_cost_zero_columns_in_bounds_section = 0;
   highsLogDev(log_options, HighsLogType::kInfo,
@@ -1049,6 +1060,23 @@ HighsStatus writeMps(
                   col_names[row].c_str(), use_sense * q_value[el]);
       }
     }
+  }
+  if (!sos.empty()) {
+    fprintf(file, "SOS\n");
+    for (size_t k = 0; k != sos.size(); ++k) {
+      fprintf(file, " S%d %s\n", int(sos[k].type), sosName(sos, k).c_str());
+      for (size_t i = 0; i != sos[k].col.size(); ++i)
+        fprintf(file, "    %-8s  %.17g\n", col_names[sos[k].col[i]].c_str(),
+                sos[k].weight[i]);
+    }
+  }
+  if (!indicators.empty()) {
+    fprintf(file, "INDICATORS\n");
+    // A reader drops free rows, so nothing can switch them
+    for (const HighsIndicator& indicator : indicators)
+      if (r_ty[indicator.row] != MPS_ROW_TY_N)
+        fprintf(file, " IF %-8s  %-8s  %d\n", row_names[indicator.row].c_str(),
+                col_names[indicator.col].c_str(), indicator.value ? 1 : 0);
   }
   fprintf(file, "ENDATA\n");
   if (num_no_cost_zero_columns)

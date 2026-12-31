@@ -559,6 +559,7 @@ HighsStatus Highs::loadModel(HighsModel model) {
   // size required by num_col_ and num_row_)
   if (!lp.legalDimensions("passModel", log_options))
     return clearModelAndReturnError();
+  if (!lp.okSpecialConstraints(log_options)) return clearModelAndReturnError();
   // Check that the Hessian format is valid
   if (!hessian.formatOk()) return clearModelAndReturnError();
   // Check validity of the LP, normalising its values
@@ -1063,6 +1064,7 @@ HighsStatus Highs::writePresolvedModel(const std::string& filename) {
 
 HighsStatus Highs::writeIisModel(const std::string& filename) {
   this->logHeader();
+  if (refusesSpecialConstraints("writeIisModel")) return HighsStatus::kError;
   HighsStatus return_status = this->getIisInterface();
   if (return_status == HighsStatus::kError) return return_status;
   return writeLocalModel(iis_.model_, filename);
@@ -1189,6 +1191,7 @@ HighsStatus Highs::presolve() {
                  "be presolved independently\n");
     return HighsStatus::kError;
   }
+  if (refusesSpecialConstraints("presolve")) return HighsStatus::kError;
   if (model_.isQp()) {
     highsLogUser(
         log_options, HighsLogType::kError,
@@ -1566,6 +1569,24 @@ bool Highs::optimizeModelPreChecks(OptimizeModelContext& context) {
   if (ekk_instance_.status_.has_nla)
     assert(ekk_instance_.lpFactorRowCompatible(model_.lp_.num_row_));
 
+  if (model_.lp_.hasSpecialConstraints()) {
+    const char* reason =
+        model_.isQp()               ? "a quadratic objective"
+        : options_.solve_relaxation ? "solve_relaxation"
+        : options_.user_bound_scale || options_.user_objective_scale
+            ? "user scaling"
+            : nullptr;
+    if (reason) {
+      highsLogUser(options_.log_options, HighsLogType::kError,
+                   "HiGHS can't solve a model with special ordered sets or "
+                   "indicator constraints together with %s\n",
+                   reason);
+      context.undo_mods = false;
+      return returnFromOptimizeModelBeforeRunning(
+          context, HighsModelStatus::kModelError);
+    }
+  }
+
   // Ensure that all vectors in the model have exactly the right size
   exactResizeModel();
 
@@ -1652,6 +1673,16 @@ bool Highs::optimizeModelApplyMods(OptimizeModelContext& context) {
 
 bool Highs::optimizeModelCompleteSolution(OptimizeModelContext& context) {
   if (!model_.isMip() || !solution_.value_valid) return false;
+  if (model_.lp_.hasSpecialConstraints()) {
+    // The LP that completes a solution would not know them
+    if (solution_.hasUndefined()) {
+      highsLogUser(options_.log_options, HighsLogType::kWarning,
+                   "A partial solution is ignored for a model with special "
+                   "ordered sets or indicator constraints\n");
+      solution_.clear();
+    }
+    return false;
+  }
   // Determine whether the current (partial) solution of a MIP is
   // feasible and, if not, try to complete the assignment with
   // integer values (if necessary) and continuous values (if
@@ -2765,6 +2796,8 @@ HighsStatus Highs::getStandardFormLp(HighsInt& num_col, HighsInt& num_row,
                                      double* cost, double* rhs, HighsInt* start,
                                      HighsInt* index, double* value) {
   this->logHeader();
+  if (refusesSpecialConstraints("getStandardFormLp"))
+    return HighsStatus::kError;
   if (!this->standard_form_valid_) {
     HighsStatus status = formStandardFormLp();
     assert(status == HighsStatus::kOk);
@@ -2795,6 +2828,7 @@ HighsStatus Highs::getStandardFormLp(HighsInt& num_col, HighsInt& num_row,
 
 HighsStatus Highs::getFixedLp(HighsLp& lp) const {
   this->logHeader();
+  if (refusesSpecialConstraints("getFixedLp")) return HighsStatus::kError;
   if (!this->model_.lp_.isMip()) {
     highsLogUser(options_.log_options, HighsLogType::kError,
                  "Incumbent model is not a MIP, so cannot form fixed LP\n");
@@ -2842,12 +2876,15 @@ HighsStatus Highs::getFixedLp(HighsLp& lp) const {
 HighsStatus Highs::getDualRay(bool& has_dual_ray, double* dual_ray_value) {
   this->logHeader();
   has_dual_ray = false;
+  if (refusesSpecialConstraints("getDualRay")) return HighsStatus::kError;
   return getDualRayInterface(has_dual_ray, dual_ray_value);
 }
 
 HighsStatus Highs::getDualRaySparse(bool& has_dual_ray,
                                     HVector& row_ep_buffer) {
   this->logHeader();
+  has_dual_ray = false;
+  if (refusesSpecialConstraints("getDualRaySparse")) return HighsStatus::kError;
   const HighsRayRecord& record = ekk_instance_.dual_ray_record_;
   has_dual_ray = record.known();
   if (has_dual_ray && record.index == kNoRayIndex) {
@@ -2899,6 +2936,7 @@ HighsStatus Highs::getPrimalRay(bool& has_primal_ray,
                                 double* primal_ray_value) {
   this->logHeader();
   has_primal_ray = false;
+  if (refusesSpecialConstraints("getPrimalRay")) return HighsStatus::kError;
   return getPrimalRayInterface(has_primal_ray, primal_ray_value);
 }
 
@@ -2922,6 +2960,8 @@ HighsStatus Highs::feasibilityRelaxation(const double global_lower_penalty,
                                          const double* local_upper_penalty,
                                          const double* local_rhs_penalty) {
   this->logHeader();
+  if (refusesSpecialConstraints("feasibilityRelaxation"))
+    return HighsStatus::kError;
   std::vector<HighsInt> infeasible_row_subset;
   return elasticityFilter(global_lower_penalty, global_upper_penalty,
                           global_rhs_penalty, local_lower_penalty,
@@ -2958,6 +2998,7 @@ HighsStatus Highs::getObjectiveBoundScaling(HighsInt& suggested_objective_scale,
 
 HighsStatus Highs::getIis(HighsIis& iis) {
   this->logHeader();
+  if (refusesSpecialConstraints("getIis")) return HighsStatus::kError;
   HighsStatus return_status = this->getIisInterface();
   iis = this->iis_;
   return return_status;
@@ -3604,6 +3645,60 @@ HighsStatus Highs::addVars(const HighsInt num_new_var, const double* lower,
   cost.assign(num_new_var, 0);
   return addCols(num_new_var, cost.data(), lower, upper, 0, nullptr, nullptr,
                  nullptr);
+}
+
+bool Highs::refusesSpecialConstraints(const char* method) const {
+  if (!model_.lp_.hasSpecialConstraints()) return false;
+  highsLogUser(options_.log_options, HighsLogType::kError,
+               "%s does not support special ordered sets or indicator "
+               "constraints\n",
+               method);
+  return true;
+}
+
+bool Highs::deletesColOfIndicator(
+    const HighsIndexCollection& index_collection) const {
+  const HighsLp& lp = model_.lp_;
+  if (lp.indicators_.empty()) return false;
+  const std::vector<HighsInt> new_col =
+      indicesAfterDeletion(lp.num_col_, index_collection);
+  for (const HighsIndicator& indicator : lp.indicators_) {
+    if (new_col[indicator.col] != -1) continue;
+    highsLogUser(options_.log_options, HighsLogType::kError,
+                 "Column %d can't be deleted, because it switches row %d\n",
+                 int(indicator.col), int(indicator.row));
+    return true;
+  }
+  return false;
+}
+
+HighsStatus Highs::addSos(const HighsInt type, const HighsInt num_entries,
+                          const HighsInt* index, const double* weight,
+                          const std::string& name) {
+  this->logHeader();
+  if (num_entries < 0) return negativeArgumentError("addSos", "num_entries");
+  if (num_entries > 0 && !index) return nullArgumentError("addSos", "index");
+  if (num_entries > 0 && !weight) return nullArgumentError("addSos", "weight");
+  HighsLp& lp = model_.lp_;
+  clearDerivedModelProperties();
+  if (!lp.addSos(options_.log_options, {type,
+                                        {index, index + num_entries},
+                                        {weight, weight + num_entries},
+                                        name}))
+    return HighsStatus::kError;
+  invalidateModelStatusSolutionAndInfo();
+  return returnFromHighs(HighsStatus::kOk);
+}
+
+HighsStatus Highs::addIndicator(const HighsInt row, const HighsInt col,
+                                const bool value) {
+  this->logHeader();
+  HighsLp& lp = model_.lp_;
+  clearDerivedModelProperties();
+  if (!lp.addIndicator(options_.log_options, {row, col, value}))
+    return HighsStatus::kError;
+  invalidateModelStatusSolutionAndInfo();
+  return returnFromHighs(HighsStatus::kOk);
 }
 
 HighsStatus Highs::addRow(const double lower_bound, const double upper_bound,
@@ -4281,6 +4376,7 @@ HighsStatus Highs::deleteCols(const HighsInt from_col, const HighsInt to_col) {
                  int(from_col), int(to_col), int(model_.lp_.num_col_));
     return HighsStatus::kError;
   }
+  if (deletesColOfIndicator(index_collection)) return HighsStatus::kError;
   deleteColsInterface(index_collection);
   return returnFromHighs(HighsStatus::kOk);
 }
@@ -4300,6 +4396,7 @@ HighsStatus Highs::deleteCols(const HighsInt num_set_entries,
     return analyseSetCreateError(options_.log_options, "deleteCols",
                                  create_error, false, num_set_entries, set,
                                  model_.lp_.num_col_);
+  if (deletesColOfIndicator(index_collection)) return HighsStatus::kError;
   deleteColsInterface(index_collection);
   return returnFromHighs(HighsStatus::kOk);
 }
@@ -4314,6 +4411,7 @@ HighsStatus Highs::deleteCols(HighsInt* mask) {
   const bool create_error = create(index_collection, mask, original_num_col);
   assert(!create_error);
   (void)create_error;
+  if (deletesColOfIndicator(index_collection)) return HighsStatus::kError;
   deleteColsInterface(index_collection);
   for (HighsInt iCol = 0; iCol < original_num_col; iCol++)
     mask[iCol] = index_collection.mask_[iCol];
@@ -4482,8 +4580,18 @@ HighsStatus Highs::readSolution(const std::string& filename,
 HighsStatus Highs::assessPrimalSolution(bool& valid, bool& integral,
                                         bool& feasible) {
   this->logHeader();
+  const bool special =
+      model_.lp_.hasSpecialConstraints() && solution_.value_valid;
   HighsStatus status = assessLpPrimalSolution(
-      "", options_, model_.lp_, solution_, valid, integral, feasible);
+      "", options_,
+      special ? withRowsInForce(model_.lp_, solution_.col_value) : model_.lp_,
+      solution_, valid, integral, feasible);
+  if (special && feasible && !satisfiesSets(model_.lp_, solution_.col_value)) {
+    highsLogUser(options_.log_options, HighsLogType::kWarning,
+                 "The solution violates a special ordered set\n");
+    feasible = false;
+    status = HighsStatus::kWarning;
+  }
   // Have deduced whether primal solution is valid and feasible, so
   // record this
   solution_.value_valid = valid;
@@ -5044,9 +5152,14 @@ HighsStatus Highs::callSolveMip(HighsLp& lp, const std::string& message) {
   solver_object.setProfiling(this->profiling_);
 
   // Solve the MIP
-  return_status = callback_.callbackActive(kCallbackMipDefineLazyConstraints)
-                      ? solveMipWithLazyRows(solver_object, message)
-                      : solveMip(solver_object, message);
+  const HighsMipSolve solve =
+      callback_.callbackActive(kCallbackMipDefineLazyConstraints)
+          ? solveMipWithLazyRows
+          : solveMip;
+  return_status =
+      lp.hasSpecialConstraints()
+          ? solveMipWithSpecialConstraints(solver_object, message, solve)
+          : solve(solver_object, message);
   // Extract the model status
   model_status_ = solver_object.model_status_;
 
