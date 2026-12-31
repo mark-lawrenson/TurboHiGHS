@@ -271,11 +271,9 @@ void Solver::doSolve() {
     if (certifyDualInfeasible()) {
       logger_.print("=== Dual infeasible: the LP has a ray\n");
       setStatus1(kStatusDualInfeasible);
-      setStatus2(kStatusNotSet);
     } else if (certifyPrimalInfeasibleElastic()) {
       logger_.print("=== Primal infeasible: the elastic LP certifies it\n");
       setStatus1(kStatusPrimalInfeasible);
-      setStatus2(kStatusNotSet);
     }
   }
 
