@@ -24,6 +24,7 @@ class HighsLp;
 
 #ifdef HIGHS_DEBUGSOL
 
+#include <atomic>
 #include <unordered_map>
 
 struct HighsDebugSol {
@@ -31,7 +32,7 @@ struct HighsDebugSol {
   double debugSolObjective;
   std::vector<double> debugOrigSolution;
   std::vector<double> debugSolution;
-  bool debugSolActive;
+  std::atomic<bool> debugSolActive;
   std::unordered_map<const HighsDomain*, std::multiset<HighsDomainChange>>
       conflictingBounds;
 
@@ -39,7 +40,7 @@ struct HighsDebugSol {
 
   bool beats(double limit) const;
 
-  void newIncumbentFound();
+  void newIncumbentFound(double limit);
 
   void activate();
 
@@ -90,7 +91,7 @@ struct HighsDebugSol {
 struct HighsDebugSol {
   HighsDebugSol(HighsMipSolver&) {}
 
-  void newIncumbentFound() const {}
+  void newIncumbentFound(double) const {}
 
   void activate() const {}
 

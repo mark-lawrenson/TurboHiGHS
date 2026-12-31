@@ -156,8 +156,8 @@ void HighsMipSolver::run(const bool again) {
   last_run.reset();
 #ifdef HIGHS_DEBUGSOL
   mipdata_->debugSolution.activate();
-  bool debugSolActive = false;
-  std::swap(mipdata_->debugSolution.debugSolActive, debugSolActive);
+  const bool debugSolActive =
+      mipdata_->debugSolution.debugSolActive.exchange(false);
 #endif
   profiling_->stop(kMipClockInit);
   profiling_->start(kMipClockRunPresolve);

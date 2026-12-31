@@ -2059,7 +2059,7 @@ void HighsMipSolverData::runSetup() {
     debugSolution.debugSolObjective = static_cast<double>(debugsolobj);
     // A start solution or the incumbent of the last run may be as good, and then
     // the search may cut off this one
-    debugSolution.newIncumbentFound();
+    debugSolution.newIncumbentFound(upper_limit);
     // Presolve may keep another solution that is as good, and has then cut off
     // this one: a free column that one row holds down is set to what the row
     // allows. The search owes nothing to a point that its model excludes
@@ -4245,8 +4245,7 @@ void HighsMipSolverData::performRestart() {
     }
   }
 #ifdef HIGHS_DEBUGSOL
-  bool debugSolActive = false;
-  std::swap(debugSolution.debugSolActive, debugSolActive);
+  const bool debugSolActive = debugSolution.debugSolActive.exchange(false);
 #endif
 
   const HighsBasis& basis = firstrootbasis;
@@ -4533,7 +4532,7 @@ bool HighsMipSolverData::addIncumbent(const std::vector<double>& sol,
         worker.upper_limit = upper_limit;
         worker.optimality_limit = optimality_limit;
       }
-      debugSolution.newIncumbentFound();
+      debugSolution.newIncumbentFound(upper_limit);
       getDomain().propagate();
       if (!getDomain().infeasible())
         redcostfixing.propagateRootRedcost(mipsolver);

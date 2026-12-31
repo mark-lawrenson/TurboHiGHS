@@ -133,11 +133,12 @@ bool HighsDebugSol::beats(double limit) const {
                                           std::max(10.0, std::abs(limit));
 }
 
-void HighsDebugSol::newIncumbentFound() {
-  if (debugSolActive && !beats(mipsolver->mipdata_->upper_limit)) {
-    printf("debug sol inactive\n");
-    debugSolActive = false;
-  }
+void HighsDebugSol::newIncumbentFound(double limit) {
+  // Whoever prunes with limit may cut off the known solution. In a parallel
+  // round that is the worker that found the incumbent, before the sync
+  if (!beats(limit) && debugSolActive.exchange(false))
+    printf("debug sol inactive: cutoff %.15g, objective %.15g\n", limit,
+           debugSolObjective);
 }
 
 void HighsDebugSol::boundChangeAdded(const HighsDomain& domain,
