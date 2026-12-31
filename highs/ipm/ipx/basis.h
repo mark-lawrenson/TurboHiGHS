@@ -173,6 +173,10 @@ public:
     // On return the remaining components have been computed.
     void ComputeBasicSolution(Vector& x, Vector& y, Vector& z) const;
 
+    // Corrects a solution from ComputeBasicSolution() by one step of iterative
+    // refinement. The nonbasic x and basic z stay the same.
+    void RefineBasicSolution(Vector& x, Vector& y, Vector& z) const;
+
     // Constructs a (nonsingular) basis. Given a nonnegative weight for each
     // column of AI, columns with larger weight are preferably chosen as basic
     // columns. Columns with infinite weight will always become basic unless the

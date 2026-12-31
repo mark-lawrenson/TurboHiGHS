@@ -49,6 +49,8 @@ std::ostream& operator<<(std::ostream& os, const Info& info) {
     dump(os, "objval", sci8(info.objval));
     dump(os, "primal_infeas", sci2(info.primal_infeas));
     dump(os, "dual_infeas", sci2(info.dual_infeas));
+    dump(os, "basic_presidual", sci2(info.basic_presidual));
+    dump(os, "basic_dresidual", sci2(info.basic_dresidual));
 
     dump(os, "iter", info.iter);
     dump(os, "kktiter1", info.kktiter1);

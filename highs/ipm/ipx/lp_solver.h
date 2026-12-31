@@ -177,6 +177,7 @@ private:
     void RunMainIPM(IPM& ipm);
     void BuildCrossoverStartingPoint();
     void RunCrossover(bool from_folded_lp = false);
+    void EvaluateVertexSolution();
     void PrintSummary();
 
     Control control_;

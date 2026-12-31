@@ -53,6 +53,8 @@ struct ipx_info {
     double objval;              /* (primal) objective */
     double primal_infeas;       /* max violation of lb <= x <= ub */
     double dual_infeas;         /* max violation of sign condition on (y,z) */
+    double basic_presidual;     /* max violation of Ax=b beyond rounding */
+    double basic_dresidual;     /* max violation of A'y+z=c beyond rounding */
 
     /* operation counts */
     ipxint iter;                /* # interior point iterations */

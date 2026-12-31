@@ -441,6 +441,39 @@ void Model::EvaluateBasicSolution(const Vector& x_solver,
     CorrectScaledBasicSolution(x, slack, y, z, cbasis, vbasis);
     double pobj = Dot(scaled_obj_, x);
 
+    // Build residuals for scaled user model.
+    // rb = rhs-slack-A*x
+    // Add rhs at the end to avoid losing digits when x is huge.
+    Vector rb(num_constr_);
+    MultiplyWithScaledMatrix(x, -1.0, rb, 'N');
+    rb -= slack;
+    rb += scaled_rhs_;
+    // rc = obj-z-A'y
+    // Add obj at the end to avoid losing digits when y, z are huge.
+    Vector rc(num_var_);
+    MultiplyWithScaledMatrix(y, -1.0, rc, 'T');
+    rc -= z;
+    rc += scaled_obj_;
+
+    // Leave out residuals that rounding the terms of the sum can explain.
+    Vector rb_terms = std::abs(scaled_rhs_) + std::abs(slack);
+    Vector rc_terms = std::abs(scaled_obj_) + std::abs(z);
+    for (Int k = 0; k < (dualized() ? num_constr_ : num_var_); k++) {
+        for (Int p = AI_.begin(k); p < AI_.end(k); p++) {
+            const Int i = dualized() ? k : AI_.index(p);
+            const Int j = dualized() ? AI_.index(p) : k;
+            rb_terms[i] += std::abs(AI_.value(p) * x[j]);
+            rc_terms[j] += std::abs(AI_.value(p) * y[i]);
+        }
+    }
+    const double kRounding = 1e-13;
+    for (Int i = 0; i < num_constr_; i++)
+        if (std::abs(rb[i]) <= kRounding * rb_terms[i])
+            rb[i] = 0.0;
+    for (Int j = 0; j < num_var_; j++)
+        if (std::abs(rc[j]) <= kRounding * rc_terms[j])
+            rc[j] = 0.0;
+
     // Build infeasibilities in scaled user model.
     Vector xinfeas(num_var_);
     Vector sinfeas(num_constr_);
@@ -474,9 +507,15 @@ void Model::EvaluateBasicSolution(const Vector& x_solver,
     // Scale back basic solution and infeasibilities.
     ScaleBackBasicSolution(x, slack, y, z);
     ScaleBackBasicSolution(xinfeas, sinfeas, yinfeas, zinfeas);
+    // A basic solution has no slacks xl and xu, so their residuals stay 0.
+    Vector rl(num_var_);
+    Vector ru(num_var_);
+    ScaleBackResiduals(rb, rc, rl, ru);
 
     info->primal_infeas = std::max(Infnorm(xinfeas), Infnorm(sinfeas));
     info->dual_infeas = std::max(Infnorm(zinfeas), Infnorm(yinfeas));
+    info->basic_presidual = Infnorm(rb);
+    info->basic_dresidual = Infnorm(rc);
     info->objval = pobj;
 }
 

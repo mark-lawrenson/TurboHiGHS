@@ -257,3 +257,81 @@ TEST_CASE("issue-3710", "[highs_crossover]") {
   REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
   REQUIRE(h.getInfo().objective_function_value == 4);
 }
+
+TEST_CASE("crossover-inaccurate-factor", "[highs_crossover]") {
+  // min sum(s), B x + s = b, x >= 0, s >= 0, has its optimum at B x = b. The
+  // first columns of B form a chain, with 0.5 in one row and -7.9 in the next.
+  // IPX accepts a pivot of 1/16 of the largest entry of its column, so the
+  // entries of the three dense columns grow with each pivot of the chain.
+  // Crossover starts from this basis and needs no pivot, and the factor had not
+  // been checked. HiGHS returned a solution as optimal that missed a row by 7e-6
+  // with a chain of eight, where a new factor is accurate, and by 5e-6 with a
+  // chain of four, where it isn't
+  const HighsInt max_chain = 8;
+  const std::vector<std::vector<double>> dense = {
+      {5, 0, 0},   {1, 6, 7}, {5, 4, 6}, {6, 0.5, 6}, {0.5, 1, 0.5},
+      {4, 7, 0.5}, {5, 6, 3}, {3, 5, 7}, {0.5, 5, 5}, {3, 3, 0.5},
+      {5, 1, 5}};
+  const std::vector<double> last_of_chain = {3, 5, 2};
+  const std::vector<double> x = {7, 9, 9, 5, 2, 4, 6, 4, 8, 2, 7};
+
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("threads", 1);
+  h.setOptionValue(kRunCrossoverString, kHighsOnString);
+  for (const HighsInt num_chain : {max_chain, HighsInt{4}}) {
+    const double size = num_chain == max_chain ? 1 : 1e5;
+    // The three dense rows and columns come after the chain
+    const auto index = [&](const HighsInt i) {
+      return i < num_chain ? i : i - num_chain + max_chain;
+    };
+    const HighsInt num_row = num_chain + 3;
+    HighsLp lp;
+    lp.num_col_ = 2 * num_row;
+    lp.num_row_ = num_row;
+    lp.col_cost_.assign(num_row, 0);
+    lp.col_cost_.resize(lp.num_col_, 1);
+    lp.col_lower_.assign(lp.num_col_, 0);
+    lp.col_upper_.assign(lp.num_col_, inf);
+    lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+    for (HighsInt iRow = 0; iRow < num_row; iRow++) {
+      double b = 0;
+      const auto add = [&](const HighsInt iCol, const double value) {
+        if (value == 0) return;
+        lp.a_matrix_.index_.push_back(iCol);
+        lp.a_matrix_.value_.push_back(value);
+        if (iCol < num_row) b += value * x[index(iCol)];
+      };
+      if (iRow < num_chain) {
+        if (iRow > 0) add(iRow - 1, -7.9);
+        add(iRow, 0.5);
+      } else {
+        add(num_chain - 1, last_of_chain[iRow - num_chain]);
+      }
+      for (HighsInt k = 0; k < 3; k++)
+        add(num_chain + k, dense[index(iRow)][k]);
+      add(num_row + iRow, 1);
+      lp.a_matrix_.start_.push_back(lp.a_matrix_.index_.size());
+      lp.row_lower_.push_back(size * b);
+    }
+    lp.row_upper_ = lp.row_lower_;
+    lp.setMatrixDimensions();
+
+    for (const std::string& solver : solvers) {
+      if (solver == kPdlpString || solver == kHiPdlpString) continue;
+      h.setOptionValue("solver", solver);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      const std::vector<double>& value = h.getSolution().col_value;
+      for (HighsInt iCol = 0; iCol < num_row; iCol++)
+        REQUIRE(std::fabs(value[iCol] / size - x[index(iCol)]) < 1e-9);
+      std::vector<double> activity;
+      lp.a_matrix_.productQuad(activity, value);
+      for (HighsInt iRow = 0; iRow < num_row; iRow++)
+        REQUIRE(std::fabs(activity[iRow] - lp.row_lower_[iRow]) < 1e-7);
+    }
+  }
+  h.resetThreadScheduler(true);
+}

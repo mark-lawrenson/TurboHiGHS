@@ -596,15 +596,11 @@ void LpSolver::BuildCrossoverStartingPoint() {
 
 void LpSolver::RunCrossover(bool from_folded_lp) {
     assert(basis_);
-    const Int m = model_.rows();
-    const Int n = model_.cols();
-    const Vector& lb = model_.lb();
-    const Vector& ub = model_.ub();
     const double *weights = NULL;
     basic_statuses_.clear();
 
     if (crossover_weights_.size()) {
-        assert((Int)crossover_weights_.size() == n+m);
+        assert((Int)crossover_weights_.size() == model_.rows()+model_.cols());
         weights = &crossover_weights_[0];
     }
 
@@ -623,8 +619,36 @@ void LpSolver::RunCrossover(bool from_folded_lp) {
         return;
     }
 
-    // Recompute vertex solution and set basic statuses.
+    // Recompute vertex solution.
     basis_->ComputeBasicSolution(x_crossover_, y_crossover_, z_crossover_);
+    EvaluateVertexSolution();
+
+    // A solution that seems optimal can miss its equations, if updates have made
+    // the factor inaccurate or if it is that of the crash basis, whose stability
+    // nothing has checked. Refine it as long as that at least halves the miss.
+    // If the solution still misses its equations, simplex cleans up from the
+    // basis, as it does if the bounds or signs are violated.
+    const auto miss = [this]() {
+        return std::max(info_.basic_presidual / control_.pfeasibility_tol(),
+                        info_.basic_dresidual / control_.dfeasibility_tol());
+    };
+    while (info_.status_crossover == IPX_STATUS_optimal && miss() > 1.0) {
+        const double last_miss = miss();
+        basis_->RefineBasicSolution(x_crossover_, y_crossover_, z_crossover_);
+        EvaluateVertexSolution();
+        // Both misses can be infinite
+        if (miss() > 1.0 && !(miss() < 0.5 * last_miss))
+            info_.status_crossover = IPX_STATUS_imprecise;
+    }
+}
+
+void LpSolver::EvaluateVertexSolution() {
+    const Int m = model_.rows();
+    const Int n = model_.cols();
+    const Vector& lb = model_.lb();
+    const Vector& ub = model_.ub();
+
+    // Set basic statuses.
     basic_statuses_.resize(n+m);
     for (size_t j = 0; j < basic_statuses_.size(); j++) {
         if (basis_->IsBasic(j)) {
@@ -646,9 +670,11 @@ void LpSolver::RunCrossover(bool from_folded_lp) {
         << sci2(PrimalInfeasibility(model_, x_crossover_)) << '\n'
         << Textline("Dual sign violation of basic solution:")
         << sci2(DualInfeasibility(model_, x_crossover_, z_crossover_)) << '\n';
-    control_.Debug()
-        << Textline("Minimum singular value of basis matrix:")
-        << sci2(basis_->MinSingularValue()) << '\n';
+    // MinSingularValue is expensive
+    if (control_.Debug())
+        control_.Debug()
+            << Textline("Minimum singular value of basis matrix:")
+            << sci2(basis_->MinSingularValue()) << '\n';
 
     // Declare crossover status "imprecise" if the vertex solution defined by
     // the final basis does not satisfy tolerances.

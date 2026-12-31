@@ -348,6 +348,32 @@ void Basis::ComputeBasicSolution(Vector& x, Vector& y, Vector& z) const {
     }
 }
 
+void Basis::RefineBasicSolution(Vector& x, Vector& y, Vector& z) const {
+    const Int m = model_.rows();
+    const Int n = model_.cols();
+    const Vector& c = model_.c();
+    const SparseMatrix& AI = model_.AI();
+
+    // Correct x[basic] by the residual of Ax=b.
+    Vector r = model_.b();
+    MultiplyAdd(AI, x, -1.0, r, 'N');
+    SolveDense(r, r, 'N');
+    for (Int p = 0; p < m; p++)
+        x[basis_[p]] += r[p];
+
+    // Correct y by the residual of AI'y+z=c in the basic columns.
+    for (Int p = 0; p < m; p++) {
+        const Int j = basis_[p];
+        r[p] = c[j] - z[j] - DotColumn(AI, j, y);
+    }
+    SolveDense(r, r, 'T');
+    y += r;
+    for (Int j = 0; j < n+m; j++) {
+        if (IsNonbasic(j))
+            z[j] = c[j] - DotColumn(AI, j, y);
+    }
+}
+
 void Basis::ConstructBasisFromWeights(const double* colscale, Info* info) {
     assert(colscale);
     info->errflag = 0;

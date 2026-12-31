@@ -185,7 +185,7 @@ public:
 
     // Evaluates the solution to the user model obtained from postsolving the
     // basic solution from the solver. The following info members are set:
-    // primal_infeas, dual_infeas, objval
+    // primal_infeas, dual_infeas, basic_presidual, basic_dresidual, objval
     void EvaluateBasicSolution(const Vector& x_solver,
                                const Vector& y_solver,
                                const Vector& z_solver,
