@@ -5108,6 +5108,7 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
   const double tolerance = options_->primal_feasibility_tolerance;
   double row_size = proof_size;
   double row_terms = proof_terms;
+  double row_unbounded = 0.0;
   double gap = 0.0;
   bool infinite_implied_upper = false;
   // Largest value of a column that its bounds allow. If it has no bound on a
@@ -5175,7 +5176,7 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
                         const std::vector<double>& upper) {
     HighsCDouble implied_upper = 0.0;
     HighsCDouble sumInf = 0.0;
-    double unbounded = 0.0;
+    double unbounded = row_unbounded;
     proof_size = row_size;
     proof_terms = row_terms;
     for (size_t i = 0; i < proof_index.size(); ++i) {
@@ -5277,8 +5278,21 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       const double value = double(multiplier[iRow]);
       const double side = value > 0 ? lp.row_lower_[iRow] : lp.row_upper_[iRow];
       if (highs_isInfinity(std::fabs(side))) {
-        // Infinite sides are not used
-        multiplier[iRow] = 0.0;
+        // Infinite sides are not used. But without a tiny multiplier the basic
+        // columns of the row get a coefficient, and each without a bound is
+        // charged for it. So keep the multiplier, and charge the row alone, as a
+        // column without a bound: at the large value, or at the other side of
+        // the row if that is larger
+        if (std::fabs(value) > options_->small_matrix_value) {
+          multiplier[iRow] = 0.0;
+          continue;
+        }
+        const double other_side =
+            std::fabs(value > 0 ? lp.row_upper_[iRow] : lp.row_lower_[iRow]);
+        double activity = kInfeasibilityProofLargeValue;
+        if (!highs_isInfinity(other_side))
+          activity = std::max(activity, other_side);
+        row_unbounded += std::fabs(value) * activity;
         continue;
       }
       const HighsCDouble term = multiplier[iRow] * side;

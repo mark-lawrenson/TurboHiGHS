@@ -1684,6 +1684,43 @@ TEST_CASE("infeasibility-proof-infinite-bound", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("infeasibility-proof-free-basic-columns", "[highs_lp_solver]") {
+  // A production plan that can't meet its demand. In the proof one row has a
+  // multiplier of 2e-12 towards a side that it doesn't have. Without it 12 free
+  // basic columns got coefficients of that size. They were charged more than the
+  // gap of 0.03, and the status was Unknown
+  const std::string model_file = std::string(HIGHS_DIR) +
+                                 "/check/instances/"
+                                 "infeasible-free-basic-columns.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(model_file) == HighsStatus::kOk);
+  auto testInfeasible = [&]() {
+    h.clearSolver();
+    REQUIRE(h.run() == HighsStatus::kOk);
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kInfeasible);
+  };
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    h.setOptionValue("presolve", presolve);
+    testInfeasible();
+  }
+  std::vector<std::string> solvers = {kSimplexString, kIpxString};
+#ifdef HIPO
+  solvers.push_back(kHipoString);
+#endif
+  // Simplex gives the answer after IPX and HiPO too, so crossover stays on
+  h.setOptionValue("presolve", kHighsChooseString);
+  for (const std::string& solver : solvers) {
+    h.setOptionValue("solver", solver);
+    for (const HighsInt seed : {0, 1, 2}) {
+      h.setOptionValue("random_seed", seed);
+      testInfeasible();
+    }
+  }
+
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("infeasibility-proof-primal-unscaled", "[highs_lp_solver]") {
   // Primal simplex proves that the scaled LP is infeasible. The proof wasn't
   // checked for the unscaled LP, since it has no row index, so dual simplex
