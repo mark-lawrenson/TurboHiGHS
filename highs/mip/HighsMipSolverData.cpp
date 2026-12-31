@@ -3559,6 +3559,18 @@ double HighsMipSolverData::transformNewIntegerFeasibleSolution(
     return mipsolver_reduced_objective_value;
   }
 
+  // If presolve has solved the rest of the model, then upper_bound is not that
+  // of the incumbent. The rows of the reduced model have room for rounding
+  // errors, so its optimum can be worse than the incumbent in the original
+  // model. Its objective still bounds what was left, and the incumbent stays
+  if (possibly_store_as_new_incumbent && feasible && !dropped && sol.empty() &&
+      mipsolver.haveFeasibleSolution()) {
+    const double sense = static_cast<double>(mipsolver.orig_model_->sense_);
+    if (sense * mipsolver.solution_objective_ + roomPrice(mipsolver.solution_) <
+        sense * original_space_objective_value + roomPrice(solution.col_value))
+      return mipsolver_reduced_objective_value;
+  }
+
   if (possibly_store_as_new_incumbent) {
     // Store the solution as incumbent in the original space if there
     // is no solution or if it is feasible. If presolve has solved the

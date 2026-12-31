@@ -23360,3 +23360,35 @@ TEST_CASE("small-tree-objective-of-original-model", "[highs_test_mip_solver]") {
     REQUIRE(info.mip_dual_bound < info.objective_function_value + gap + 1e-4);
   }
 }
+
+TEST_CASE("restart-keeps-better-incumbent", "[highs_test_mip_solver]") {
+  // The solution with s = 1 is optimal. After a restart, presolve solves what is
+  // left, with s = 0. The reduced model takes that for better by 0.07 in 4.6e8,
+  // because its row has room for rounding errors. The original one makes it
+  // worse by 0.06
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.col_cost_ = {-18, -2.731, -298254};
+  lp.col_lower_ = {0, 0, 0};
+  lp.col_upper_ = {5, 10, 8e11};
+  lp.integrality_ = {HighsVarType::kContinuous, HighsVarType::kInteger,
+                     HighsVarType::kContinuous};
+  lp.row_lower_ = {1630937.5078125, 4317.1709};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 1, 3, 5};
+  lp.a_matrix_.index_ = {1, 0, 1, 0, 1};
+  lp.a_matrix_.value_ = {-0.5, 0.0078125, -0.0166, 1062.5, 2.8125};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("mip_small_tree", false);
+  highs.setOptionValue("mip_rel_gap", 0.0);
+  highs.setOptionValue("mip_abs_gap", 0.0);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value + 457819892.731) <
+          1e-4);
+  REQUIRE(std::round(highs.getSolution().col_value[1]) == 1);
+}
