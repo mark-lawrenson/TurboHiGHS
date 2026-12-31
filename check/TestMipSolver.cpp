@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -6996,6 +6997,140 @@ TEST_CASE("mip-conflict-reason-in-reused-cut-slot", "[highs_test_mip_solver]") {
     REQUIRE(!allHold);
   }
 
+  highs.resetThreadScheduler(true);
+}
+
+TEST_CASE("mip-conflict-pool-drops-implied", "[highs_test_mip_solver]") {
+  // The feasibility pump fails in the same way hundreds of times, and learns
+  // the same conflicts and weaker ones. While it runs the pool leaves out a new
+  // conflict that another one implies, and drops those that a new one implies.
+  // Random conflicts go into such a pool here and into one that keeps them all,
+  // on three columns with the values 0 to 3 and a continuous one
+  const HighsInt num_col = 4;
+  const HighsInt num_literal = 5;
+  const double feastol = 1e-6;
+  const std::vector<double> value = {0,           feastol,     1 - feastol, 1,
+                                     1 + feastol, 2 - feastol, 2 + feastol, 3};
+  const HighsInt num_point = 4 * 4 * 4 * 8;
+  HighsLp lp;
+  lp.num_col_ = num_col;
+  lp.num_row_ = 0;
+  lp.col_cost_.assign(num_col, 0);
+  lp.col_lower_.assign(num_col, 0);
+  lp.col_upper_.assign(num_col, 3);
+  lp.integrality_.assign(num_col, HighsVarType::kInteger);
+  lp.integrality_.back() = HighsVarType::kContinuous;
+  lp.a_matrix_.num_col_ = num_col;
+  lp.a_matrix_.start_.assign(num_col + 1, 0);
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.passModel(lp);
+  HighsCallback callback(&highs);
+  HighsSolution solution;
+  HighsMipSolver mipsolver(callback, highs.getOptions(), lp, solution);
+  mipsolver.mipdata_ =
+      std::unique_ptr<HighsMipSolverData>(new HighsMipSolverData(mipsolver));
+  mipsolver.mipdata_->feastol = feastol;
+  mipsolver.mipdata_->setupDomainPropagation();
+  mipsolver.mipdata_->nodequeue.setNumCol(num_col);
+
+  typedef std::vector<HighsDomainChange> Conflict;
+  const auto conflicts = [](const HighsConflictPool& pool) {
+    const HighsDomainChange* entries = pool.getConflictEntryVector().data();
+    std::vector<Conflict> list;
+    for (const std::pair<HighsInt, HighsInt>& range : pool.getConflictRanges())
+      if (range.first != -1)
+        list.emplace_back(entries + range.first, entries + range.second);
+    return list;
+  };
+  // The points at which all literals of a conflict hold, as bits
+  typedef std::bitset<num_point> Points;
+  const auto excluded = [&](const Conflict& conflict) {
+    Points points;
+    for (HighsInt point = 0; point < num_point; point++)
+      points[point] = std::all_of(
+          conflict.begin(), conflict.end(),
+          [&](const HighsDomainChange& literal) {
+            const HighsInt place = point >> (2 * literal.column);
+            const double x =
+                literal.column == num_col - 1 ? value[place] : place & 3;
+            return literal.boundtype == HighsBoundType::kLower
+                       ? x >= literal.boundval
+                       : x <= literal.boundval;
+          });
+    return points;
+  };
+  // Whether each literal of the first follows from one of the second
+  const auto implies = [](const Conflict& first, const Conflict& second) {
+    return std::all_of(
+        first.begin(), first.end(), [&](const HighsDomainChange& a) {
+          return std::any_of(
+              second.begin(), second.end(), [&](const HighsDomainChange& b) {
+                return a.column == b.column && a.boundtype == b.boundtype &&
+                       (a.boundtype == HighsBoundType::kLower
+                            ? a.boundval <= b.boundval
+                            : a.boundval >= b.boundval);
+              });
+        });
+  };
+
+  std::mt19937_64 random(1);
+  const auto randomLiteral = [&]() {
+    const HighsInt col = random() % num_col;
+    const double bound = 1 + random() % 3;
+    return random() % 2
+               ? HighsDomainChange{bound, col, HighsBoundType::kLower}
+               : HighsDomainChange{bound - 1, col, HighsBoundType::kUpper};
+  };
+  for (HighsInt round = 0; round < 100; round++) {
+    HighsConflictPool pool(1000, 1000);
+    HighsConflictPool all(1000, 1000);
+    // A conflict names bound changes by their places among those of a domain
+    HighsDomain domain = mipsolver.mipdata_->getDomain();
+    for (HighsInt i = 0; i < num_literal; i++)
+      domain.changeBound(HighsBoundType::kLower, i % 3, 1 + i / 3);
+    domain.addConflictPool(pool);
+    HighsConflictPool::DropImplied dropImplied(pool);
+    Points excludedByAll;
+    for (HighsInt i = 0; i < 50; i++) {
+      // Two literals can be for the same bound
+      std::set<HighsDomain::ConflictSet::LocalDomChg> frontier;
+      for (HighsInt k = 1 + random() % num_literal; k > 0; k--)
+        frontier.insert(
+            {static_cast<HighsInt>(frontier.size()), randomLiteral()});
+      const bool isReconvergence = random() % 2;
+      const HighsDomainChange implication = randomLiteral();
+      const std::vector<Conflict> before = conflicts(pool);
+      const int64_t numAdded = pool.getNumAdded();
+      for (HighsConflictPool* each : {&pool, &all})
+        REQUIRE((isReconvergence
+                     ? each->addReconvergenceCut(domain, frontier, implication)
+                     : each->addConflictCut(domain, frontier)));
+      dropImplied.deleteImplied();
+      const std::vector<Conflict> after = conflicts(pool);
+      const Conflict added = conflicts(all).back();
+
+      // No point is lost
+      excludedByAll |= excluded(added);
+      Points excludedByPool;
+      for (const Conflict& conflict : after)
+        excludedByPool |= excluded(conflict);
+      REQUIRE(excludedByPool == excludedByAll);
+      // It was left out if and only if one of the others implies it
+      REQUIRE(pool.getNumAdded() - numAdded ==
+              std::none_of(before.begin(), before.end(),
+                           [&](const Conflict& conflict) {
+                             return implies(conflict, added);
+                           }));
+      // A conflict of two literals watches both, so it is found when the new
+      // one implies it. Only the new one itself can be left
+      REQUIRE(std::count_if(
+                  after.begin(), after.end(), [&](const Conflict& conflict) {
+                    return conflict.size() <= 2 && implies(added, conflict);
+                  }) <= 1);
+    }
+  }
   highs.resetThreadScheduler(true);
 }
 
@@ -24516,4 +24651,27 @@ TEST_CASE("mip-step-of-reduced-model-alone", "[highs_test_mip_solver]") {
       lp.a_matrix_.value_.push_back(value);
   check(lp, {std::ldexp(3.0, 49), std::ldexp(1.0, 49), std::ldexp(5.0, 48), 0,
              0, 0, 0, 0});
+}
+
+TEST_CASE("mip-pump-repeats-no-failure", "[highs_test_mip_solver]") {
+  // An infeasible model of 45 columns. The feasibility pump rounds thousands of
+  // points that fail in the same few ways. When it kept every conflict that
+  // they leave, their propagation took nearly all of the solve: 14.6 counted
+  // seconds
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("threads", 1);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("random_seed", 1);
+  highs.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+  REQUIRE(highs.readModel(std::string(HIGHS_DIR) +
+                          "/check/instances/pump-conflicts.mps") ==
+          HighsStatus::kOk);
+  const int64_t clock = HighsWorkClock::read();
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  const double work = 1e-12 * (HighsWorkClock::read() - clock);
+  if (dev_run) printf("counted seconds %g\n", work);
+  REQUIRE(work < 5);
+  highs.resetThreadScheduler(true);
 }

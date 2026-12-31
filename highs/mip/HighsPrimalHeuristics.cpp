@@ -1097,9 +1097,66 @@ retry:
   worker.getHeurLpIterations() += heur.getLocalLpIterations();
 }
 
+// Knows where the points of one call of the feasibility pump failed: by the
+// hash of their values up to the column whose fixing was infeasible. Most later
+// points begin with such values. A conflict that was learned since can move
+// them to other values, and some of the pump's solutions come from that. If
+// nothing was learned, they would fail at the same place, and are left out.
+class HighsPrimalHeuristics::FailedRoundings {
+  const std::vector<HighsInt>& intcols_;
+  HighsConflictPool& pool_;
+  // The same failure teaches the same conflicts, and those are nothing new
+  HighsConflictPool::DropImplied dropImplied_;
+  // By the hash of the values: how much had been learned when the last point
+  // that failed there began
+  HighsHashTable<uint64_t, int64_t> places_;
+  // The largest number of values behind these hashes
+  HighsInt maxValues_ = 0;
+  int64_t numCuts_ = 0;
+  int64_t pointNumLearned_ = 0;
+
+  static uint64_t extend(uint64_t hash, double value) {
+    // -0.0 + 0.0 is 0.0
+    return HighsHashHelpers::hash(std::make_pair(hash, value + 0.0));
+  }
+
+ public:
+  FailedRoundings(const std::vector<HighsInt>& intcols, HighsConflictPool& pool)
+      : intcols_(intcols), pool_(pool), dropImplied_(pool) {}
+
+  void cutLearned() { ++numCuts_; }
+
+  // Called before a point is tried: whether to leave it out
+  bool skip(const std::vector<double>& point) {
+    pointNumLearned_ = pool_.getNumAdded() + numCuts_;
+    uint64_t hash = 0;
+    for (HighsInt i = 0; i != maxValues_; ++i) {
+      hash = extend(hash, point[intcols_[i]]);
+      const int64_t* numLearned = places_.find(hash);
+      if (!numLearned) continue;
+      if (*numLearned == pointNumLearned_) return true;
+      break;
+    }
+    dropImplied_.deleteImplied();
+    return false;
+  }
+
+  // The point that was not left out has failed after this many values
+  void add(const std::vector<double>& point, HighsInt numValues) {
+    uint64_t hash = 0;
+    for (HighsInt i = 0; i != numValues; ++i)
+      hash = extend(hash, point[intcols_[i]]);
+    places_[hash] = pointNumLearned_;
+    maxValues_ = std::max(maxValues_, numValues);
+  }
+};
+
 bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
                                             const std::vector<double>& point,
-                                            const int solution_source) {
+                                            const int solution_source,
+                                            FailedRoundings* failed) {
+  if (failed && failed->skip(point)) return false;
+
   HighsDomain localdom = worker.getGlobalDomain();
   bool integerFeasible = true;
 
@@ -1131,6 +1188,7 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
       localdom.conflictAnalysis(worker.getConflictPool(),
                                 worker.getGlobalDomain(),
                                 worker.getPseudocost());
+      if (failed) failed->add(point, i + 1);
       return false;
     }
     localdom.propagate();
@@ -1138,6 +1196,7 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
       localdom.conflictAnalysis(worker.getConflictPool(),
                                 worker.getGlobalDomain(),
                                 worker.getPseudocost());
+      if (failed) failed->add(point, i + 1);
       return false;
     }
   }
@@ -1175,7 +1234,9 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
         HighsCutGeneration cutGen(lprelax, worker.getCutPool());
         cutGen.generateConflict(localdom, worker.getGlobalDomain(), inds, vals,
                                 rhs);
+        if (failed) failed->cutLearned();
       }
+      if (failed) failed->add(point, numintcols);
       return false;
     } else if (lprelax.unscaledPrimalFeasible(st)) {
       const auto& lpsol = lprelax.getLpSolver().getSolution().col_value;
@@ -1196,7 +1257,8 @@ bool HighsPrimalHeuristics::tryRoundedPoint(HighsMipWorker& worker,
 
 bool HighsPrimalHeuristics::linesearchRounding(
     HighsMipWorker& worker, const std::vector<double>& point1,
-    const std::vector<double>& point2, const int solution_source) {
+    const std::vector<double>& point2, const int solution_source,
+    FailedRoundings* failed) {
   std::vector<double> roundedpoint;
 
   HighsInt numintcols = intcols.size();
@@ -1242,7 +1304,8 @@ bool HighsPrimalHeuristics::linesearchRounding(
       if (tmpalpha < nextalpha && tmpalpha > alpha + 1e-2) nextalpha = tmpalpha;
     }
 
-    if (tryRoundedPoint(worker, roundedpoint, solution_source)) return true;
+    if (tryRoundedPoint(worker, roundedpoint, solution_source, failed))
+      return true;
 
     if (reachedpoint2) return false;
 
@@ -1728,6 +1791,7 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker,
   std::unordered_set<std::vector<HighsInt>, HighsVectorHasher, HighsVectorEqual>
       referencepoints;
   std::vector<double> roundedsol;
+  FailedRoundings failed(intcols, worker.getConflictPool());
   HighsLpRelaxation::Status status = lprelax.resolveLp();
   worker.getHeurLpIterations() += lprelax.getNumLpIterations();
 
@@ -1812,7 +1876,7 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker,
     if (havecycle) return;
 
     if (linesearchRounding(worker, lpsol, roundedsol,
-                           kSolutionSourceFeasibilityPump))
+                           kSolutionSourceFeasibilityPump, &failed))
       return;
 
     if (lprelax.getNumLpIterations() >=

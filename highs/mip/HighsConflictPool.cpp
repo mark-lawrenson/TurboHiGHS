@@ -39,8 +39,96 @@ std::pair<HighsInt, HighsInt> HighsConflictPool::allocateConflict(
   modification_[conflictIndex] += 1;
   ages_[conflictIndex] = 0;
   ageDistribution_[ages_[conflictIndex]] += 1;
+  ++numAdded_;
 
   return {conflictIndex, start};
+}
+
+bool HighsConflictPool::isImplied(
+    const HighsDomain& domain,
+    const std::set<HighsDomain::ConflictSet::LocalDomChg>& frontier,
+    const HighsDomainChange* first) {
+  if (!drop_implied_) return false;
+  const HighsDomain::ConflictPoolPropagation* watches = nullptr;
+  for (const HighsDomain::ConflictPoolPropagation* conflictProp :
+       propagationDomains)
+    if (conflictProp->domain == &domain) watches = conflictProp;
+  if (!watches) return false;
+  // The bounds that the new conflict asks for. addConflictCut moves those of
+  // continuous columns by the tolerance, so they are moved here too
+  std::vector<HighsDomainChange> literals;
+  if (first) literals.push_back(*first);
+  for (const HighsDomain::ConflictSet::LocalDomChg& domchg : frontier) {
+    literals.push_back(domchg.domchg);
+    HighsDomainChange& literal = literals.back();
+    if (domain.variableType(literal.column) == HighsVarType::kContinuous)
+      literal.boundval += literal.boundtype == HighsBoundType::kLower
+                              ? domain.feastol()
+                              : -domain.feastol();
+  }
+  auto index = [](const HighsDomainChange& literal) {
+    return 2 * static_cast<size_t>(literal.column) +
+           (literal.boundtype == HighsBoundType::kUpper);
+  };
+  auto value = [](const HighsDomainChange& literal) {
+    return literal.boundtype == HighsBoundType::kLower ? literal.boundval
+                                                       : -literal.boundval;
+  };
+  HighsInt numBounds = 0;
+  for (const HighsDomainChange& literal : literals) {
+    if (askedBounds_.size() <= index(literal))
+      askedBounds_.resize(index(literal) + 1);
+    double& asked = askedBounds_[index(literal)].value;
+    numBounds += asked == -kHighsInf;
+    asked = std::max(asked, value(literal));
+  }
+  // Compares a conflict with the new one
+  auto implies = [&](HighsInt conflict) {
+    const HighsInt start = conflictRanges_[conflict].first;
+    const HighsInt end = conflictRanges_[conflict].second;
+    // How many literals of this conflict the new one implies, and how many of
+    // the new one's bounds this one implies
+    HighsInt numImplied = 0;
+    HighsInt numImplying = 0;
+    for (HighsInt k = start; k != end; ++k) {
+      const HighsDomainChange& literal = conflictEntries_[k];
+      if (index(literal) < askedBounds_.size() &&
+          askedBounds_[index(literal)].value != -kHighsInf) {
+        AskedBound& asked = askedBounds_[index(literal)];
+        numImplied += asked.value >= value(literal);
+        if (value(literal) >= asked.value && asked.conflict != conflict) {
+          asked.conflict = conflict;
+          ++numImplying;
+        }
+      }
+      // Whether neither can imply all of the other one any more
+      if (numImplied <= k - start && numImplying + (end - k - 1) < numBounds)
+        return false;
+    }
+    if (numImplied == end - start) return true;
+    if (numImplying == numBounds) implied_.push_back(conflict);
+    return false;
+  };
+  // Each conflict watches two of its literals. One that implies the new one has
+  // no other bounds than the new one, so it is in the lists of these bounds, as
+  // are nearly all that the new one implies. Propagating the bounds visits the
+  // same lists
+  bool implied = false;
+  for (size_t i = 0; i != literals.size() && !implied; ++i) {
+    const auto& lists = literals[i].boundtype == HighsBoundType::kLower
+                            ? watches->colLowerWatched_
+                            : watches->colUpperWatched_;
+    const auto& entries = lists[literals[i].column].entries;
+    for (size_t k = entries.size(); k != 0 && !implied; --k) {
+      if (entries[k - 1].pos == -1) continue;
+      const HighsInt conflict = entries[k - 1].pos / 2;
+      implied = implies(conflict);
+      if (implied) resetAge(conflict);
+    }
+  }
+  for (const HighsDomainChange& literal : literals)
+    askedBounds_[index(literal)] = AskedBound();
+  return implied;
 }
 
 bool HighsConflictPool::addConflictCut(
@@ -48,6 +136,7 @@ bool HighsConflictPool::addConflictCut(
     const std::set<HighsDomain::ConflictSet::LocalDomChg>& reasonSideFrontier) {
   HighsInt conflictLen = reasonSideFrontier.size();
   if (conflictLen > kMaxConflictLen) return false;
+  if (isImplied(domain, reasonSideFrontier)) return true;
   auto alloc = allocateConflict(conflictLen);
   HighsInt conflictIndex = alloc.first;
   HighsInt start = alloc.second;
@@ -86,6 +175,8 @@ bool HighsConflictPool::addReconvergenceCut(
     const HighsDomainChange& reconvergenceDomchg) {
   HighsInt conflictLen = reconvergenceFrontier.size() + 1;
   if (conflictLen > kMaxConflictLen) return false;
+  const HighsDomainChange flipped = domain.flip(reconvergenceDomchg);
+  if (isImplied(domain, reconvergenceFrontier, &flipped)) return true;
   auto alloc = allocateConflict(conflictLen);
   HighsInt conflictIndex = alloc.first;
   HighsInt start = alloc.second;
@@ -95,7 +186,7 @@ bool HighsConflictPool::addReconvergenceCut(
   const std::vector<HighsDomainChange>& domchgStack_ =
       domain.getDomainChangeStack();
   assert(i < end);
-  conflictEntries_[i++] = domain.flip(reconvergenceDomchg);
+  conflictEntries_[i++] = flipped;
   double feastol = domain.feastol();
   for (const HighsDomain::ConflictSet::LocalDomChg& domchg :
        reconvergenceFrontier) {
@@ -142,6 +233,13 @@ void HighsConflictPool::removeConflict(HighsInt conflict) {
   conflictRanges_[conflict].first = -1;
   conflictRanges_[conflict].second = -1;
   ++modification_[conflict];
+}
+
+void HighsConflictPool::DropImplied::deleteImplied() {
+  // One conflict can be there twice
+  for (const HighsInt conflict : pool_.implied_)
+    if (pool_.ages_[conflict] >= 0) pool_.removeConflict(conflict);
+  pool_.implied_.clear();
 }
 
 void HighsConflictPool::performAging(const bool thread_safe) {
@@ -224,6 +322,7 @@ void HighsConflictPool::clear() {
   modification_.clear();
   ages_.clear();
   ageResetWhileLocked_.clear();
+  implied_.clear();
 }
 
 void HighsConflictPool::beginDeferral(

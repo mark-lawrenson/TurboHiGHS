@@ -29,6 +29,9 @@ class HighsPrimalHeuristics {
   HighsInt numInfeasObservations;
 
   HighsRandom randgen;
+  // The rounded points that failed in one call of the feasibility pump
+  class FailedRoundings;
+
   // In a sub-MIP: a nested RENS or RINS sub-MIP has run and returned
   bool nestedLnsReturned = false;
   // Which of those in highsPlugins() run
@@ -84,12 +87,14 @@ class HighsPrimalHeuristics {
   bool timeLimitReached() const;
 
   bool tryRoundedPoint(HighsMipWorker& worker, const std::vector<double>& point,
-                       const int solution_source);
+                       const int solution_source,
+                       FailedRoundings* failed = nullptr);
 
   bool linesearchRounding(HighsMipWorker& worker,
                           const std::vector<double>& point1,
                           const std::vector<double>& point2,
-                          const int solution_source);
+                          const int solution_source,
+                          FailedRoundings* failed = nullptr);
 
   void randomizedRounding(HighsMipWorker& worker,
                           const std::vector<double>& relaxationsol);

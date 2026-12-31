@@ -55,6 +55,30 @@ class HighsConflictPool {
 
   std::pair<HighsInt, HighsInt> allocateConflict(HighsInt conflictLen);
 
+  // How many conflicts were added so far, deleted ones included
+  int64_t numAdded_ = 0;
+
+  // See DropImplied
+  bool drop_implied_ = false;
+  // Conflicts that a newer one implies
+  std::vector<HighsInt> implied_;
+  // For isImplied: what the new conflict asks of the lower (even) and upper
+  // (odd) bound of each column, the upper one negated, and the last conflict
+  // that asks for as much
+  struct AskedBound {
+    double value = -kHighsInf;
+    HighsInt conflict = -1;
+  };
+  std::vector<AskedBound> askedBounds_;
+
+  // Whether a DropImplied object lives and one of the conflicts is active
+  // whenever this new one is. Adds conflicts to implied_ that are active only
+  // if the new one is
+  bool isImplied(
+      const HighsDomain& domain,
+      const std::set<HighsDomain::ConflictSet::LocalDomChg>& frontier,
+      const HighsDomainChange* first = nullptr);
+
  public:
   // The pool keeps no longer conflict. Its other limit is on their number, and
   // on a model with 80,000 integer columns they had 4,000 bounds on average and
@@ -80,12 +104,13 @@ class HighsConflictPool {
     ageDistribution_.resize(agelim_ + 1);
   }
 
-  // Whether the conflict was short enough to be added
+  // Whether the conflict was short enough. It may be left out as implied, which
+  // is the same to the analysis that found it
   bool addConflictCut(const HighsDomain& domain,
                       const std::set<HighsDomain::ConflictSet::LocalDomChg>&
                           reasonSideFrontier);
 
-  // Whether the conflict was short enough to be added
+  // The same
   bool addReconvergenceCut(
       const HighsDomain& domain,
       const std::set<HighsDomain::ConflictSet::LocalDomChg>&
@@ -104,6 +129,27 @@ class HighsConflictPool {
 
   // Deletes all conflicts
   void clear();
+
+  // While this object lives, the pool leaves out a new conflict that one of its
+  // conflicts implies, and finds those that a new one implies
+  class DropImplied {
+    HighsConflictPool& pool_;
+
+   public:
+    explicit DropImplied(HighsConflictPool& pool) : pool_(pool) {
+      pool_.drop_implied_ = true;
+    }
+    ~DropImplied() {
+      deleteImplied();
+      pool_.drop_implied_ = false;
+    }
+    DropImplied(const DropImplied&) = delete;
+    DropImplied& operator=(const DropImplied&) = delete;
+
+    // Deletes the conflicts that a newer one implies. Not during a conflict
+    // analysis, which may still explain bounds by them
+    void deleteImplied();
+  };
 
   // While this object lives, the given domains are not told of changes. Until
   // the first conflict is deleted conflicts can be added, and from then on
@@ -174,6 +220,8 @@ class HighsConflictPool {
   HighsInt getNumConflicts() const {
     return conflictRanges_.size() - deletedConflicts_.size();
   }
+
+  int64_t getNumAdded() const { return numAdded_; }
 
   void setAgeLock(const bool ageLock) {
     age_lock_ = ageLock;
