@@ -2477,6 +2477,34 @@ TEST_CASE("folded-lp", "[highs_lp_solver]") {
       REQUIRE(info.simplex_iteration_count == 0);
     }
   }
+  SECTION("ipm") {
+    // A named IPM solves the folded LP, and without crossover the unfolded
+    // point is the solution
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(h.setOptionValue("solver", kIpmString) == HighsStatus::kOk);
+    for (const std::string& crossover : {kHighsOnString, kHighsOffString}) {
+      REQUIRE(h.setOptionValue("run_crossover", crossover) == HighsStatus::kOk);
+      for (const bool folding : {false, true}) {
+        REQUIRE(h.clearSolver() == HighsStatus::kOk);
+        REQUIRE(h.setOptionValue("lp_folding", folding) == HighsStatus::kOk);
+        REQUIRE(h.run() == HighsStatus::kOk);
+        REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+        REQUIRE(info.primal_solution_status == kSolutionStatusFeasible);
+        REQUIRE(info.dual_solution_status == kSolutionStatusFeasible);
+        REQUIRE(h.getBasis().valid == (crossover == kHighsOnString));
+        REQUIRE(h.getSolution().col_value.size() == size_t(lp.num_col_));
+        REQUIRE(h.getSolution().row_dual.size() == size_t(lp.num_row_));
+        REQUIRE(std::fabs(info.objective_function_value - optimal_objective) <=
+                1e-6 * optimal_objective);
+        if (folding && crossover == kHighsOffString) {
+          // Machines that are alike do the same
+          const std::vector<double>& x = h.getSolution().col_value;
+          for (HighsInt col = num_product + 1; col < lp.num_col_; col++)
+            REQUIRE(x[col] == x[col - num_product - 1]);
+        }
+      }
+    }
+  }
   SECTION("free rows") {
     lp.row_lower_.assign(lp.num_row_, -kHighsInf);
     lp.row_upper_.assign(lp.num_row_, kHighsInf);
@@ -2567,17 +2595,22 @@ TEST_CASE("folded-lp-after-simplex", "[highs_lp_solver]") {
   lp.row_lower_.assign(lp.num_row_, -kHighsInf);
   // Each copy is optimal at (7, 13, 13) / 6
   const double optimal_objective = num_copy * -28.5;
-  Highs h;
-  h.setOptionValue("output_flag", dev_run);
-  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
-  REQUIRE(h.setOptionValue("solver", kSimplexString) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kOk);
-  // This drops the solution, but not the simplex data
-  REQUIRE(h.changeColCost(0, lp.col_cost_[0]) == HighsStatus::kOk);
-  REQUIRE(h.setBasis() == HighsStatus::kOk);
-  REQUIRE(h.setOptionValue("solver", kHighsChooseString) == HighsStatus::kOk);
-  REQUIRE(h.run() == HighsStatus::kOk);
-  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
-  REQUIRE(std::fabs(h.getInfo().objective_function_value - optimal_objective) <
-          1e-6);
+  for (const std::string& solver : {kHighsChooseString, kIpxString}) {
+    for (const std::string& crossover : {kHighsOnString, kHighsOffString}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      REQUIRE(h.setOptionValue("run_crossover", crossover) == HighsStatus::kOk);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("solver", kSimplexString) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      // This drops the solution, but not the simplex data
+      REQUIRE(h.changeColCost(0, lp.col_cost_[0]) == HighsStatus::kOk);
+      REQUIRE(h.setBasis() == HighsStatus::kOk);
+      REQUIRE(h.setOptionValue("solver", solver) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value -
+                        optimal_objective) < 1e-5);
+    }
+  }
 }

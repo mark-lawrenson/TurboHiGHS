@@ -447,6 +447,7 @@ struct HighsOptionsStruct {
   bool log_githash;
   bool solve_relaxation;
   bool allow_unbounded_or_infeasible;
+  bool lp_folding;
   bool use_implied_bounds_from_presolve;
   bool lp_presolve_requires_basis_postsolve;
   bool mps_parser_type_free;
@@ -660,6 +661,7 @@ struct HighsOptionsStruct {
         log_githash(false),
         solve_relaxation(false),
         allow_unbounded_or_infeasible(false),
+        lp_folding(false),
         use_implied_bounds_from_presolve(false),
         lp_presolve_requires_basis_postsolve(false),
         mps_parser_type_free(false),
@@ -1851,6 +1853,14 @@ class HighsOptions : public HighsOptionsStruct {
         new OptionRecordBool("allow_unbounded_or_infeasible",
                              "Allow ModelStatus::kUnboundedOrInfeasible",
                              advanced, &allow_unbounded_or_infeasible, false);
+    records.push_back(record_bool);
+
+    record_bool = new OptionRecordBool(
+        "lp_folding",
+        "Solve an LP that repeats a structure through a smaller one, with one "
+        "row and one column for each class, unless the solver is simplex or "
+        "PDLP",
+        advanced, &lp_folding, true);
     records.push_back(record_bool);
 
     record_bool = new OptionRecordBool(

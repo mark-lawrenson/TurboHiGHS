@@ -196,6 +196,7 @@ double HighsLpRelaxation::maxRowActivity(HighsInt row,
 HighsLpRelaxation::HighsLpRelaxation(const HighsMipSolver& mipsolver)
     : mipsolver(mipsolver), worker_(nullptr) {
   lpsolver.setOptionValue("output_flag", false);
+  lpsolver.setOptionValue("lp_folding", false);
   lpsolver.setOptionValue("random_seed", mipsolver.options_mip_->random_seed);
   lpsolver.setOptionValue("simplex_update_limit",
                           mipsolver.options_mip_->simplex_update_limit);
@@ -2988,6 +2989,7 @@ bool HighsLpRelaxation::setupIpm(Highs& ipm, const bool root_handoff,
                                  const HighsInt simplex_iteration_count) {
   ipm.setProfiling(mipsolver.profiling_);
   ipm.setOptionValue("output_flag", false);
+  ipm.setOptionValue("lp_folding", false);
   // check if only root presolve is allowed
   const bool use_presolve = !mipsolver.options_mip_->mip_root_presolve_only;
   const std::string presolve =

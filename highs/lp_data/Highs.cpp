@@ -2520,18 +2520,21 @@ bool Highs::lpCleanupOriginal(OptimizeModelContext& context,
 // An LP often repeats a structure, so that its rows and columns fall into few
 // classes whose members play the same role. An LP with one row and one column
 // for each class then has the same optimal objective value. Solve this folded
-// LP first. Its solution unfolds to an optimal point of the incumbent LP, from
-// which crossover finds a basis and simplex finishes. Returns whether that or a
-// limit ends the solve, and otherwise leaves the incumbent LP to be solved as
-// usual
+// LP first. Its solution unfolds to an optimal point of the incumbent LP. If a
+// basis is wanted, crossover finds one from there and simplex finishes. Returns
+// whether that or a limit ends the solve, and otherwise leaves the incumbent LP
+// to be solved as usual
 bool Highs::lpSolveFolded(OptimizeModelContext& context,
                           HighsLp& incumbent_lp) {
   // Crossover and the last simplex solve are for the whole LP, so folding has
   // to pay for them. The work of a solve grows faster than the size of its LP,
   // so it does if at least half of the rows and columns go
   const double kMaxFoldedShare = 0.5;
-  // An explicit choice of solver is for the LP as it is
-  if (options_.solver != kHighsChooseString) return false;
+  // An explicit choice of simplex or PDLP is for the LP as it is, and unfolding
+  // doesn't yield the analytic centre
+  if (!options_.lp_folding || options_.run_centring ||
+      (options_.solver != kHighsChooseString && !useIpm(options_.solver)))
+    return false;
   // IPX leaves free rows out, and its crossover fails if no other is there
   if (lpIsUnconstrained(incumbent_lp)) return false;
   presolve::HighsColumnMerging merging(incumbent_lp, true);
@@ -2577,16 +2580,36 @@ bool Highs::lpSolveFolded(OptimizeModelContext& context,
   context.status = HighsStatus::kOk;
   clearSimplexData();
   clearPresolve();
+  // Without crossover IPM ends with no basis, for the folded LP as for the
+  // incumbent LP. The folded LP still has one if presolve solves it
+  const bool ipm_without_crossover =
+      useIpm(options_.solver) && options_.run_crossover == kHighsOffString;
+  const bool want_basis = options_.run_crossover == kHighsOnString ||
+                          (basis_.valid && !ipm_without_crossover);
   basis_.clear();
   if (!stopped && model_status_ == HighsModelStatus::kOptimal) {
     merging.unfold(solution_);
-    options_undo.set(options_.time_limit,
-                     std::max(options_.time_limit - timer_.read(), 0.0));
-    timer_.start(timer_.solve_clock);
-    callCrossover(options_, incumbent_lp, basis_, solution_, model_status_,
-                  info_, callback_, /*from_folded_lp=*/true);
-    timer_.stop(timer_.solve_clock);
-    options_undo.reset();
+    if (!want_basis) {
+      // The point has to pass the checks of one that IPM finds for the
+      // incumbent LP
+      if (maxScaledViolation(incumbent_lp, solution_.col_value) <=
+          options_.primal_feasibility_tolerance)
+        callLpKktCheck(incumbent_lp, "After unfolding");
+      else
+        model_status_ = HighsModelStatus::kUnknown;
+      if (model_status_ == HighsModelStatus::kOptimal) {
+        lpFinish(context, incumbent_lp);
+        return true;
+      }
+    } else {
+      options_undo.set(options_.time_limit,
+                       std::max(options_.time_limit - timer_.read(), 0.0));
+      timer_.start(timer_.solve_clock);
+      callCrossover(options_, incumbent_lp, basis_, solution_, model_status_,
+                    info_, callback_, /*from_folded_lp=*/true);
+      timer_.stop(timer_.solve_clock);
+      options_undo.reset();
+    }
     if (basis_.valid) {
       context.lp_state.postsolve_recovered_basis = true;
       if (!lpCleanupOriginal(context, incumbent_lp))
