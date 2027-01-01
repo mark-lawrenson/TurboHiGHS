@@ -515,9 +515,15 @@ struct HighsMipSolverData {
   bool isRay(const HighsLp& lp, const std::vector<double>& value_remainder,
              const std::vector<double>& cost_remainder, const HighsBasis& basis,
              const std::vector<double>& lp_value) const;
-  // Whether it is proven that this solution, with its integers rounded, meets
-  // the numbers of the file exactly, without any tolerance
-  bool meetsFile(const std::vector<double>& solution) const;
+  // Whether a multiple of this direction, rounded to whole numbers, is proven
+  // to be one. The rows of such a direction can depend on each other, and then
+  // the equations of its basis can't tell which columns don't move
+  bool isWholeRay(const std::vector<double>& lp_value) const;
+  // Whether it is proven that this solution, with its values rounded, meets
+  // the numbers of the file exactly, without any tolerance. Or that a direction
+  // does, which must not change a row or a column towards a limit
+  bool meetsFile(const std::vector<double>& solution,
+                 const bool is_direction = false) const;
   // Whether a solution did that before a better one replaced it. The better one
   // can use the tolerances, but the file still has the point of the other
   bool fileHasPoint = false;

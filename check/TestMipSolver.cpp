@@ -22660,7 +22660,8 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
   const std::string filename =
       Catch::getResultCapture().getCurrentTestName() + ".";
   auto check = [&](const std::string& extension, const std::string& text,
-                   const HighsModelStatus status) {
+                   const HighsModelStatus status,
+                   const bool can_find_point = false) {
     for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
       FILE* file = fopen((filename + extension).c_str(), "w");
       fprintf(file, "%s", text.c_str());
@@ -22671,9 +22672,16 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
       REQUIRE(h.readModel(filename + extension) == HighsStatus::kOk);
       std::remove((filename + extension).c_str());
       REQUIRE(h.run() == HighsStatus::kOk);
-      REQUIRE(h.getModelStatus() == status);
+      // A solution that meets the file shows that the model isn't infeasible,
+      // but not every run has one. Where a run can find one, a point that meets
+      // the file exactly is stated, so the model is unbounded
+      if (!can_find_point || h.getModelStatus() != HighsModelStatus::kUnbounded)
+        REQUIRE(h.getModelStatus() == status);
       if (status == HighsModelStatus::kOptimal)
         REQUIRE(std::fabs(h.getInfo().objective_function_value) < 1e-6);
+      else
+        REQUIRE(h.getInfo().mip_dual_bound ==
+                (text[1] == 'a' ? kHighsInf : -kHighsInf));
       h.resetThreadScheduler(true);
     }
   };
@@ -22743,6 +22751,113 @@ TEST_CASE("mip-ray-of-file", "[highs_test_mip_solver]") {
         " d: 0.008 x0 + 0.032 x1 - 0.008 x2 - 0.008 x3 <= 0\n"
         "bounds\n x0 free\n x2 free\n x3 free\ngeneral\n x1 x3\nend\n",
         HighsModelStatus::kUnbounded);
+
+  // The direction x0 = x1 = 1 keeps three rows that depend on each other, so
+  // the equations of its basis don't tell that no other column moves. No
+  // solution is known that meets the file without a tolerance
+  check("lp",
+        "min\n"
+        " - 0.5 x0 + 0.4999999 x1 + 0.999999999999838 x2 + 4 x3 + 8 x6\n"
+        "st\n"
+        " r0: 5 x0 - 5 x1 + 8.9e-8 x5 = 20.000000712\n"
+        " r1: - 0.25 x0 + 0.25 x1 - 8.1e-14 x2 + 2 x6 = -1.000000000000162\n"
+        " r2: x0 - x1 - 3e-17 x2 - 6e-13 x3 + 6e-13 x5 = 3.99999999999759994\n"
+        " r3: - 11 x4 + 0.25 x5 = -207\n"
+        "bounds\n"
+        " x0 free\n"
+        " x4 free\n"
+        " x5 free\n"
+        "binary\n"
+        " x6\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible);
+  // The same with x0 = -1 and x1 = 4
+  check("lp",
+        "min\n"
+        " 12 x0 + 2.9999995 x1 + 6 x2 + 8.1999852e-10 x3\n"
+        "st\n"
+        " r1: 8 x0 + 2 x1 = 0\n"
+        " r2: - 2 x0 - 0.5 x1 + 8.2e-10 x3 = 5.74e-9\n"
+        " r3: 7 x0 + 1.75 x1 - 7.4e-16 x3 = -5.18e-15\n"
+        " r4: 9.4e-15 x2 + 7.7e-12 x3 + 2 x4 = 5.39752e-11\n"
+        "bounds\n"
+        " x0 free\n"
+        " x3 free\n"
+        "binary\n"
+        " x4\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible);
+
+  // The models of solve-again-proves-no-unbounded-model. Without the check they
+  // end with a finite bound. (5, 16, 8, 11, 0, 11, 0) meets the first
+  check("lp",
+        "min\n"
+        " 1.4 x0 + 1.39999991 x1 + 3.9999999960078 x2 + 6 x3 + 3.4 x4 - 5 x5 - "
+        "x6\n"
+        "st\n"
+        " r0: 0.11 x3 + 0.8 x5 = 10.01\n"
+        " r1: 2e-9 x2 - x3 + 0.8 x4 + 2.5 x5 + 2 x6 = 16.500000016\n"
+        " r2: - 0.2 x0 - 0.2 x1 - 3.5e-10 x3 - 9e-12 x5 = -4.200000003949\n"
+        " r3: 0.5 x0 + 0.5 x1 - 8.8e-15 x2 - 2.2e-9 x3 + 7.5e-14 x4 - 0.2 x5 = "
+        "8.2999999757999296\n"
+        " r4: 0.7 x0 + 0.7 x1 + 3.9e-12 x2 = 14.7000000000312\n"
+        "bounds\n"
+        " x0 free\n"
+        " x5 free\n"
+        "binary\n"
+        " x6\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible, true);
+  // (11, 0, 9, 11, 0) meets this one
+  check("lp",
+        "min\n"
+        " - 2.5000000006 x0 + 2.5 x1 + 6 x2 + 3 x3 + 6 x4\n"
+        "st\n"
+        " r0: 5 x0 - 5 x1 + 9e-14 x2 = 55.00000000000081\n"
+        " r1: 0.2 x0 - 0.2 x1 + 5.1e-8 x2 + 3 x3 = 35.200000459\n"
+        " r2: - 2.5 x0 + 2.5 x1 = -27.5\n"
+        " r3: 2 x4 = 0\n"
+        "bounds\n"
+        " x0 free\n"
+        "binary\n"
+        " x4\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible, true);
+
+  // The direction is (-7.3009, 2), so the common denominator is large
+  check("lp",
+        "min\n"
+        " - 0.25 x0 - 0.91261258 x1 + 4 x2 + 2 x3\n"
+        "st\n"
+        " r0: - 0.02 x0 - 0.073009 x1 - 5.8e-9 x2 + 2 x3 = -0.373009116\n"
+        " r1: 0.25 x0 + 0.9126125 x1 = 4.6626125\n"
+        "bounds\n"
+        " x0 free\n"
+        "binary\n"
+        " x3\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible);
+
+  // The direction is (2, 10, 1) in x0, x2 and x3. The LP that looks for it has
+  // only small coefficients in the row r1 apart from x6, and used to give x4
+  // and x5 values that miss it. x2 = x5 = 18 and x4 = 20 meet the file, with
+  // the others at zero
+  check("lp",
+        "min\n"
+        " 12.7499994 x0 + 0.75 x2 - 33 x3 - 2.999999999999724 x4 + "
+        "1.1700054e-7 x5 "
+        "+ 9 x6\n"
+        "st\n"
+        " r0: - 4.25 x0 - 0.25 x2 + 11 x3 + x4 - 3.9e-8 x5 = 15.499999298\n"
+        " r1: 9.2e-14 x4 + 1.8e-13 x5 + 2 x6 = 5.08e-12\n"
+        " r2: - 0.55 x0 + 1.1 x3 + 6.9e-14 x4 = 1.38e-12\n"
+        "bounds\n"
+        " x4 free\n"
+        " x5 free\n"
+        "binary\n"
+        " x6\n"
+        "end\n",
+        HighsModelStatus::kUnboundedOrInfeasible, true);
 }
 
 TEST_CASE("mip-refused-solution-is-no-primal-bound",

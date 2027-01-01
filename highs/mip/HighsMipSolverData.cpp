@@ -3156,9 +3156,14 @@ void HighsMipSolverData::setupFileSums() {
   }
 }
 
-bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
+bool HighsMipSolverData::meetsFile(const std::vector<double>& solution,
+                                   const bool is_direction) const {
   if (unlimitedRemainder.empty()) return false;
   const HighsLp& lp = *mipsolver.orig_model_;
+  // A direction must not change what has a limit
+  auto limit = [&](const double value) {
+    return is_direction && std::fabs(value) != kHighsInf ? 0.0 : value;
+  };
   // Any point of the file will do, so all values are rounded to whole numbers,
   // also those of continuous columns. If no number has more than n digits after
   // the decimal point, then a row misses its side by a multiple of 10^-n. So the
@@ -3170,6 +3175,7 @@ bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
   std::vector<double> lower_remainder(lp.num_row_, 0.0);
   std::vector<double> upper_remainder(lp.num_row_, 0.0);
   for (const HighsLp::ReadingRemainder& entry : lp.reading_remainders_) {
+    if (is_direction) break;
     if (entry.col == HighsLp::kLowerSide)
       lower_remainder[entry.row] = entry.remainder;
     else if (entry.col == HighsLp::kUpperSide)
@@ -3186,8 +3192,9 @@ bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
     const bool is_off = value == 0.0 && (type == HighsVarType::kSemiInteger ||
                                          type == HighsVarType::kSemiContinuous);
     if (!is_off) {
-      if (value < lp.col_lower_[i] || value > lp.col_upper_[i]) return false;
-      if (lp.has_rounded_bounds_ && value != 0.0 &&
+      if (value < limit(lp.col_lower_[i]) || value > limit(lp.col_upper_[i]))
+        return false;
+      if (!is_direction && lp.has_rounded_bounds_ && value != 0.0 &&
           (value == lp.col_lower_[i] || value == lp.col_upper_[i]))
         return false;
     }
@@ -3221,10 +3228,55 @@ bool HighsMipSolverData::meetsFile(const std::vector<double>& solution) const {
     return std::fabs(miss) + error < 0.5 * unit(decimals);
   };
   for (HighsInt i = 0; i != lp.num_row_; ++i)
-    if (!keeps(i, lp.row_lower_[i], lower_remainder[i], 1.0) ||
-        !keeps(i, lp.row_upper_[i], upper_remainder[i], -1.0))
+    if (!keeps(i, limit(lp.row_lower_[i]), lower_remainder[i], 1.0) ||
+        !keeps(i, limit(lp.row_upper_[i]), upper_remainder[i], -1.0))
       return false;
   return true;
+}
+
+bool HighsMipSolverData::isWholeRay(const std::vector<double>& lp_value) const {
+  const HighsLp& lp = *mipsolver.orig_model_;
+  const double sense = static_cast<HighsInt>(lp.sense_);
+  std::vector<double> last(lp.num_col_, 0.0);
+  std::vector<double> direction(lp.num_col_);
+  // Values below the least one are left out
+  auto isRayAt = [&](const double scale, const double least) {
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      direction[i] = std::fabs(lp_value[i]) < least
+                         ? 0.0
+                         : std::round(scale * lp_value[i]);
+    if (direction == last) return false;
+    last = direction;
+    HighsCDouble gain = 0.0;
+    double size = 0.0;
+    double num = 2.0;
+    for (HighsInt i = 0; i != lp.num_col_; ++i) {
+      if (direction[i] == 0.0) continue;
+      gain -= HighsCDouble::product(lp.col_cost_[i], direction[i]) * sense;
+      gain -= HighsCDouble::product(costRemainder[i], direction[i]) * sense;
+      size += std::fabs(lp.col_cost_[i] * direction[i]);
+      ++num;
+    }
+    return static_cast<double>(gain) > kFilePrecision * num * size &&
+           meetsFile(direction, true);
+  };
+  // A small scale also rounds away what the LP can't tell from zero
+  for (double scale = 1.0; scale <= 10.0; ++scale)
+    if (isRayAt(scale, 0.0)) return true;
+  // The common denominator of the values can be larger. A column with small
+  // coefficients alone can have any small value, so also try without those
+  for (const double least : {feastol, 1e-2}) {
+    double scale = 1.0;
+    for (HighsInt i = 0; i != lp.num_col_ && scale < 1e9; ++i) {
+      const double value = std::fabs(lp_value[i]);
+      if (value < least) continue;
+      const double scaled = scale * value;
+      scale *= static_cast<double>(HighsIntegers::denominator(
+          scaled - std::floor(scaled), feastol, 1000000));
+    }
+    if (scale < 1e9 && isRayAt(scale, least)) return true;
+  }
+  return false;
 }
 
 bool HighsMipSolverData::fileHasRay() const {
@@ -3269,6 +3321,19 @@ bool HighsMipSolverData::fileHasRay() const {
   }
   ray_lp.num_col_ = static_cast<HighsInt>(ray_lp.col_lower_.size());
   ray_lp.a_matrix_.num_col_ = ray_lp.num_col_;
+  // The columns that can move can all have small coefficients in a row, and
+  // then any direction meets it within the tolerance. So scale each row by the
+  // largest of them
+  std::vector<double> row_scale(lp.num_row_, 0.0);
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    if (ray_lp.col_lower_[i] != ray_lp.col_upper_[i])
+      for (HighsInt el = matrix.start_[i]; el != matrix.start_[i + 1]; ++el)
+        row_scale[matrix.index_[el]] = std::max(row_scale[matrix.index_[el]],
+                                                std::fabs(matrix.value_[el]));
+  for (double& scale : row_scale)
+    scale = scale == 0.0 ? 1.0 : std::exp2(-std::floor(std::log2(scale)));
+  for (size_t el = 0; el != ray_lp.a_matrix_.index_.size(); ++el)
+    ray_lp.a_matrix_.value_[el] *= row_scale[ray_lp.a_matrix_.index_[el]];
 
   // Refine the duals with the numbers of the file: what they leave of the costs
   // is the objective of the next solve, scaled up. Along a direction that keeps
@@ -3283,7 +3348,13 @@ bool HighsMipSolverData::fileHasRay() const {
   double last_violation = kHighsInf;
   double last_miss = kHighsInf;
   bool refines_direction = false;
-  while (true) {
+  // The rays of drawn models all showed in the first four rounds. Without one
+  // the status of the search stands, also if its time is over
+  const HighsInt max_rounds = 10;
+  for (HighsInt round = 0; round != max_rounds; ++round) {
+    const double time_left =
+        mipsolver.options_mip_->time_limit - mipsolver.timer_.read();
+    if (time_left <= 0.0) return false;
     std::vector<double> rest(ray_lp.num_col_);
     double violation = 0.0;
     for (HighsInt i = 0; i != ray_lp.num_col_; ++i) {
@@ -3338,8 +3409,9 @@ bool HighsMipSolverData::fileHasRay() const {
           for (HighsInt el = matrix.start_[i]; el != matrix.start_[i + 1]; ++el)
             activity[matrix.index_[el]] += coefficient(el) * direction[i];
         }
-        for (const HighsCDouble& value : activity)
-          miss = std::max(miss, std::fabs(static_cast<double>(value)));
+        for (HighsInt i = 0; i != lp.num_row_; ++i)
+          miss = std::max(
+              miss, std::fabs(static_cast<double>(activity[i])) * row_scale[i]);
         if (miss == 0.0 || !(miss < 0.5 * last_miss)) return false;
         last_miss = miss;
         // A bound that is further away than the limit can't matter
@@ -3357,11 +3429,12 @@ bool HighsMipSolverData::fileHasRay() const {
         }
         std::vector<double> side(lp.num_row_);
         for (HighsInt i = 0; i != lp.num_row_; ++i)
-          side[i] = scaled(-activity[i]);
+          side[i] = scaled(-activity[i] * row_scale[i]);
         solver.changeColsBounds(0, ray_lp.num_col_ - 1, lower.data(),
                                 upper.data());
         solver.changeRowsBounds(0, lp.num_row_ - 1, side.data(), side.data());
       }
+      solver.setOptionValue("time_limit", solver.getRunTime() + time_left);
       solver.optimizeLp();
     }
     if (solver.getModelStatus() != HighsModelStatus::kOptimal ||
@@ -3379,11 +3452,15 @@ bool HighsMipSolverData::fileHasRay() const {
     std::vector<double> value(lp.num_col_);
     for (HighsInt i = 0; i != lp.num_col_; ++i)
       value[i] = static_cast<double>(direction[i]);
-    if (isRay(lp, unlimitedRemainder, costRemainder, basis, value)) return true;
+    if (isWholeRay(value) ||
+        isRay(lp, unlimitedRemainder, costRemainder, basis, value))
+      return true;
     for (HighsInt i = 0; i != lp.num_row_; ++i)
-      dual[i] += HighsCDouble(solver.getSolution().row_dual[i]) * violation;
+      dual[i] += HighsCDouble(solver.getSolution().row_dual[i]) * row_scale[i] *
+                 violation;
     last_violation = violation;
   }
+  return false;
 }
 
 bool HighsMipSolverData::fileLpIsInfeasible(
