@@ -55,6 +55,7 @@ class HPresolve::MainLoop {
   // case of IPM without crossover or PDLP
   bool try_sparsify;
   bool try_fourier_motzkin;
+  bool try_enumeration;
   bool try_probing;
   bool try_dependent_equations;
   HighsInt num_parallel_calls = 0;
@@ -81,8 +82,7 @@ class HPresolve::MainLoop {
   Result mergeParallel();
   Result strengthenRows();
   Result fixDominatedColumns();
-  Result enumerate();
-  Result probe();
+  Result enumerateAndProbe();
   Result removeDependent();
   Result fixDominatedColumnsAgain();
 };
@@ -97,6 +97,7 @@ HPresolve::MainLoop::MainLoop(HPresolve& presolve,
       silent(presolve.silentLog()),
       try_sparsify(!presolve.may_require_basis_postsolve_),
       try_fourier_motzkin(mipsolver != nullptr),
+      try_enumeration(mipsolver != nullptr),
       try_probing(mipsolver != nullptr),
       try_dependent_equations(mipsolver == nullptr),
       current_time(presolve.timer->read()),
@@ -114,8 +115,7 @@ HPresolve::Result HPresolve::MainLoop::run() {
       &MainLoop::mergeParallel,             // rows and columns, up to 5 times
       &MainLoop::strengthenRows,            // MIP
       &MainLoop::fixDominatedColumns,       // MIP, once
-      &MainLoop::enumerate,                 // MIP
-      &MainLoop::probe,                     // MIP, as long as it pays
+      &MainLoop::enumerateAndProbe,         // MIP, as long as each pays
       &MainLoop::removeDependent,           // LP, once
       &MainLoop::fixDominatedColumnsAgain,  // MIP, once, with new cliques
   };
@@ -295,21 +295,19 @@ HPresolve::Result HPresolve::MainLoop::fixDominatedColumns() {
   return Result::kOk;
 }
 
-// enumerate solutions
-HPresolve::Result HPresolve::MainLoop::enumerate() {
-  if (mipsolver == nullptr || !isOn(kPresolveRuleEnumeration))
+HPresolve::Result HPresolve::MainLoop::enumerateAndProbe() {
+  bool enumerates = try_enumeration && isOn(kPresolveRuleEnumeration);
+  const bool probes = try_probing && isOn(kPresolveRuleProbing);
+  if (!enumerates && !probes) return Result::kOk;
+  if (probes) HPRESOLVE_CHECKED_CALL(presolve.detectImpliedIntegers());
+  presolve.storeCurrentProblemSize();
+  HPRESOLVE_CHECKED_CALL(
+      presolve.enumerateAndProbe(postsolve_stack, enumerates, probes));
+  try_enumeration = enumerates;
+  if (!probes) {
+    startAgain();
     return Result::kOk;
-  presolve.storeCurrentProblemSize();
-  HPRESOLVE_CHECKED_CALL(presolve.enumerateSolutions(postsolve_stack));
-  startAgain();
-  return Result::kOk;
-}
-
-HPresolve::Result HPresolve::MainLoop::probe() {
-  if (!try_probing || !isOn(kPresolveRuleProbing)) return Result::kOk;
-  HPRESOLVE_CHECKED_CALL(presolve.detectImpliedIntegers());
-  presolve.storeCurrentProblemSize();
-  HPRESOLVE_CHECKED_CALL(presolve.runProbing(postsolve_stack));
+  }
   try_probing =
       presolve.probingContingent > presolve.numProbed &&
       (presolve.problemSizeReduction() > 1.0 || presolve.probingEarlyAbort);

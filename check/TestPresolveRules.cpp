@@ -2583,6 +2583,126 @@ TEST_CASE("test-enumeration-substitution-fixing",
   HighsTaskExecutor::shutdown(true);
 }
 
+TEST_CASE("test-enumeration-leaves-no-binary", "[highs_test_presolve_rules]") {
+  // Each of the seven rows cuts off one point of three binaries, which says
+  // nothing about any two of them. Only (1, 0, 1) is left. Enumeration finds
+  // that, and presolve has to fix the columns, whether probing is off or finds
+  // nothing left to do
+  const std::vector<double> solution = {1, 0, 1};
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.col_cost_.assign(3, 0);
+  lp.col_lower_.assign(3, 0);
+  lp.col_upper_.assign(3, 1);
+  lp.integrality_.assign(3, HighsVarType::kInteger);
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  for (HighsInt point = 0; point != 8; ++point) {
+    double lower = 1;
+    std::vector<double> values;
+    for (HighsInt col = 0; col != 3; ++col) {
+      const bool one = (point >> col) & 1;
+      values.push_back(one ? -1 : 1);
+      if (one) --lower;
+    }
+    if (point == 5) continue;  // the solution
+    lp.row_lower_.push_back(lower);
+    lp.row_upper_.push_back(kHighsInf);
+    for (HighsInt col = 0; col != 3; ++col) {
+      lp.a_matrix_.index_.push_back(col);
+      lp.a_matrix_.value_.push_back(values[col]);
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+  }
+  lp.num_row_ = static_cast<HighsInt>(lp.row_lower_.size());
+  // Without the other rules, which would solve this model as well. Probing alone
+  // doesn't
+  const HighsInt probing = HighsInt{1} << kPresolveRuleProbing;
+  const HighsInt enumeration = HighsInt{1} << kPresolveRuleEnumeration;
+  const HighsInt all = (HighsInt{1} << (kPresolveRuleMax + 1)) - 1;
+  for (const HighsInt rules : {enumeration, enumeration | probing, probing}) {
+    Highs highs;
+    highs.setOptionValue("output_flag", dev_run);
+    REQUIRE(highs.setOptionValue("presolve_rule_off", all & ~rules) ==
+            HighsStatus::kOk);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.presolve() == HighsStatus::kOk);
+    REQUIRE(highs.getPresolvedLp().num_col_ == (rules == probing ? 3 : 0));
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getSolution().col_value == solution);
+    highs.resetThreadScheduler(true);
+  }
+}
+
+TEST_CASE("test-cliques-merged-before-probing", "[highs_test_presolve_rules]") {
+  // Triangles of binaries that conflict pairwise, with a row for each pair.
+  // Clique merging extends one of the three rows by the third binary and drops
+  // the others, so the LP gets 1 out of a triangle. Each pair also conflicts
+  // with three more binaries, by way of a continuous column, which only probing
+  // finds. If the rows were merged with these conflicts in the table, each one
+  // could be extended by one of the three instead, and the LP would get 1.5
+  const HighsInt num_triangle = 8;
+  HighsLp lp;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.a_matrix_.format_ = MatrixFormat::kRowwise;
+  lp.a_matrix_.start_ = {0};
+  auto addCol = [&](double cost, double upper, HighsVarType type) {
+    lp.col_cost_.push_back(cost);
+    lp.col_lower_.push_back(0);
+    lp.col_upper_.push_back(upper);
+    lp.integrality_.push_back(type);
+    return lp.num_col_++;
+  };
+  auto addRow = [&](double lower, double upper,
+                    const std::vector<std::pair<HighsInt, double>>& entries) {
+    for (const auto& entry : entries) {
+      lp.a_matrix_.index_.push_back(entry.first);
+      lp.a_matrix_.value_.push_back(entry.second);
+    }
+    lp.a_matrix_.start_.push_back(
+        static_cast<HighsInt>(lp.a_matrix_.index_.size()));
+    lp.row_lower_.push_back(lower);
+    lp.row_upper_.push_back(upper);
+    ++lp.num_row_;
+  };
+  for (HighsInt triangle = 0; triangle != num_triangle; ++triangle) {
+    HighsInt corner[3];
+    for (HighsInt& col : corner) col = addCol(1, 1, HighsVarType::kInteger);
+    for (HighsInt left_out = 0; left_out != 3; ++left_out) {
+      const HighsInt a = corner[(left_out + 1) % 3];
+      const HighsInt b = corner[(left_out + 2) % 3];
+      addRow(-kHighsInf, 1, {{a, 1}, {b, 1}});
+      // At least 1.5 if a or b is 1, and at most 0.1 if one of the three is
+      const HighsInt y = addCol(0, 1.7, HighsVarType::kContinuous);
+      addRow(0, kHighsInf, {{a, -1.5}, {b, -1.5}, {y, 1}});
+      for (HighsInt k = 0; k != 3; ++k) {
+        const HighsInt other = addCol(0.001, 1, HighsVarType::kInteger);
+        addRow(-kHighsInf, 1.7, {{y, 1}, {other, 1.6}});
+      }
+    }
+  }
+  // A fixed column. If presolve only changes rows, it returns the model as it was
+  addCol(0, 0, HighsVarType::kContinuous);
+  // Without the other rules, which would change the model as well
+  const HighsInt rules = (HighsInt{1} << kPresolveRuleProbing) |
+                         (HighsInt{1} << kPresolveRuleEnumeration);
+  const HighsInt all = (HighsInt{1} << (kPresolveRuleMax + 1)) - 1;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  REQUIRE(highs.setOptionValue("presolve_rule_off", all & ~rules) ==
+          HighsStatus::kOk);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.presolve() == HighsStatus::kOk);
+  REQUIRE(highs.getModelPresolveStatus() == HighsPresolveStatus::kReduced);
+  HighsLp relaxation = highs.getPresolvedLp();
+  relaxation.integrality_.clear();
+  REQUIRE(highs.passModel(relaxation) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getInfo().objective_function_value < num_triangle + 0.1);
+  highs.resetThreadScheduler(true);
+}
+
 TEST_CASE("test-inherited-substitution-fixing", "[highs_test_presolve_rules]") {
   // a sub-MIP inherits the substitutions of the clique table of its parent,
   // and presolve applies them after the first fast presolve loop, before the

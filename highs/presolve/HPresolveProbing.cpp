@@ -25,16 +25,80 @@ std::pair<int64_t, HighsInt> HPresolve::computeProbingScore(
       std::min(HighsInt{100}, implicsUp + implicsDown));
 }
 
-HPresolve::Result HPresolve::runProbing(HighsPostsolveStack& postsolve_stack) {
+// Enumeration and probing look at the domain and the cliques of the model.
+// Setting these up and applying what was found takes much longer than the
+// enumeration itself, so the two share it. enumerates tells afterwards whether
+// enumeration found anything
+HPresolve::Result HPresolve::enumerateAndProbe(
+    HighsPostsolveStack& postsolve_stack, bool& enumerates, const bool probes) {
   HighsProfilingScope clock(*mipsolver->profiling_, kMipClockProbingPresolve);
-  probingEarlyAbort = false;
+  const HighsInt oldNumProbed = numProbed;
+  const char* const rules = !probes      ? "Enumeration"
+                            : enumerates ? "Enumeration and probing"
+                                         : "Probing";
 
-  HighsInt oldNumProbed = numProbed;
-
-  // prepare probing
   bool firstCall = false;
   PresolveProbingScope probingFlag(mipsolver->mipdata_->cliquetable);
   HPRESOLVE_CHECKED_CALL(prepareProbing(postsolve_stack, firstCall));
+
+  const bool enumerates_requested = enumerates;
+  if (enumerates) HPRESOLVE_CHECKED_CALL(enumerateSolutions(enumerates));
+  if (probes && firstCall && enumerates_requested) {
+    // Enumeration ends with a merge of the cliques, before probing adds others:
+    // with those in the table, the rows are extended differently and the LP can
+    // be far weaker. finaliseProbing merges again, and only then changes the
+    // rows
+    HighsDomain& domain = mipsolver->mipdata_->getDomain();
+    HighsCliqueTable& cliquetable = mipsolver->mipdata_->cliquetable;
+    cliquetable.cleanupFixed(domain);
+    if (domain.infeasible()) return Result::kPrimalInfeasible;
+    cliquetable.runCliqueMerging(domain);
+    if (domain.infeasible()) return Result::kPrimalInfeasible;
+    HPRESOLVE_CHECKED_CALL(checkTimeLimit());
+  }
+  if (probes) HPRESOLVE_CHECKED_CALL(runProbing());
+
+  HighsInt numVarsFixed = 0;
+  HighsInt numBndsTightened = 0;
+  HighsInt numVarsSubstituted = 0;
+  HighsInt liftedNonzeros = 0;
+  HPRESOLVE_CHECKED_CALL(finaliseProbing(postsolve_stack, firstCall,
+                                         numVarsFixed, numBndsTightened,
+                                         numVarsSubstituted, liftedNonzeros));
+
+  highsLogDev(options->log_options, HighsLogType::kInfo,
+              "%s: %d evaluations, %d fixed columns, %d tightened bounds, "
+              "%d substitutions, %d deleted rows, %d deleted columns, "
+              "%d lifted nonzeros\n",
+              rules, static_cast<int>(numProbed - oldNumProbed),
+              static_cast<int>(numVarsFixed),
+              static_cast<int>(numBndsTightened),
+              static_cast<int>(numVarsSubstituted),
+              static_cast<int>(numDeletedRows),
+              static_cast<int>(numDeletedCols),
+              static_cast<int>(liftedNonzeros));
+
+  if (probes) {
+    probingNumDelCol += numVarsSubstituted;
+
+    // lifting for probing
+    if (mipsolver->options_mip_->mip_lifting_for_probing != -1) {
+      // only perform lifting if probing did not modify the problem so far
+      if (numDeletedRows == 0 && numDeletedCols == 0 && liftedNonzeros == 0)
+        HPRESOLVE_CHECKED_CALL(liftingForProbing(postsolve_stack));
+      // clear lifting opportunities
+      liftingOpportunities.clear();
+      mipsolver->mipdata_->implications.storeLiftingOpportunity = nullptr;
+    }
+  }
+
+  return checkLimits(postsolve_stack);
+}
+
+HPresolve::Result HPresolve::runProbing() {
+  probingEarlyAbort = false;
+
+  HighsInt oldNumProbed = numProbed;
 
   HighsDomain& domain = mipsolver->mipdata_->getDomain();
   HighsCliqueTable& cliquetable = mipsolver->mipdata_->cliquetable;
@@ -271,38 +335,9 @@ HPresolve::Result HPresolve::runProbing(HighsPostsolveStack& postsolve_stack) {
 
       if (domain.infeasible()) return Result::kPrimalInfeasible;
     }
-
-    // finalise probing
-    HighsInt numVarsFixed = 0;
-    HighsInt numBndsTightened = 0;
-    HighsInt numVarsSubstituted = 0;
-    HighsInt liftedNonzeros = 0;
-    HPRESOLVE_CHECKED_CALL(finaliseProbing(postsolve_stack, firstCall,
-                                           numVarsFixed, numBndsTightened,
-                                           numVarsSubstituted, liftedNonzeros));
-
-    probingNumDelCol += numVarsSubstituted;
-
-    highsLogDev(options->log_options, HighsLogType::kInfo,
-                "%" HIGHSINT_FORMAT " probing evaluations: %" HIGHSINT_FORMAT
-                " deleted rows, %" HIGHSINT_FORMAT
-                " deleted "
-                "columns, %" HIGHSINT_FORMAT " lifted nonzeros\n",
-                numProbed - oldNumProbed, numDeletedRows, numDeletedCols,
-                liftedNonzeros);
-
-    // lifting for probing
-    if (mipsolver->options_mip_->mip_lifting_for_probing != -1) {
-      // only perform lifting if probing did not modify the problem so far
-      if (numDeletedRows == 0 && numDeletedCols == 0 && liftedNonzeros == 0)
-        HPRESOLVE_CHECKED_CALL(liftingForProbing(postsolve_stack));
-      // clear lifting opportunities
-      liftingOpportunities.clear();
-      implications.storeLiftingOpportunity = nullptr;
-    }
   }
 
-  return checkLimits(postsolve_stack);
+  return Result::kOk;
 }
 
 HPresolve::Result HPresolve::liftingForProbing(

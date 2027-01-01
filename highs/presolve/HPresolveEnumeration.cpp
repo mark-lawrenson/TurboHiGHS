@@ -13,17 +13,12 @@
 
 namespace presolve {
 
-HPresolve::Result HPresolve::enumerateSolutions(
-    HighsPostsolveStack& postsolve_stack) {
+HPresolve::Result HPresolve::enumerateSolutions(bool& found) {
   // enumerate all solutions for pure binary constraints with a small number of
   // variables
   HighsProfilingScope clock(*mipsolver->profiling_,
                             kMipClockEnumerationPresolve);
-
-  // prepare probing
-  bool firstCall = false;
-  PresolveProbingScope probingFlag(mipsolver->mipdata_->cliquetable);
-  HPRESOLVE_CHECKED_CALL(prepareProbing(postsolve_stack, firstCall));
+  found = false;
 
   HighsDomain& domain = mipsolver->mipdata_->getDomain();
   HighsCliqueTable& cliquetable = mipsolver->mipdata_->cliquetable;
@@ -502,35 +497,16 @@ HPresolve::Result HPresolve::enumerateSolutions(
     // check if solution enumeration failed
     if (numChangedCols != oldNumChangedCols ||
         cliquetable.numCliques() != oldNumCliques ||
-        cliquetable.getSubstitutions().size() != oldNumSubstitutions)
+        cliquetable.getSubstitutions().size() != oldNumSubstitutions) {
+      found = true;
       numFails = 0;
-    else {
+    } else {
       numFails++;
       if (numFails > maxNumFails) break;
     }
   }
 
-  // finalise probing
-  HighsInt numVarsFixed = 0;
-  HighsInt numBndsTightened = 0;
-  HighsInt numVarsSubstituted = 0;
-  HighsInt liftedNonzeros = 0;
-  HPRESOLVE_CHECKED_CALL(finaliseProbing(postsolve_stack, firstCall,
-                                         numVarsFixed, numBndsTightened,
-                                         numVarsSubstituted, liftedNonzeros));
-
-  if (numVarsFixed > 0 || numBndsTightened > 0 || numVarsSubstituted > 0 ||
-      numDeletedRows > 0 || liftedNonzeros > 0)
-    highsLogDev(
-        options->log_options, HighsLogType::kInfo,
-        "Enumeration presolve: %d deleted columns, %d tightened bounds, "
-        "%d substitutions, %d deleted rows, "
-        "%d lifted nonzeros\n",
-        static_cast<int>(numVarsFixed), static_cast<int>(numBndsTightened),
-        static_cast<int>(numVarsSubstituted), static_cast<int>(numDeletedRows),
-        static_cast<int>(liftedNonzeros));
-
-  return checkLimits(postsolve_stack);
+  return Result::kOk;
 }
 
 }  // namespace presolve

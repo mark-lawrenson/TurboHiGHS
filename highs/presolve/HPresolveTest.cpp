@@ -60,7 +60,8 @@ HPresolve::Result HPresolve::presolveRuleTestProbing(
   highsLogUser(options->log_options, HighsLogType::kInfo,
                "HPresolve::presolveRuleTestProbing\n");
   if (mipsolver == nullptr) return Result::kStopped;
-  return runProbing(postsolve_stack);
+  bool enumerates = false;
+  return enumerateAndProbe(postsolve_stack, enumerates, true);
 }
 HPresolve::Result HPresolve::presolveRuleTestEnumeration(
     HighsPostsolveStack& postsolve_stack) {
@@ -68,7 +69,8 @@ HPresolve::Result HPresolve::presolveRuleTestEnumeration(
   highsLogUser(options->log_options, HighsLogType::kInfo,
                "HPresolve::presolveRuleTestEnumeration\n");
   if (mipsolver == nullptr) return Result::kStopped;
-  return enumerateSolutions(postsolve_stack);
+  bool enumerates = true;
+  return enumerateAndProbe(postsolve_stack, enumerates, false);
 }
 HPresolve::Result HPresolve::presolveRuleTestFourierMotzkin(
     HighsPostsolveStack& postsolve_stack) {
