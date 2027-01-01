@@ -26,6 +26,7 @@
 #include "mip/HighsNodeLpHook.h"
 #include "mip/HighsSearchControl.h"
 #include "mip/HighsTransformedLp.h"
+#include "mip/HighsTrialsAhead.h"
 #include "util/HFactor.h"
 #include "util/HighsRandom.h"
 
@@ -20460,7 +20461,15 @@ TEST_CASE("mip-trials-ahead", "[highs_test_mip_solver]") {
     REQUIRE(value[0] == value[1]);
     iterations = info[0].simplex_iteration_count;
   };
+#ifndef NDEBUG
+  const int rebuilds = HighsTrialHelpers::rebuilds();
+#endif
   for (const HighsInt threads : {4, 8}) samePath(threads);
+#ifndef NDEBUG
+  // A thread that starts a worker frees what it keeps for the trials of others.
+  // Some thread has built it again, to help after its worker had finished
+  REQUIRE(HighsTrialHelpers::rebuilds() > rebuilds);
+#endif
 
   // Two columns of a wide range whose costs differ by less than the tolerance:
   // some LPs get a second try in the kernel while others solve trials ahead

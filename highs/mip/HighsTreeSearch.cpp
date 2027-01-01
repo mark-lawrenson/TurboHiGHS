@@ -762,8 +762,7 @@ void HighsTreeSearch::processNodes(const std::vector<HighsInt>& indices,
   const int64_t lookBehind = 1000000000;  // a millisecond of counted work
   auto processWorkerNodes = [&](const HighsInt i) {
     HighsMipWorker& worker = mipdata_->workers[i];
-    // This thread solves no trials for others until its worker has finished
-    if (helpers) helpers->ofThisThread().reset();
+    if (helpers) helpers->freeOfThisThread();
     auto roundOver = [&]() -> bool {
       if (endsEarly) {
         HighsRoundEnd::publishWorkClock();

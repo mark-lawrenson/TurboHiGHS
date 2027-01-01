@@ -64,7 +64,11 @@ class HighsTrialHelpers {
   };
 
   HighsTrialHelpers(int num_threads, bool enabled)
-      : helpers_(num_threads), enabled_(enabled) {}
+      : helpers_(num_threads), enabled_(enabled) {
+#ifndef NDEBUG
+    freed_.assign(num_threads, 0);
+#endif
+  }
 
   // On the main thread, before a round in which this many threads have no
   // worker, and after it
@@ -89,11 +93,31 @@ class HighsTrialHelpers {
   std::unique_ptr<Helper>& ofThisThread() {
     return helpers_[highs::parallel::thread_num()];
   }
+  // This thread starts a worker, and solves no trials until that has finished
+  void freeOfThisThread() {
+    std::unique_ptr<Helper>& helper = ofThisThread();
+#ifndef NDEBUG
+    if (helper) freed_[highs::parallel::thread_num()] = 1;
+#endif
+    helper.reset();
+  }
+#ifndef NDEBUG
+  // For a unit test: how often a thread has helped again after it had freed
+  // what it kept
+  static std::atomic<int>& rebuilds() {
+    static std::atomic<int> num{0};
+    return num;
+  }
+  void built() { rebuilds() += freed_[highs::parallel::thread_num()]; }
+#endif
 
  private:
   std::atomic<int> free_{0};
   bool any_all_round_ = false;
   std::vector<std::unique_ptr<Helper>> helpers_;
+#ifndef NDEBUG
+  std::vector<int> freed_;  // each thread has its own
+#endif
   const bool enabled_;
 };
 
@@ -453,7 +477,12 @@ class HighsTrialsAhead {
   void solve(Trial& trial, std::unique_ptr<HighsTrialHelpers::Helper>& helper) {
     for (Wait wait; !frozen_.load(std::memory_order_acquire); wait())
       if (over()) return;
-    if (!helper) helper.reset(new HighsTrialHelpers::Helper(mipsolver_));
+    if (!helper) {
+      helper.reset(new HighsTrialHelpers::Helper(mipsolver_));
+#ifndef NDEBUG
+      helpers_.built();
+#endif
+    }
     nodelp::HighsNodeLp& kernel = helper->kernel;
     HighsDomain& domain = helper->domain;
     if (helper->call != call_) {
