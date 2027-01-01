@@ -23410,6 +23410,35 @@ TEST_CASE("mip-free-columns-that-are-a-sum", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-exact-cost-far-out", "[highs_test_mip_solver]") {
+  // s + a = 0 in the row r0, so the objective is 5 q, and the optimum is 0. The
+  // LP point of the other free columns is at about 4e15. HiGHS took the costs
+  // of s and a for rounded ones, although they are exact in the file. At such a
+  // point that lowered a right bound by more than any gap, and it ended
+  // "Unknown"
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n E r0\n L r1\n E r2\n E r3\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n q obj 5\n M 'MARKER' 'INTEND'\n"
+          " s obj -1\n s r0 -1\n l r1 -9\n l r2 -0.000000000000091\n"
+          " a obj -1\n a r0 -1\n a r1 1\n u r2 -1\n v r2 1\n v r3 -1\n"
+          "RHS\n RHS r3 -41.34\nBOUNDS\n UP BND q 1\n FR BND s\n FR BND l\n"
+          " FR BND a\nENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue("presolve", kHighsOffString);
+  h.setOptionValue("threads", 1);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(0.0).margin(1e-9));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-free-column-that-is-a-third-of-others",
           "[highs_test_mip_solver]") {
   // As above, but the multiples are thirds, which are no doubles

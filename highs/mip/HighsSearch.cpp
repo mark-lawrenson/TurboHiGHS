@@ -1078,6 +1078,16 @@ double HighsSearch::boundOfOwnModel() {
                ? 0.0
                : 0.5 * (std::nextafter(size, kHighsInf) - size);
   };
+  // An exact cost has no error if the remainders of the costs are known. At a
+  // point that is far out, the rounding of a 1 would be more than any gap. A
+  // remainder is a double, and rounded as well
+  auto costError = [&](const HighsInt col) {
+    const double cost = lp.col_cost_[col];
+    if (mipdata.costRemainder.empty()) return rounded(cost);
+    const double remainder =
+        std::nextafter(std::fabs(mipdata.costRemainder[col]), kHighsInf);
+    return remainder * col_scale[col] + kFilePrecision * std::fabs(cost);
+  };
   auto evaluatePoint = [&]() {
     for (HighsInt i = 0; i != lp.num_row_; ++i) {
       const double row_lower = lp.row_lower_[i];
@@ -1099,7 +1109,7 @@ double HighsSearch::boundOfOwnModel() {
           std::min(std::max(point[i], lp.col_lower_[i]), lp.col_upper_[i]);
       const double size = std::fabs(point[i]);
       objective += HighsCDouble(lp.col_cost_[i]) * point[i];
-      cost_error += rounded(lp.col_cost_[i]) * size;
+      cost_error += costError(i) * size;
       for (HighsInt el = lp.a_matrix_.start_[i];
            el != lp.a_matrix_.start_[i + 1]; ++el) {
         const HighsInt row = lp.a_matrix_.index_[el];
