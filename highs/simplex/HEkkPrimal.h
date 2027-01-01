@@ -110,6 +110,15 @@ class HEkkPrimal {
   HighsDebugStatus debugPrimalSteepestEdgeWeights(
       const HighsInt alt_debug_level = -1);
 
+  // Call after a change to the dual of a variable. Inline, since most of them
+  // are recorded one by one in the loops that change them
+  void recordDual(const HighsInt iVar) {
+    if (-ekk_instance_.basis_.nonbasicMove_[iVar] *
+            ekk_instance_.info_.workDual_[iVar] >
+        dual_feasibility_tolerance)
+      dual_infeasible_[iVar / 64] |= uint64_t{1} << (iVar % 64);
+  }
+
   uint64_t atUpperHashAfterStep() const;
   bool isBadBasisChange();
 
@@ -160,6 +169,11 @@ class HEkkPrimal {
   // Nonbasic free column data.
   HighsInt num_free_col;
   HSet nonbasic_free_col_set;
+  // A bit for each variable whose dual may have the wrong sign, so that CHUZC
+  // looks at no others. Most iterations change few duals, and a scan of them
+  // all takes longer than the rest of the iteration if the LP is large
+  vector<uint64_t> dual_infeasible_;
+  bool dual_infeasible_known_ = false;
   // Hyper-sparse CHUZC data
   bool use_hyper_chuzc = false;
   bool initialise_hyper_chuzc;

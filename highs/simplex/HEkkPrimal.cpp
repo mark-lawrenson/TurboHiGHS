@@ -890,6 +890,7 @@ void HEkkPrimal::rebuild() {
     use_hyper_chuzc = false;  // true;
   }
   hyperChooseColumnClear();
+  dual_infeasible_known_ = false;
 
   num_flip_since_rebuild = 0;
   // Data are fresh from rebuild
@@ -1147,15 +1148,25 @@ void HEkkPrimal::chooseColumn(const bool hyper_sparse) {
         }
       }
     }
-    // Now look at other columns
-    for (HighsInt iCol = 0; iCol < num_tot; iCol++) {
-      double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
-      if (dual_infeasibility > dual_feasibility_tolerance &&
-          dual_infeasibility * dual_infeasibility >
-              best_measure * edge_weight_[iCol]) {
-        variable_in = iCol;
-        best_measure =
-            dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
+    // Now look at other columns, in the order of their indices
+    if (!dual_infeasible_known_) {
+      dual_infeasible_.assign(num_tot / 64 + 1, 0);
+      for (HighsInt iCol = 0; iCol < num_tot; iCol++) recordDual(iCol);
+      dual_infeasible_known_ = true;
+    }
+    for (size_t iWord = 0; iWord < dual_infeasible_.size(); iWord++) {
+      for (uint64_t left = dual_infeasible_[iWord]; left; left &= left - 1) {
+        const uint64_t bit = left & (~left + 1);
+        const HighsInt iCol = 64 * iWord + HighsHashHelpers::log2i(bit);
+        double dual_infeasibility = -nonbasicMove[iCol] * workDual[iCol];
+        if (!(dual_infeasibility > dual_feasibility_tolerance)) {
+          dual_infeasible_[iWord] ^= bit;
+        } else if (dual_infeasibility * dual_infeasibility >
+                   best_measure * edge_weight_[iCol]) {
+          variable_in = iCol;
+          best_measure =
+              dual_infeasibility * dual_infeasibility / edge_weight_[iCol];
+        }
       }
     }
     analysis->simplexTimerStop(ChuzcPrimalClock);
@@ -1881,15 +1892,20 @@ void HEkkPrimal::updateDual() {
   for (HighsInt iEl = 0; iEl < row_ap.count; iEl++) {
     HighsInt iCol = row_ap.index[iEl];
     workDual[iCol] -= theta_dual * row_ap.array[iCol];
+    recordDual(iCol);
   }
   for (HighsInt iEl = 0; iEl < row_ep.count; iEl++) {
     HighsInt iRow = row_ep.index[iEl];
     HighsInt iCol = iRow + num_col;
     workDual[iCol] -= theta_dual * row_ep.array[iRow];
+    recordDual(iCol);
   }
   // Dual for the pivot
   workDual[variable_in] = 0;
   workDual[variable_out] = -theta_dual;
+  // It is still basic, so recordDual() can't tell whether its sign will be
+  // wrong
+  dual_infeasible_[variable_out / 64] |= uint64_t{1} << (variable_out % 64);
 
   ekk_instance_.invalidateDualInfeasibilityRecord();
   // After dual update in primal simplex the dual objective value is not known
@@ -2319,6 +2335,7 @@ void HEkkPrimal::basicFeasibilityChangeUpdateDual() {
     const HighsInt iCol =
         use_row_indices ? row_basic_feasibility_change.index[iEntry] : iEntry;
     info.workDual_[iCol] -= row_basic_feasibility_change.array[iCol];
+    recordDual(iCol);
   }
   const bool use_col_indices = ekk_instance_.simplex_nla_.sparseLoopStyle(
       col_basic_feasibility_change.count, num_row, to_entry);
@@ -2327,6 +2344,7 @@ void HEkkPrimal::basicFeasibilityChangeUpdateDual() {
         use_col_indices ? col_basic_feasibility_change.index[iEntry] : iEntry;
     HighsInt iCol = num_col + iRow;
     info.workDual_[iCol] -= col_basic_feasibility_change.array[iRow];
+    recordDual(iCol);
   }
   ekk_instance_.invalidateDualInfeasibilityRecord();
   analysis->simplexTimerStop(UpdateDualBasicFeasibilityChangeClock);
