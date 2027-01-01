@@ -15,6 +15,7 @@
 #define MIP_HIGHS_PATH_SEPARATOR_H_
 
 #include "mip/HighsMipSolver.h"
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsSeparator.h"
 #include "util/HighsRandom.h"
 
@@ -23,6 +24,7 @@
 class HighsPathSeparator : public HighsSeparator {
  private:
   HighsRandom randgen;
+  HighsRowTeam::Pace pace;
 
  public:
   void separateLpSolution(HighsLpRelaxation& lpRelaxation,

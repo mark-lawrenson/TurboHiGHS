@@ -1335,6 +1335,9 @@ bool HighsCutGeneration::addCut(std::vector<HighsInt>& inds_,
     if (cutpool.hasCut(mip, key, inds_.data(), vals_.data(), inds_.size(),
                        rhs_))
       return false;
+    for (const FoundCut& cut : record->cuts)
+      if (HighsCutPool::sameCut(cut.key, cut.inds, cut.vals, key, inds_, vals_))
+        return false;
     record->cuts.push_back(FoundCut{inds_, vals_, rhs_, integral, key});
     return true;
   }

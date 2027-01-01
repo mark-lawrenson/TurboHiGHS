@@ -14,6 +14,7 @@
 #include "mip/HighsLpAggregator.h"
 #include "mip/HighsLpRelaxation.h"
 #include "mip/HighsMipSolverData.h"
+#include "mip/HighsRowTeam.h"
 #include "mip/HighsTransformedLp.h"
 
 enum class RowType : int8_t {
@@ -22,6 +23,23 @@ enum class RowType : int8_t {
   kEq = 0,
   kLeq = 1,
 };
+
+namespace {
+
+constexpr HighsInt maxPathLen = 6;
+
+// What a thread keeps from one start row to the next
+struct PathBuffers {
+  // the rows of a path, whose memory the next path uses again
+  std::array<std::pair<std::vector<HighsInt>, std::vector<double>>, maxPathLen>
+      aggregatedPath;
+  std::vector<double> aggregatedPathRhs;
+  std::vector<double> aggregatedPathTerms;
+  // Entries of aggregated rows since the clock was last read
+  size_t numEntries = 0;
+};
+
+}  // namespace
 
 void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
                                             HighsLpAggregator& lpAggregator,
@@ -164,23 +182,33 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
     colOutArcs[col].second = outArcRows.size();
   }
 
-  HighsCutGeneration cutGen(lpRelaxation, cutpool);
-  std::vector<HighsInt> baseRowInds;
-  std::vector<double> baseRowVals;
-  constexpr HighsInt maxPathLen = 6;
-  HighsInt currentPath[maxPathLen];
-  // the rows of a path, whose memory the next path uses again
-  std::array<std::pair<std::vector<HighsInt>, std::vector<double>>, maxPathLen>
-      aggregatedPath;
-  std::vector<double> aggregatedPathRhs;
-  std::vector<double> aggregatedPathTerms;
-  std::array<double, 2> scales;
-  // Entries of aggregated rows since the clock was last read
-  size_t numEntries = 0;
-  for (HighsInt i = 0; i != lp.num_row_; ++i) {
+  std::vector<HighsInt> startRows;
+  for (HighsInt i = 0; i != lp.num_row_; ++i)
+    if (rowtype[i] != RowType::kUnusuable) startRows.push_back(i);
+
+  // Each start row has random numbers of its own, for its paths and for ties in
+  // the covers of their cuts, and its cuts go to the pool once its paths are
+  // done. So what comes of a row depends on the rows before it only through
+  // the pool and the bounds
+  const HighsUInt seed = randgen.integer();
+
+  // Follows the paths from a start row. Returns false if there is no time left
+  auto separateRow = [&](const HighsInt i, HighsRowTeam::Work& work,
+                         PathBuffers& buffers,
+                         HighsCutGeneration::Record& found) {
+    HighsLpAggregator& lpAggregator = work.aggregator;
+    HighsTransformedLp& transLp = work.transLp;
+    HighsCutGeneration& cutGen = work.cutGen;
+    std::vector<HighsInt>& baseRowInds = work.inds;
+    std::vector<double>& baseRowVals = work.vals;
+    auto& aggregatedPath = buffers.aggregatedPath;
+    std::vector<double>& aggregatedPathRhs = buffers.aggregatedPathRhs;
+    std::vector<double>& aggregatedPathTerms = buffers.aggregatedPathTerms;
+    size_t& numEntries = buffers.numEntries;
+    HighsInt currentPath[maxPathLen];
+    std::array<double, 2> scales;
+    HighsRandom rowRandom;
     switch (rowtype[i]) {
-      case RowType::kUnusuable:
-        continue;
       case RowType::kEq:
         if (lpSolution.row_dual[i] <= mip.mipdata_->epsilon) {
           scales[0] = 1.0;
@@ -202,6 +230,10 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
         assert(false);
     }
 
+    rowRandom.initialise(seed + i);
+    cutGen.getRandgen().initialise(seed + lp.num_row_ + i);
+    found.clear();
+    cutGen.setRecord(&found);
     bool success = false;
 
     for (HighsInt s = 0; s != 2; ++s) {
@@ -263,8 +295,8 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
               const std::vector<std::pair<HighsInt, HighsInt>>& colArcs,
               const std::vector<std::pair<HighsInt, double>>& arcRows,
               HighsInt& row, double& weight) {
-            HighsInt arcRow = randgen.integer(colArcs[bestArcCol].first,
-                                              colArcs[bestArcCol].second);
+            HighsInt arcRow = rowRandom.integer(colArcs[bestArcCol].first,
+                                                colArcs[bestArcCol].second);
             HighsInt r = arcRows[arcRow].first;
             double w = -val / arcRows[arcRow].second;
             if (!isRowInCurrentPath(r) && checkWeight(w)) {
@@ -314,7 +346,8 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
           numEntries = 0;
           if (mip.timer_.read() >= mip.options_mip_->time_limit) {
             lpAggregator.clear();
-            return;
+            cutGen.setRecord(nullptr);
+            return false;
           }
         }
 
@@ -610,5 +643,74 @@ void HighsPathSeparator::separateLpSolution(HighsLpRelaxation& lpRelaxation,
 
       if (!tryNegatedScale) break;
     }
+    cutGen.setRecord(nullptr);
+    return true;
+  };
+
+  // What comes of a row that a thread worked out ahead of its turn
+  struct Row {
+    bool valid = false;
+    HighsCutGeneration::Record found;
+  };
+  // The path of a row goes on after a cut that the pool has already
+  auto noneInPool = [&](const HighsCutGeneration::Record& found) {
+    for (const HighsCutGeneration::FoundCut& cut : found.cuts)
+      if (cutpool.hasCut(mip, cut.key, cut.inds.data(), cut.vals.data(),
+                         cut.inds.size(), cut.rhs))
+        return false;
+    return true;
+  };
+
+  HighsCutGeneration cutGen(lpRelaxation, cutpool);
+  HighsRowTeam::Work own(lpAggregator, transLp, cutGen);
+  PathBuffers ownBuffers;
+  Row ownRow;
+  const HighsInt numStart = startRows.size();
+  const HighsRowTeam::Session session(rowTeam, pace, numStart, lpRelaxation,
+                                      transLp, cutpool);
+  HighsRowTeam* const team = session.team();
+  std::vector<PathBuffers> buffers(team ? highs::parallel::num_threads() : 0);
+  std::vector<Row> rows;
+  // Rows for each thread at a time. Fewer if cuts often change what the rows
+  // after them read, since those are then worked out again
+  HighsInt numEach = 8;
+
+  HighsInt next = 0;
+  while (next != numStart) {
+    HighsInt size = 0;
+    if (team && team->ready()) {
+      team->moved();
+      size = std::min(numStart - next, numEach * (team->numHelpers() + 1));
+      if (static_cast<HighsInt>(rows.size()) < size) rows.resize(size);
+      for (HighsInt k = 0; k != size; ++k) rows[k].valid = false;
+      team->forEach(size, [&](HighsInt k, HighsRowTeam::Work& work) {
+        const HighsInt varBoundChanges = work.transLp.numVarBoundChanges();
+        const bool inTime =
+            separateRow(startRows[next + k], work,
+                        buffers[highs::parallel::thread_num()], rows[k].found);
+        rows[k].valid = inTime && varBoundChanges ==
+                                      work.transLp.numVarBoundChanges();
+      });
+    }
+
+    // Without help, this thread works out one row
+    bool moved = size == 0;
+    HighsInt k = 0;
+    do {
+      const bool ahead =
+          size != 0 && rows[k].valid && noneInPool(rows[k].found);
+      Row& row = ahead ? rows[k] : ownRow;
+      if (!ahead && !separateRow(startRows[next], own, ownBuffers, row.found))
+        return;
+      for (HighsCutGeneration::FoundCut& cut : row.found.cuts)
+        cutGen.addCut(cut);
+      if (size != 0 && !(ahead && row.found.cuts.empty()))
+        moved = team->moved() || !rows[k].valid;
+      ++next;
+      ++k;
+    } while (!moved && k != size);
+    if (size != 0)
+      numEach = moved ? std::max(numEach / 2, HighsInt{2})
+                      : std::min(numEach * 2, HighsInt{32});
   }
 }

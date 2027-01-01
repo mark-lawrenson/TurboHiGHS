@@ -599,6 +599,17 @@ HighsCutPool::CutKey HighsCutPool::sortCut(
                 1.0 / double(sqrt(norm)), maxabscoef};
 }
 
+bool HighsCutPool::sameCut(const CutKey& key, const std::vector<HighsInt>& inds,
+                           const std::vector<double>& vals,
+                           const CutKey& otherKey,
+                           const std::vector<HighsInt>& otherInds,
+                           const std::vector<double>& otherVals) {
+  if (key.hash != otherKey.hash || inds != otherInds) return false;
+  double dotprod = 0.0;
+  for (size_t i = 0; i != inds.size(); ++i) dotprod += otherVals[i] * vals[i];
+  return dotprod * key.normalization * otherKey.normalization >= 1 - 1e-6;
+}
+
 bool HighsCutPool::hasCut(const HighsMipSolver& mipsolver, const CutKey& key,
                           const HighsInt* Rindex, const double* Rvalue,
                           HighsInt Rlen, double rhs,

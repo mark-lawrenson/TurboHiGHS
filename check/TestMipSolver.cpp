@@ -20053,9 +20053,60 @@ TEST_CASE("mip-lanes", "[highs_test_mip_solver]") {
 TEST_CASE("mip-separation-team", "[highs_test_mip_solver]") {
   // Threads without work look for cuts in rows ahead of the separators. When
   // they come and go differs from run to run, and the search has to take the
-  // same path nevertheless. In a job shop with whole start times many cuts
-  // tighten bounds that the rows after them read, so those have to be worked
-  // out again
+  // same path nevertheless
+  struct Path {
+    int64_t num_node;
+    HighsInt num_iteration;
+    double bound;
+    std::vector<double> solution;
+  };
+  auto solve = [](Highs& h) {
+    h.clearSolver();
+    h.run();
+    const HighsInfo& info = h.getInfo();
+    return Path{info.mip_node_count, info.simplex_iteration_count,
+                info.mip_dual_bound, h.getSolution().col_value};
+  };
+  auto repeats = [&](Highs& h, const Path& first) {
+    REQUIRE(first.num_iteration > 100);
+    for (HighsInt run = 0; run < 3; run++) {
+      const Path path = solve(h);
+      REQUIRE(path.num_node == first.num_node);
+      REQUIRE(path.num_iteration == first.num_iteration);
+      REQUIRE(path.bound == first.bound);
+      REQUIRE(path.solution == first.solution);
+    }
+  };
+  auto takesOnePath = [&](Highs& h) {
+    for (const HighsInt threads : {4, 8}) {
+      h.resetThreadScheduler(true);
+      highs::parallel::initialize_scheduler(threads);
+      h.setOptionValue("threads", threads);
+      repeats(h, solve(h));
+
+      // Now tasks of the caller keep the other threads busy during one solve,
+      // so that nobody helps, and then let them go. They stay open until the
+      // end, since a solver that may count on the other threads takes another
+      // path
+      std::atomic<HighsInt> num_busy{0};
+      std::atomic<bool> let_go{false};
+      highs::parallel::TaskGroup others;
+      for (HighsInt i = 1; i < threads; i++)
+        others.spawn([&]() {
+          ++num_busy;
+          while (!let_go) std::this_thread::yield();
+        });
+      while (num_busy < threads - 1) std::this_thread::yield();
+      const Path alone = solve(h);
+      let_go = true;
+      repeats(h, alone);
+      others.taskWait();
+    }
+    h.resetThreadScheduler(true);
+  };
+
+  // In a job shop with whole start times many cuts tighten bounds that the rows
+  // after them read, so those have to be worked out again
   std::mt19937_64 random(3);
   auto below = [&](int n) { return static_cast<int>(random() % n); };
   const HighsInt num_job = 9;
@@ -20100,25 +20151,63 @@ TEST_CASE("mip-separation-team", "[highs_test_mip_solver]") {
         h.addRow(length[i][machine] - horizon, kHighsInf, 3, index, j_after_i);
         h.addRow(length[j][machine], kHighsInf, 3, index, i_after_j);
       }
-  for (const HighsInt threads : {4, 8}) {
-    h.resetThreadScheduler(true);
-    h.setOptionValue("threads", threads);
-    h.clearSolver();
-    h.run();
-    const HighsInfo first = h.getInfo();
-    const std::vector<double> value = h.getSolution().col_value;
-    REQUIRE(first.simplex_iteration_count > 100);
-    for (HighsInt run = 0; run < 5; run++) {
-      h.clearSolver();
-      h.run();
-      const HighsInfo& info = h.getInfo();
-      REQUIRE(info.mip_node_count == first.mip_node_count);
-      REQUIRE(info.simplex_iteration_count == first.simplex_iteration_count);
-      REQUIRE(info.mip_dual_bound == first.mip_dual_bound);
-      REQUIRE(h.getSolution().col_value == value);
+  takesOnePath(h);
+
+  // In a lot sizing model the rows of the path separator follow the stocks. Its
+  // items come in pairs of equal ones, so rows find cuts that others have found
+  // already, and equal columns compete for a place in a cut
+  random.seed(69);
+  const HighsInt num_item = 8;
+  const HighsInt num_period = 12;
+  Highs lots;
+  lots.setOptionValue("output_flag", dev_run);
+  lots.setOptionValue("parallel", kHighsOnString);
+  lots.setOptionValue("presolve", kHighsOffString);
+  lots.setOptionValue("mip_max_nodes", 5);
+  int most = 0, setup = 0, hold = 0;
+  std::vector<double> demand(num_period), total(num_period);
+  for (HighsInt item = 0; item < num_item; item++) {
+    if (item % 2 == 0) {
+      most = 10 + below(20);
+      setup = 20 + below(50);
+      hold = 1 + below(3);
+      for (double& amount : demand) amount = below(5) ? 1 + below(most) : 0;
+    }
+    for (HighsInt period = 0; period < num_period; period++) {
+      // What is made, what is left at the end, and whether the item is set up
+      const HighsInt made = lots.getNumCol();
+      lots.addVar(0, kHighsInf);
+      lots.changeColCost(made, 1);
+      lots.addVar(0, kHighsInf);
+      lots.changeColCost(made + 1, hold);
+      lots.addVar(0, 1);
+      lots.changeColCost(made + 2, setup);
+      lots.changeColIntegrality(made + 2, HighsVarType::kInteger);
+      const HighsInt index[] = {made, made + 1, made - 2};
+      const double balance[] = {1, -1, 1};
+      lots.addRow(demand[period], demand[period], period == 0 ? 2 : 3, index,
+                  balance);
+      const HighsInt setup_index[] = {made, made + 2};
+      const double limit[] = {1, -double(most)};
+      lots.addRow(-kHighsInf, 0, 2, setup_index, limit);
+      total[period] += demand[period];
     }
   }
-  h.resetThreadScheduler(true);
+  // To make more than the demand of a period costs extra
+  const int extra = 2 + below(6);
+  for (HighsInt period = 0; period < num_period; period++) {
+    std::vector<HighsInt> index{lots.getNumCol()};
+    std::vector<double> value{-1};
+    lots.addVar(0, kHighsInf);
+    lots.changeColCost(index[0], extra);
+    for (HighsInt item = 0; item < num_item; item++) {
+      index.push_back(3 * (item * num_period + period));
+      value.push_back(1);
+    }
+    lots.addRow(-kHighsInf, total[period], num_item + 1, index.data(),
+                value.data());
+  }
+  takesOnePath(lots);
 }
 
 TEST_CASE("mip-trivial-point-outside-implied-integer-bounds",

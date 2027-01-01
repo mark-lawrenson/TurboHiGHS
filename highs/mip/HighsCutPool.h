@@ -269,6 +269,11 @@ class HighsCutPool {
   };
   static CutKey sortCut(HighsInt* Rindex, double* Rvalue, HighsInt Rlen,
                         std::vector<std::pair<HighsInt, double>>& buffer);
+  /// whether the pool would take one of these sorted cuts for the other
+  static bool sameCut(const CutKey& key, const std::vector<HighsInt>& inds,
+                      const std::vector<double>& vals, const CutKey& otherKey,
+                      const std::vector<HighsInt>& otherInds,
+                      const std::vector<double>& otherVals);
   HighsInt addSortedCut(const HighsMipSolver& mipsolver, const CutKey& key,
                         HighsInt* Rindex, double* Rvalue, HighsInt Rlen,
                         double rhs, bool integral = false,
