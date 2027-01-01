@@ -35,8 +35,6 @@ class HPresolveInitialSweep {
 
   HighsInt numDeletedRows() const { return num_deleted_rows_; }
   HighsInt numDeletedCols() const { return num_deleted_cols_; }
-  // whether a singleton row gave a column a bound that isn't exact
-  bool roundedColBound() const { return rounded_col_bound_; }
 
  private:
   HighsLp& lp_;
@@ -46,7 +44,6 @@ class HPresolveInitialSweep {
   std::vector<double>& row_magnitude_;
   HighsInt num_deleted_rows_;
   HighsInt num_deleted_cols_;
-  bool rounded_col_bound_ = false;
 
   Result checkColBounds(HighsInt col, bool& isFixed);
   Result emptyCol(HighsPostsolveStack& postsolve_stack, HighsInt col);

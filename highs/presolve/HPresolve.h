@@ -93,10 +93,6 @@ class HPresolve {
   // end. but it is off as a value, if the column is fixed there
   std::vector<double> colLowerValueError;
   std::vector<double> colUpperValueError;
-  // whether the errors miss a change that can have rounded the LP: a bound from
-  // the initial sweep, a dropped coefficient whose term has no largest value or
-  // is not counted, or a difference between two rows or columns that are merged
-  bool hasUnknownError = false;
   std::vector<HighsInt> Arow;
   std::vector<HighsInt> Acol;
 

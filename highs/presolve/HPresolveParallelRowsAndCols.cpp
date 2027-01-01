@@ -117,12 +117,9 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
     if (mipsolver != nullptr && !canLose(col, diff) &&
         !isAccurate(col, 0.0, std::abs(diff)))
       return false;
-    if (!isCancelled(diff, col, error, maxMiss) ||
-        !(HighsIntegers::isStorageError(diff, coef) ||
-          (mipsolver == nullptr && isAccurate(col, 0.0, std::abs(diff)))))
-      return false;
-    if (diff != 0.0) hasUnknownError = true;
-    return true;
+    return isCancelled(diff, col, error, maxMiss) &&
+           (HighsIntegers::isStorageError(diff, coef) ||
+            (mipsolver == nullptr && isAccurate(col, 0.0, std::abs(diff))));
   };
 
   const bool debug_report = false;
@@ -463,26 +460,6 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
                          colScale * model->col_lower_[duplicateCol];
           }
 
-          lowerError = colLowerError[col] + std::abs(colScale) * lowerError;
-          upperError = colUpperError[col] + std::abs(colScale) * upperError;
-          // the terms can be far larger than their sum, and it then has the
-          // rounding of the terms
-          auto addRounding = [&](double& error, double merged, double bound,
-                                 double duplicateBound) {
-            if (!std::isfinite(merged) ||
-                static_cast<HighsCDouble>(colScale) * duplicateBound + bound ==
-                    merged)
-              return;
-            error += kCoefficientError * std::max(std::abs(bound),
-                                                  std::abs(merged - bound));
-          };
-          addRounding(lowerError, mergeLower, model->col_lower_[col],
-                      colScale > 0 ? model->col_lower_[duplicateCol]
-                                   : model->col_upper_[duplicateCol]);
-          addRounding(upperError, mergeUpper, model->col_upper_[col],
-                      colScale > 0 ? model->col_upper_[duplicateCol]
-                                   : model->col_lower_[duplicateCol]);
-
           double lowerValueError = colLowerValueError[duplicateCol];
           double upperValueError = colUpperValueError[duplicateCol];
           if (colScale < 0) std::swap(lowerValueError, upperValueError);
@@ -494,8 +471,10 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
           presolveCliqueTable.eliminateCol(col);
 
           // change bounds
-          HPRESOLVE_CHECKED_CALL(changeColBounds(col, mergeLower, mergeUpper,
-                                                 lowerError, upperError));
+          HPRESOLVE_CHECKED_CALL(changeColBounds(
+              col, mergeLower, mergeUpper,
+              colLowerError[col] + std::abs(colScale) * lowerError,
+              colUpperError[col] + std::abs(colScale) * upperError));
           if (model->integrality_[col] == HighsVarType::kContinuous) {
             colLowerValueError[col] = lowerValueError;
             colUpperValueError[col] = upperValueError;

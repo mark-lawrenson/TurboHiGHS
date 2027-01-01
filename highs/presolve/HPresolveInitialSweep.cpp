@@ -187,17 +187,6 @@ HPresolveInitialSweep::Result HPresolveInitialSweep::singletonRow(
           lp_.a_matrix_.index_[iEl],
           lp_.a_matrix_.value_[iEl] / val * sideMagnitude(row));
 
-  // a bound is exact if the side is, and is the product of the bound and the
-  // coefficient
-  auto isExact = [&](double bound, double side) {
-    return row_magnitude_[row] == 0.0 && std::fma(bound, val, -side) == 0.0;
-  };
-  const double row_lower = lp_.row_lower_[row];
-  const double row_upper = lp_.row_upper_[row];
-  if ((lowerTightened && !isExact(lb, val > 0 ? row_lower : row_upper)) ||
-      (upperTightened && !isExact(ub, val > 0 ? row_upper : row_lower)))
-    rounded_col_bound_ = true;
-
   lp_.col_lower_[col] = lb;
   lp_.col_upper_[col] = ub;
   return Result::kOk;

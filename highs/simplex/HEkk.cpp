@@ -4947,15 +4947,8 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
 
   // The multipliers before small ones are removed, to be refined if they are no
   // proof. Presolve rounds the data of its LP, and a refined proof could rest on
-  // that rounding. So an LP from presolve gets one only if all its errors are
-  // known, since they are charged then
-  const bool has_lp_errors =
-      lp_errors_ &&
-      lp_errors_->row_side.size() == static_cast<size_t>(lp.num_row_) &&
-      lp_errors_->col_lower.size() == static_cast<size_t>(lp.num_col_) &&
-      lp_errors_->matrix.size() == static_cast<size_t>(lp.a_matrix_.numNz());
-  const bool may_refine =
-      (exact_lp_ || (has_lp_errors && lp_errors_->complete)) && row_ep.count;
+  // that rounding. So only the LP as the user passed it gets one
+  const bool may_refine = exact_lp_ && row_ep.count;
   std::vector<HighsCDouble> multiplier;
   if (may_refine) {
     multiplier.assign(lp.num_row_, 0.0);
@@ -5142,11 +5135,14 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
     }
     return value;
   };
-  bool refined = false;
   // What the errors that presolve has left in the LP are worth in the proof
   auto presolveErrors = [&](const std::vector<double>& lower,
                             const std::vector<double>& upper) {
-    if (!has_lp_errors) return 0.0;
+    if (!lp_errors_ ||
+        lp_errors_->row_side.size() != static_cast<size_t>(lp.num_row_) ||
+        lp_errors_->col_lower.size() != static_cast<size_t>(lp.num_col_) ||
+        lp_errors_->matrix.size() != static_cast<size_t>(lp.a_matrix_.numNz()))
+      return 0.0;
     // They are those of the LP before it was scaled
     auto rowScale = [&](const HighsInt iRow) {
       return lp.is_scaled_ ? lp.scale_.row[iRow] : 1.0;
@@ -5176,17 +5172,9 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
           error += std::fabs(row_ep.array[iRow]) * rowScale(iRow) *
                    lp_errors_->matrix[iEl];
       }
-      if (!error) continue;
-      double value = largestValue(iCol, lower[iCol], upper[iCol]);
-      // Without a bound the other columns let this one exceed any value that
-      // the row sides give it alone. So a refined proof counts it at the large
-      // value as well, with the size of the roundings, of which the error is a
-      // multiple
-      if (refined &&
-          (highs_isInfinity(-lower[iCol]) || highs_isInfinity(upper[iCol])))
-        value = std::max(value, presolve::HPresolve::kRoundingShare *
-                                    kInfeasibilityProofLargeValue);
-      worth += error * (lp.is_scaled_ ? lp.scale_.col[iCol] : 1.0) * value;
+      if (error)
+        worth += error * (lp.is_scaled_ ? lp.scale_.col[iCol] : 1.0) *
+                 largestValue(iCol, lower[iCol], upper[iCol]);
     }
     return worth;
   };
@@ -5317,13 +5305,6 @@ bool HEkk::proofOfPrimalInfeasibility(HVector& row_ep, const HighsInt move_out,
       proof_lower += term;
       row_size += std::fabs(value);
       row_terms += std::fabs(static_cast<double>(term));
-    }
-    // The errors of presolve are charged at the refined multipliers
-    refined = true;
-    row_ep.count = 0;
-    for (HighsInt iRow = 0; iRow < lp.num_row_; iRow++) {
-      row_ep.array[iRow] = double(multiplier[iRow]);
-      if (row_ep.array[iRow]) row_ep.index[row_ep.count++] = iRow;
     }
     proof_value.clear();
     proof_index.clear();
