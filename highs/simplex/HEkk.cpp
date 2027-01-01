@@ -586,7 +586,13 @@ void HEkk::recoverLp(HighsLp& incumbent_lp, HighsLp* original_lp) {
 }
 
 void HEkk::resetIfIncomplete() {
-  if (incomplete_) *this = HEkk();
+  if (!incomplete_) return;
+  // Highs::callSolveLp has already set these for the solve that starts now
+  const bool exact_lp = exact_lp_;
+  const HighsPresolveErrors* lp_errors = lp_errors_;
+  *this = HEkk();
+  exact_lp_ = exact_lp;
+  lp_errors_ = lp_errors;
 }
 
 void HEkk::setPointers(HighsCallback* callback, HighsOptions* options,

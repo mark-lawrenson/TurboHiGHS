@@ -5108,6 +5108,15 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
   HighsLpSolverObject solver_object(lp, basis_, solution_, info_, ekk_instance_,
                                     callback_, options_, timer_);
   solver_object.setProfiling(this->profiling_);
+  // These hold for this solve only, also if an exception ends it. Node LPs are
+  // solved here too, so this doesn't use HighsUndoStack, which allocates memory
+  struct ClearLpFacts {
+    HEkk& ekk;
+    ~ClearLpFacts() {
+      ekk.exact_lp_ = false;
+      ekk.lp_errors_ = nullptr;
+    }
+  } clear_lp_facts{ekk_instance_};
   ekk_instance_.exact_lp_ = this->exact_incumbent_lp_ && &lp == &model_.lp_;
   if (&lp == &presolve_.getReducedProblem())
     ekk_instance_.lp_errors_ = &presolve_.data_.presolve_errors_;
@@ -5116,7 +5125,6 @@ HighsStatus Highs::callSolveLp(HighsLp& lp, const std::string& message) {
 
   // Solve the LP
   return_status = solveLp(solver_object, message);
-  ekk_instance_.lp_errors_ = nullptr;
   // Extract the model status
   model_status_ = solver_object.model_status_;
 

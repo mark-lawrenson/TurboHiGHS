@@ -2164,6 +2164,83 @@ TEST_CASE("dual-of-wrong-sign-without-side", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("simplex-after-exception", "[highs_lp_solver]") {
+  // An exception ends a solve. The next one must still know whether the LP is
+  // the user's own, and how far presolve has rounded it
+  HighsLp lp;
+  double optimum = 0;
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kSimplexString);
+
+  SECTION("the user's own LP") {
+    // As in dual-of-wrong-sign-without-side. Simplex only goes on from x at
+    // zero, where the objective is zero, if the LP is the user's own
+    highs.setOptionValue("presolve", kHighsOffString);
+    lp.num_col_ = 2;
+    lp.num_row_ = 1;
+    lp.col_cost_ = {-5e-8, 0};
+    lp.col_upper_ = {kHighsInf, 1e6};
+    lp.row_lower_ = {-kHighsInf};
+    lp.row_upper_ = {0};
+    lp.a_matrix_.start_ = {0, 1, 2};
+    lp.a_matrix_.index_ = {0, 0};
+    lp.a_matrix_.value_ = {1, -1};
+    optimum = -0.05;
+  }
+
+  SECTION("errors of presolve") {
+    // As in infeasibility-proof-of-feasible-lp. Without the errors, what
+    // presolve has rounded proves that the LP is infeasible
+    lp.num_col_ = 4;
+    lp.num_row_ = 5;
+    lp.col_cost_ = {0, 0, 0, 0};
+    lp.col_upper_.assign(4, kHighsInf);
+    lp.row_lower_ = {-152, -kHighsInf, -127839.99981689453, -kHighsInf,
+                     -kHighsInf};
+    lp.row_upper_ = {-152, -4090879.9375, -127839.99981689453, 0, 6291456};
+    lp.a_matrix_.start_ = {0, 4, 7, 10, 13};
+    lp.a_matrix_.index_ = {0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 1, 2, 4};
+    lp.a_matrix_.value_ = {0.125, 48, 1.5, -0.5, 16, 0.5000014305114746, 0.25,
+                           -0.15625, 96.00006103515625, 3, -32, -1, 48};
+  }
+
+  lp.col_lower_.assign(lp.num_col_, 0.0);
+  highs.setOptionValue("simplex_callback_frequency", 1);
+  // HiGHS catches the first two kinds of exception. The third leaves run()
+  enum class Kind { kMemory, kError, kOther, kNone } kind = Kind::kNone;
+  highs.setCallback(
+      [](int callback_type, const std::string& message,
+         const HighsCallbackOutput* data_out, HighsCallbackInput* data_in,
+         void* user_callback_data) {
+        Kind& kind = *static_cast<Kind*>(user_callback_data);
+        const Kind thrown = kind;
+        kind = Kind::kNone;
+        if (thrown == Kind::kMemory) throw std::bad_alloc();
+        if (thrown == Kind::kError) throw std::runtime_error("callback");
+        if (thrown == Kind::kOther) throw 1;
+      },
+      &kind);
+  for (const Kind next : {Kind::kMemory, Kind::kError, Kind::kOther}) {
+    INFO("kind of exception " << static_cast<int>(next));
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    kind = next;
+    highs.startCallback(kCallbackSimplexInterrupt);
+    if (next == Kind::kOther)
+      REQUIRE_THROWS_AS(highs.run(), int);
+    else
+      highs.run();
+    REQUIRE(kind == Kind::kNone);
+    highs.stopCallback(kCallbackSimplexInterrupt);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(std::fabs(highs.getInfo().objective_function_value - optimum) <
+            1e-9);
+  }
+
+  highs.resetGlobalScheduler(true);
+}
+
 TEST_CASE("dual-of-wrong-sign-on-ray", "[highs_lp_solver]") {
   // As above, but y has no upper bound, so the LP is unbounded. Its ray gains
   // less than the dual feasibility tolerance, and HiGHS still answers with the
