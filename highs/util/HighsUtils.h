@@ -336,11 +336,20 @@ inline HighsInt wordIsFiniteDouble(const std::string& word, double& value) {
   return kDoubleStatusIllegal;
 }
 
+// Whether value, the double nearest to the number in word, is equal to it
+bool isExactNumber(const std::string& word, const double value);
+
+// strtod() also reads a hexadecimal number, such as 0x1.8p1 for 3
+inline bool isHexadecimal(const std::string& word) {
+  return word.find_first_of("xX") != std::string::npos;
+}
+
 // Whether the number in word is no integer although value, the double nearest
 // to it, is one. It is an integer if its last nonzero digit does not come after
 // the decimal point
 inline bool isRoundedInteger(const std::string& word, const double value) {
   if (value != std::floor(value)) return false;
+  if (isHexadecimal(word)) return !isExactNumber(word, value);
   const size_t end = std::min(word.find_first_of("eEdD"), word.size());
   const size_t last = word.substr(0, end).find_last_of("123456789");
   if (last == std::string::npos) return false;
@@ -352,10 +361,7 @@ inline bool isRoundedInteger(const std::string& word, const double value) {
   return digits_after > exponent;
 }
 
-// Whether value, the double nearest to the number in word, is equal to it
-bool isExactNumber(const std::string& word, const double value);
-
-// What the number in word is more than value, the double nearest to it
+// What the decimal number in word is more than value, the double nearest to it
 double numberRemainder(const std::string& word, const double value);
 
 // How many digits the number in word has after the decimal point, without zeros

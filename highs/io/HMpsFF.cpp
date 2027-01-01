@@ -147,7 +147,7 @@ FreeFormatParserReturnCode HMpsFF::loadProblem(const std::string& filename,
   lp.has_rounded_integer_ = has_rounded_integer_;
   lp.has_rounded_numbers_ = has_rounded_numbers_;
   // Only the MIP solver uses the remainders
-  if (is_mip && has_rounded_numbers_) {
+  if (is_mip && has_rounded_numbers_ && knows_remainders_) {
     for (HighsInt row = 0; row != num_row; ++row) {
       if (row_lower_remainder_[row] != 0.0)
         reading_remainders_.push_back({row, HighsLp::kLowerSide,
@@ -173,8 +173,12 @@ HighsInt HMpsFF::readNumber(const std::string& word, double& value) {
   remainder_ = 0.0;
   if (!isExactNumber(word, value)) {
     has_rounded_numbers_ = true;
-    remainder_ = numberRemainder(word, value);
-    reading_decimals_ = std::max(reading_decimals_, numDecimals(word));
+    if (isHexadecimal(word)) {
+      knows_remainders_ = false;
+    } else {
+      remainder_ = numberRemainder(word, value);
+      reading_decimals_ = std::max(reading_decimals_, numDecimals(word));
+    }
   }
   return status;
 }

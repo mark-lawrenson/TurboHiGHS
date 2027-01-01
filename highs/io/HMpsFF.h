@@ -108,6 +108,8 @@ class HMpsFF {
   // As in HighsLp
   bool has_rounded_integer_ = false;
   bool has_rounded_numbers_ = false;
+  // Not if a hexadecimal number was rounded
+  bool knows_remainders_ = true;
   std::vector<HighsLp::ReadingRemainder> reading_remainders_;
   HighsInt reading_decimals_ = 0;
   bool has_rounded_bounds_ = false;

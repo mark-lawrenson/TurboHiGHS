@@ -22961,6 +22961,57 @@ TEST_CASE("mip-sum-with-more-decimals-than-the-file",
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-file-with-hexadecimal-number", "[highs_test_mip_solver]") {
+  // 0x1.8p1 is 3. Its digits were taken as decimal ones, and so a solution had
+  // to meet 1.81 x0 + x1 >= 6 as well. HiGHS ended "Infeasible"
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  FILE* file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n G r0\n L r1\nCOLUMNS\n"
+          " M 'MARKER' 'INTORG'\n x0 obj 2\n x0 r0 0x1.8p1\n x0 r1 1\n"
+          " x1 obj 3\n x1 r0 1\n x1 r1 1\n M 'MARKER' 'INTEND'\nRHS\n"
+          " RHS r0 6\n RHS r1 2\nBOUNDS\n UP BND x0 2\n UP BND x1 2\n"
+          "ENDATA\n");
+  fclose(file);
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  for (const std::string& presolve : {kHighsOffString, kHighsChooseString}) {
+    h.setOptionValue("presolve", presolve);
+    h.clearSolver();
+    h.run();
+    REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+    REQUIRE(h.getInfo().objective_function_value == Approx(4));
+  }
+  h.resetThreadScheduler(true);
+
+  REQUIRE(isExactNumber("0x1.8p1", 3.0));
+  REQUIRE(isExactNumber("-0X1.fffffffffffffP+0", -2.0 + std::ldexp(1, -52)));
+  REQUIRE(isExactNumber("0x0p0", 0.0));
+  // These have more binary digits than a double
+  REQUIRE(!isExactNumber("0x1.00000000000001p0", 1.0));
+  REQUIRE(isRoundedInteger("0x1.00000000000001p0", 1.0));
+  REQUIRE(!isExactNumber("0x1p-1075", 0.0));
+  // Nobody works out what was rounded away from such a number
+  file = fopen(filename.c_str(), "w");
+  fprintf(file,
+          "NAME m\nROWS\n N obj\n G r0\nCOLUMNS\n M 'MARKER' 'INTORG'\n"
+          " x0 obj 1\n x0 r0 0x1.00000000000001p0\n M 'MARKER' 'INTEND'\n"
+          "RHS\n RHS r0 0.1\nBOUNDS\n UP BND x0 2\nENDATA\n");
+  fclose(file);
+  REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+  std::remove(filename.c_str());
+  REQUIRE(h.getLp().has_rounded_numbers_);
+  REQUIRE(h.getLp().has_rounded_integer_);
+  REQUIRE(!h.getLp().has_reading_remainders_);
+  h.run();
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(h.getInfo().objective_function_value == Approx(1));
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("mip-far-column-needs-exact-zero", "[highs_test_mip_solver]") {
   // The two rows are nearly multiples of each other. A sum of them contradicts
   // itself but for a reduced cost of about 1e-15, and f = 12900770996 and

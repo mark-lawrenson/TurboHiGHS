@@ -12,6 +12,7 @@
 #include "util/HighsUtils.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1286,6 +1287,24 @@ bool handleExceptionIsOom(const HighsLogOptions& log_options,
 
 bool isExactNumber(const std::string& word, const double value) {
   if (!std::isfinite(value)) return true;
+  if (isHexadecimal(word)) {
+    // A double has 53 binary digits, and fewer if it is very small
+    HighsInt num_bits = 0;
+    HighsInt first = -1;
+    HighsInt last = -1;
+    for (size_t i = word.find_first_of("xX") + 1; i != word.size(); ++i) {
+      const int c = std::tolower(static_cast<unsigned char>(word[i]));
+      if (c == '.') continue;
+      if (!std::isxdigit(c)) break;
+      const int digit = c <= '9' ? c - '0' : c - 'a' + 10;
+      for (int bit = 8; bit != 0; bit /= 2, ++num_bits) {
+        if ((digit & bit) == 0) continue;
+        if (first == -1) first = num_bits;
+        last = num_bits;
+      }
+    }
+    return first == -1 || (last - first < 53 && std::isnormal(value));
+  }
   const size_t end = std::min(word.find_first_of("eEdD"), word.size());
   // The digits of the number without its zeros at both ends, and how many of
   // them come after the decimal point
