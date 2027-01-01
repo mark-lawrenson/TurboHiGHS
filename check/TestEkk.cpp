@@ -3,6 +3,8 @@
 #include "SpecialLps.h"
 #include "catch.hpp"
 #include "lp_data/HConst.h"
+#include "parallel/HighsParallel.h"
+#include "simplex/HApp.h"
 #include "simplex/HEkk.h"
 #include "simplex/HEkkDualRow.h"
 
@@ -99,6 +101,57 @@ TEST_CASE("EkkPrimal-all", "[highs_test_ekk]") {
   if (!dev_run) highs.setOptionValue("output_flag", false);
   ekk_distillation(highs);
   ekk_blending(highs);
+}
+
+TEST_CASE("Ekk-infeasibility-proof-presolve-errors", "[highs_test_ekk]") {
+  // 3x - 9y = 0 and 7x - 21y = 1e-6 contradict each other, and x and y have no
+  // bounds. The multiplier 7/3 is rounded, so the proof has to be refined. But
+  // there is no proof if presolve can have rounded the last coefficient, since
+  // the rows may meet at a large y then. Nor is there one if presolve has not
+  // recorded all that it rounded
+  highs::parallel::initialize_scheduler(1);
+  for (HighsInt k = 0; k < 3; k++) {
+    const double last_error = k == 1 ? 1e-8 : 0.0;
+    const bool complete = k != 2;
+    HighsLp lp;
+    lp.num_col_ = 2;
+    lp.num_row_ = 2;
+    lp.col_cost_ = {0, 0};
+    lp.col_lower_ = {-kHighsInf, -kHighsInf};
+    lp.col_upper_ = {kHighsInf, kHighsInf};
+    lp.row_lower_ = {0, 1e-6};
+    lp.row_upper_ = {0, 1e-6};
+    lp.a_matrix_.format_ = MatrixFormat::kColwise;
+    lp.a_matrix_.start_ = {0, 2, 4};
+    lp.a_matrix_.index_ = {0, 1, 0, 1};
+    lp.a_matrix_.value_ = {3, 7, -9, -21};
+    lp.setMatrixDimensions();
+
+    HighsPresolveErrors errors;
+    errors.row_side = {0, 0};
+    errors.col_lower = {0, 0};
+    errors.col_upper = {0, 0};
+    errors.matrix = {0, 0, 0, last_error};
+    errors.complete = complete;
+
+    HighsBasis basis;
+    HighsSolution solution;
+    HighsInfo info;
+    HEkk ekk;
+    HighsCallback callback(nullptr);
+    HighsOptions options;
+    options.output_flag = dev_run;
+    HighsTimer timer;
+    ekk.lp_errors_ = &errors;
+    HighsLpSolverObject solver_object(lp, basis, solution, info, ekk, callback,
+                                      options, timer);
+    HighsProfiling profiling;
+    profiling.initialize(timer, true, true);
+    solver_object.setProfiling(&profiling);
+    solveLpSimplex(solver_object);
+    REQUIRE((solver_object.model_status_ == HighsModelStatus::kInfeasible) ==
+            (last_error == 0.0 && complete));
+  }
 }
 
 TEST_CASE("Ekk-excessive-primal-value", "[highs_test_ekk]") {

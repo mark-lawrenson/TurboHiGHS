@@ -1721,6 +1721,51 @@ TEST_CASE("infeasibility-proof-free-basic-columns", "[highs_lp_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("infeasibility-proof-presolved-lp", "[highs_lp_solver]") {
+  // The rows contradict each other by far. But in the proof for the LP from
+  // presolve, the rounding of the multipliers left columns without a bound with
+  // coefficients that add up to more than small_matrix_value. So it was
+  // refused, and the run ended with "Solve error"
+  HighsLp lp;
+  lp.num_col_ = 18;
+  lp.num_row_ = 18;
+  lp.col_cost_ = {0, 0, 0, 0, 0, -1800, 0, -2.7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_lower_ = {-8.7, 0, 0, 0, 0, 0, 0, -kHighsInf, -kHighsInf, -kHighsInf,
+                   0, -kHighsInf, 0, -kHighsInf, 0, -kHighsInf, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   kHighsInf, 9.1, kHighsInf};
+  lp.row_lower_ = {0, 0, 0, 0, 0, 9370, 0, -7060, 0, 0, 0, 0, 0, 0, 0, 3740, 0,
+                   -kHighsInf};
+  lp.row_upper_ = {kHighsInf, kHighsInf, kHighsInf, 0, 0, 9370, 0, kHighsInf, 0,
+                   0, kHighsInf, 0, kHighsInf, kHighsInf, 8, 3740, kHighsInf,
+                   0};
+  lp.a_matrix_.start_ = {0, 5, 5, 9, 12, 16, 17, 18, 21, 24, 27, 29, 34, 37, 42,
+                         42, 45, 47, 50};
+  lp.a_matrix_.index_ = {1, 3, 8, 15, 17, 1, 4, 5, 17, 4, 5, 17, 5, 7, 16, 17,
+                         11, 12, 4, 11, 17, 6, 15, 17, 11, 14, 17, 3, 17, 0, 4,
+                         12, 16, 17, 7, 16, 17, 1, 6, 7, 13, 17, 1, 15, 17, 0,
+                         14, 8, 13, 17};
+  lp.a_matrix_.value_ = {6, -0.088, 980, 720, 7756.4832, 0.051, 63, -22,
+                         259.9998, 210, -0.017, 1238.9133, 970, -720, -9.5,
+                         3420.75, 63, 0.33, 22, 0.025, 129.8, 8, -49, -230.2,
+                         780, 4, 29, -600, -2200, -91, 0.18, 0.91, 40, -750,
+                         -3.7, 94, 133.23, 0.06, -0.7, -0.47, -0.04, -6.867,
+                         -740, 450, -4462, 0.75, 0.29, 0.053, -10, -6.8251};
+
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  for (const HighsInt seed : {0, 1, 2}) {
+    REQUIRE(highs.clearSolver() == HighsStatus::kOk);
+    highs.setOptionValue("random_seed", seed);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kInfeasible);
+  }
+}
+
 TEST_CASE("infeasibility-proof-primal-unscaled", "[highs_lp_solver]") {
   // Primal simplex proves that the scaled LP is infeasible. The proof wasn't
   // checked for the unscaled LP, since it has no row index, so dual simplex

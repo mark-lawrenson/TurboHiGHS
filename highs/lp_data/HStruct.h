@@ -156,6 +156,8 @@ struct HighsPresolveErrors {
   std::vector<double> col_upper;
   // In the order of the values of the column-wise matrix
   std::vector<double> matrix;
+  // Whether no change that rounds is missing
+  bool complete = false;
 };
 
 struct HighsIllConditioningRecord {

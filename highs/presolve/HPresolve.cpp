@@ -1958,8 +1958,11 @@ void HPresolve::relaxRowForTerm(HighsInt row, HighsInt col, double val,
   if (val == 0.0 && error == 0.0) return;
   const double atLower = val * model->col_lower_[col];
   const double atUpper = val * model->col_upper_[col];
-  // an infinite bound is left only for a value that is zero up to underflow
-  if (!std::isfinite(atLower) || !std::isfinite(atUpper)) return;
+  // the term of a column without a bound has no largest value to count
+  if (!std::isfinite(atLower) || !std::isfinite(atUpper)) {
+    hasUnknownError = true;
+    return;
+  }
   // The coefficient may be a rounding error or not, so the row misses its sides
   // by up to the term. The sides of an equation stay equal as well, since the
   // term would make it a ranged row. Such terms count as an error of the sides,
@@ -3218,6 +3221,7 @@ HighsPresolveErrors HPresolve::getPresolveErrors() const {
   }
   // toCSC has put them in the order of the matrix
   errors.matrix = Aerror;
+  errors.complete = !hasUnknownError;
   return errors;
 }
 

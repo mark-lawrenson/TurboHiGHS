@@ -117,9 +117,12 @@ HPresolve::Result HPresolve::detectParallelRowsAndCols(
     if (mipsolver != nullptr && !canLose(col, diff) &&
         !isAccurate(col, 0.0, std::abs(diff)))
       return false;
-    return isCancelled(diff, col, error, maxMiss) &&
-           (HighsIntegers::isStorageError(diff, coef) ||
-            (mipsolver == nullptr && isAccurate(col, 0.0, std::abs(diff))));
+    if (!isCancelled(diff, col, error, maxMiss) ||
+        !(HighsIntegers::isStorageError(diff, coef) ||
+          (mipsolver == nullptr && isAccurate(col, 0.0, std::abs(diff)))))
+      return false;
+    if (diff != 0.0) hasUnknownError = true;
+    return true;
   };
 
   const bool debug_report = false;

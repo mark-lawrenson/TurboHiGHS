@@ -430,6 +430,7 @@ HPresolve::Result HPresolve::sweepLp(HighsPostsolveStack& postsolve_stack) {
   auto sweep_result = sweep.run(postsolve_stack);
   numDeletedCols = sweep.numDeletedCols();
   numDeletedRows = sweep.numDeletedRows();
+  if (sweep.roundedColBound()) hasUnknownError = true;
   analysis_.logging_on_ = logging_on;
   if (logging_on) analysis_.stopPresolveRuleLog(kPresolveRuleInitialSweep);
   analysis_.presolveTimerStop(kPresolveClockInitialSweep);

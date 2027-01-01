@@ -776,7 +776,11 @@ HPresolve::Result HPresolve::fourierMotzkin(
                              if (!isCancelled(val, HighsInt{-1}, e.col,
                                               e.error))
                                return false;
-                             if (mipsolver == nullptr) return true;
+                             if (mipsolver == nullptr) {
+                               if (val != 0.0 || e.error != 0.0)
+                                 hasUnknownError = true;
+                               return true;
+                             }
                              if (canLose(e.col, val, e.error))
                                lostTerms += largestTerm(e.col, val, e.error);
                              else if (!mipsolver->submip &&
