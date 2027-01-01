@@ -5580,3 +5580,29 @@ TEST_CASE("lp-costs-after-many-substitutions", "[highs_test_presolve]") {
 
   h.resetThreadScheduler(true);
 }
+
+TEST_CASE("lp-merged-columns-far-from-zero", "[highs_test_presolve]") {
+  // c11 >= 3.8e14 and c12 <= 1.3e14 are parallel columns, and presolve merges
+  // them to c11 - 3 c12. Its lower bound is 0.984375, but the sum of the two
+  // large terms is rounded to 1. The LP is feasible only below that
+  const std::string model =
+      std::string(HIGHS_DIR) +
+      "/check/instances/merged-columns-far-from-zero.mps";
+  Highs h;
+  h.setOptionValue("output_flag", dev_run);
+  h.setOptionValue(kSolverString, kSimplexString);
+  REQUIRE(h.readModel(model) == HighsStatus::kOk);
+  for (const HighsInt strategy :
+       {kSimplexStrategyDual, kSimplexStrategyPrimal}) {
+    h.setOptionValue("simplex_strategy", strategy);
+    // At seed 27 only a refined proof took the rounding for a contradiction
+    for (const HighsInt seed : {0, 27}) {
+      h.setOptionValue("random_seed", seed);
+      h.clearSolver();
+      h.run();
+      REQUIRE(h.getModelStatus() != HighsModelStatus::kInfeasible);
+    }
+  }
+
+  h.resetThreadScheduler(true);
+}

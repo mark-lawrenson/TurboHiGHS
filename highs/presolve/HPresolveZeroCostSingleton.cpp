@@ -53,6 +53,14 @@ HPresolve::Result HPresolve::zeroCostSingleton(
                                     model->row_upper_[row], newRowLower,
                                     newRowUpper, lb, ub, coef, getStoredRow());
 
+  // the sides take the errors of the bounds and of the coefficient
+  passOnError(col, largerBoundError(col));
+  double largestBound = 0.0;
+  for (const double bound : {lb, ub})
+    if (std::abs(bound) != kHighsInf)
+      largestBound = std::max(largestBound, std::abs(bound));
+  passOnCoefficientError(nzPos, largestBound);
+
   changeRowLower(row, newRowLower);
   changeRowUpper(row, newRowUpper);
   if (was_equation && newRowLower != newRowUpper &&
