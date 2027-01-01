@@ -294,6 +294,26 @@ static void solveOnForDualSigns(HighsLpSolverObject& solver_object) {
   const bool optimal =
       call_status == HighsStatus::kOk &&
       solver_object.model_status_ == HighsModelStatus::kOptimal;
+  // Simplex doesn't measure the relative gap between the primal and the dual
+  // objective, but HiGHS refuses the solution later if it is too large
+  auto objectiveError = [&](const HighsSolution& solution_to_measure,
+                            const HighsBasis& its_basis) {
+    assert(solution_to_measure.dual_valid);
+    HighsInfo measured;
+    measured.objective_function_value =
+        solver_object.lp_.objectiveValue(solution_to_measure.col_value);
+    getLpKktFailures(options, solver_object.lp_, solution_to_measure, its_basis,
+                     measured);
+    return measured.primal_dual_objective_error;
+  };
+  // If the objective has changed then the first solution isn't known to be
+  // optimal, so it can't replace one with a larger gap
+  const bool same_objective =
+      std::fabs(new_info.objective_function_value -
+                info.objective_function_value) <=
+      options.optimality_tolerance *
+          (1 + 2 * std::fabs(info.objective_function_value -
+                             solver_object.lp_.offset_));
   const bool better =
       optimal &&
       new_info.max_primal_infeasibility <=
@@ -302,7 +322,11 @@ static void solveOnForDualSigns(HighsLpSolverObject& solver_object) {
       new_info.max_dual_infeasibility <=
           std::max(user_tolerance, info.max_dual_infeasibility) &&
       worthOfWrongSigns(solver_object.lp_, solver_object.solution_,
-                        largest_dual) < worth;
+                        largest_dual) < worth &&
+      (!same_objective ||
+       objectiveError(solver_object.solution_, solver_object.basis_) <=
+           std::max(options.optimality_tolerance,
+                    objectiveError(solution, basis)));
   highsLogDev(options.log_options, HighsLogType::kInfo,
               "Wrong dual signs worth %g, objective %.17g: dual tolerance %g, "
               "%d more iterations, objective %.17g%s\n",

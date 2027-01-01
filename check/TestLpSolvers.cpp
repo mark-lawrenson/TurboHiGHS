@@ -2298,6 +2298,28 @@ TEST_CASE("dual-of-wrong-sign-after-folding", "[highs_lp_solver]") {
   }
 }
 
+TEST_CASE("dual-of-wrong-sign-with-gap", "[highs_lp_solver]") {
+  // Cut down from a gas network, with its optimal basis. Going on for a dual of
+  // the wrong sign took no iteration, but gave back less accurate duals. Their
+  // signs were fine, but the gap between the objectives of this LP was 3e-5, so
+  // it ended "Unknown"
+  const std::string file =
+      std::string(HIGHS_DIR) + "/check/instances/wrong-sign-gap";
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.readModel(file + ".mps") == HighsStatus::kOk);
+  REQUIRE(highs.readBasis(file + ".bas") == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  const HighsInfo& info = highs.getInfo();
+  REQUIRE(std::fabs(info.objective_function_value - 60914.55750557) < 1e-3);
+  REQUIRE(info.primal_dual_objective_error <= 1e-7);
+
+  highs.resetGlobalScheduler(true);
+}
+
 TEST_CASE("basic-slack-large-coefficients", "[highs_lp_solver]") {
   // The slack of the first row enters the basis in the only iteration. The
   // factor is updated for it, and a solve with that left a multiplier of about
