@@ -54,6 +54,7 @@ class HEkkPrimal {
   void chooseRow();
 
   void considerBoundSwap();
+  void assessPossiblyPrimalUnbounded();
   void assessPivot();
 
   void update();

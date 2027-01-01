@@ -11,8 +11,10 @@
 #include "simplex/HEkkPrimal.h"
 
 #include "../extern/pdqsort/pdqsort.h"
+#include "presolve/HPresolve.h"
 #include "simplex/HEkkDual.h"
 #include "simplex/SimplexTimer.h"
+#include "util/HighsCDouble.h"
 #include "util/HighsSort.h"
 
 using std::min;
@@ -968,7 +970,10 @@ void HEkkPrimal::iterate() {
   // as an error.
   assert(solve_phase == kSolvePhase2 || row_out >= 0);
   considerBoundSwap();
-  if (rebuild_reason == kRebuildReasonPossiblyPrimalUnbounded) return;
+  if (rebuild_reason == kRebuildReasonPossiblyPrimalUnbounded) {
+    assessPossiblyPrimalUnbounded();
+    return;
+  }
   assert(!rebuild_reason);
 
   if (row_out >= 0) {
@@ -1507,6 +1512,59 @@ void HEkkPrimal::considerBoundSwap() {
   // Check for possible error
   assert(pivot_or_flipped);
   assert(flipped == (row_out == kNoRowChosen));
+}
+
+void HEkkPrimal::assessPossiblyPrimalUnbounded() {
+  // Nothing limits the step, so the LP is unbounded if its objective improves
+  // along it. The dual says so, but if large costs cancel then it can be all
+  // rounding. So sum the change of the objective again in doubled precision,
+  // and also what the rounded step leaves in the rows, since each row's dual
+  // prices that. If the change may be no more than this, take the dual as zero
+  // and go on
+  assert(rebuild_reason == kRebuildReasonPossiblyPrimalUnbounded);
+  HighsSimplexInfo& info = ekk_instance_.info_;
+  const HighsSparseMatrix& matrix = ekk_instance_.lp_.a_matrix_;
+  const double* row_dual = &info.workDual_[num_col];
+  HighsCDouble change = 0.0;
+  double size = 0;
+  std::vector<HighsCDouble> residual(num_row, 0.0);
+  auto addStep = [&](const HighsInt iVar, const double step) {
+    const HighsCDouble term = HighsCDouble(info.workCost_[iVar]) * step;
+    change += term;
+    size += std::fabs(double(term));
+    if (iVar >= num_col) {
+      residual[iVar - num_col] += step;
+      return;
+    }
+    for (HighsInt iEl = matrix.start_[iVar]; iEl < matrix.start_[iVar + 1];
+         iEl++) {
+      const HighsInt iRow = matrix.index_[iEl];
+      const HighsCDouble activity = HighsCDouble(matrix.value_[iEl]) * step;
+      residual[iRow] += activity;
+      size += std::fabs(double(activity) * row_dual[iRow]);
+    }
+  };
+  addStep(variable_in, 1);
+  for (HighsInt i = 0; i < col_aq.count; i++) {
+    const HighsInt iRow = col_aq.index[i];
+    addStep(ekk_instance_.basis_.basicIndex_[iRow], -col_aq.array[iRow]);
+  }
+  // The duals are rounded too, so count each residual twice. Presolve has
+  // rounded the data of the LP that it returns. To go on is safe there, since
+  // simplex judges the original LP again after postsolve
+  double rounding = 0;
+  for (HighsInt iRow = 0; iRow < num_row; iRow++)
+    rounding += 2 * std::fabs(double(residual[iRow]) * row_dual[iRow]);
+  if (ekk_instance_.lp_errors_)
+    rounding += presolve::HPresolve::kCoefficientError * size;
+  if (-move_in * double(change) > rounding) return;
+  highsLogDev(ekk_instance_.options_->log_options, HighsLogType::kInfo,
+              "The objective changes by %g along a ray, and rounding can be "
+              "%g, so go on\n",
+              double(change), rounding);
+  info.workDual_[variable_in] = 0;
+  ekk_instance_.computeSimplexDualInfeasible();
+  rebuild_reason = kRebuildReasonNo;
 }
 
 void HEkkPrimal::assessPivot() {

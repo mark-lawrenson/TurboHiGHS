@@ -2270,6 +2270,60 @@ TEST_CASE("dual-of-wrong-sign-on-ray", "[highs_lp_solver]") {
   highs.resetGlobalScheduler(true);
 }
 
+TEST_CASE("ray-of-rounding", "[highs_lp_solver]") {
+  // Nothing limits a step along (-44, 10813440, 5), and its costs of -9.2e9,
+  // -5.5e9 and 1.5e10 cancel. In double precision they left a dual of 1.4e-6,
+  // so primal simplex called the LP unbounded. HiGHS 1.16.1 does so too
+  HighsLp lp;
+  lp.num_col_ = 3;
+  lp.num_row_ = 2;
+  lp.col_cost_ = {209715200, -512, 2952790016.0};
+  lp.col_lower_ = {-kHighsInf, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, kHighsInf};
+  lp.row_lower_ = {-kHighsInf, 0};
+  lp.row_upper_ = {0, 0};
+  lp.a_matrix_.start_ = {0, 2, 4, 5};
+  lp.a_matrix_.index_ = {0, 1, 0, 1, 1};
+  lp.a_matrix_.value_ = {62914560, -10485760, 256, -32, -23068672};
+  Highs highs;
+  highs.setOptionValue("output_flag", dev_run);
+  highs.setOptionValue("presolve", kHighsOffString);
+  highs.setOptionValue("solver", kSimplexString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(highs.getInfo().objective_function_value) < 1e-6);
+
+  // If the first column costs a third more, the LP is unbounded
+  REQUIRE(highs.changeColCost(0, 279620266) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  // Three columns have to be equal. Together they cost -1/128, a smaller share
+  // of their costs than rounding can be worth, but nothing is rounded here
+  lp.col_cost_ = {8796093022207.9921875, -4398046511104, -4398046511104};
+  lp.col_lower_ = {0, 0, 0};
+  lp.row_lower_ = {0, 0};
+  lp.a_matrix_.start_ = {0, 1, 3, 4};
+  lp.a_matrix_.index_ = {0, 0, 1, 1};
+  lp.a_matrix_.value_ = {1, -1, 1, -1};
+  for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+    highs.setOptionValue("presolve", presolve);
+    REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+    REQUIRE(highs.run() == HighsStatus::kOk);
+    REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+  }
+  // The MIP solver has no other LP that simplex could judge afterwards
+  lp.integrality_ = {HighsVarType::kInteger, HighsVarType::kContinuous,
+                     HighsVarType::kContinuous};
+  highs.setOptionValue("solver", kHighsChooseString);
+  REQUIRE(highs.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(highs.run() == HighsStatus::kOk);
+  REQUIRE(highs.getModelStatus() == HighsModelStatus::kUnbounded);
+
+  highs.resetGlobalScheduler(true);
+}
+
 TEST_CASE("dual-of-wrong-sign-after-folding", "[highs_lp_solver]") {
   // Both LPs fold. The simplex solve from the unfolded solution stopped with a
   // dual of the wrong sign where the side that it needs is missing: at -3.77073
