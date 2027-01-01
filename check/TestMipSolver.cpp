@@ -23317,6 +23317,48 @@ TEST_CASE("mip-merged-columns-of-file", "[highs_test_mip_solver]") {
   h.resetThreadScheduler(true);
 }
 
+TEST_CASE("mip-ray-of-file-beside-small-values", "[highs_test_mip_solver]") {
+  // x0 = -3 and x1 = 5 keep the rows, and gain 2.85e-10. Without the small
+  // values of r2, x2 and x3 gain far more together, but no point of the file
+  // can move like that. The check for a ray only saw that direction, and the
+  // model ended "Optimal"
+  // If x1 costs 26.394, then x0 and x1 gain nothing. The small values are all
+  // that keeps x2 and x3, so a check without these values finds a false ray.
+  // The second look of fileHasRay() runs here too, with and without presolve
+  const std::string filename =
+      Catch::getResultCapture().getCurrentTestName() + ".mps";
+  for (const bool has_ray : {true, false})
+    for (const std::string& presolve : {kHighsOnString, kHighsOffString}) {
+      FILE* file = fopen(filename.c_str(), "w");
+      fprintf(file,
+              "NAME m\nROWS\n N obj\n E r0\n E r1\n E r2\nCOLUMNS\n"
+              " x0 obj 43.9900\n x0 r0 27\n x0 r1 -0.90\n x0 r2 -0.73\n"
+              " x1 obj %s\n x1 r0 16.2\n x1 r1 -0.540\n x1 r2 -0.438\n"
+              " x2 obj -0.7\n x2 r0 -0.3\n x2 r2 -0.00000000000009\n"
+              " x3 obj 0.6\n x3 r0 0.5\n x3 r2 -0.00000000007\n"
+              " x4 obj 0.9\n x4 r0 -0.9\n x4 r2 -0.00000000000007\n"
+              " M 'MARKER' 'INTORG'\n b obj 7\n b r0 1\n M 'MARKER' 'INTEND'\n"
+              "RHS\n RHS r0 197.1\n RHS r1 -6.660\n RHS r2 -5.40200000007046\n"
+              "BOUNDS\n FR BND x0\n FR BND x1\n PL BND x2\n PL BND x3\n"
+              " PL BND x4\n BV BND b\nENDATA\n",
+              has_ray ? "26.393999999943" : "26.394");
+      fclose(file);
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", presolve);
+      REQUIRE(h.readModel(filename) == HighsStatus::kOk);
+      std::remove(filename.c_str());
+      h.run();
+      const HighsModelStatus status = h.getModelStatus();
+      if (has_ray)
+        REQUIRE((status == HighsModelStatus::kUnbounded ||
+                 status == HighsModelStatus::kUnboundedOrInfeasible));
+      else
+        REQUIRE(status == HighsModelStatus::kOptimal);
+      h.resetThreadScheduler(true);
+    }
+}
+
 TEST_CASE("mip-ray-of-file-without-point", "[highs_test_mip_solver]") {
   // min 4 x - 6 y,  8.8000000000000007 x = 13.199999999999999 y,
   // 0.2 w - u = side,  -7 <= u <= -4,  x and y >= 0, w free, all integer

@@ -503,6 +503,13 @@ struct HighsMipSolverData {
   // Whether the objective gets better without end in a direction that exists
   // for the numbers of the file, though not for their doubles. This is proven
   bool fileHasRay() const;
+  // The same for a ray that doesn't move the columns that are held. Without
+  // one, moves has the largest move of each column in the directions that were
+  // refuted. It is empty if the duals show that no direction is better than
+  // none, or if the first LP has no solution: then nothing is known that a
+  // second look could avoid
+  bool fileHasRay(const std::vector<HighsBool>& held,
+                  std::vector<double>& moves) const;
   // Whether the numbers of the file have no solution even without integrality.
   // This is proven too
   bool fileLpIsInfeasible(const std::vector<double>& col_lower,

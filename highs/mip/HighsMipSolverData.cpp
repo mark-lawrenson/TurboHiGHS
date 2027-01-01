@@ -3284,6 +3284,31 @@ bool HighsMipSolverData::isWholeRay(const std::vector<double>& lp_value) const {
 bool HighsMipSolverData::fileHasRay() const {
   if (unlimitedRemainder.empty()) return false;
   const HighsLp& lp = *mipsolver.orig_model_;
+  std::vector<HighsBool> held(lp.num_col_, false);
+  std::vector<double> moves;
+  if (fileHasRay(held, moves)) return true;
+  if (moves.empty()) return false;
+  // The LP solver drops small values. If those alone forbid a direction that
+  // pays more than the ray, then the LP returns that one however often it is
+  // refined. So look once more for a ray, one that moves no column with such a
+  // value. A ray that needs such a column is still missed
+  bool moved = false;
+  for (HighsInt i = 0; i != lp.num_col_; ++i)
+    for (HighsInt el = lp.a_matrix_.start_[i]; el != lp.a_matrix_.start_[i + 1];
+         ++el)
+      if (lp.a_matrix_.value_[el] != 0.0 &&
+          std::fabs(lp.a_matrix_.value_[el]) <=
+              mipsolver.options_mip_->small_matrix_value) {
+        held[i] = true;
+        moved = moved || moves[i] != 0.0;
+      }
+  return moved && fileHasRay(held, moves);
+}
+
+bool HighsMipSolverData::fileHasRay(const std::vector<HighsBool>& held,
+                                    std::vector<double>& moves) const {
+  moves.clear();
+  const HighsLp& lp = *mipsolver.orig_model_;
   const HighsSparseMatrix& matrix = lp.a_matrix_;
   auto coefficient = [&](const HighsInt el) {
     return HighsCDouble(matrix.value_[el]) + unlimitedRemainder[el];
@@ -3304,8 +3329,9 @@ bool HighsMipSolverData::fileHasRay() const {
     ray_lp.col_upper_.push_back(up ? limit : 0.0);
   };
   for (HighsInt i = 0; i != lp.num_col_; ++i) {
-    const bool can_move = lp.integrality_[i] == HighsVarType::kContinuous ||
-                          lp.integrality_[i] == HighsVarType::kInteger;
+    const bool can_move =
+        !held[i] && (lp.integrality_[i] == HighsVarType::kContinuous ||
+                     lp.integrality_[i] == HighsVarType::kInteger);
     addBounds(can_move && lp.col_lower_[i] == -kHighsInf,
               can_move && lp.col_upper_[i] == kHighsInf, 1.0);
   }
@@ -3384,7 +3410,10 @@ bool HighsMipSolverData::fileHasRay() const {
       if (wrong > kFilePrecision * num_terms * size)
         violation = std::max(violation, wrong);
     }
-    if (violation == 0.0) return false;
+    if (violation == 0.0) {
+      moves.clear();
+      return false;
+    }
     if (!(violation < 0.5 * last_violation)) refines_direction = true;
     // A column that costs more than this could only move below the tolerance
     const double limit = 1.0 / feastol;
@@ -3457,6 +3486,9 @@ bool HighsMipSolverData::fileHasRay() const {
     if (isWholeRay(value) ||
         isRay(lp, unlimitedRemainder, costRemainder, basis, value))
       return true;
+    moves.resize(lp.num_col_);
+    for (HighsInt i = 0; i != lp.num_col_; ++i)
+      moves[i] = std::max(moves[i], std::fabs(value[i]));
     for (HighsInt i = 0; i != lp.num_row_; ++i)
       dual[i] += HighsCDouble(solver.getSolution().row_dual[i]) * row_scale[i] *
                  violation;
