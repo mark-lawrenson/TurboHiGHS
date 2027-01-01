@@ -223,6 +223,12 @@ class HighsSearch {
   // a better solution can be here. That does not matter for a heuristic or a
   // sub-MIP, which prove nothing about the MIP
   void giveUpNode();
+  // Whether the bound of the node has reached the solution that a repeated
+  // solve has from the one before, if that needs no room for rounding errors
+  bool boundMeetsStartSolution();
+  // The check takes time, and the solution stays the same for the whole solve
+  bool start_checked = false;
+  bool start_needs_room = false;
 
  public:
   HighsSearch(HighsMipWorker& mipworker, HighsPseudocost& pseudocost);

@@ -223,6 +223,8 @@ class HighsMipSolver {
   HighsEarlySolution early_solution_;
   // The solution that a repeated solve has from the one before
   HighsEarlySolution start_solution_;
+  // Whether that solve ended with it as the optimum
+  bool start_was_optimal_ = false;
   // Whether this solve claims that the MIP has no solution, although it has
   // that
   bool denies_start_solution_ = false;

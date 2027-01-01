@@ -86,6 +86,8 @@ void HighsMipSolver::run(const bool again) {
   // from the early search: that finds other solutions in each run
   const bool early_denies =
       again && !starts_over_ && earlySolutionDeniesResult();
+  const bool was_optimal =
+      modelstatus_ == HighsModelStatus::kOptimal && !early_denies;
   modelstatus_ = HighsModelStatus::kNotset;
   max_submip_level = std::max(submip_level, max_submip_level);
   // Start the timer local to HighsMipSolver - independent of the
@@ -134,6 +136,7 @@ void HighsMipSolver::run(const bool again) {
       start_solution_.bound_violation = bound_violation_;
       start_solution_.integrality_violation = integrality_violation_;
       start_solution_.row_violation = row_violation_;
+      start_was_optimal_ = was_optimal;
     }
     // The solve with the small matrix values that the first left out takes no
     // solution over. A cutoff that uses the tolerances could spoil its proof
@@ -1177,10 +1180,18 @@ void HighsMipSolver::cleanupSolve() {
   // limited by its objective. If it needs the room for rounding errors, then
   // its true objective can be worse by the price of that
   const int sense = static_cast<int>(orig_model_->sense_);
-  denies_start_solution_ = start_solution_.exists() &&
-                           solution_objective_ == kHighsInf &&
-                           (modelstatus_ == HighsModelStatus::kNotset ||
-                            modelstatus_ == HighsModelStatus::kInfeasible);
+  // A search that gave up a node can confirm the solution before by its bound,
+  // if the solve before had proven that solution. Without such a proof the
+  // model can be unbounded, and the bound of a node given up can be false. It
+  // is false as well, or the solution is, if it excludes the solution
+  const bool can_confirm_start =
+      start_was_optimal_ &&
+      !mipdata_->clearlyBetterInModel(sense * start_solution_.objective,
+                                      mipdata_->lower_bound + model_->offset_);
+  denies_start_solution_ =
+      start_solution_.exists() && solution_objective_ == kHighsInf &&
+      (modelstatus_ == HighsModelStatus::kInfeasible ||
+       (modelstatus_ == HighsModelStatus::kNotset && !can_confirm_start));
   double passed_over_objective = kHighsInf;
   double passed_over_price = 0.0;
   if (start_solution_.exists() &&
@@ -1327,6 +1338,18 @@ void HighsMipSolver::cleanupSolve() {
       (optimal || modelstatus_ == HighsModelStatus::kOptimal) &&
       mipdata_->clearlyBetterInModel(dual_bound_, primal_bound_);
 
+  // The solution that is returned can be that of the solve before, and better
+  // than the incumbent of this one. If presolve can have cut it off, then a
+  // node that was given up is compared with the incumbent, and the MIP is
+  // solved again without presolve
+  double returned_objective = mipdata_->upper_bound + model_->offset_;
+  if (feasible && can_confirm_start &&
+      options_mip_->presolve == kHighsOffString)
+    returned_objective =
+        std::min(returned_objective, sense * solution_objective_);
+  const bool gave_up_better_node = mipdata_->clearlyBetterInModel(
+      mipdata_->unproven_bound, returned_objective);
+
   // adjust objective sense in case of maximization problem
   if (orig_model_->sense_ == ObjSense::kMaximize) {
     dual_bound_ = -dual_bound_;
@@ -1335,7 +1358,7 @@ void HighsMipSolver::cleanupSolve() {
 
   if (open_gap || ((modelstatus_ == HighsModelStatus::kNotset ||
                     modelstatus_ == HighsModelStatus::kInfeasible) &&
-                   gaveUpBetterNode()))
+                   gave_up_better_node))
     // Neither the incumbent nor that there is none is proven
     modelstatus_ = HighsModelStatus::kUnknown;
   else if (optimal)

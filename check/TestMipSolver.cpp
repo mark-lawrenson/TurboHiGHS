@@ -17999,6 +17999,216 @@ TEST_CASE("solve-again-denies-solution", "[highs_test_mip_solver]") {
   }
 }
 
+TEST_CASE("solve-again-ends-at-solution-before", "[highs_test_mip_solver]") {
+  // The solve with the small values lets free integers get so large that the
+  // duals of its LPs can't prove their objective. Each node has the optimum as
+  // its bound, but the search split them without end, because its own incumbent
+  // is worse than the solution of the solve before
+  HighsLp lp;
+  lp.num_col_ = 16;
+  lp.num_row_ = 8;
+  lp.sense_ = ObjSense::kMaximize;
+  lp.offset_ = 5;
+  lp.col_cost_ = {0, -43, 0, 0, 40, 0, 0, -30, 40, 15, -2, 0, 0, -5, 0, 0};
+  lp.col_lower_ = {0,          0,          0,          -kHighsInf,
+                   -5000,      -kHighsInf, 0,          -kHighsInf,
+                   0,          -kHighsInf, 0,          -5000,
+                   -kHighsInf, 0,          -kHighsInf, -kHighsInf};
+  lp.col_upper_ = {15,        1,         5000,      kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf,
+                   17,        kHighsInf, 1,         kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(16, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 3, 8, 10, 15})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {4.729999999999985,  4.740000000000032,
+                   -4.480000000000034, 374.93,
+                   -33.8399999999877,  -10.520000000000042,
+                   1.639999999999902,  37.730000000000004};
+  lp.row_upper_ = {4.729999999999985,  4.740000000000032,
+                   -4.480000000000034, 375.93,
+                   -33.8399999999877,  -10.520000000000042,
+                   1.639999999999902,  37.730000000000004};
+  lp.a_matrix_.start_ = {0,  0,  1,  3,  5,  8,  10, 12, 13,
+                         14, 16, 16, 18, 20, 23, 25, 29};
+  lp.a_matrix_.index_ = {3, 6, 7, 2, 7, 0, 3, 5, 2, 6, 4, 7, 3, 3, 3,
+                         4, 1, 5, 1, 7, 0, 2, 3, 1, 4, 0, 1, 5, 6};
+  lp.a_matrix_.value_ = {
+      -9, 1,  -1, 1.7e-14, -2.6e-16, -1,       8,       1,        1,       -1,
+      -1, 1,  -6, 8,       3,        4.1e-12,  1,       -1,       -1,      1,
+      1,  -1, -1, -1,      1,        -1.5e-14, 3.2e-14, -4.2e-14, -9.8e-14};
+  for (const bool small_tree : {true, false}) {
+    for (const HighsInt threads : {1, 2}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", kHighsOffString);
+      h.setOptionValue("threads", threads);
+      h.setOptionValue("mip_small_tree", small_tree);
+      h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+      h.setOptionValue("mip_rel_gap", 0.0);
+      h.setOptionValue("mip_abs_gap", 0.0);
+      h.setOptionValue("mip_max_nodes", 2000);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value - 1886.65) < 1e-5);
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
+TEST_CASE("solve-again-gives-up-node", "[highs_test_mip_solver]") {
+  // The solve with the small values proves the optimum, but gives up a node and
+  // finds no solution. That doesn't deny the solution of the solve before. A
+  // third solve, without presolve, would end without a bound
+  HighsLp lp;
+  lp.num_col_ = 12;
+  lp.num_row_ = 6;
+  lp.col_cost_ = {0, 0, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0};
+  lp.col_lower_ = {0,          0,          0,          0,     0,     0,
+                   -kHighsInf, -kHighsInf, -kHighsInf, -5000, -5000, -5000};
+  lp.col_upper_ = {1,         1,         1,         1,
+                   1,         75,        kHighsInf, kHighsInf,
+                   kHighsInf, kHighsInf, kHighsInf, kHighsInf};
+  lp.integrality_.assign(12, HighsVarType::kContinuous);
+  for (const HighsInt col : {0, 1, 2, 3, 4})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {0.01, -0.01, 0.03, -0.03, -0.5, 0};
+  lp.row_upper_ = {0.01, -0.01, 0.03, -0.03, kHighsInf, kHighsInf};
+  lp.a_matrix_.start_ = {0, 0, 0, 0, 0, 0, 2, 4, 4, 7, 9, 12, 14};
+  lp.a_matrix_.index_ = {1, 5, 3, 4, 0, 1, 4, 1, 2, 2, 3, 4, 0, 3};
+  lp.a_matrix_.value_ = {4.2e-14, 1,  1e-13, -2, 1,  -1, 3,
+                         1,       -1, 1,     -1, -1, -1, 1};
+  for (const bool small_tree : {true, false}) {
+    for (const HighsInt threads : {1, 2}) {
+      Highs h;
+      h.setOptionValue("output_flag", dev_run);
+      h.setOptionValue("presolve", kHighsChooseString);
+      h.setOptionValue("threads", threads);
+      h.setOptionValue("mip_small_tree", small_tree);
+      h.setOptionValue("mip_heuristic_run_feasibility_jump", false);
+      h.setOptionValue("mip_rel_gap", 0.0);
+      h.setOptionValue("mip_abs_gap", 0.0);
+      h.setOptionValue("mip_max_nodes", 2000);
+      REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+      REQUIRE(h.run() == HighsStatus::kOk);
+      REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+      REQUIRE(std::fabs(h.getInfo().objective_function_value + 0.03) < 1e-5);
+      h.resetThreadScheduler(true);
+    }
+  }
+}
+
+TEST_CASE("solve-again-proves-no-unbounded-model", "[highs_test_mip_solver]") {
+  auto check = [](const HighsLp& lp, const HighsInt seed) {
+    Highs h;
+    h.setOptionValue("output_flag", dev_run);
+    h.setOptionValue("presolve", kHighsOffString);
+    h.setOptionValue("random_seed", seed);
+    REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+    h.run();
+    REQUIRE(h.getModelStatus() != HighsModelStatus::kOptimal);
+    h.resetThreadScheduler(true);
+  };
+  // Both models are unbounded, along a ray that gains less than the dual
+  // feasibility tolerance. The first solve has a solution and no bound. The
+  // second one, with the small values, gives up a node with a false bound. Here
+  // that is 72.37, and the solution is at 40.4
+  HighsLp lp;
+  lp.num_col_ = 7;
+  lp.num_row_ = 5;
+  lp.col_cost_ = {1.4, 1.39999991, 3.9999999960078, 6, 3.4, -5, -1};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0, 0, -kHighsInf, 0};
+  lp.col_upper_.assign(7, kHighsInf);
+  lp.col_upper_[6] = 1;
+  lp.integrality_.assign(7, HighsVarType::kContinuous);
+  lp.integrality_[6] = HighsVarType::kInteger;
+  lp.row_lower_ = {10.01, 16.500000016, -4.200000003949, 8.29999997579993,
+                   14.7000000000312};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 6, 9, 13, 15, 19, 20};
+  lp.a_matrix_.index_ = {2, 3, 4, 2, 3, 4, 1, 3, 4, 0,
+                         1, 2, 3, 1, 3, 0, 1, 2, 3, 1};
+  lp.a_matrix_.value_ = {-0.2, 0.5,      0.7,      -0.2,    0.5,
+                         0.7,  2e-09,    -8.8e-15, 3.9e-12, 0.11,
+                         -1,   -3.5e-10, -2.2e-09, 0.8,     7.5e-14,
+                         0.8,  2.5,      -9e-12,   -0.2,    2};
+  check(lp, 0);
+
+  // Here the false bound is the objective of the solution
+  lp.num_col_ = 5;
+  lp.num_row_ = 4;
+  lp.col_cost_ = {-2.5000000006, 2.5, 6, 3, 6};
+  lp.col_lower_ = {-kHighsInf, 0, 0, 0, 0};
+  lp.col_upper_.assign(5, kHighsInf);
+  lp.col_upper_[4] = 1;
+  lp.integrality_.assign(5, HighsVarType::kContinuous);
+  lp.integrality_[4] = HighsVarType::kInteger;
+  lp.row_lower_ = {55.00000000000081, 35.200000459, -27.5, 0};
+  lp.row_upper_ = lp.row_lower_;
+  lp.a_matrix_.start_ = {0, 3, 6, 8, 9, 10};
+  lp.a_matrix_.index_ = {0, 1, 2, 0, 1, 2, 0, 1, 1, 3};
+  lp.a_matrix_.value_ = {5, 0.2, -2.5, -5, -0.2, 2.5, 9e-14, 5.1e-08, 3, 2};
+  check(lp, 1);
+}
+
+TEST_CASE("solve-again-after-presolve-cut-off-solution",
+          "[highs_test_mip_solver]") {
+  // As in solve-again-denies-solution, but v is only 10 or more if y = 0. So
+  // presolve of the second solve just fixes y = 1, and cuts off the solution of
+  // the first. The other rows have no solution with y = 1, but their LP has one
+  // with the same objective. Nodes that have it as their bound must not be
+  // given up then, or the solution would be returned without the third solve
+  HighsLp lp;
+  lp.num_col_ = 21;
+  lp.num_row_ = 8;
+  lp.col_cost_ = {0, 1, 1, -1, 0, 0, 1e-05, 0, 0, 0, 0,
+                  0, 0, 0, 0,  0, 0, 0,     0, 0, 0};
+  lp.col_lower_ = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  lp.col_upper_ = {kHighsInf, kHighsInf, 5, 5, kHighsInf, 100, 1, 1, 1, 1, 1,
+                   1,         1,         1, 1, 1,         1,   1, 1, 1, 1};
+  lp.integrality_.assign(21, HighsVarType::kContinuous);
+  for (const HighsInt col :
+       {2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20})
+    lp.integrality_[col] = HighsVarType::kInteger;
+  lp.row_lower_ = {1, 0, 9000, -kHighsInf, 0, 0, 0, 10};
+  lp.row_upper_ = {1, 0, 9000, 3, 0, 0, 0, kHighsInf};
+  lp.a_matrix_.start_ = {0,  2,  4,  5,  6,  8,  9,  13, 16, 19, 22,
+                         25, 28, 31, 34, 37, 40, 43, 46, 49, 52, 55};
+  lp.a_matrix_.index_ = {0, 1, 1, 7, 3, 3, 0, 2, 2, 7, 4, 5, 6, 4,
+                         5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6,
+                         4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5,
+                         6, 4, 5, 6, 4, 5, 6, 4, 5, 6, 4, 5, 6};
+  lp.a_matrix_.value_ = {1,    -10,  1,  1,  1,  1,  1e-10, 1,  -1, 1,  -349,
+                         -333, -412, 27, 59, 93, 82, 65,    79, 18, 87, 11,
+                         42,   10,   58, 25, 99, 97, 73,    67, 37, 67, 44,
+                         64,   70,   39, 13, 93, 85, 77,    58, 23, 38, 36,
+                         50,   66,   22, 13, 73, 72, 12,    80, 13, 13, 39};
+  HighsInt num_denied = 0;
+  auto log_callback = [](int, const std::string& message,
+                         const HighsCallbackOutput*, HighsCallbackInput*,
+                         void* data) {
+    if (message.find("after it denied the solution") != std::string::npos)
+      ++*static_cast<HighsInt*>(data);
+  };
+  Highs h;
+  // The logging callback is only called when output_flag is true
+  h.setOptionValue("log_to_console", dev_run);
+  h.setOptionValue("mip_small_tree", false);
+  h.setOptionValue("presolve", kHighsOnString);
+  h.setOptionValue("mip_rel_gap", 0.0);
+  h.setOptionValue("mip_abs_gap", 0.0);
+  h.setCallback(log_callback, &num_denied);
+  h.startCallback(kCallbackLogging);
+  REQUIRE(h.passModel(lp) == HighsStatus::kOk);
+  REQUIRE(h.run() == HighsStatus::kOk);
+  REQUIRE(num_denied == 1);
+  REQUIRE(h.getModelStatus() == HighsModelStatus::kOptimal);
+  REQUIRE(std::fabs(h.getInfo().objective_function_value - 7) < 1e-4);
+  h.resetThreadScheduler(true);
+}
+
 TEST_CASE("solve-again-keeps-solution-without-room",
           "[highs_test_mip_solver]") {
   // The first solve finds the optimum of 271.34. With the two small values, the

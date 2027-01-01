@@ -982,6 +982,34 @@ bool HighsSearch::splitWithoutFraction(const bool own_model) {
                       });
 }
 
+// The solve with the small matrix values starts without the solution of the one
+// before, and can have a worse incumbent. If the LPs are too inaccurate to
+// close the nodes that are no better than that solution, then splitting them
+// goes on without end. What is given up here limits the dual bound, so the gap
+// at the end still decides whether the solution is optimal. Without an
+// incumbent the search has to go on, or it would end as if there were none. A
+// solution that violates the model is stored too, but gives no upper bound.
+// After presolve it has to go on as well: that can have cut off the solution
+// before, and then its objective says nothing about the nodes that are left.
+// The same holds if the solve before had no proof of that solution: the model
+// can be unbounded, and only a false bound stops there
+bool HighsSearch::boundMeetsStartSolution() {
+  const HighsEarlySolution& start = mipsolver.start_solution_;
+  const HighsMipSolverData& mipdata = *mipsolver.mipdata_;
+  if (inheuristic || mipsolver.submip || mipsolver.solves_again_ ||
+      mipsolver.options_mip_->presolve != kHighsOffString ||
+      !mipsolver.start_was_optimal_ || mipdata.upper_bound == kHighsInf)
+    return false;
+  const double objective =
+      static_cast<int>(mipsolver.orig_model_->sense_) * start.objective;
+  if (nodestack.back().lower_bound + mipsolver.model_->offset_ <
+      objective - mipdata.closedGap(objective))
+    return false;
+  if (!start_checked) start_needs_room = mipdata.needsRoom(start.x);
+  start_checked = true;
+  return !start_needs_room;
+}
+
 void HighsSearch::giveUpNode() {
   NodeData& currnode = nodestack.back();
   if (!inheuristic && !mipsolver.submip)
@@ -1149,7 +1177,7 @@ HighsSearch::NodeResult HighsSearch::branch() {
     // solution violates the model, or because the LP has no result with a
     // proof. The errors of the model itself are smaller
     if (own_model && closedByOwnModel()) return NodeResult::kLpInfeasible;
-    if (!splitWithoutFraction(own_model)) {
+    if (boundMeetsStartSolution() || !splitWithoutFraction(own_model)) {
       giveUpNode();
       return NodeResult::kLpInfeasible;
     }
